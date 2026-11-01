@@ -1,0 +1,161 @@
+[
+ {
+  "probe": "interaction + right censoring",
+  "solver": "auglag",
+  "outcome": "NotImplementedError: InteractionBasis supports exact (uncensored) data only; got CensoredData with 14 censored row(s) out of 50. Censored likelihoods are not implemented on the interaction path."
+ },
+ {
+  "probe": "interaction + right censoring",
+  "solver": "slsqp",
+  "outcome": "NotImplementedError: InteractionBasis supports exact (uncensored) data only; got CensoredData with 14 censored row(s) out of 50. Censored likelihoods are not implemented on the interaction path."
+ },
+ {
+  "probe": "interaction + right censoring",
+  "solver": "trust-constr",
+  "outcome": "NotImplementedError: InteractionBasis supports exact (uncensored) data only; got CensoredData with 14 censored row(s) out of 50. Censored likelihoods are not implemented on the interaction path."
+ },
+ {
+  "probe": "interaction + exponential + scaling",
+  "solver": "auglag",
+  "outcome": "NotImplementedError: scaling= is not supported with base_distribution='exponential' (see docs/adr/0003-scaling-with-interaction.md, Decision 5)."
+ },
+ {
+  "probe": "interaction + exponential + scaling",
+  "solver": "slsqp",
+  "outcome": "NotImplementedError: scaling= is not supported with base_distribution='exponential' (see docs/adr/0003-scaling-with-interaction.md, Decision 5)."
+ },
+ {
+  "probe": "interaction + exponential + scaling",
+  "solver": "trust-constr",
+  "outcome": "NotImplementedError: scaling= is not supported with base_distribution='exponential' (see docs/adr/0003-scaling-with-interaction.md, Decision 5)."
+ },
+ {
+  "probe": "interaction + fixed_params",
+  "solver": "auglag",
+  "outcome": "NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release)."
+ },
+ {
+  "probe": "interaction + fixed_params",
+  "solver": "slsqp",
+  "outcome": "NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release)."
+ },
+ {
+  "probe": "interaction + fixed_params",
+  "solver": "trust-constr",
+  "outcome": "NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release)."
+ },
+ {
+  "probe": "inconsistent pins lower > upper",
+  "solver": "auglag",
+  "outcome": "InfeasibleParameterError: log_likelihood returned nan.  Possible causes: theta violates monotonicity (h'(y) \u2264 0), observations outside basis support, or extreme h values despite clipping."
+ },
+ {
+  "probe": "inconsistent pins lower > upper",
+  "solver": "slsqp",
+  "outcome": "InfeasibleParameterError: log_likelihood returned nan.  Possible causes: theta violates monotonicity (h'(y) \u2264 0), observations outside basis support, or extreme h values despite clipping."
+ },
+ {
+  "probe": "inconsistent pins lower > upper",
+  "solver": "trust-constr",
+  "outcome": "InfeasibleParameterError: log_likelihood returned nan.  Possible causes: theta violates monotonicity (h'(y) \u2264 0), observations outside basis support, or extreme h values despite clipping."
+ },
+ {
+  "probe": "pin contradicts lower",
+  "solver": "auglag",
+  "outcome": "returned",
+  "converged": false,
+  "theta": [
+   0.5,
+   1.1416301404552425,
+   1.1416301404552425,
+   3.247830193692078,
+   -2.4187621418454897
+  ],
+  "message": "Maximum outer iterations reached without convergence."
+ },
+ {
+  "probe": "pin contradicts lower",
+  "solver": "slsqp",
+  "outcome": "InfeasibleParameterError: log_likelihood returned nan.  Possible causes: theta violates monotonicity (h'(y) \u2264 0), observations outside basis support, or extreme h values despite clipping."
+ },
+ {
+  "probe": "pin contradicts lower",
+  "solver": "trust-constr",
+  "outcome": "returned",
+  "converged": false,
+  "theta": [
+   1.0,
+   1.535234878501543,
+   1.5356592714491153,
+   3.581660569463223,
+   -2.9956469853384546
+  ],
+  "message": "The maximum number of function evaluations is exceeded."
+ },
+ {
+  "probe": "all-zero weights",
+  "solver": "auglag",
+  "outcome": "returned",
+  "converged": true,
+  "theta": [
+   0.0,
+   0.3333333333333333,
+   0.6666666666666666,
+   1.0,
+   0.0
+  ],
+  "message": "KKT conditions satisfied."
+ },
+ {
+  "probe": "all-zero weights",
+  "solver": "slsqp",
+  "outcome": "returned",
+  "converged": true,
+  "theta": [
+   0.0,
+   0.3333333333333333,
+   0.6666666666666666,
+   1.0,
+   0.0
+  ],
+  "message": "Optimization terminated successfully"
+ },
+ {
+  "probe": "all-zero weights",
+  "solver": "trust-constr",
+  "outcome": "ValueError: weights must have at least one positive entry; all-zero weights provide no information."
+ },
+ {
+  "probe": "negative weight",
+  "solver": "auglag",
+  "outcome": "returned",
+  "converged": true,
+  "theta": [
+   -2.248430494892143,
+   -0.28455873310751933,
+   -0.28455880830185054,
+   1.7174139028595872,
+   0.14025073141023664
+  ],
+  "message": "KKT conditions satisfied."
+ },
+ {
+  "probe": "negative weight",
+  "solver": "slsqp",
+  "outcome": "returned",
+  "converged": true,
+  "theta": [
+   -2.2484303268831143,
+   -0.284558638790318,
+   -0.28455863879033266,
+   1.7174139764633243,
+   0.1402506674313861
+  ],
+  "message": "Optimization terminated successfully"
+ },
+ {
+  "probe": "negative weight",
+  "solver": "trust-constr",
+  "outcome": "ValueError: weights must be non-negative."
+ }
+]
