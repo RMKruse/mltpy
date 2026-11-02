@@ -152,6 +152,9 @@ def manifest():
                 name=c["name"], group="historical_interactions", seed=None, features={}
             )
         )
+    extra = HERE / "extra_cases.json"
+    if extra.exists():
+        rows.extend(json.loads(extra.read_text()))
     return {
         "cases": rows,
         "pairwise": {"features": fc, "sizes": sc, "interactions": ic},
