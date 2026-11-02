@@ -82,6 +82,20 @@ assert A.checked(prob, target + 0.1)["verdict"] == "rejected"
 prob.f_lib = lambda t: (prob.f_ind(t) + 0.01, 2 * (t - target))
 assert A.checked(prob, target)["verdict"] == "rejected"
 
+
+def deadline_hessian(t):
+    raise A._Deadline
+
+
+try:
+    A.R.opt._ncg_polish(
+        np.array([1.0, 2.0]), lambda t: (float(t @ t), 2 * t), deadline_hessian, 2
+    )
+except A._Deadline:
+    pass
+else:
+    raise AssertionError("polish swallowed the audit deadline")
+
 out = dict(
     cases=len(manifest["cases"]),
     maximum_errors=maximum,

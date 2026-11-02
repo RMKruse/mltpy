@@ -1,0 +1,2346 @@
+{
+ "metadata": {
+  "name": "joint_interaction_02_s2",
+  "group": "interactions",
+  "features": {
+   "link": "max_extreme_value",
+   "offset": "varying",
+   "weights": "nonuniform",
+   "n": 10000,
+   "order": 8,
+   "dimension": 2,
+   "scale": false,
+   "xbasis": "bernstein",
+   "observation": "exact",
+   "design": "none"
+  },
+  "seed": 2,
+  "evidence_source_sha256": "decfdcbc6203d84e33fc60bcbf3fe37b7f4bd89f1fc958fc4ad8e0106b8e0593",
+  "parameters": 18,
+  "n": 10000,
+  "data_sha256": "c2fb029821e352df9b6c556e733379326aec25e85136b9c37089243722c64a7d",
+  "design_singular_values": [
+   26.818572738880594,
+   15.596741195812868,
+   15.463290411626815,
+   9.039442197711605,
+   8.908472329621906,
+   5.19343177495906,
+   4.812094910952239,
+   2.808588929548857,
+   2.434536126986591,
+   1.4138109052500647,
+   1.136410089911968,
+   0.6489222348969487,
+   0.4544856889209187,
+   0.2567279824723378,
+   0.1482217372660988,
+   0.08350756140771251,
+   0.03372145002050928,
+   0.018745083742963343
+  ],
+  "design_condition": 1430.6990092241083,
+  "anchor_primal": 0.0,
+  "starts": [
+   {
+    "label": "common",
+    "feasible": true
+   },
+   {
+    "label": "perturbed_1_r0.1",
+    "feasible": true
+   },
+   {
+    "label": "perturbed_2_r0.1",
+    "feasible": true
+   },
+   {
+    "label": "perturbed_3_r1",
+    "feasible": false
+   },
+   {
+    "label": "perturbed_4_r1",
+    "feasible": false
+   }
+  ],
+  "config": {
+   "auglag": {
+    "solver": "auglag",
+    "max_iter": 1000,
+    "tol": 1e-08,
+    "max_restarts": 3,
+    "use_gradient": true,
+    "verbose": false,
+    "random_state": 0,
+    "auglag_options": null,
+    "lower": null,
+    "upper": null,
+    "polish": true,
+    "fixed_params": null
+   },
+   "slsqp": {
+    "solver": "slsqp",
+    "max_iter": 1000,
+    "tol": 1e-08,
+    "max_restarts": 3,
+    "use_gradient": true,
+    "verbose": false,
+    "random_state": 0,
+    "auglag_options": null,
+    "lower": null,
+    "upper": null,
+    "polish": true,
+    "fixed_params": null
+   },
+   "trust-constr": {
+    "solver": "trust-constr",
+    "max_iter": 1000,
+    "tol": 1e-08,
+    "max_restarts": 3,
+    "use_gradient": true,
+    "verbose": false,
+    "random_state": 0,
+    "auglag_options": null,
+    "lower": null,
+    "upper": null,
+    "polish": true,
+    "fixed_params": null
+   }
+  }
+ },
+ "records": [
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "package default",
+   "outcome": "returned",
+   "elapsed_s": 0.01161833299556747,
+   "warnings": {},
+   "converged": true,
+   "message": "Optimization terminated successfully",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.30979750536781797,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.468630561519094,
+    -2.9799323116920493,
+    -1.050380507354644,
+    -0.8275132233011997,
+    -1.0503805073546437,
+    -0.8275132233011995,
+    -0.24105377165395786,
+    -0.3539369255395172,
+    -0.241053771653958,
+    -0.32931865097593166,
+    1.5707300932548707,
+    1.8376283534181492,
+    1.9669459736191874,
+    1.8376283534181492,
+    1.9669459736191879,
+    1.8376283534181497,
+    9.926969582285416,
+    10.862180645773012
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.30979750536781797,
+    "F_ind": -0.309797505367818,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.5905203910743762e-12,
+    "grad_err_max": 9.801285523256613e-13,
+    "grad_ok": true,
+    "min_slack_norm": -6.938893903907228e-17,
+    "primal_viol": 6.938893903907228e-17,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 6,
+      "stationarity": 4.0106289228958384e-08,
+      "complementarity_sum": 8.726116021848882e-20,
+      "complementarity_max": 5.0151086073586893e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.0002258604125532316,
+      "pass": true
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 4.0106289228958384e-08,
+      "complementarity_sum": 8.726116021848882e-20,
+      "complementarity_max": 5.0151086073586893e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.0002258604125532316,
+      "pass": true
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 4.0106289228958384e-08,
+      "complementarity_sum": 8.726116021848882e-20,
+      "complementarity_max": 5.0151086073586893e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.0002258604125532316,
+      "pass": true
+     }
+    },
+    "stationarity": 4.0106289228958384e-08,
+    "complementarity": 8.726116021848882e-20,
+    "verdict": "accepted",
+    "reasons": [],
+    "gradient_calibration_error": 9.801214493720634e-13
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "accepted",
+     "primal_viol": 6.938893903907228e-17,
+     "stationarity": 4.0106289228958384e-08,
+     "F_ind": -0.309797505367818,
+     "theta": [
+      -2.468630561519094,
+      -2.9799323116920493,
+      -1.050380507354644,
+      -0.8275132233011997,
+      -1.0503805073546437,
+      -0.8275132233011995,
+      -0.24105377165395786,
+      -0.3539369255395172,
+      -0.241053771653958,
+      -0.32931865097593166,
+      1.5707300932548707,
+      1.8376283534181492,
+      1.9669459736191874,
+      1.8376283534181492,
+      1.9669459736191879,
+      1.8376283534181497,
+      9.926969582285416,
+      10.862180645773012
+     ],
+     "message": "Optimization terminated successfully",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "accepted",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "slsqp",
+   "restarts": 3,
+   "start": "package default",
+   "outcome": "returned",
+   "elapsed_s": 0.00912037497619167,
+   "warnings": {},
+   "converged": true,
+   "message": "Optimization terminated successfully",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.30979750536781797,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.468630561519094,
+    -2.9799323116920493,
+    -1.050380507354644,
+    -0.8275132233011997,
+    -1.0503805073546437,
+    -0.8275132233011995,
+    -0.24105377165395786,
+    -0.3539369255395172,
+    -0.241053771653958,
+    -0.32931865097593166,
+    1.5707300932548707,
+    1.8376283534181492,
+    1.9669459736191874,
+    1.8376283534181492,
+    1.9669459736191879,
+    1.8376283534181497,
+    9.926969582285416,
+    10.862180645773012
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.30979750536781797,
+    "F_ind": -0.309797505367818,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.5905203910743762e-12,
+    "grad_err_max": 9.801285523256613e-13,
+    "grad_ok": true,
+    "min_slack_norm": -6.938893903907228e-17,
+    "primal_viol": 6.938893903907228e-17,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 6,
+      "stationarity": 4.0106289228958384e-08,
+      "complementarity_sum": 8.726116021848882e-20,
+      "complementarity_max": 5.0151086073586893e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.0002258604125532316,
+      "pass": true
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 4.0106289228958384e-08,
+      "complementarity_sum": 8.726116021848882e-20,
+      "complementarity_max": 5.0151086073586893e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.0002258604125532316,
+      "pass": true
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 4.0106289228958384e-08,
+      "complementarity_sum": 8.726116021848882e-20,
+      "complementarity_max": 5.0151086073586893e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.0002258604125532316,
+      "pass": true
+     }
+    },
+    "stationarity": 4.0106289228958384e-08,
+    "complementarity": 8.726116021848882e-20,
+    "verdict": "accepted",
+    "reasons": [],
+    "gradient_calibration_error": 9.801214493720634e-13
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "accepted",
+     "primal_viol": 6.938893903907228e-17,
+     "stationarity": 4.0106289228958384e-08,
+     "F_ind": -0.309797505367818,
+     "theta": [
+      -2.468630561519094,
+      -2.9799323116920493,
+      -1.050380507354644,
+      -0.8275132233011997,
+      -1.0503805073546437,
+      -0.8275132233011995,
+      -0.24105377165395786,
+      -0.3539369255395172,
+      -0.241053771653958,
+      -0.32931865097593166,
+      1.5707300932548707,
+      1.8376283534181492,
+      1.9669459736191874,
+      1.8376283534181492,
+      1.9669459736191879,
+      1.8376283534181497,
+      9.926969582285416,
+      10.862180645773012
+     ],
+     "message": "Optimization terminated successfully",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "accepted",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "package default",
+   "outcome": "returned",
+   "elapsed_s": 0.16477733303327113,
+   "warnings": {},
+   "converged": true,
+   "message": "`xtol` termination condition is satisfied.",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.3097975053207396,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.4686276745372973,
+    -2.9799271971667958,
+    -1.0503817998532299,
+    -0.827516073669835,
+    -1.050381660429022,
+    -0.8275158366827227,
+    -0.24105169636088056,
+    -0.3539342843157414,
+    -0.24104968685896108,
+    -0.3293209271816314,
+    1.5707203305616635,
+    1.8376263413308584,
+    1.9669561725999478,
+    1.837626467295388,
+    1.9669563816326439,
+    1.837626537463968,
+    9.926934254172789,
+    10.862172626471954
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.3097975053207396,
+    "F_ind": -0.3097975053207395,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.035408879608831e-12,
+    "grad_err_max": 1.1350352590048986e-12,
+    "grad_ok": true,
+    "min_slack_norm": 3.5084290028741805e-08,
+    "primal_viol": 0.0,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 0,
+      "stationarity": 0.00011293539788978181,
+      "complementarity_sum": 0.0,
+      "complementarity_max": 0.0,
+      "rank": 0,
+      "rank_x10": [
+       0,
+       0
+      ],
+      "sigma_min": null,
+      "rows": 0,
+      "mu_max": 0.0,
+      "pass": false
+     },
+     "1e-07": {
+      "n_active": 3,
+      "stationarity": 3.8686427442150585e-05,
+      "complementarity_sum": 2.4371042097989466e-11,
+      "complementarity_max": 8.322694018189674e-12,
+      "rank": 3,
+      "rank_x10": [
+       3,
+       3
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 3,
+      "mu_max": 0.00022587074628218398,
+      "pass": false
+     },
+     "1e-06": {
+      "n_active": 5,
+      "stationarity": 4.0682465846246324e-06,
+      "complementarity_sum": 3.931107819934065e-11,
+      "complementarity_max": 8.322694018189674e-12,
+      "rank": 5,
+      "rank_x10": [
+       5,
+       5
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 5,
+      "mu_max": 0.00022587074628218398,
+      "pass": false
+     }
+    },
+    "stationarity": 3.8686427442150585e-05,
+    "complementarity": 2.4371042097989466e-11,
+    "verdict": "rejected",
+    "reasons": [
+     "stationarity 3.87e-05 / complementarity 2.44e-11 at every slack threshold"
+    ]
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "rejected",
+     "primal_viol": 0.0,
+     "stationarity": 3.8686427442150585e-05,
+     "F_ind": -0.3097975053207395,
+     "theta": [
+      -2.4686276745372973,
+      -2.9799271971667958,
+      -1.0503817998532299,
+      -0.827516073669835,
+      -1.050381660429022,
+      -0.8275158366827227,
+      -0.24105169636088056,
+      -0.3539342843157414,
+      -0.24104968685896108,
+      -0.3293209271816314,
+      1.5707203305616635,
+      1.8376263413308584,
+      1.9669561725999478,
+      1.837626467295388,
+      1.9669563816326439,
+      1.837626537463968,
+      9.926934254172789,
+      10.862172626471954
+     ],
+     "message": "`xtol` termination condition is satisfied.",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "rejected",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "trust-constr",
+   "restarts": 3,
+   "start": "package default",
+   "outcome": "returned",
+   "elapsed_s": 0.1997073749662377,
+   "warnings": {},
+   "converged": true,
+   "message": "`xtol` termination condition is satisfied.",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.3097975053207396,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.4686276745372973,
+    -2.9799271971667958,
+    -1.0503817998532299,
+    -0.827516073669835,
+    -1.050381660429022,
+    -0.8275158366827227,
+    -0.24105169636088056,
+    -0.3539342843157414,
+    -0.24104968685896108,
+    -0.3293209271816314,
+    1.5707203305616635,
+    1.8376263413308584,
+    1.9669561725999478,
+    1.837626467295388,
+    1.9669563816326439,
+    1.837626537463968,
+    9.926934254172789,
+    10.862172626471954
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.3097975053207396,
+    "F_ind": -0.3097975053207395,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.035408879608831e-12,
+    "grad_err_max": 1.1350352590048986e-12,
+    "grad_ok": true,
+    "min_slack_norm": 3.5084290028741805e-08,
+    "primal_viol": 0.0,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 0,
+      "stationarity": 0.00011293539788978181,
+      "complementarity_sum": 0.0,
+      "complementarity_max": 0.0,
+      "rank": 0,
+      "rank_x10": [
+       0,
+       0
+      ],
+      "sigma_min": null,
+      "rows": 0,
+      "mu_max": 0.0,
+      "pass": false
+     },
+     "1e-07": {
+      "n_active": 3,
+      "stationarity": 3.8686427442150585e-05,
+      "complementarity_sum": 2.4371042097989466e-11,
+      "complementarity_max": 8.322694018189674e-12,
+      "rank": 3,
+      "rank_x10": [
+       3,
+       3
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 3,
+      "mu_max": 0.00022587074628218398,
+      "pass": false
+     },
+     "1e-06": {
+      "n_active": 5,
+      "stationarity": 4.0682465846246324e-06,
+      "complementarity_sum": 3.931107819934065e-11,
+      "complementarity_max": 8.322694018189674e-12,
+      "rank": 5,
+      "rank_x10": [
+       5,
+       5
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 5,
+      "mu_max": 0.00022587074628218398,
+      "pass": false
+     }
+    },
+    "stationarity": 3.8686427442150585e-05,
+    "complementarity": 2.4371042097989466e-11,
+    "verdict": "rejected",
+    "reasons": [
+     "stationarity 3.87e-05 / complementarity 2.44e-11 at every slack threshold"
+    ]
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "rejected",
+     "primal_viol": 0.0,
+     "stationarity": 3.8686427442150585e-05,
+     "F_ind": -0.3097975053207395,
+     "theta": [
+      -2.4686276745372973,
+      -2.9799271971667958,
+      -1.0503817998532299,
+      -0.827516073669835,
+      -1.050381660429022,
+      -0.8275158366827227,
+      -0.24105169636088056,
+      -0.3539342843157414,
+      -0.24104968685896108,
+      -0.3293209271816314,
+      1.5707203305616635,
+      1.8376263413308584,
+      1.9669561725999478,
+      1.837626467295388,
+      1.9669563816326439,
+      1.837626537463968,
+      9.926934254172789,
+      10.862172626471954
+     ],
+     "message": "`xtol` termination condition is satisfied.",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "rejected",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "package default",
+   "outcome": "returned",
+   "elapsed_s": 0.11532837495906278,
+   "warnings": {},
+   "converged": true,
+   "message": "Converged: feasible and parameter change below tolerance (KKT residual 2.50e-05; projected stationarity 1.38e-05 and duality gap 2.46e-08 within the floor 2.31e-02).",
+   "n_restarts": 0,
+   "reported_kkt": 2.4987833977974105e-05,
+   "reported_F": -0.3097975053712174,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.4686274713917586,
+    -2.9799279930258815,
+    -1.050381910296246,
+    -0.8275153803933609,
+    -1.0503818888416814,
+    -0.8275153745143736,
+    -0.2410508885320263,
+    -0.353936136228174,
+    -0.2410509003759767,
+    -0.32931910688210625,
+    1.5707211429925496,
+    1.837626004464478,
+    1.9669561986069932,
+    1.837625993596709,
+    1.9669562014890223,
+    1.8376259603351484,
+    9.926933402211189,
+    10.862174527665955
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.3097975053712174,
+    "F_ind": -0.3097975053712175,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.642427035103208e-12,
+    "grad_err_max": 1.0811263044746902e-12,
+    "grad_ok": true,
+    "min_slack_norm": -1.6630780308446447e-08,
+    "primal_viol": 1.6630780308446447e-08,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 5,
+      "stationarity": 5.8266558819049656e-05,
+      "complementarity_sum": 4.8041273463717945e-12,
+      "complementarity_max": 3.756393241658786e-12,
+      "rank": 5,
+      "rank_x10": [
+       5,
+       5
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 5,
+      "mu_max": 0.00022586993346012684,
+      "pass": false
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 8.581141966131444e-10,
+      "complementarity_sum": 6.0542074958476584e-12,
+      "complementarity_max": 3.756393241658787e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586993346012686,
+      "pass": false
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 8.581141966131444e-10,
+      "complementarity_sum": 6.0542074958476584e-12,
+      "complementarity_max": 3.756393241658787e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586993346012686,
+      "pass": false
+     }
+    },
+    "stationarity": 8.581141966131444e-10,
+    "complementarity": 6.0542074958476584e-12,
+    "verdict": "rejected",
+    "reasons": [
+     "primal violation 1.66e-08 > 1e-8"
+    ]
+   },
+   "returned_multiplier_residual": 1.1831806882153924e-09,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "rejected",
+     "primal_viol": 1.6630780308446447e-08,
+     "stationarity": 8.581141966131444e-10,
+     "F_ind": -0.3097975053712175,
+     "theta": [
+      -2.4686274713917586,
+      -2.9799279930258815,
+      -1.050381910296246,
+      -0.8275153803933609,
+      -1.0503818888416814,
+      -0.8275153745143736,
+      -0.2410508885320263,
+      -0.353936136228174,
+      -0.2410509003759767,
+      -0.32931910688210625,
+      1.5707211429925496,
+      1.837626004464478,
+      1.9669561986069932,
+      1.837625993596709,
+      1.9669562014890223,
+      1.8376259603351484,
+      9.926933402211189,
+      10.862174527665955
+     ],
+     "message": "Converged: feasible and parameter change below tolerance (KKT residual 2.50e-05; projected stationarity 1.38e-05 and duality gap 2.46e-08 within the floor 2.31e",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "rejected",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "auglag",
+   "restarts": 3,
+   "start": "package default",
+   "outcome": "returned",
+   "elapsed_s": 0.07942508300766349,
+   "warnings": {},
+   "converged": true,
+   "message": "Converged: feasible and parameter change below tolerance (KKT residual 2.50e-05; projected stationarity 1.38e-05 and duality gap 2.46e-08 within the floor 2.31e-02).",
+   "n_restarts": 0,
+   "reported_kkt": 2.4987833977974105e-05,
+   "reported_F": -0.3097975053712174,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.4686274713917586,
+    -2.9799279930258815,
+    -1.050381910296246,
+    -0.8275153803933609,
+    -1.0503818888416814,
+    -0.8275153745143736,
+    -0.2410508885320263,
+    -0.353936136228174,
+    -0.2410509003759767,
+    -0.32931910688210625,
+    1.5707211429925496,
+    1.837626004464478,
+    1.9669561986069932,
+    1.837625993596709,
+    1.9669562014890223,
+    1.8376259603351484,
+    9.926933402211189,
+    10.862174527665955
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.3097975053712174,
+    "F_ind": -0.3097975053712175,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.642427035103208e-12,
+    "grad_err_max": 1.0811263044746902e-12,
+    "grad_ok": true,
+    "min_slack_norm": -1.6630780308446447e-08,
+    "primal_viol": 1.6630780308446447e-08,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 5,
+      "stationarity": 5.8266558819049656e-05,
+      "complementarity_sum": 4.8041273463717945e-12,
+      "complementarity_max": 3.756393241658786e-12,
+      "rank": 5,
+      "rank_x10": [
+       5,
+       5
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 5,
+      "mu_max": 0.00022586993346012684,
+      "pass": false
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 8.581141966131444e-10,
+      "complementarity_sum": 6.0542074958476584e-12,
+      "complementarity_max": 3.756393241658787e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586993346012686,
+      "pass": false
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 8.581141966131444e-10,
+      "complementarity_sum": 6.0542074958476584e-12,
+      "complementarity_max": 3.756393241658787e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586993346012686,
+      "pass": false
+     }
+    },
+    "stationarity": 8.581141966131444e-10,
+    "complementarity": 6.0542074958476584e-12,
+    "verdict": "rejected",
+    "reasons": [
+     "primal violation 1.66e-08 > 1e-8"
+    ]
+   },
+   "returned_multiplier_residual": 1.1831806882153924e-09,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "rejected",
+     "primal_viol": 1.6630780308446447e-08,
+     "stationarity": 8.581141966131444e-10,
+     "F_ind": -0.3097975053712175,
+     "theta": [
+      -2.4686274713917586,
+      -2.9799279930258815,
+      -1.050381910296246,
+      -0.8275153803933609,
+      -1.0503818888416814,
+      -0.8275153745143736,
+      -0.2410508885320263,
+      -0.353936136228174,
+      -0.2410509003759767,
+      -0.32931910688210625,
+      1.5707211429925496,
+      1.837626004464478,
+      1.9669561986069932,
+      1.837625993596709,
+      1.9669562014890223,
+      1.8376259603351484,
+      9.926933402211189,
+      10.862174527665955
+     ],
+     "message": "Converged: feasible and parameter change below tolerance (KKT residual 2.50e-05; projected stationarity 1.38e-05 and duality gap 2.46e-08 within the floor 2.31e",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "rejected",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "common",
+   "outcome": "returned",
+   "elapsed_s": 0.009110541024710983,
+   "warnings": {},
+   "converged": true,
+   "message": "Optimization terminated successfully",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.30979750536781797,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.468630561519094,
+    -2.9799323116920493,
+    -1.050380507354644,
+    -0.8275132233011997,
+    -1.0503805073546437,
+    -0.8275132233011995,
+    -0.24105377165395786,
+    -0.3539369255395172,
+    -0.241053771653958,
+    -0.32931865097593166,
+    1.5707300932548707,
+    1.8376283534181492,
+    1.9669459736191874,
+    1.8376283534181492,
+    1.9669459736191879,
+    1.8376283534181497,
+    9.926969582285416,
+    10.862180645773012
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.30979750536781797,
+    "F_ind": -0.309797505367818,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.5905203910743762e-12,
+    "grad_err_max": 9.801285523256613e-13,
+    "grad_ok": true,
+    "min_slack_norm": -6.938893903907228e-17,
+    "primal_viol": 6.938893903907228e-17,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 6,
+      "stationarity": 4.0106289228958384e-08,
+      "complementarity_sum": 8.726116021848882e-20,
+      "complementarity_max": 5.0151086073586893e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.0002258604125532316,
+      "pass": true
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 4.0106289228958384e-08,
+      "complementarity_sum": 8.726116021848882e-20,
+      "complementarity_max": 5.0151086073586893e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.0002258604125532316,
+      "pass": true
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 4.0106289228958384e-08,
+      "complementarity_sum": 8.726116021848882e-20,
+      "complementarity_max": 5.0151086073586893e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.0002258604125532316,
+      "pass": true
+     }
+    },
+    "stationarity": 4.0106289228958384e-08,
+    "complementarity": 8.726116021848882e-20,
+    "verdict": "accepted",
+    "reasons": [],
+    "gradient_calibration_error": 9.801214493720634e-13
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "accepted",
+     "primal_viol": 6.938893903907228e-17,
+     "stationarity": 4.0106289228958384e-08,
+     "F_ind": -0.309797505367818,
+     "theta": [
+      -2.468630561519094,
+      -2.9799323116920493,
+      -1.050380507354644,
+      -0.8275132233011997,
+      -1.0503805073546437,
+      -0.8275132233011995,
+      -0.24105377165395786,
+      -0.3539369255395172,
+      -0.241053771653958,
+      -0.32931865097593166,
+      1.5707300932548707,
+      1.8376283534181492,
+      1.9669459736191874,
+      1.8376283534181492,
+      1.9669459736191879,
+      1.8376283534181497,
+      9.926969582285416,
+      10.862180645773012
+     ],
+     "message": "Optimization terminated successfully",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "accepted",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "common",
+   "outcome": "returned",
+   "elapsed_s": 0.1637023329967633,
+   "warnings": {},
+   "converged": true,
+   "message": "`xtol` termination condition is satisfied.",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.3097975053207396,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.4686276745372973,
+    -2.9799271971667958,
+    -1.0503817998532299,
+    -0.827516073669835,
+    -1.050381660429022,
+    -0.8275158366827227,
+    -0.24105169636088056,
+    -0.3539342843157414,
+    -0.24104968685896108,
+    -0.3293209271816314,
+    1.5707203305616635,
+    1.8376263413308584,
+    1.9669561725999478,
+    1.837626467295388,
+    1.9669563816326439,
+    1.837626537463968,
+    9.926934254172789,
+    10.862172626471954
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.3097975053207396,
+    "F_ind": -0.3097975053207395,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.035408879608831e-12,
+    "grad_err_max": 1.1350352590048986e-12,
+    "grad_ok": true,
+    "min_slack_norm": 3.5084290028741805e-08,
+    "primal_viol": 0.0,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 0,
+      "stationarity": 0.00011293539788978181,
+      "complementarity_sum": 0.0,
+      "complementarity_max": 0.0,
+      "rank": 0,
+      "rank_x10": [
+       0,
+       0
+      ],
+      "sigma_min": null,
+      "rows": 0,
+      "mu_max": 0.0,
+      "pass": false
+     },
+     "1e-07": {
+      "n_active": 3,
+      "stationarity": 3.8686427442150585e-05,
+      "complementarity_sum": 2.4371042097989466e-11,
+      "complementarity_max": 8.322694018189674e-12,
+      "rank": 3,
+      "rank_x10": [
+       3,
+       3
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 3,
+      "mu_max": 0.00022587074628218398,
+      "pass": false
+     },
+     "1e-06": {
+      "n_active": 5,
+      "stationarity": 4.0682465846246324e-06,
+      "complementarity_sum": 3.931107819934065e-11,
+      "complementarity_max": 8.322694018189674e-12,
+      "rank": 5,
+      "rank_x10": [
+       5,
+       5
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 5,
+      "mu_max": 0.00022587074628218398,
+      "pass": false
+     }
+    },
+    "stationarity": 3.8686427442150585e-05,
+    "complementarity": 2.4371042097989466e-11,
+    "verdict": "rejected",
+    "reasons": [
+     "stationarity 3.87e-05 / complementarity 2.44e-11 at every slack threshold"
+    ]
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "rejected",
+     "primal_viol": 0.0,
+     "stationarity": 3.8686427442150585e-05,
+     "F_ind": -0.3097975053207395,
+     "theta": [
+      -2.4686276745372973,
+      -2.9799271971667958,
+      -1.0503817998532299,
+      -0.827516073669835,
+      -1.050381660429022,
+      -0.8275158366827227,
+      -0.24105169636088056,
+      -0.3539342843157414,
+      -0.24104968685896108,
+      -0.3293209271816314,
+      1.5707203305616635,
+      1.8376263413308584,
+      1.9669561725999478,
+      1.837626467295388,
+      1.9669563816326439,
+      1.837626537463968,
+      9.926934254172789,
+      10.862172626471954
+     ],
+     "message": "`xtol` termination condition is satisfied.",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "rejected",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "common",
+   "outcome": "returned",
+   "elapsed_s": 0.07809295901097357,
+   "warnings": {},
+   "converged": true,
+   "message": "Converged: feasible and parameter change below tolerance (KKT residual 2.50e-05; projected stationarity 1.38e-05 and duality gap 2.46e-08 within the floor 2.31e-02).",
+   "n_restarts": 0,
+   "reported_kkt": 2.4987833977974105e-05,
+   "reported_F": -0.3097975053712174,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.4686274713917586,
+    -2.9799279930258815,
+    -1.050381910296246,
+    -0.8275153803933609,
+    -1.0503818888416814,
+    -0.8275153745143736,
+    -0.2410508885320263,
+    -0.353936136228174,
+    -0.2410509003759767,
+    -0.32931910688210625,
+    1.5707211429925496,
+    1.837626004464478,
+    1.9669561986069932,
+    1.837625993596709,
+    1.9669562014890223,
+    1.8376259603351484,
+    9.926933402211189,
+    10.862174527665955
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.3097975053712174,
+    "F_ind": -0.3097975053712175,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.642427035103208e-12,
+    "grad_err_max": 1.0811263044746902e-12,
+    "grad_ok": true,
+    "min_slack_norm": -1.6630780308446447e-08,
+    "primal_viol": 1.6630780308446447e-08,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 5,
+      "stationarity": 5.8266558819049656e-05,
+      "complementarity_sum": 4.8041273463717945e-12,
+      "complementarity_max": 3.756393241658786e-12,
+      "rank": 5,
+      "rank_x10": [
+       5,
+       5
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 5,
+      "mu_max": 0.00022586993346012684,
+      "pass": false
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 8.581141966131444e-10,
+      "complementarity_sum": 6.0542074958476584e-12,
+      "complementarity_max": 3.756393241658787e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586993346012686,
+      "pass": false
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 8.581141966131444e-10,
+      "complementarity_sum": 6.0542074958476584e-12,
+      "complementarity_max": 3.756393241658787e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586993346012686,
+      "pass": false
+     }
+    },
+    "stationarity": 8.581141966131444e-10,
+    "complementarity": 6.0542074958476584e-12,
+    "verdict": "rejected",
+    "reasons": [
+     "primal violation 1.66e-08 > 1e-8"
+    ]
+   },
+   "returned_multiplier_residual": 1.1831806882153924e-09,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "rejected",
+     "primal_viol": 1.6630780308446447e-08,
+     "stationarity": 8.581141966131444e-10,
+     "F_ind": -0.3097975053712175,
+     "theta": [
+      -2.4686274713917586,
+      -2.9799279930258815,
+      -1.050381910296246,
+      -0.8275153803933609,
+      -1.0503818888416814,
+      -0.8275153745143736,
+      -0.2410508885320263,
+      -0.353936136228174,
+      -0.2410509003759767,
+      -0.32931910688210625,
+      1.5707211429925496,
+      1.837626004464478,
+      1.9669561986069932,
+      1.837625993596709,
+      1.9669562014890223,
+      1.8376259603351484,
+      9.926933402211189,
+      10.862174527665955
+     ],
+     "message": "Converged: feasible and parameter change below tolerance (KKT residual 2.50e-05; projected stationarity 1.38e-05 and duality gap 2.46e-08 within the floor 2.31e",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "rejected",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "perturbed_1_r0.1",
+   "outcome": "returned",
+   "elapsed_s": 0.008952791977208108,
+   "warnings": {},
+   "converged": true,
+   "message": "Optimization terminated successfully",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.3097975053678979,
+   "reported_vs_independent_dF": 0.0,
+   "theta": [
+    -2.4686331254267113,
+    -2.9799155324244557,
+    -1.0503790425750792,
+    -0.8275243612194585,
+    -1.0503790425750796,
+    -0.8275243612194588,
+    -0.2410554900989051,
+    -0.35390688172783685,
+    -0.24105549009890512,
+    -0.32934759179990414,
+    1.5707364874995227,
+    1.8376327477594965,
+    1.966947810344711,
+    1.8376327477594965,
+    1.9669478103447098,
+    1.8376327477594963,
+    9.926940209927054,
+    10.862160517621989
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.3097975053678979,
+    "F_ind": -0.3097975053678979,
+    "same_param_dF": 0.0,
+    "grad_oracle_resolution": 2.405483220585861e-12,
+    "grad_err_max": 1.3611872689927012e-12,
+    "grad_ok": true,
+    "min_slack_norm": -5.551115123125783e-16,
+    "primal_viol": 5.551115123125783e-16,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 6,
+      "stationarity": 1.791274201246062e-08,
+      "complementarity_sum": 1.0364382968273446e-19,
+      "complementarity_max": 4.2943715546145954e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586881290263388,
+      "pass": true
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 1.791274201246062e-08,
+      "complementarity_sum": 1.0364382968273446e-19,
+      "complementarity_max": 4.2943715546145954e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586881290263388,
+      "pass": true
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 1.791274201246062e-08,
+      "complementarity_sum": 1.0364382968273446e-19,
+      "complementarity_max": 4.2943715546145954e-20,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586881290263388,
+      "pass": true
+     }
+    },
+    "stationarity": 1.791274201246062e-08,
+    "complementarity": 1.0364382968273446e-19,
+    "verdict": "accepted",
+    "reasons": [],
+    "gradient_calibration_error": 1.361187238499515e-12
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "accepted",
+     "primal_viol": 5.551115123125783e-16,
+     "stationarity": 1.791274201246062e-08,
+     "F_ind": -0.3097975053678979,
+     "theta": [
+      -2.4686331254267113,
+      -2.9799155324244557,
+      -1.0503790425750792,
+      -0.8275243612194585,
+      -1.0503790425750796,
+      -0.8275243612194588,
+      -0.2410554900989051,
+      -0.35390688172783685,
+      -0.24105549009890512,
+      -0.32934759179990414,
+      1.5707364874995227,
+      1.8376327477594965,
+      1.966947810344711,
+      1.8376327477594965,
+      1.9669478103447098,
+      1.8376327477594963,
+      9.926940209927054,
+      10.862160517621989
+     ],
+     "message": "Optimization terminated successfully",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "accepted",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "perturbed_1_r0.1",
+   "outcome": "returned",
+   "elapsed_s": 0.1605161670013331,
+   "warnings": {},
+   "converged": true,
+   "message": "`xtol` termination condition is satisfied.",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.3097975053544949,
+   "reported_vs_independent_dF": 0.0,
+   "theta": [
+    -2.4686273780810724,
+    -2.9799281859647095,
+    -1.050382049591012,
+    -0.8275151702638736,
+    -1.0503819972823691,
+    -0.8275151253683365,
+    -0.24105070191760072,
+    -0.35393721208952056,
+    -0.24105017562655254,
+    -0.32931794840054535,
+    1.5707195023151124,
+    1.8376257348608531,
+    1.9669570259239202,
+    1.8376257768642374,
+    1.9669570844688762,
+    1.83762579638862,
+    9.926932657161863,
+    10.86217458516553
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.3097975053544949,
+    "F_ind": -0.3097975053544949,
+    "same_param_dF": 0.0,
+    "grad_oracle_resolution": 3.4231876595432436e-12,
+    "grad_err_max": 5.46278788263882e-13,
+    "grad_ok": true,
+    "min_slack_norm": 9.762191277573606e-09,
+    "primal_viol": 0.0,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 1,
+      "stationarity": 6.607074900778565e-05,
+      "complementarity_sum": 1.5599852224998159e-12,
+      "complementarity_max": 1.5599852224998159e-12,
+      "rank": 1,
+      "rank_x10": [
+       1,
+       1
+      ],
+      "sigma_min": 0.7071067811865476,
+      "rows": 1,
+      "mu_max": 0.00015979867410337715,
+      "pass": false
+     },
+     "1e-07": {
+      "n_active": 5,
+      "stationarity": 4.06797203747441e-06,
+      "complementarity_sum": 1.1591220881103532e-11,
+      "complementarity_max": 3.0478724164017974e-12,
+      "rank": 5,
+      "rank_x10": [
+       5,
+       5
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 5,
+      "mu_max": 0.00022586940000652602,
+      "pass": false
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 1.9597893208769395e-10,
+      "complementarity_sum": 1.3732117690057065e-11,
+      "complementarity_max": 3.0478724164017974e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586940000652602,
+      "pass": true
+     }
+    },
+    "stationarity": 4.06797203747441e-06,
+    "complementarity": 1.1591220881103532e-11,
+    "verdict": "inconclusive",
+    "reasons": [
+     "pass/fail depends on the activity threshold"
+    ]
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "inconclusive",
+     "primal_viol": 0.0,
+     "stationarity": 4.06797203747441e-06,
+     "F_ind": -0.3097975053544949,
+     "theta": [
+      -2.4686273780810724,
+      -2.9799281859647095,
+      -1.050382049591012,
+      -0.8275151702638736,
+      -1.0503819972823691,
+      -0.8275151253683365,
+      -0.24105070191760072,
+      -0.35393721208952056,
+      -0.24105017562655254,
+      -0.32931794840054535,
+      1.5707195023151124,
+      1.8376257348608531,
+      1.9669570259239202,
+      1.8376257768642374,
+      1.9669570844688762,
+      1.83762579638862,
+      9.926932657161863,
+      10.86217458516553
+     ],
+     "message": "`xtol` termination condition is satisfied.",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "inconclusive",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "perturbed_1_r0.1",
+   "outcome": "returned",
+   "elapsed_s": 0.0811874580103904,
+   "warnings": {},
+   "converged": true,
+   "message": "Converged: feasible and parameter change below tolerance (KKT residual 1.77e-05; projected stationarity 1.77e-05 and duality gap 3.50e-09 within the floor 2.31e-02).",
+   "n_restarts": 0,
+   "reported_kkt": 1.7732926608005073e-05,
+   "reported_F": -0.3097975053691919,
+   "reported_vs_independent_dF": 0.0,
+   "theta": [
+    -2.4686275618893783,
+    -2.9799278641823044,
+    -1.0503818541872638,
+    -0.8275155070130941,
+    -1.050381850449345,
+    -0.8275155072754948,
+    -0.24105095817807456,
+    -0.35393570653803774,
+    -0.24105096207020835,
+    -0.32931953870743735,
+    1.5707214524706756,
+    1.837626072183699,
+    1.966956004437992,
+    1.8376260677989544,
+    1.9669560031142668,
+    1.8376260605450967,
+    9.926933921355852,
+    10.862174381185584
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.3097975053691919,
+    "F_ind": -0.3097975053691919,
+    "same_param_dF": 0.0,
+    "grad_oracle_resolution": 1.7578531217584759e-12,
+    "grad_err_max": 1.2053799713869278e-12,
+    "grad_ok": true,
+    "min_slack_norm": -3.6269288683499212e-09,
+    "primal_viol": 3.6269288683499212e-09,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 6,
+      "stationarity": 1.101939152974605e-09,
+      "complementarity_sum": 1.4013505801967012e-12,
+      "complementarity_max": 8.192156407583371e-13,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022587033561842113,
+      "pass": true
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 1.101939152974605e-09,
+      "complementarity_sum": 1.4013505801967012e-12,
+      "complementarity_max": 8.192156407583371e-13,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022587033561842113,
+      "pass": true
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 1.101939152974605e-09,
+      "complementarity_sum": 1.4013505801967012e-12,
+      "complementarity_max": 8.192156407583371e-13,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022587033561842113,
+      "pass": true
+     }
+    },
+    "stationarity": 1.101939152974605e-09,
+    "complementarity": 1.4013505801967012e-12,
+    "verdict": "accepted",
+    "reasons": [],
+    "gradient_calibration_error": 1.205382715773677e-12
+   },
+   "returned_multiplier_residual": 1.101939152974605e-09,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "accepted",
+     "primal_viol": 3.6269288683499212e-09,
+     "stationarity": 1.101939152974605e-09,
+     "F_ind": -0.3097975053691919,
+     "theta": [
+      -2.4686275618893783,
+      -2.9799278641823044,
+      -1.0503818541872638,
+      -0.8275155070130941,
+      -1.050381850449345,
+      -0.8275155072754948,
+      -0.24105095817807456,
+      -0.35393570653803774,
+      -0.24105096207020835,
+      -0.32931953870743735,
+      1.5707214524706756,
+      1.837626072183699,
+      1.966956004437992,
+      1.8376260677989544,
+      1.9669560031142668,
+      1.8376260605450967,
+      9.926933921355852,
+      10.862174381185584
+     ],
+     "message": "Converged: feasible and parameter change below tolerance (KKT residual 1.77e-05; projected stationarity 1.77e-05 and duality gap 3.50e-09 within the floor 2.31e",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "accepted",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "perturbed_2_r0.1",
+   "outcome": "returned",
+   "elapsed_s": 0.009505374997388572,
+   "warnings": {},
+   "converged": true,
+   "message": "Optimization terminated successfully",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.30979750536817624,
+   "reported_vs_independent_dF": 5.551115123125783e-17,
+   "theta": [
+    -2.4686286429131314,
+    -2.9799275813799158,
+    -1.0503815833381294,
+    -0.8275150515153972,
+    -1.050381583338129,
+    -0.8275150515153968,
+    -0.2410501518668235,
+    -0.35393856606214,
+    -0.24105015186682358,
+    -0.32931439893130277,
+    1.5707160049666435,
+    1.8376250438900579,
+    1.9669607170557395,
+    1.8376250438900568,
+    1.966960717055739,
+    1.8376250438900592,
+    9.926921345504146,
+    10.86218423256093
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.30979750536817624,
+    "F_ind": -0.3097975053681763,
+    "same_param_dF": 5.651677489344204e-17,
+    "grad_oracle_resolution": 2.4980018054066022e-12,
+    "grad_err_max": 1.1278646086379776e-12,
+    "grad_ok": true,
+    "min_slack_norm": -5.551115123125783e-16,
+    "primal_viol": 5.551115123125783e-16,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 6,
+      "stationarity": 2.117012034947804e-08,
+      "complementarity_sum": 4.0221019920650517e-19,
+      "complementarity_max": 2.758331611690371e-19,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586220397405484,
+      "pass": true
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 2.117012034947804e-08,
+      "complementarity_sum": 4.0221019920650517e-19,
+      "complementarity_max": 2.758331611690371e-19,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586220397405484,
+      "pass": true
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 2.117012034947804e-08,
+      "complementarity_sum": 4.0221019920650517e-19,
+      "complementarity_max": 2.758331611690371e-19,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586220397405484,
+      "pass": true
+     }
+    },
+    "stationarity": 2.117012034947804e-08,
+    "complementarity": 4.0221019920650517e-19,
+    "verdict": "accepted",
+    "reasons": [],
+    "gradient_calibration_error": 1.1278583618891056e-12
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "accepted",
+     "primal_viol": 5.551115123125783e-16,
+     "stationarity": 2.117012034947804e-08,
+     "F_ind": -0.3097975053681763,
+     "theta": [
+      -2.4686286429131314,
+      -2.9799275813799158,
+      -1.0503815833381294,
+      -0.8275150515153972,
+      -1.050381583338129,
+      -0.8275150515153968,
+      -0.2410501518668235,
+      -0.35393856606214,
+      -0.24105015186682358,
+      -0.32931439893130277,
+      1.5707160049666435,
+      1.8376250438900579,
+      1.9669607170557395,
+      1.8376250438900568,
+      1.966960717055739,
+      1.8376250438900592,
+      9.926921345504146,
+      10.86218423256093
+     ],
+     "message": "Optimization terminated successfully",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "accepted",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "perturbed_2_r0.1",
+   "outcome": "returned",
+   "elapsed_s": 0.16908029100159183,
+   "warnings": {},
+   "converged": true,
+   "message": "`xtol` termination condition is satisfied.",
+   "n_restarts": 0,
+   "reported_kkt": null,
+   "reported_F": -0.30979750533606565,
+   "reported_vs_independent_dF": 0.0,
+   "theta": [
+    -2.468627611423206,
+    -2.9799276789099425,
+    -1.050381874925776,
+    -0.8275156435127148,
+    -1.0503817730835,
+    -0.827515399879366,
+    -0.2410513355897249,
+    -0.35393592793898704,
+    -0.241049820362937,
+    -0.32931927341281403,
+    1.5707198975083378,
+    1.8376260027707534,
+    1.966956558420087,
+    1.837626108902986,
+    1.9669567104418497,
+    1.8376261100049023,
+    9.926933624133545,
+    10.86217355312554
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.30979750533606565,
+    "F_ind": -0.30979750533606565,
+    "same_param_dF": 0.0,
+    "grad_oracle_resolution": 2.035408878479419e-12,
+    "grad_err_max": 8.297954930782013e-13,
+    "grad_ok": true,
+    "min_slack_norm": 5.509581679774556e-10,
+    "primal_viol": 0.0,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 1,
+      "stationarity": 6.60711215485347e-05,
+      "complementarity_sum": 8.804243062399203e-14,
+      "complementarity_max": 8.804243062399203e-14,
+      "rank": 1,
+      "rank_x10": [
+       1,
+       1
+      ],
+      "sigma_min": 0.7071067811865476,
+      "rows": 1,
+      "mu_max": 0.00015979875740329273,
+      "pass": false
+     },
+     "1e-07": {
+      "n_active": 4,
+      "stationarity": 2.8918065795887615e-05,
+      "complementarity_sum": 1.895194633358618e-11,
+      "complementarity_max": 7.0122709565023344e-12,
+      "rank": 4,
+      "rank_x10": [
+       4,
+       4
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 4,
+      "mu_max": 0.00022586983484598446,
+      "pass": false
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 3.517158222659892e-10,
+      "complementarity_sum": 3.216133210689218e-11,
+      "complementarity_max": 7.0453911248095905e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586983484598446,
+      "pass": true
+     }
+    },
+    "stationarity": 2.8918065795887615e-05,
+    "complementarity": 1.895194633358618e-11,
+    "verdict": "inconclusive",
+    "reasons": [
+     "pass/fail depends on the activity threshold"
+    ]
+   },
+   "returned_multiplier_residual": null,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "inconclusive",
+     "primal_viol": 0.0,
+     "stationarity": 2.8918065795887615e-05,
+     "F_ind": -0.30979750533606565,
+     "theta": [
+      -2.468627611423206,
+      -2.9799276789099425,
+      -1.050381874925776,
+      -0.8275156435127148,
+      -1.0503817730835,
+      -0.827515399879366,
+      -0.2410513355897249,
+      -0.35393592793898704,
+      -0.241049820362937,
+      -0.32931927341281403,
+      1.5707198975083378,
+      1.8376260027707534,
+      1.966956558420087,
+      1.837626108902986,
+      1.9669567104418497,
+      1.8376261100049023,
+      9.926933624133545,
+      10.86217355312554
+     ],
+     "message": "`xtol` termination condition is satisfied.",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "inconclusive",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "group": "interactions",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "perturbed_2_r0.1",
+   "outcome": "returned",
+   "elapsed_s": 0.08364558301400393,
+   "warnings": {},
+   "converged": true,
+   "message": "Converged: feasible and parameter change below tolerance (KKT residual 2.29e-05; projected stationarity 1.39e-05 and duality gap 5.22e-08 within the floor 2.31e-02).",
+   "n_restarts": 0,
+   "reported_kkt": 2.2869234425737517e-05,
+   "reported_F": -0.30979750537055684,
+   "reported_vs_independent_dF": 0.0,
+   "theta": [
+    -2.4686274433461963,
+    -2.9799281444443615,
+    -1.0503819363539522,
+    -0.8275152916715203,
+    -1.0503818993282785,
+    -0.8275152540603243,
+    -0.2410508927332104,
+    -0.35393660091097096,
+    -0.2410508996783984,
+    -0.32931865788715947,
+    1.5707211547685105,
+    1.8376259520676472,
+    1.9669561571270446,
+    1.837625934462358,
+    1.966956156309238,
+    1.837625895923207,
+    9.926933364438355,
+    10.862174625234719
+   ],
+   "final": {
+    "oracle": "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates",
+    "F_lib": -0.30979750537055684,
+    "F_ind": -0.30979750537055684,
+    "same_param_dF": 0.0,
+    "grad_oracle_resolution": 2.378184278738031e-12,
+    "grad_err_max": 9.890265757523005e-13,
+    "grad_ok": true,
+    "min_slack_norm": -1.9269575490810098e-08,
+    "primal_viol": 1.9269575490810098e-08,
+    "curvature_min": null,
+    "per_threshold": {
+     "1e-08": {
+      "n_active": 4,
+      "stationarity": 5.826715995954213e-05,
+      "complementarity_sum": 5.575489119754602e-12,
+      "complementarity_max": 4.352399700495279e-12,
+      "rank": 4,
+      "rank_x10": [
+       4,
+       4
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 4,
+      "mu_max": 0.00022586899761081882,
+      "pass": false
+     },
+     "1e-07": {
+      "n_active": 6,
+      "stationarity": 8.662880376217774e-10,
+      "complementarity_sum": 8.820464668815378e-12,
+      "complementarity_max": 4.352399700495279e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586899761081882,
+      "pass": false
+     },
+     "1e-06": {
+      "n_active": 6,
+      "stationarity": 8.662880376217774e-10,
+      "complementarity_sum": 8.820464668815378e-12,
+      "complementarity_max": 4.352399700495279e-12,
+      "rank": 6,
+      "rank_x10": [
+       6,
+       6
+      ],
+      "sigma_min": 0.5000000000000001,
+      "rows": 6,
+      "mu_max": 0.00022586899761081882,
+      "pass": false
+     }
+    },
+    "stationarity": 8.662880376217774e-10,
+    "complementarity": 8.820464668815378e-12,
+    "verdict": "rejected",
+    "reasons": [
+     "primal violation 1.93e-08 > 1e-8"
+    ]
+   },
+   "returned_multiplier_residual": 1.1910330051230657e-09,
+   "attempts": [
+    {
+     "success": true,
+     "verdict": "rejected",
+     "primal_viol": 1.9269575490810098e-08,
+     "stationarity": 8.662880376217774e-10,
+     "F_ind": -0.30979750537055684,
+     "theta": [
+      -2.4686274433461963,
+      -2.9799281444443615,
+      -1.0503819363539522,
+      -0.8275152916715203,
+      -1.0503818993282785,
+      -0.8275152540603243,
+      -0.2410508927332104,
+      -0.35393660091097096,
+      -0.2410508996783984,
+      -0.32931865788715947,
+      1.5707211547685105,
+      1.8376259520676472,
+      1.9669561571270446,
+      1.837625934462358,
+      1.966956156309238,
+      1.837625895923207,
+      9.926933364438355,
+      10.862174625234719
+     ],
+     "message": "Converged: feasible and parameter change below tolerance (KKT residual 2.29e-05; projected stationarity 1.39e-05 and duality gap 5.22e-08 within the floor 2.31e",
+     "start_primal_viol": 0.0
+    }
+   ],
+   "chosen_attempt": 0,
+   "polished_or_modified": false,
+   "better_attempt_discarded": false,
+   "five_verdicts": {
+    "model_correctness": "restricted audited domain; contract probes explicit",
+    "evaluation_consistency": "consistent on value/gradient",
+    "constrained_solution_validity": "rejected",
+    "reference_parity": "not run (no new R optimization)",
+    "solver_reliability": {
+     "raw_converged": true,
+     "n_restarts": 0
+    }
+   }
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "perturbed_3_r1",
+   "outcome": "not run: no feasible draw in 100"
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "perturbed_3_r1",
+   "outcome": "not run: no feasible draw in 100"
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "perturbed_3_r1",
+   "outcome": "not run: no feasible draw in 100"
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "perturbed_4_r1",
+   "outcome": "not run: no feasible draw in 100"
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "perturbed_4_r1",
+   "outcome": "not run: no feasible draw in 100"
+  },
+  {
+   "case": "joint_interaction_02_s2",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "perturbed_4_r1",
+   "outcome": "not run: no feasible draw in 100"
+  }
+ ],
+ "monitor": {
+  "peak_process_tree_rss": 209862656,
+  "sample_s": 0.1,
+  "wall_s": 3.873019916994963,
+  "returncode": 0,
+  "outcome": "completed"
+ }
+}

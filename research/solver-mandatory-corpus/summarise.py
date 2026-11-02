@@ -8,10 +8,29 @@ import run as A
 manifest = json.loads((A.HERE / "manifest.json").read_text())
 cases = {}
 records = []
+scale_file = A.HERE / "shared_scale_checks.json"
+scale_data = json.loads(scale_file.read_text()) if scale_file.exists() else {}
+scale_checks = {
+    (r["case"], r["record_index"]): r for r in scale_data.get("records", [])
+}
+quality_file = A.HERE / "local_quality.json"
+quality = json.loads(quality_file.read_text()) if quality_file.exists() else {}
+local_checks = {
+    (r["case"], r["record_index"]): r["local_check"] for r in quality.get("records", [])
+}
 for row in manifest["cases"]:
     file = A.HERE / "results" / (row["name"] + ".json")
     if file.exists():
         payload = json.loads(file.read_text())
+        for index, record in enumerate(payload["records"]):
+            scale = scale_checks.get((row["name"], index))
+            if scale is not None:
+                record["final"] = scale["final"]
+                record["better_attempt_discarded"] = scale["better_attempt_discarded"]
+            local = local_checks.get((row["name"], index))
+            if local is not None:
+                record["raw_first_order_verdict"] = record["final"]["verdict"]
+                record["final"] = dict(record["final"], **local)
         cases[row["name"]] = payload
         records.extend(payload["records"])
 
@@ -38,6 +57,8 @@ def classification(r):
         return "oracle (inconclusive)"
     if "negative critical" in reasons:
         return "negative curvature"
+    if "feasible perturbation" in reasons:
+        return "feasible descent"
     return "stationarity/complementarity"
 
 
@@ -155,6 +176,32 @@ summary = dict(
     ),
     wall_s=sum(p.get("monitor", {}).get("wall_s", 0) for p in cases.values()),
     populations=tables,
+    strata=[
+        dict(
+            group=key[0],
+            seed=key[1],
+            solver=key[2],
+            start=key[3],
+            restarts=key[4],
+            outcome=key[5],
+            verdict=key[6],
+            raw_converged=key[7],
+            count=count,
+        )
+        for key, count in Counter(
+            (
+                cases[r["case"]]["metadata"]["group"],
+                cases[r["case"]]["metadata"].get("seed"),
+                r["solver"],
+                r["start"],
+                r["restarts"],
+                r["outcome"],
+                r.get("final", {}).get("verdict"),
+                r.get("converged"),
+            )
+            for r in records
+        ).items()
+    ],
     accepted_objective_spreads=sorted(basins, key=lambda r: -r["dF"]),
     sources={"manifest": "manifest.json", "cases": "results/", "arrays": "data/"},
 )
@@ -164,7 +211,7 @@ print(
         {
             k: v
             for k, v in summary.items()
-            if k not in ("accepted_objective_spreads", "sources")
+            if k not in ("accepted_objective_spreads", "sources", "strata")
         },
         indent=1,
     )

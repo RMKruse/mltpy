@@ -36,6 +36,13 @@ from mltpy.likelihood import negative_log_likelihood  # noqa: E402
 from mltpy.variables import CensoredData, CensoringType  # noqa: E402
 
 
+class _Deadline(BaseException):
+    """A fit deadline must survive polish's broad Exception handler."""
+
+
+R._Timeout = _Deadline
+
+
 def pairs(row):
     return set(itertools.combinations(sorted(row.items()), 2))
 
@@ -394,6 +401,13 @@ def problem(case, anchor):
         "independent Bernstein/tensor and unclipped row likelihood; #174 KKT gates"
     )
     prob.nonsmooth = case["base_distribution"] == "laplace"
+    if prob.nl is not None:
+        # Controlled starts share the original anchor's nonlinear row units.
+        common = anchor_for(case)
+        g0, J0 = prob.nl(common)
+        prob.s_nl = np.maximum.reduce(
+            [np.ones(len(g0)), np.abs(g0), np.abs(J0).sum(axis=1)]
+        )
     # Independent exact-data curvature on the unscaled normal tensor path.
     if (
         case.get("kind") == "interaction"
@@ -407,9 +421,19 @@ def problem(case, anchor):
 
 
 ORIG_CHECK = ck.check
+ACTIVE = None
+
+
+def progress(phase):
+    if ACTIVE is not None:
+        ACTIVE["phase"] = phase
+        (HERE / "results" / (ACTIVE["case"] + ".progress.json")).write_text(
+            json.dumps(ACTIVE)
+        )
 
 
 def checked(prob, theta, **kwargs):
+    progress("independent validation")
     result = ORIG_CHECK(prob, theta, **kwargs)
     if result.get("same_param_dF", 0) > ck.GATES["same_param_F"]:
         result["verdict"] = "rejected"
@@ -457,6 +481,9 @@ def starts_for(prob):
 
 
 def fit(case, solver, restarts, start=None, label="package default"):
+    global ACTIVE
+    ACTIVE = dict(case=case["name"], solver=solver, restarts=restarts, start=label)
+    progress("optimizer")
     original = R.opt._restart_loop
 
     def injected(theta_init, *a, **kw):
@@ -550,11 +577,20 @@ def case_worker(row):
         config={s: vars(R.config_for(case, s, 3)) for s in R.SOLVERS},
     )
     records = []
+    target = HERE / "results" / (row["name"] + ".json")
+
+    def save():
+        target.write_text(
+            json.dumps(R._clean(dict(metadata=meta, records=records)), indent=1)
+        )
+
+    save()
     # Rotate solver order deterministically, balancing the serial coverage pass.
     solvers = np.random.default_rng(172).permutation(R.SOLVERS)
     for solver in solvers:
         for budget in (0, 3):
             records.append(fit(case, str(solver), budget))
+            save()
     # All nonlinear/nonconvex/degenerate/failure-prone paths get five starts.
     prone = (
         case.get("kind") == "interaction"
@@ -579,6 +615,7 @@ def case_worker(row):
                 )
             else:
                 records.append(fit(case, str(solver), 0, t, label))
+            save()
     out = dict(metadata=meta, records=records)
     (HERE / "results" / (row["name"] + ".json")).write_text(
         json.dumps(R._clean(out), indent=1)

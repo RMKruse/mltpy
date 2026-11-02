@@ -113,6 +113,24 @@ for _ in range(6000):
     candidates.append(r)
 
 
+def exclusion_reason(kind, pair):
+    values = dict(pair)
+    if kind == "interaction":
+        return "scaled exponential interactions rejected (ADR 0003)"
+    observation, design = values.get("observation"), values.get("design")
+    if observation and observation.startswith("trunc") and design:
+        return "scale/truncation gradient broken; separate contract probes"
+    if "severity" in values:
+        return (
+            "severity applies to the left/right censoring representatives; "
+            "exact/interval/truncation representatives use 'none'"
+        )
+    return (
+        "dimension and conditioning are inapplicable without a covariate; "
+        "high dimension denotes the shift design, scale-only has one column"
+    )
+
+
 def fill(kind, candidates, levels, initial, feasible):
     all_pairs = set()
     for a, b in itertools.combinations(levels, 2):
@@ -139,10 +157,7 @@ def fill(kind, candidates, levels, initial, feasible):
         excluded=[
             dict(
                 pair=p,
-                reason=(
-                    "inapplicable dimension/severity, or scale-truncation "
-                    "gradient broken (separate contract probes)"
-                ),
+                reason=exclusion_reason(kind, p),
             )
             for p in sorted(all_pairs - universe)
         ],
