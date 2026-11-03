@@ -61,3 +61,74 @@ C.write(
     ),
 )
 print("harness checks passed")
+
+import quality as Q  # noqa: E402
+
+calibration = []
+for name in (
+    "family_normal_exact",
+    "family_normal_right",
+    "family_normal_interval",
+    "165_scaled",
+    "162_normal_corrected",
+    "features_27_s1",
+    "interactions_00_s0",
+    "interactions_01_s0",
+):
+    case = C.build(name)
+    prob = C.A.problem(case, C.A.anchor_for(case))
+    H = Q.closed_hessian(case, prob.anchor)
+    reference = C.A.O.hess_richardson_of_grad(
+        lambda t: C.A.O.grad_complex_step(prob.complex_mean, t), prob.anchor, h=1e-4
+    )
+    ratio = float(
+        np.max(
+            np.abs(H - reference)
+            / (1e-6 + 1e-5 * np.maximum(np.abs(H), np.abs(reference)))
+        )
+    )
+    assert ratio < 0.1, (name, ratio)
+    calibration.append(dict(case=name, ratio=ratio))
+
+
+def interrupted_hessian(t):
+    raise C.Deadline
+
+
+try:
+    C.A.R.opt._ncg_polish(
+        np.ones(2), lambda t: (float(t @ t), 2 * t), interrupted_hessian, 2
+    )
+except C.Deadline:
+    pass
+else:
+    raise AssertionError("polish swallowed the fit deadline")
+checks = C.json.loads((C.HERE / "self_check.json").read_text())
+checks.update(
+    closed_curvature_calibration=calibration, polish_deadline="propagates BaseException"
+)
+C.write(C.HERE / "self_check.json", checks)
+print("closed curvature and deadline checks passed")
+
+import summarize as S  # noqa: E402
+
+
+def distribution_probe(rec):
+    return (
+        np.array([0.5 + rec["delta"]]),
+        np.array([0.5 - rec["delta"]]),
+        np.array([rec["density"]]),
+        dict(grid=np.array([0.0]), indices=np.array([0])),
+    )
+
+
+best = dict(validation=dict(F_ind=0.0), delta=0.0, density=0.0)
+left = dict(best, delta=0.9e-6)
+right = dict(best, delta=-0.9e-6)
+assert S.compare_points(left, best, distribution_probe)["pass_gate"]
+assert S.compare_points(right, best, distribution_probe)["pass_gate"]
+assert not S.compare_points(left, right, distribution_probe)["pass_gate"]
+assert not S.compare_points(
+    dict(best, density=-np.inf), dict(best, density=np.inf), distribution_probe
+)["pass_gate"]
+print("pairwise comparison gates passed")
