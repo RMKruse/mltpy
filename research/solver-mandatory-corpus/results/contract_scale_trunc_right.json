@@ -1,0 +1,285 @@
+{
+ "metadata": {
+  "name": "contract_scale_trunc_right",
+  "group": "contract",
+  "seed": 0,
+  "features": {
+   "path": "scale",
+   "observation": "trunc_right"
+  },
+  "evidence_source_sha256": "78ac3423060e18ac36e83cd312737fb0ff9979b9dd6387931d7fd3a50db525fc",
+  "parameters": 8,
+  "n": 100,
+  "data_sha256": "65db6a563188d4856e851d16e961669a2cdc900047021ccaea62f90f1bb8cea2",
+  "design_singular_values": [
+   5.125737880026892,
+   4.945307079675137,
+   4.386979572435332,
+   2.275931418304985,
+   1.2204175303569667,
+   1.1247883554382634,
+   0.47566968449991787,
+   0.15689996380961527
+  ],
+  "design_condition": 32.668827675744645,
+  "anchor_primal": 0.0,
+  "starts": [
+   {
+    "label": "common",
+    "feasible": true
+   },
+   {
+    "label": "perturbed_1_r0.1",
+    "feasible": true
+   },
+   {
+    "label": "perturbed_2_r0.1",
+    "feasible": true
+   },
+   {
+    "label": "perturbed_3_r1",
+    "feasible": false
+   },
+   {
+    "label": "perturbed_4_r1",
+    "feasible": true
+   }
+  ],
+  "config": {
+   "auglag": {
+    "solver": "auglag",
+    "max_iter": 1000,
+    "tol": 1e-08,
+    "max_restarts": 3,
+    "use_gradient": true,
+    "verbose": false,
+    "random_state": 0,
+    "auglag_options": null,
+    "lower": null,
+    "upper": null,
+    "polish": true,
+    "fixed_params": null
+   },
+   "slsqp": {
+    "solver": "slsqp",
+    "max_iter": 1000,
+    "tol": 1e-08,
+    "max_restarts": 3,
+    "use_gradient": true,
+    "verbose": false,
+    "random_state": 0,
+    "auglag_options": null,
+    "lower": null,
+    "upper": null,
+    "polish": true,
+    "fixed_params": null
+   },
+   "trust-constr": {
+    "solver": "trust-constr",
+    "max_iter": 1000,
+    "tol": 1e-08,
+    "max_restarts": 3,
+    "use_gradient": true,
+    "verbose": false,
+    "random_state": 0,
+    "auglag_options": null,
+    "lower": null,
+    "upper": null,
+    "polish": true,
+    "fixed_params": null
+   }
+  }
+ },
+ "records": [
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "package default",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 0.00018554198322817683
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "slsqp",
+   "restarts": 3,
+   "start": "package default",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 6.425002356991172e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "package default",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 0.0001449999981559813
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "trust-constr",
+   "restarts": 3,
+   "start": "package default",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 5.766603862866759e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "package default",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 4.700000863522291e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "auglag",
+   "restarts": 3,
+   "start": "package default",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 4.166702274233103e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "common",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.445800393819809e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "common",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 4.2583036702126265e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "common",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.3582968171685934e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "perturbed_1_r0.1",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.38749960064888e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "perturbed_1_r0.1",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 4.116696072742343e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "perturbed_1_r0.1",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.420904977247119e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "perturbed_2_r0.1",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.0750001315027475e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "perturbed_2_r0.1",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.975001163780689e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "perturbed_2_r0.1",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.366597229614854e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "perturbed_3_r1",
+   "outcome": "not run: no feasible draw in 100"
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "perturbed_3_r1",
+   "outcome": "not run: no feasible draw in 100"
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "perturbed_3_r1",
+   "outcome": "not run: no feasible draw in 100"
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "slsqp",
+   "restarts": 0,
+   "start": "perturbed_4_r1",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.1291041523218155e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "trust-constr",
+   "restarts": 0,
+   "start": "perturbed_4_r1",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.958400338888168e-05
+  },
+  {
+   "case": "contract_scale_trunc_right",
+   "group": "contract",
+   "solver": "auglag",
+   "restarts": 0,
+   "start": "perturbed_4_r1",
+   "outcome": "exception: ValueError('matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)')",
+   "elapsed_s": 3.229099093005061e-05
+  }
+ ],
+ "monitor": {
+  "peak_process_tree_rss": 106151936,
+  "sample_s": 0.1,
+  "wall_s": 0.44529637502273545,
+  "returncode": 0,
+  "outcome": "completed"
+ }
+}

@@ -1,0 +1,32 @@
+{
+ "environment": {
+  "OMP_NUM_THREADS": "1",
+  "OPENBLAS_NUM_THREADS": "1",
+  "VECLIB_MAXIMUM_THREADS": "1",
+  "MKL_NUM_THREADS": "1",
+  "NUMEXPR_NUM_THREADS": "1"
+ },
+ "results": [
+  {
+   "runtime": "Python/NumPy",
+   "exit_code": 0,
+   "stdout": "{\"blas_threading_mode\": 0, \"gemm_calls\": 1061}\n",
+   "stderr": "",
+   "error": "psutil.AccessDenied(pid=71702)",
+   "samples": [],
+   "max_active": 0
+  },
+  {
+   "runtime": "R",
+   "exit_code": 0,
+   "stdout": "crossprod calls 12 BLAS /Library/Frameworks/R.framework/Versions/4.6/Resources/lib/libRblas.0.dylib \n",
+   "stderr": "",
+   "error": "psutil.AccessDenied(pid=71755)",
+   "samples": [],
+   "max_active": 0
+  }
+ ],
+ "meaning": "representative dense BLAS calls; >10ms CPU in a .2s interval; not a claim about every kernel or idle thread count",
+ "header": "installed macOS SDK vecLib thread_api.h: BLASGetThreading queries per-thread policy, 0=automatic, 1=single",
+ "single_active_thread_observed": false
+}
