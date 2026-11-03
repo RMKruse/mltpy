@@ -1,0 +1,61 @@
+Traceback (most recent call last):
+  File "/Users/entropy/Git/mltpy/research/optimizer-performance/campaign.py", line 951, in <module>
+    main()
+    ~~~~^^
+  File "/Users/entropy/Git/mltpy/research/optimizer-performance/campaign.py", line 880, in main
+    worker(json.loads(args.worker))
+    ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/entropy/Git/mltpy/research/optimizer-performance/campaign.py", line 618, in worker
+    (prepare(case, job["solver"], start) if context is None else context[2])
+     ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/entropy/Git/mltpy/research/optimizer-performance/campaign.py", line 161, in prepare
+    A.R.opt.optimize(
+    ~~~~~~~~~~~~~~~~^
+        case["basis"],
+        ^^^^^^^^^^^^^^
+    ...<2 lines>...
+        **kwargs(case),
+        ^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/Users/entropy/Git/mltpy/src/mltpy/optimizer.py", line 1073, in optimize
+    return _optimize_auglag(
+        basis=basis,
+    ...<14 lines>...
+        scaling=scaling,
+    )
+  File "/Users/entropy/Git/mltpy/src/mltpy/optimizer.py", line 2036, in _optimize_auglag
+    penalty=_infeasible_penalty(theta_init, true_nll),
+            ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/entropy/Git/mltpy/src/mltpy/optimizer.py", line 103, in _infeasible_penalty
+    f_init = float(true_nll(theta_init))
+                   ~~~~~~~~^^^^^^^^^^^^
+  File "/Users/entropy/Git/mltpy/src/mltpy/optimizer.py", line 448, in true_nll
+    _negative_log_likelihood_from_dist(
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^
+        theta,
+        ^^^^^^
+    ...<8 lines>...
+        scaling=scaling,
+        ^^^^^^^^^^^^^^^^
+    ),
+    ^
+  File "/Users/entropy/Git/mltpy/src/mltpy/likelihood.py", line 3088, in _negative_log_likelihood_from_dist
+    return -_log_likelihood_from_dist(
+            ~~~~~~~~~~~~~~~~~~~~~~~~~^
+        theta,
+        ^^^^^^
+    ...<7 lines>...
+        scaling=scaling,
+        ^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/Users/entropy/Git/mltpy/src/mltpy/likelihood.py", line 3048, in _log_likelihood_from_dist
+    ctx = _build_truncation_context(y, theta, basis, X, offset)
+  File "/Users/entropy/Git/mltpy/src/mltpy/likelihood.py", line 1232, in _build_truncation_context
+    B_lo_o, h_lo_o, X_only_lo = _eval(only_lo, lo[only_lo])
+                                ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/entropy/Git/mltpy/src/mltpy/likelihood.py", line 1222, in _eval
+    shift = (X_sub @ beta) if (X_sub is not None and beta is not None) else 0.0
+             ~~~~~~^~~~~~
+ValueError: matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 3 is different from 2)
