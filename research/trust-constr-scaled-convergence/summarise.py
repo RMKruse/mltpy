@@ -15,7 +15,11 @@ CODE = {"accepted": "A", "rejected": "R", "inconclusive": "I"}
 def _fit_cell(f: Record, best: float | None) -> str:
     if "final_common_anchor" not in f:
         o = str(f.get("outcome", "?"))
-        return "timeout" if o == "timeout" else ("n/r" if o.startswith("not run") else "exc")
+        return (
+            "timeout"
+            if o == "timeout"
+            else ("n/r" if o.startswith("not run") else "exc")
+        )
     fin = f["final_common_anchor"]
     mark = "✓" if f.get("converged") else "✗"
     cell = f"{mark}{CODE.get(fin['verdict'], '?')}"
@@ -96,9 +100,9 @@ def main() -> None:
                                 )
                             }
                             | {
-                                "jump_min_theta_b_gap": (c.get("penalty_jump") or {}).get(
-                                    "min_theta_b_gap"
-                                )
+                                "jump_min_theta_b_gap": (
+                                    c.get("penalty_jump") or {}
+                                ).get("min_theta_b_gap")
                             }
                             for c in f.get("trust_constr_calls") or []
                         ],

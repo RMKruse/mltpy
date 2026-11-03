@@ -73,13 +73,14 @@ _ORIGINAL_SQP = _tip.equality_constrained_sqp
 def _instrumented_sqp() -> Any:
     src = inspect.getsource(_eq)
     hook = "        reduction_ratio = actual_reduction / predicted_reduction\n"
-    soc = "            reduction_ratio_soc = actual_reduction_soc / predicted_reduction\n"
+    soc = (
+        "            reduction_ratio_soc = actual_reduction_soc / predicted_reduction\n"
+    )
     if src.count(hook) != 1 or src.count(soc) != 1:
         raise RuntimeError("SciPy SQP source changed; instrumentation hooks not found")
     src = src.replace(
         hook,
-        hook
-        + "        _rec = [reduction_ratio, penalty, "
+        hook + "        _rec = [reduction_ratio, penalty, "
         "norm(b_next - linearized_constr), None, quadratic_model, vpred, "
         "x.copy(), trust_radius]\n"
         "        _LOG.append(_rec)\n",

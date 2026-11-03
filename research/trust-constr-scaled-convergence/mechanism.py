@@ -34,8 +34,16 @@ import run_audit as R  # noqa: E402
 import mltpy.optimizer as opt  # noqa: E402
 
 type Record = dict[str, Any]
-BASE: Record = {"rows": "scaled", "offset": "zero", "jac": "sparse", "hess": "exact",
-                "con_hess": "analytic", "barrier": "tol", "lift": 0.0, "spread": 1.0}  # fmt: skip
+BASE: Record = {
+    "rows": "scaled",
+    "offset": "zero",
+    "jac": "sparse",
+    "hess": "exact",
+    "con_hess": "analytic",
+    "barrier": "tol",
+    "lift": 0.0,
+    "spread": 1.0,
+}
 VARIANTS: list[Record] = [
     {},
     {"rows": "linear"},
@@ -73,11 +81,17 @@ def run(v: Record, seed: int) -> Record:
             o.pop("initial_barrier_parameter", None)
         if s["con_hess"] == "zero":
             kw["constraints"] = [
-                NonlinearConstraint(c.fun, c.lb, c.ub, jac=c.jac,
-                                    hess=lambda x, _v: np.zeros((x.size, x.size)))
-                if isinstance(c, NonlinearConstraint) else c
+                NonlinearConstraint(
+                    c.fun,
+                    c.lb,
+                    c.ub,
+                    jac=c.jac,
+                    hess=lambda x, _v: np.zeros((x.size, x.size)),
+                )
+                if isinstance(c, NonlinearConstraint)
+                else c
                 for c in kw["constraints"]
-            ]  # fmt: skip
+            ]
         kw["options"] = o
         return orig_min(fun, x0, **kw)
 
@@ -99,12 +113,18 @@ def run(v: Record, seed: int) -> Record:
     chk = ck.check(ck.shift_problem(case, anchor), res.theta)
     c = calls[0]
     return {
-        **s, "seed": seed, "elapsed_s": el, "converged": bool(res.converged),
-        "status": int(c["result"].status), "message": str(c["result"].message)[:80],
-        "F_ind": chk.get("F_ind"), "verdict": chk["verdict"],
-        "stationarity": chk.get("stationarity"), "primal_viol": chk.get("primal_viol"),
+        **s,
+        "seed": seed,
+        "elapsed_s": el,
+        "converged": bool(res.converged),
+        "status": int(c["result"].status),
+        "message": str(c["result"].message)[:80],
+        "F_ind": chk.get("F_ind"),
+        "verdict": chk["verdict"],
+        "stationarity": chk.get("stationarity"),
+        "primal_viol": chk.get("primal_viol"),
         **C.mechanism_summary(c["log"], anchor.size, p),
-    }  # fmt: skip
+    }
 
 
 def main() -> None:
@@ -113,9 +133,31 @@ def main() -> None:
         for v in VARIANTS:
             rec = run(v, seed)
             out["records"].append(R._clean(rec))
-            print(json.dumps({k: rec[k] for k in ("seed", "rows", "offset", "jac", "hess",
-                  "con_hess", "barrier", "lift", "spread", "verdict", "converged", "F_ind",
-                  "max_penalty", "raw_rejected", "sqp_iterations")}), flush=True)  # fmt: skip
+            print(
+                json.dumps(
+                    {
+                        k: rec[k]
+                        for k in (
+                            "seed",
+                            "rows",
+                            "offset",
+                            "jac",
+                            "hess",
+                            "con_hess",
+                            "barrier",
+                            "lift",
+                            "spread",
+                            "verdict",
+                            "converged",
+                            "F_ind",
+                            "max_penalty",
+                            "raw_rejected",
+                            "sqp_iterations",
+                        )
+                    }
+                ),
+                flush=True,
+            )
     (HERE / "mechanism.json").write_text(json.dumps(out, indent=1))
 
 

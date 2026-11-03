@@ -70,12 +70,20 @@ def one_fit(case: Record, anchor: np.ndarray, spec: tuple[str, ...]) -> Record:
     p = case["basis"].order + 1
     n_theta = anchor.size
     if solver == "trust-constr" and jac == "dense" and case["n"] > DENSE_MAX_N:
-        return {"fit": label, "outcome": "not run: dense support rows above n=2000 "
-                "are the resource contract's (#185) case"}  # fmt: skip
+        return {
+            "fit": label,
+            "outcome": "not run: dense support rows above n=2000 "
+            "are the resource contract's (#185) case",
+        }
     st = _spread(anchor, p) if start == "spread" else None
     with C.instrument_sqp(), C.trust_constr_route(jac, hess) as calls:
-        rec = R.fit(case, solver, int(restarts), start=st,
-                    start_label="spread x6 diagnostic" if st is not None else "package default")  # fmt: skip
+        rec = R.fit(
+            case,
+            solver,
+            int(restarts),
+            start=st,
+            start_label="spread x6 diagnostic" if st is not None else "package default",
+        )
     rec["fit"] = label
     rec["route"] = {"jacobian": jac, "objective_hessian": hess, "start": start}
     rec["trust_constr_calls"] = [
@@ -100,21 +108,39 @@ def run_case(name: str) -> Record:
     case = C.design(rows, off, n, seed)
     anchor = R._anchor(case)
     data_hash = hashlib.sha256(
-        b"".join(np.ascontiguousarray(a).tobytes() for a in
-                 (case["y"], case["X"], case["scaling"] if case["scaling"] is not None else np.zeros(0),
-                  case["offset"] if case["offset"] is not None else np.zeros(0)))
-    ).hexdigest()  # fmt: skip
+        b"".join(
+            np.ascontiguousarray(a).tobytes()
+            for a in (
+                case["y"],
+                case["X"],
+                case["scaling"] if case["scaling"] is not None else np.zeros(0),
+                case["offset"] if case["offset"] is not None else np.zeros(0),
+            )
+        )
+    ).hexdigest()
     out: Record = {
-        "case": name, "rows": rows, "offset": off, "n": n, "seed": seed,
-        "order": C.ORDER, "support": list(case["basis"].support), "data_sha256": data_hash,
-        "anchor": anchor.tolist(), "anchor_min_support_row": _min_row(case, anchor),
+        "case": name,
+        "rows": rows,
+        "offset": off,
+        "n": n,
+        "seed": seed,
+        "order": C.ORDER,
+        "support": list(case["basis"].support),
+        "data_sha256": data_hash,
+        "anchor": anchor.tolist(),
+        "anchor_min_support_row": _min_row(case, anchor),
         "provenance": R.provenance(),
-        "harness_sha256": {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in
-                           (HERE / "run.py", HERE / "common.py",
-                            ROOT / "research/solver-correctness-audit/run_audit.py",
-                            ROOT / "research/solver-correctness-audit/checker.py")},
+        "harness_sha256": {
+            f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+            for f in (
+                HERE / "run.py",
+                HERE / "common.py",
+                ROOT / "research/solver-correctness-audit/run_audit.py",
+                ROOT / "research/solver-correctness-audit/checker.py",
+            )
+        },
         "fits": [],
-    }  # fmt: skip
+    }
     for spec in FITS:
         t0 = time.perf_counter()
         try:
@@ -130,9 +156,13 @@ def run_case(name: str) -> Record:
 def _min_row(case: Record, theta: np.ndarray) -> float:
     p = case["basis"].order + 1
     q = case["X"].shape[1]
-    f = np.exp(0.5 * case["scaling"] @ theta[p + q:]) if case["scaling"] is not None else 1.0
+    f = (
+        np.exp(0.5 * case["scaling"] @ theta[p + q :])
+        if case["scaling"] is not None
+        else 1.0
+    )
     off = case["offset"] if case["offset"] is not None else 0.0
-    return float(np.min(theta[0] * f + case["X"] @ theta[p:p + q] + off))
+    return float(np.min(theta[0] * f + case["X"] @ theta[p : p + q] + off))
 
 
 def _parse(name: str) -> tuple[str, str, int, int]:
@@ -179,8 +209,12 @@ def main() -> None:
 
     def spawn(nm: str) -> tuple[str, int]:
         log = (res / f"{nm}.log").open("w")
-        rc = subprocess.run([sys.executable, __file__, "--case", nm], stdout=log,
-                            stderr=subprocess.STDOUT, check=False).returncode  # fmt: skip
+        rc = subprocess.run(
+            [sys.executable, __file__, "--case", nm],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=False,
+        ).returncode
         return nm, rc
 
     with ThreadPoolExecutor(a.jobs) as ex:

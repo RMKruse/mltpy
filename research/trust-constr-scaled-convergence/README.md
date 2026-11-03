@@ -115,7 +115,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 PYTHONP
 - [run.py](run.py): the gated matrix; `results/` holds one JSON per case, with provenance, data hash, harness file hashes and every attempt.
 - [mechanism.py](mechanism.py): the one-factor probes.
 
-Gates and fit wrapper are reused unchanged from `research/solver-correctness-audit/` (`checker.py`, `run_audit.py`).
+The evidence (`results/`, `mechanism.json`, `self_check.json`) was produced by the scripts at commit `2b3bff8`; each result records their SHA-256. The following commit only reformats them with ruff, and the self-check still passes after it. Gates and fit wrapper are reused unchanged from `research/solver-correctness-audit/` (`checker.py`, `run_audit.py`).
 
 **Environment:** checkout `f14d80f`, Python 3.13.13, NumPy 2.5.4, SciPy 1.18.1 (scikit-sparse not installed), Accelerate BLAS, single-threaded env vars, Apple M5 Pro arm64, macOS 26.6.2.
 
