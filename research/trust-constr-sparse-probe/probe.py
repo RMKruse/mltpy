@@ -1,7 +1,12 @@
 """Probe: trust-constr exponential shift fit with dense vs sparse_jacobian."""
 
-import resource, sys, time, warnings
+import resource
+import sys
+import time
+import warnings
+
 import numpy as np
+
 import mltpy.optimizer as opt
 from mltpy import MLT, OptimizerConfig
 
@@ -28,7 +33,9 @@ dt = time.perf_counter() - t
 r = m.result_
 th = r.theta
 supp = th[0] + X @ th[7:10]
+rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
 print(
-    f"{mode:6s} {solver:12s} n={n} t={dt:.2f}s maxrss={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.0f}MiB "
-    f"ll={r.log_likelihood:.8f} conv={r.converged} min_support={supp.min():.3e} theta={np.round(th, 5)}"
+    f"{mode:6s} {solver:12s} n={n} t={dt:.2f}s maxrss={rss:.0f}MiB "
+    f"ll={r.log_likelihood:.8f} conv={r.converged} "
+    f"min_support={supp.min():.3e} theta={np.round(th, 5)}"
 )

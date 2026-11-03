@@ -1,13 +1,18 @@
 """Probe: trust-constr exponential interaction fit, dense vs sparse_jacobian."""
 
-import resource, sys, time, warnings
+import resource
+import sys
+import time
+import warnings
+
 import numpy as np
+
 import mltpy.optimizer as opt
 from mltpy import (
-    ConditionalTransformationModel,
-    OptimizerConfig,
-    InteractionBasis,
     BernsteinBasis,
+    ConditionalTransformationModel,
+    InteractionBasis,
+    OptimizerConfig,
 )
 
 mode, n, solver = sys.argv[1], int(sys.argv[2]), sys.argv[3]
@@ -33,7 +38,8 @@ t = time.perf_counter()
 m.fit(y, X=x[:, None])
 dt = time.perf_counter() - t
 r = m.result_
+rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
 print(
-    f"{mode:6s} {solver:12s} n={n} t={dt:.2f}s maxrss={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.0f}MiB "
+    f"{mode:6s} {solver:12s} n={n} t={dt:.2f}s maxrss={rss:.0f}MiB "
     f"ll={r.log_likelihood:.8f} conv={r.converged}"
 )
