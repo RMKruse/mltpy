@@ -435,7 +435,15 @@ def _apply_what(
     if what == "cumhazard":
         return -dist.logsf(h)
     if what == "logcumhazard":
-        return cast(NDArray[np.float64], np.log(-dist.logsf(h)))
+        if dist.kind == "min_extreme_value":
+            return h
+        log_s = dist.logsf(h)
+        out = np.empty_like(h)
+        small = log_s > -np.finfo(float).eps
+        # -log(1-F) ~ F to float64 precision; retain log F after F underflows.
+        out[small] = _logcdf(h[small])
+        out[~small] = np.log(-log_s[~small])
+        return out
     if what == "odds":
         return cast(NDArray[np.float64], np.exp(_logcdf(h) - dist.logsf(h)))
     # logodds

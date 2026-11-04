@@ -274,7 +274,9 @@ The likelihood, its derivatives and row/intercept scores evaluate the stated
 transformation without the former ±30 clip. Prediction, residuals, confidence
 bands and Polr use the same distribution kernels. Polr differences are evaluated
 in log space, including its final survival probability. Extreme-value tail
-weights and curvatures use their exact exponential identities; small log-CDF /
+weights and curvatures use their exact exponential identities. Normal Mills
+ratios use `erfcx`, with inverse-Mills expansions for tail curvature and interval
+divided differences so large, nearly equal terms are never subtracted; small log-CDF /
 log-survival values stay evaluable even when the corresponding probability
 underflows. Cauchy tails use reciprocal angles and a scaled density formula.
 
@@ -286,7 +288,9 @@ probability one. The optimizer's finite recovery penalties remain trial values;
 final candidates are checked against the true likelihood.
 
 The old exact-normal h=40.5 witness now has NLL 821.0439385332047, rather than
-450.9189385332047. Intervals beyond 30 retain their width, and the audited
+450.9189385332047. Extreme scaled Coxph/Weibull prediction tests intentionally
+accept infinite hazards when the actual `exp(h) * h'` exceeds float64 range;
+the corresponding log-hazards remain finite. Intervals beyond 30 retain their width, and the audited
 logistic coefficient ray follows the increasing, unclipped objective. Historical
 clipped-objective descriptions in ADR 0005 are superseded by its #194 amendment.
 The #162 R fixtures remain valid: the affected censored terms are flat in those

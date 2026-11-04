@@ -91,7 +91,7 @@ from typing import Any, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.special import expit, expm1, log1p, log_expit, log_ndtr, ndtr
+from scipy.special import erfcx, expit, expm1, log1p, log_expit, log_ndtr, ndtr
 from scipy.stats import cauchy as _cauchy
 from scipy.stats import expon as _expon
 from scipy.stats import gumbel_l as _mev
@@ -130,6 +130,7 @@ _HALF_LOG_2PI: float = float(0.5 * np.log(2.0 * np.pi))
 
 def _cauchy_logsf(h: NDArray[np.float64]) -> NDArray[np.float64]:
     """Use the reciprocal-angle identity on the small-probability side."""
+    h = np.asarray(h, dtype=np.float64)
     out = np.empty_like(h)
     upper = h >= 0
     out[upper] = np.log(np.arctan2(1.0, h[upper])) - _LOG_PI
@@ -139,6 +140,7 @@ def _cauchy_logsf(h: NDArray[np.float64]) -> NDArray[np.float64]:
 
 def _log1mexp_negexp(log_x: NDArray[np.float64]) -> NDArray[np.float64]:
     """log(1-exp(-exp(log_x))), preserving log probabilities below exp's range."""
+    log_x = np.asarray(log_x, dtype=np.float64)
     out = np.empty_like(log_x)
     small = log_x < -36.0  # The omitted correction is below float64 precision.
     out[small] = log_x[small]
@@ -595,26 +597,34 @@ def _interval_location(
     Contract in these coordinates: endpoint Hessians contain O(width**-2)
     terms which cancel in a common-shift direction, losing its curvature.
     """
-    hi, lo = _pair_density_weights(a, b, log_p, dist)
-    dm = hi - lo
-    # expm1 retains a common-shift score when the two density weights nearly
-    # coincide. Preserve the exponential feasible-side support convention.
-    log_hi, log_lo = dist.logpdf(b) - log_p, dist.logpdf(a) - log_p
-    regular = np.isfinite(log_hi) & np.isfinite(log_lo)
-    if dist.kind == "exponential":
-        regular &= a >= -_EXPON_SUPPORT_TOL
-    delta = log_hi[regular] - log_lo[regular]
-    dm[regular] = np.where(
-        delta >= 0,
-        -hi[regular] * np.expm1(-np.maximum(delta, 0)),
-        lo[regular] * np.expm1(np.minimum(delta, 0)),
-    )
-    dw = (hi + lo) / 2
-    psi_a, psi_b = -_neg_score(a, dist), -_neg_score(b, dist)
-    mm = psi_b * hi - psi_a * lo - dm * dm
-    mw = (psi_b * hi + psi_a * lo) / 2 - dm * dw
-    ww = (psi_b * hi - psi_a * lo) / 4 - dw * dw
     narrow = _narrow_interval(a, b, dist)
+    generic = ~narrow
+    if dist.kind in ("min_extreme_value", "max_extreme_value"):
+        generic &= False
+    elif dist.kind == "normal":
+        generic &= ~((a >= 30) | (b <= -30))
+    dm, dw, mm, mw, ww = (np.full_like(a, np.nan) for _ in range(5))
+    if generic.any():
+        aa, bb, lp = a[generic], b[generic], log_p[generic]
+        hi, lo = _pair_density_weights(aa, bb, lp, dist)
+        d = hi - lo
+        # Retain a common-shift score when density weights nearly coincide.
+        log_hi, log_lo = dist.logpdf(bb) - lp, dist.logpdf(aa) - lp
+        regular = np.isfinite(log_hi) & np.isfinite(log_lo)
+        if dist.kind == "exponential":
+            regular &= aa >= -_EXPON_SUPPORT_TOL
+        delta = log_hi[regular] - log_lo[regular]
+        d[regular] = np.where(
+            delta >= 0,
+            -hi[regular] * np.expm1(-np.maximum(delta, 0)),
+            lo[regular] * np.expm1(np.minimum(delta, 0)),
+        )
+        w = (hi + lo) / 2
+        psi_a, psi_b = -_neg_score(aa, dist), -_neg_score(bb, dist)
+        dm[generic], dw[generic] = d, w
+        mm[generic] = psi_b * hi - psi_a * lo - d * d
+        mw[generic] = (psi_b * hi + psi_a * lo) / 2 - d * w
+        ww[generic] = (psi_b * hi - psi_a * lo) / 4 - w * w
     if dist.kind in ("min_extreme_value", "max_extreme_value"):
         use = ~narrow & (b > a)
         width = b[use] - a[use]
@@ -650,6 +660,16 @@ def _interval_location(
         mm[use] = daa
         mw[use] = sign * (daw - daa / 2)
         ww[use] = q * c - k * c * c - daw + daa / 4
+    if dist.kind == "normal":
+        for upper in (True, False):
+            use = ~narrow & ((a >= 30) if upper else (b <= -30)) & (b > a)
+            if not use.any():
+                continue
+            aa, bb = (a[use], b[use]) if upper else (-b[use], -a[use])
+            nm, nw, nmm, nmw, nww = _normal_interval_location(aa, bb)
+            sign = 1 if upper else -1
+            dm[use], dw[use] = sign * nm, nw
+            mm[use], mw[use], ww[use] = nmm, sign * nmw, nww
     width = b[narrow] - a[narrow]
     mid = a[narrow] + width / 2
     dm[narrow] = -_neg_score(mid, dist)
@@ -1039,10 +1059,62 @@ def _neg_score(h: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
     raise AssertionError(f"unhandled dist.kind={kind!r}")
 
 
+# Inverse Mills expansion x + sum c_k/x^(2k+1), used only at x >= 30.
+_NORMAL_MILLS_COEFFS = (1.0, -2.0, 10.0, -74.0, 706.0, -8162.0, 110410.0)
+
+
+def _normal_tail_curvature(
+    h: NDArray[np.float64], weight: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Mills derivative, avoiding cancellation in lambda*(lambda-h)."""
+    out = np.empty_like(h)
+    large = h >= 30
+    x = 1 / h[large]
+    out[large] = 1.0
+    for k, coeff in enumerate(_NORMAL_MILLS_COEFFS):
+        out[large] -= (2 * k + 1) * coeff * x ** (2 * k + 2)
+    out[~large] = weight[~large] * (weight[~large] - h[~large])
+    return out
+
+
+def _normal_interval_location(
+    a: NDArray[np.float64], b: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], ...]:
+    """Upper-tail midpoint/width partials without squared-Mills cancellation."""
+    width = b - a
+    la = _tail_weight(a, _NORM_OPS, survival=True)
+    lb = _tail_weight(b, _NORM_OPS, survival=True)
+    ca, cb = _normal_tail_curvature(a, la), _normal_tail_curvature(b, lb)
+    # Divided differences of the Mills expansion retain lambda(b)-lambda(a)
+    # even when b-a is a few ulps and subtracting two ratios would lose it.
+    ia, ib = 1 / a, 1 / b
+    divided = np.zeros_like(a)
+    for k, coeff in enumerate(_NORMAL_MILLS_COEFFS):
+        n = 2 * k + 1
+        divided += coeff * sum(ia**j * ib ** (n - 1 - j) for j in range(n))
+    delta = width * (1 - ia * ib * divided)
+    log_r = -width * (a / 2 + b / 2) - np.log1p(delta / la)
+    u = np.exp(log_r) / (-np.expm1(log_r))
+    total = la + lb
+    dm = -la + u * delta
+    dw = la / 2 + u * total / 2
+    mm = -ca + u * (cb - ca) - (u * delta) * ((1 + u) * delta)
+    mw = ca / 2 + u * ((ca + cb) - delta * total * (1 + u)) / 2
+    ww = -ca / 4 + u * (cb - ca) / 4 - (u * total) * ((1 + u) * total) / 4
+    return dm, dw, mm, mw, ww
+
+
 def _log_tail_weight(
     h: NDArray[np.float64], dist: DistOps, *, survival: bool
 ) -> NDArray[np.float64]:
     """log(f/S) or log(f/F), retaining EV's h term when exp(h) swamps it."""
+    if dist.kind == "normal":
+        x = h if survival else -h
+        out = np.empty_like(x)
+        upper = x >= 0
+        out[upper] = np.log(np.sqrt(2 / np.pi) / erfcx(x[upper] / np.sqrt(2)))
+        out[~upper] = dist.logpdf(x[~upper]) - dist.logsf(x[~upper])
+        return out
     if dist.kind == "min_extreme_value" and survival:
         return h
     if dist.kind == "max_extreme_value" and not survival:
@@ -1066,6 +1138,8 @@ def _tail_curvature(
     survival: bool,
 ) -> NDArray[np.float64]:
     """Negative second derivative of log S / log F at a single endpoint."""
+    if dist.kind == "normal":
+        return _normal_tail_curvature(h if survival else -h, weight)
     if (dist.kind == "min_extreme_value" and survival) or (
         dist.kind == "max_extreme_value" and not survival
     ):
@@ -4064,7 +4138,9 @@ def _intercept_score_interval(
                 h0_lo = h0_lo * f_b
                 h0_hi = h0_hi * f_b
             h_lo_b = h0_lo + shift_b
+            _check_finite_result(h_lo_b, "transformation h")
             h_hi_b = h0_hi + shift_b
+            _check_finite_result(h_hi_b, "transformation h")
             log_p_b = _log_diff_ndtr(h_lo_b, h_hi_b, dist=dist)
             vals = _interval_location(h_lo_b, h_hi_b, log_p_b, dist)[0]
             if w_c is not None:
@@ -4083,6 +4159,7 @@ def _intercept_score_interval(
             if f_o is not None:
                 h0_hi_o = h0_hi_o * f_o
             h_hi_o = h0_hi_o + shift_o
+            _check_finite_result(h_hi_o, "transformation h")
 
             vals = _tail_weight(h_hi_o, dist, survival=False)
             if w_c is not None:
@@ -4101,6 +4178,7 @@ def _intercept_score_interval(
             if f_o is not None:
                 h0_lo_o = h0_lo_o * f_o
             h_lo_o = h0_lo_o + shift_o
+            _check_finite_result(h_lo_o, "transformation h")
             vals = -_tail_weight(h_lo_o, dist, survival=True)
             if w_c is not None:
                 vals = w_c[only_lo] * vals

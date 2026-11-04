@@ -218,3 +218,65 @@ def test_extreme_value_prediction_hazard() -> None:
     model.theta_ = np.array([99.5, 100.5])
     assert_allclose(model.predict(np.array([0.5]), what="loghazard"), [100.0])
     assert_allclose(model.predict(np.array([0.5]), what="hazard"), [np.exp(100)])
+
+
+@pytest.mark.parametrize("link", ["normal", "logistic", "min_extreme_value"])
+def test_prediction_logcumhazard_underflow(link: BaseDistribution) -> None:
+    model = MLT(order=1, support=(0.0, 1.0), base_distribution=link).fit(
+        np.linspace(0.1, 0.9, 20)
+    )
+    model.theta_ = np.array([-1000.5, -999.5])
+    expected = (
+        float(O.logcdf(np.array([-1000.0]), "normal")[0])
+        if link == "normal"
+        else -1000.0
+    )
+    assert_allclose(model.predict(np.array([0.5]), what="logcumhazard"), [expected])
+
+
+@pytest.mark.parametrize("tail", [1e4, 1e8, 1e10])
+@pytest.mark.parametrize("side", ["right", "left", "interval"])
+def test_normal_far_tail_derivatives(tail: float, side: str) -> None:
+    basis = BernsteinBasis(1, (0.0, 1.0))
+    if side == "left":
+        cd = CensoredData.left_censored(np.array([0.5]), np.array([True]))
+        offset = -tail - 0.5
+        sign = -1
+    elif side == "right":
+        cd = CensoredData.right_censored(np.array([0.5]), np.array([True]))
+        offset = tail - 0.5
+        sign = 1
+    else:
+        cd = CensoredData.interval_censored(np.array([0.5]), np.array([0.9]))
+        offset = tail - 0.5
+        sign = 1
+    kwargs = LikelihoodArgs(
+        censoring=CensoringType[side.upper()], offset=np.array([offset])
+    )
+    theta = np.array([0.0, 1.0])
+    value, grad = negative_log_likelihood(theta, basis, cd, gradient=True, **kwargs)
+    # Mills ratio = h + 1/h + O(h^-3), curvature = 1 - 1/h² + O(h^-4).
+    expected_g = sign * 0.5 * (tail + 1 / tail)
+    expected_H = np.full((2, 2), 0.25 * (1 - 1 / tail**2))
+    assert np.isfinite(value)
+    assert_allclose(grad, [expected_g, expected_g], rtol=1e-12)
+    assert_allclose(hessian(theta, basis, cd, **kwargs), expected_H, rtol=1e-10)
+    assert_allclose(score_matrix(theta, basis, cd, **kwargs), [-grad], rtol=1e-12)
+    assert_allclose(
+        intercept_score(theta, basis, cd, **kwargs), [2 * -expected_g], rtol=1e-12
+    )
+
+
+@pytest.mark.parametrize("bounds", [(0.2, np.inf), (-np.inf, 0.8), (0.2, 0.8)])
+def test_interval_intercept_score_rejects_overflow(bounds: tuple[float, float]) -> None:
+    with np.errstate(over="ignore", invalid="ignore"):
+        with pytest.raises(InfeasibleParameterError):
+            intercept_score(
+                np.array([-2.0, -1.0, 2000.0]),
+                BernsteinBasis(1, (0.0, 1.0)),
+                CensoredData.interval_censored(
+                    np.array([bounds[0]]), np.array([bounds[1]])
+                ),
+                censoring=CensoringType.INTERVAL,
+                scaling=np.ones((1, 1)),
+            )
