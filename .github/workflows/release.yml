@@ -24,6 +24,25 @@ jobs:
       - name: Build sdist and wheel
         run: python -m build
 
+      - name: Check distribution contents
+        run: |
+          python - <<'PY'
+          import tarfile
+          import zipfile
+          from pathlib import Path
+
+          wheel, = Path("dist").glob("*.whl")
+          sdist, = Path("dist").glob("*.tar.gz")
+          with zipfile.ZipFile(wheel) as archive:
+              wheel_names = archive.namelist()
+          with tarfile.open(sdist) as archive:
+              sdist_names = [name.partition("/")[2] for name in archive.getnames()]
+          for names in (wheel_names, sdist_names):
+              assert any(name.endswith("mltpy/__init__.py") for name in names)
+              assert not any(name.split("/")[0] in ("research", "tests") for name in names)
+              assert not any("_solver_checker" in name or "_likelihood_oracle" in name for name in names)
+          PY
+
       - name: Upload dist artifact
         uses: actions/upload-artifact@v4
         with:
