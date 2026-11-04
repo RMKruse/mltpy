@@ -40,6 +40,7 @@ from mltpy.likelihood import (
     _log_tail_weight,
     _neg_score,
     _split_theta_scaled,
+    _tail_curvature,
     _tail_weight,
     _validate_offset,
     _validate_weights_offset,
@@ -2976,6 +2977,13 @@ class ConditionalTransformationModel:
                 coeff = (
                     np.ones_like(h) if dist.kind == "min_extreme_value" else psi + lam
                 )
+                if dist.kind == "normal":
+                    upper = h >= 0
+                    # d log(lambda)/dh = lambda'/lambda avoids lambda-h.
+                    coeff[upper] = (
+                        _tail_curvature(h[upper], dist, lam[upper], survival=True)
+                        / lam[upper]
+                    )
             else:
                 coeff = psi
 
