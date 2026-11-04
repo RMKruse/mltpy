@@ -70,6 +70,9 @@ mltpy = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: expensive reference calibration (deselect with -m 'not slow')",
+]
 filterwarnings = [
     "ignore::mltpy.model.ConvergenceWarning",
 ]
