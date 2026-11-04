@@ -33,13 +33,14 @@ from scipy.stats import chi2, norm
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.likelihood import (
     _EXPON_SUPPORT_TOL,
-    _H_CLIP,
     BaseDistribution,
     DistOps,
     InfeasibleParameterError,
     _get_dist,
+    _log_tail_weight,
     _neg_score,
     _split_theta_scaled,
+    _tail_weight,
     _validate_offset,
     _validate_weights_offset,
     log_likelihood,
@@ -150,7 +151,7 @@ _QMLT_GRID_POINTS = 50
 # before inverting through F⁻¹ in _predict_quantile.  At u = 0 / u = 1 the
 # base CDF inverse returns ∓∞, which would propagate as NaN through the
 # Bernstein bisection.  1e-10 keeps the saturation tail to ppf(1e-10) ≈ ±6.4
-# (normal) — well inside _H_CLIP — while losing < 0.0000001% of the
+# (normal) while losing < 0.0000001% of the
 # distribution at each end.  Bracket saturation beyond this is reported by
 # _predict_quantile's own warning, not silenced here.
 _SIMULATE_U_EPS = 1e-10
@@ -372,13 +373,13 @@ def _apply_what(
     the shift-basis and interaction-basis paths so the two cannot drift apart.
     Every probability-scale target is computed in log-space (``logpdf``,
     ``logsf``, ``logcdf``) per the CLAUDE.md numerical-stability mandate, and
-    ``h`` is clipped to ``±_H_CLIP`` before any distribution call.
+    uses the same unclipped ``h`` as the likelihood.
 
     Parameters
     ----------
     what:
         One of the non-``quantile`` members of :data:`_VALID_WHAT`.  ``"trafo"``
-        returns ``h`` unclipped; every other value is a distribution-scale
+        returns ``h``; every other value is a distribution-scale
         target.
     h:
         Transformation values ``h(y|x)`` of shape ``(m,)``.
@@ -400,11 +401,6 @@ def _apply_what(
         If ``what`` requires ``h'(y) > 0`` (density, hazard, and their logs)
         but ``hp`` is non-positive at one or more points.
 
-    Notes
-    -----
-    Emits a :class:`UserWarning` (``stacklevel=3``, so it points at the
-    caller of ``predict``) when ``|h|`` exceeds ``_H_CLIP`` and the clip
-    therefore saturates the returned values.
     """
     _logcdf = log_ndtr if dist.kind == "normal" else dist.logcdf
 
@@ -420,48 +416,30 @@ def _apply_what(
     if what == "trafo":
         return h
 
-    # Clip h to ±_H_CLIP before distribution calls — the same bound
-    # likelihood.py and confband() use everywhere else — and warn when the
-    # clip actually bites so the caller knows the returned values at those
-    # points are saturated at a floor/ceiling rather than the true
-    # asymptotic limit.
-    if np.any(np.abs(h) > _H_CLIP):
-        warnings.warn(
-            f"predict(what={what!r}): |h(y|x)| exceeds ±{_H_CLIP} at "
-            "one or more points; clipping for numerical stability. "
-            "Values at these points are saturated, not the true "
-            "asymptotic limit.",
-            stacklevel=3,
-        )
-    h_c = np.clip(h, -_H_CLIP, _H_CLIP)
-
     if what == "distribution":
-        return dist.cdf(h_c)
+        return dist.cdf(h)
     if what == "logdistribution":
-        return cast(NDArray[np.float64], _logcdf(h_c))
+        return cast(NDArray[np.float64], _logcdf(h))
     if what == "survivor":
-        return cast(NDArray[np.float64], dist.sf(h_c))
+        return cast(NDArray[np.float64], dist.sf(h))
     if what == "logsurvivor":
-        return dist.logsf(h_c)
+        return dist.logsf(h)
     if what == "density":
-        return dist.pdf(h_c) * hp
+        return dist.pdf(h) * hp
     if what == "logdensity":
-        return dist.logpdf(h_c) + np.log(hp)
+        return dist.logpdf(h) + np.log(hp)
     if what == "hazard":
-        return cast(
-            NDArray[np.float64],
-            np.exp(dist.logpdf(h_c) - dist.logsf(h_c)) * hp,
-        )
+        return _tail_weight(h, dist, survival=True) * hp
     if what == "loghazard":
-        return dist.logpdf(h_c) + np.log(hp) - dist.logsf(h_c)
+        return _log_tail_weight(h, dist, survival=True) + np.log(hp)
     if what == "cumhazard":
-        return -dist.logsf(h_c)
+        return -dist.logsf(h)
     if what == "logcumhazard":
-        return cast(NDArray[np.float64], np.log(-dist.logsf(h_c)))
+        return cast(NDArray[np.float64], np.log(-dist.logsf(h)))
     if what == "odds":
-        return cast(NDArray[np.float64], np.exp(_logcdf(h_c) - dist.logsf(h_c)))
+        return cast(NDArray[np.float64], np.exp(_logcdf(h) - dist.logsf(h)))
     # logodds
-    return cast(NDArray[np.float64], _logcdf(h_c) - dist.logsf(h_c))
+    return cast(NDArray[np.float64], _logcdf(h) - dist.logsf(h))
 
 
 def _extract_feature_names(X: object) -> list[str] | None:
@@ -2102,9 +2080,8 @@ class ConditionalTransformationModel:
             h = h + self._X_train_ @ beta_fit
         if self._offset_train_ is not None:
             h = h + self._offset_train_
-        h_c = np.clip(h, -_H_CLIP, _H_CLIP)
         dist = _get_dist(self.base_distribution)
-        r = -dist.logsf(h_c)
+        r = -dist.logsf(h)
 
         if type == "cox-snell":
             return r
@@ -2984,27 +2961,13 @@ class ConditionalTransformationModel:
             # with coeff = ψ(h)         (density)
             #      coeff = ψ(h) + λ(h)  (hazard)
             # The "+1" on the γ term is ∂(0.5·x_s·γ)/∂γ_k from log h'.
-            # At extreme |h|, logsf(h) → -∞ for light-tailed bases (normal,
-            # min/max extreme value), so ψ and λ = exp(logpdf − logsf) can
-            # overflow and propagate inf into J and η.  Clip to ±_H_CLIP
-            # (the same bound likelihood.py uses on every h) and warn when
-            # the clip actually bites so the caller knows the band tails
-            # are saturated rather than silently infinite.
-            if np.any(np.abs(h) > _H_CLIP):
-                warnings.warn(
-                    f"confband(what={what!r}): |h(y|x)| exceeds ±{_H_CLIP} "
-                    "at one or more grid points; clipping for numerical "
-                    "stability. The band at these points is a floor/ceiling, "
-                    "not a true asymptotic interval. Consider restricting "
-                    "y_grid to values where the CDF is not saturated.",
-                    stacklevel=2,
-                )
-            h_c = np.clip(h, -_H_CLIP, _H_CLIP)
-            psi = -_neg_score(h_c, dist)  # ψ(h) = d log f(h)/dh
+            psi = -_neg_score(h, dist)  # ψ(h) = d log f(h)/dh
             if what == "hazard":
                 # λ(h) = f(h)/S(h); compute in log-space for tail stability.
-                lam = np.exp(dist.logpdf(h_c) - dist.logsf(h_c))
-                coeff = psi + lam
+                lam = _tail_weight(h, dist, survival=True)
+                coeff = (
+                    np.ones_like(h) if dist.kind == "min_extreme_value" else psi + lam
+                )
             else:
                 coeff = psi
 
@@ -3019,9 +2982,9 @@ class ConditionalTransformationModel:
                 ]
 
             if what == "density":
-                eta = dist.logpdf(h_c) + np.log(hp)
+                eta = dist.logpdf(h) + np.log(hp)
             else:  # hazard
-                eta = dist.logpdf(h_c) + np.log(hp) - dist.logsf(h_c)
+                eta = _log_tail_weight(h, dist, survival=True) + np.log(hp)
 
         # Var(η_i) = J_i · V · J_i^T, vectorised across grid points.
         var_eta = np.einsum("ij,jk,ik->i", J, V, J)

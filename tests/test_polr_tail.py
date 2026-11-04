@@ -163,7 +163,7 @@ def test_instrumented_polr(
         calls += 1
         upper_rows += int(np.count_nonzero((a >= 0) & (b > a)))
         ref_value = O.interval_reference(a, b, link)
-        # A clipped trial can have equal endpoints: compare the log-zero
+        # A trial can have equal endpoints: compare the log-zero
         # limit explicitly rather than dropping non-finite reference rows.
         ref_value = np.where(a == b, -np.inf, ref_value)
         valid = b >= a

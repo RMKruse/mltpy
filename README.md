@@ -80,7 +80,7 @@ print(f"Estimated median: {median:.1f}")
 - Analytical gradients for fast, stable MLE with automatic restarts on non-convergence
 - scikit-learn-compatible API: `fit` / `predict` / `score` / `simulate`
 - Lightweight: only numpy and scipy required
-- Numerically stable: log-space likelihood, h-clipping, Taylor fallback for narrow intervals
+- Numerically stable: unclipped log-space likelihood, stable tail differences, width-based fallback for narrow intervals
 
 ---
 

@@ -149,7 +149,7 @@ it.
   `CensoredData.right_censored(y, censored)` and `left_censored` take a
   *censored* flag, the opposite of R `Surv(y, event)`. Passing the event
   indicator ties every exact row at the censoring time, and the likelihood
-  becomes unbounded; R fits that data to a positive logLik too. The `±30` clip
+  becomes unbounded; R fits that data to a positive logLik too. The former `±30` clip
   on `h` was ruled out as the cause (ADR 0005, #162 amendment; fixtures
   `reference/scaling_fixed_time_*`).
 
@@ -267,3 +267,29 @@ inside the training hull. Interaction prediction therefore runs the #157
 `h(a|x) < 0` warning. `_predict_quantile_interaction` uses the shared
 `_warn_quantile_saturation` (with support-atom wording), which `simulate()`
 drops.
+
+## Unclipped likelihood evaluation (#194)
+
+The likelihood, its derivatives and row/intercept scores evaluate the stated
+transformation without the former ±30 clip. Prediction, residuals, confidence
+bands and Polr use the same distribution kernels. Polr differences are evaluated
+in log space, including its final survival probability. Extreme-value tail
+weights and curvatures use their exact exponential identities; small log-CDF /
+log-survival values stay evaluable even when the corresponding probability
+underflows. Cauchy tails use reciprocal angles and a scaled density formula.
+
+A finite log-probability is valid even when its probability underflows to zero.
+Genuine zero-probability observations, invalid exact Jacobians and nonfinite
+numerical evaluations raise `InfeasibleParameterError`. Nonfinite transformed
+finite endpoints are rejected before a distribution can turn an overflow into
+probability one. The optimizer's finite recovery penalties remain trial values;
+final candidates are checked against the true likelihood.
+
+The old exact-normal h=40.5 witness now has NLL 821.0439385332047, rather than
+450.9189385332047. Intervals beyond 30 retain their width, and the audited
+logistic coefficient ray follows the increasing, unclipped objective. Historical
+clipped-objective descriptions in ADR 0005 are superseded by its #194 amendment.
+The #162 R fixtures remain valid: the affected censored terms are flat in those
+tails, while exact terms stay central. Simulation uniform clipping, finite
+quantile brackets, exponential support conventions and Laplace kink conventions
+are unchanged. Unsupported truncation combinations are separate remediation.

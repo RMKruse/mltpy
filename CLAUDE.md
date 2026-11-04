@@ -1,0 +1,146 @@
+# CLAUDE.md
+
+Python port of Hothorn's R `mlt` (Conditional Transformation Models). It fits a
+monotone Bernstein transformation h(y|x) so that h(Y|X) follows a base
+distribution F; the fitted model yields the CDF, density, quantiles, hazard and
+samples. Reference: Hothorn, Möst & Bühlmann (2018), "Most Likely
+Transformations"; R `mlt`, `basefun`, `tram`.
+
+## Principles
+
+1. **Correctness over cleverness.** Never simplify a formula without proving
+   equivalence; no new algorithms or approximations without discussion.
+2. **R is ground truth.** When mltpy and R disagree, mltpy is wrong until
+   proven otherwise.
+3. **Log space** for all probabilities, likelihoods and densities.
+
+## Commands
+
+```bash
+pytest tests/ -x --tb=short          # + --cov=mltpy --cov-report=term-missing
+ruff check src/ tests/ && ruff format src/ tests/
+mypy src/mltpy --strict
+sphinx-build -b html -W --keep-going docs/ docs/_build/html
+```
+
+A change is done only when all of these pass and `ruff format` changes nothing.
+
+## Code standards
+
+- Python ≥ 3.12 syntax. Full type hints; `Any` only when unavoidable, with the
+  reason documented. Max line length 88.
+- Public API: NumPy-style docstrings (Parameters, Returns, Raises, Notes with
+  the math, Examples). It is exported only via `__all__` in `__init__.py`.
+  Private modules start with `_`.
+- Never use: `import *`, mutable defaults, `print()`, bare `assert` in library
+  code, silenced exceptions.
+- Errors: `ValueError` for bad math input, `TypeError` for bad types,
+  `RuntimeError` for convergence failure. Each message states what was
+  expected, what was received, and which parameter.
+- Numerics:
+  - `float64` throughout, never downcast.
+  - Handle empty input, NaN propagation and shape mismatches.
+  - Use `logsumexp`, `log1p` and `expm1`.
+  - Every optimisation target has an analytical gradient; finite differences
+    are only a test reference.
+  - Enforce monotonicity with the linear inequality constraints under
+    Numerical invariants, never by clipping or a nonlinear reparametrisation.
+- Dependencies:
+  - Hard dependencies are `numpy` and `scipy` only.
+  - `matplotlib` and `pandas` are optional and lazy-imported.
+  - No R at runtime.
+  - New dependencies need discussion.
+
+## Testing
+
+- **Workflow:** write out the math, then the R reference script in
+  `reference/`, then a failing test, then the implementation, then the
+  commands above.
+- **Required tests:** every public function gets parametrized tests covering:
+  - the analytical happy path;
+  - an R reference value;
+  - edge cases (empty input, one observation, boundary values);
+  - error cases;
+  - numerical stability.
+- **R comparisons:** `assert_allclose(result, r_ref, rtol=1e-6, atol=1e-10)`.
+- **Reference data:**
+  - `reference/generate_reference.R` writes `.txt` files.
+  - `generate_auglag_reference.R` writes JSON (`input`, `expected`,
+    `r_version`, `mlt_version`) to `reference/auglag/`.
+- **Conventions:** use pytest fixtures, and mirror source files in test files.
+  `ConvergenceWarning` is suppressed in tests.
+- **Refactoring:** the suite stays green before and after each step. Delete a
+  test only when its behaviour is removed on purpose, and say why.
+
+## Module map
+
+Each module depends only on those above it:
+
+```
+variables.py    CensoredData, CensoringType, OrderedVariable
+basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
+                Intercept, OneHot, Interaction (a(y) ⊗ b(x))
+constraints.py  monotonicity / boundary / scaled-support constraints
+likelihood.py   (negative_)log_likelihood + gradients, _get_dist
+_auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
+optimizer.py    OptimizerConfig, optimize()
+model.py        ConditionalTransformationModel, MLT
+tram.py         BoxCox, Coxph, Lehmann, Colr, Lm, Survreg, Polr
+__init__.py     sole public surface
+```
+
+## Numerical invariants
+
+- **Bernstein coefficients** are ascending (degree 0 → order), as in `basefun`;
+  this is the opposite of `numpy.poly1d`.
+- **Parameter layout:**
+  - Shift: `theta_ = [theta_b | β | γ]`, with `p = order + 1`.
+  - Interaction: `theta_ = [vec_C(Θ) | γ]` (Θ flattened row-major), with no β
+    block; the matrix is exposed as `Theta_`.
+  - Never slice `theta_[:p]` without an `InteractionBasis` guard.
+- **Monotonicity:**
+  - Shift: `D θ_b ≥ 0`.
+  - Interaction: `(D ⊗ I_q) vec(Θ) ≥ 0`, valid only for non-negative
+    partition-of-unity x-bases.
+  - γ is unconstrained.
+- **Scaling:** `h = h_0(y)·exp(0.5·x_s·γ) + x_d·β`. The 0.5 is mandatory for R
+  parity. γ matches R's sign; β is negated relative to R, as is `Polr.coef_`.
+- **Base distributions:** `_get_dist()` is the single source of truth.
+- **Evaluation domain:** evaluate h without clipping using stable log-density,
+  log-CDF, log-survival and interval formulas. Values, derivatives and scores
+  describe the same parameters. Genuine zero probabilities and nonfinite
+  evaluations raise explicitly; solver recovery penalties are never valid
+  model likelihoods.
+- **Interval censoring** uses `_log_diff_ndtr`; never `log(F(b) − F(a))`.
+- **Quantiles:** found by bisection. The bracket is the ends of θ_b (shift) or
+  h(a, x), h(b, x) per row (interaction). `simulate()` clips the uniform draws
+  to `(1e-10, 1 − 1e-10)`.
+- **auglag** (the default solver): `converged=False` with a KKT residual near
+  1e-5 is informational; check log-lik and Δθ (ADR 0004).
+- **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
+  (ADR 0005).
+- **`InteractionBasis`** supports exact data only; combined with scaling it is
+  experimental.
+
+## Where the detail lives
+
+- `docs/adr/0001`–`0005`: interaction basis, scaling, scaling × interaction,
+  auglag stall, exponential support rule.
+- `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
+  profile-CI details, the scaling API and the exponential per-path map.
+- `docs/examples/01`–`07`: worked notebooks.
+- Verify numerical claims against the code and the independent likelihood oracle.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live in GitHub Issues. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Use the default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, and `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+This is a single-context repo. See `docs/agents/domain.md`.

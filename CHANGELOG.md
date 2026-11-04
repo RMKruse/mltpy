@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Remove the ±30 transformation clip from likelihoods, derivatives, row
+  scores, prediction, residuals, confidence bands and Polr probabilities.
+  Stable extreme-value and Cauchy tails preserve representable log-probabilities;
+  nonfinite transformations, likelihoods and gradients raise explicitly.
+  Polr evaluates level probabilities in log space, retaining upper-tail mass.
+  Extreme-parameter values, fitted optima and inference may intentionally change;
+  equivalent valid R reference likelihoods are preserved. Simulation uniform
+  safeguards and support-boundary conventions remain unchanged. (#194)
+
 - Correct upper-tail interval and truncation log-probabilities, including
   Polr's logit, probit and cloglog links. Tail differences use survival
   probabilities; only genuinely narrow intervals use a width-based midpoint

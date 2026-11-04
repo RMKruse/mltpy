@@ -28,5 +28,5 @@ it does not certify Laplace kinks or the exponential support boundary.
 
 Run `pytest tests/test_likelihood_oracle.py`. The Hessian grid is marked `slow`
 and can be excluded with `-m 'not slow'`. The two strict xfails witness the
-upper-tail interval and h-clipping defects; remove each mark when its production
+upper-tail interval and h-clipping defects (resolved by #193 and #194); remove each mark when its production
 fix lands. Their independent reference-value calibration remains a passing test.

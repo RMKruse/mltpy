@@ -395,7 +395,12 @@ def interval_reference(a: Arr, b: Arr, link: str) -> Arr:
         # once the log-survivals themselves are enormous (audit trajectories).
         # Compute the textbook exponential difference at 80 decimal digits,
         # independently of the production expm1 factorisation.
-        extreme = np.isfinite(a) & np.isfinite(b) & (b > a) & (np.abs(out) > 1e6)
+        extreme = (
+            np.isfinite(a)
+            & np.isfinite(b)
+            & (b > a)
+            & ((np.abs(out) > 1e6) | (a < -30) | (b > 30))
+        )
         for i in np.flatnonzero(extreme):
             out[i] = decimal_ev_interval(float(a[i]), float(b[i]), link)
     return out
@@ -405,9 +410,18 @@ def decimal_ev_interval(a: float, b: float, link: str) -> float:
     """High-precision extreme-value log interval for oracle calibration."""
     if link == "max_extreme_value":
         a, b = -b, -a
+    if b < -40:
+        # F(h) ~ exp(h); the correction is below float64 precision here.
+        return float(b + np.log(-np.expm1(a - b)))
+    if a > np.log(np.finfo(float).max):
+        return -np.inf  # The log-probability itself exceeds float64's range.
     with localcontext() as ctx:
         ctx.prec = 80
-        ea, eb = Decimal.from_float(a).exp(), Decimal.from_float(b).exp()
+        ea = Decimal.from_float(a).exp() if a > -10000 else Decimal(0)
+        if b > 50:
+            # At any representable positive width here, exp(b)-exp(a) > 200.
+            return float(-ea)
+        eb = Decimal.from_float(b).exp()
         delta = eb - ea
         # exp(-200) is below the precision needed for a float64 log result.
         correction = Decimal(0) if delta > 200 else (1 - (-delta).exp()).ln()
