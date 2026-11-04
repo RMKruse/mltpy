@@ -90,6 +90,7 @@ Numerical stability
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -401,124 +402,116 @@ _EXPON_SUPPORT_TOL = 1e-7
 # Maximum exponent that np.exp can handle without overflow.
 _LOG_FLOAT_MAX: float = float(np.log(np.finfo(np.float64).max))
 
-# _log_diff_ndtr: floor on the log-CDF ratio  r = log F(a) − log F(b)  before
-# evaluating  log1p(−exp(r))  on the wide-interval path.  Without the floor,
-# exact zero-width intervals (a == b ⇒ r == 0) yield exp(r) == 1 and
-# log1p(−1) = −∞.  −1e-15 is the smallest magnitude that survives a single
-# float64 round-trip through exp/log1p (≈ machine epsilon for ones), so the
-# wide branch returns a finite (very negative) number which the
-# narrow-branch selector below then discards anyway.
-_LOG_DIFF_NDTR_RATIO_CAP = -1e-15
-
-# _log_diff_ndtr: split point between the wide-interval logsumexp identity
-# and the narrow-interval Taylor fallback, in the same  r = log F(a) − log F(b)
-# space.  Once F(a)/F(b) exceeds 1 − 1e-6, the cancellation in
-# log1p(−exp(r)) loses more than ~6 significant digits, while the midpoint
-# Taylor rule  F(b)−F(a) ≈ f(mid)·(b−a)  remains accurate.  −1e-6 is the
-# crossover where both rules agree to ~6 digits in float64.
-_LOG_DIFF_NDTR_NARROW_THRESHOLD = -1e-6
+# Bound density variation, not tail mass, for the midpoint rule (F1/F8).
+_LOG_DIFF_NDTR_NARROW_THRESHOLD = 1e-4
 
 
-# ---------------------------------------------------------------------------
-# Numerically stable log(F(b) − F(a))
-# ---------------------------------------------------------------------------
+def _narrow_interval(
+    a: NDArray[np.float64], b: NDArray[np.float64], dist: DistOps
+) -> NDArray[np.bool_]:
+    if dist.kind in ("min_extreme_value", "max_extreme_value"):
+        # The exact expm1 identity stays accurate at ulp widths, without
+        # amplifying midpoint rounding by exp(mid) on extreme trajectories.
+        return np.zeros_like(a, dtype=np.bool_)
+    width = b - a
+    variation = 1.0 + np.maximum(
+        np.abs(_neg_score(a, dist)), np.abs(_neg_score(b, dist))
+    )
+    narrow = (
+        np.isfinite(width)
+        & (width > 0)
+        & (width * variation <= _LOG_DIFF_NDTR_NARROW_THRESHOLD)
+    )
+    if dist.kind == "laplace":
+        narrow &= ~((a < 0) & (b > 0))
+    if dist.kind == "exponential":
+        narrow &= a >= 0
+    return narrow
+
+
+def _log1mexp(x: NDArray[np.float64]) -> NDArray[np.float64]:
+    """log(1-exp(x)), x <= 0, including the exact log-zero limit."""
+    out = np.empty_like(x)
+    near = (x > -_LOG2) & (x <= 0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out[near] = np.log(-np.expm1(x[near]))
+        far = x <= -_LOG2
+        out[far] = np.log1p(-np.exp(x[far]))
+    out[~(near | far)] = np.nan
+    return out
 
 
 def _log_diff_ndtr(
     a: NDArray[np.float64], b: NDArray[np.float64], dist: DistOps = _NORM_OPS
 ) -> NDArray[np.float64]:
-    """Compute log(F(b) − F(a)) in a numerically stable way.
+    """Log probability of (a,b], using survival differences in the upper tail.
 
-    Requires b >= a element-wise.
-
-    For *wide* intervals the logsumexp identity is used::
-
-        log(F(b) − F(a)) = log F(b) + log(1 − exp(log F(a) − log F(b)))
-
-    For *narrow* intervals (F(a) ≈ F(b)) the first-order Taylor approximation
-    is used::
-
-        F(b) − F(a) ≈ f(mid) · (b − a),   mid = (a + b) / 2
-
-    Parameters
-    ----------
-    a: NDArray[np.float64]
-        Lower arguments. Must satisfy a <= b.
-    b: NDArray[np.float64]
-        Upper arguments. Must satisfy a <= b.
-    dist: DistOps, default=:data:`_NORM_OPS`
-        Distribution wrapper providing ``logcdf`` / ``logpdf`` via attribute
-        forwarding to the underlying scipy distribution.
-
-    Returns
-    -------
-    NDArray[np.float64]
-        Array of log(F(b) - F(a)) values, same shape as inputs.  Under the
-        exponential link ``F`` is R's ``pexp``, ``F(h) = 0`` for ``h ≤ 0``:
-        ``a < 0 < b`` gives ``log F(b)`` and ``b ≤ 0`` gives ``−inf``
-        (ADR 0005, #164 amendment).
-
-    Notes
-    -----
-    Computing `log(F(b) - F(a))` directly can lead to catastrophic cancellation
-    when `F(b) ≈ F(a)`, resulting in `log(0) = -inf`. This function uses a
-    piecewise approach:
-
-    1. For **wide intervals** (`log(F(a)) - log(F(b)) < -1e-6`), it uses the
-       logsumexp trick:
-       `log(F(b)) + log1p(-exp(log(F(a)) - log(F(b))))`
-
-    2. For **narrow intervals** (`log(F(a)) - log(F(b)) >= -1e-6`), it uses a
-       first-order Taylor approximation around the midpoint `mid = (a + b) / 2`
-       to avoid evaluating identical CDFs:
-       `F(b) - F(a) ≈ f(mid) * (b - a)`
-       which in log-space becomes:
-       `log(f(mid)) + log(b - a)`
+    Requires b >= a. Smooth intervals with density variation at most 1e-4
+    use log f(mid) + log(b-a). The relative midpoint error starts at
+    (psi**2 + psi')*(b-a)**2/24; a small survival probability alone is never
+    a reason to approximate a wide interval. Derivatives use the same rule.
+    Min/max-EV use exact expm1 identities at every width. Exponential support
+    semantics follow ADR 0005; Laplace kink crossings use their exact
+    probability. Infinite endpoints give the one-sided limits.
     """
-    a = np.asarray(a, dtype=float)
-    b = np.asarray(b, dtype=float)
-
-    # Closed-form log CDF (normal → log_ndtr) via the DistOps fast path.
-    _logcdf = dist.logcdf
-
-    log_Fa = _logcdf(a)  # log F(a)
-    log_Fb = _logcdf(b)  # log F(b)
-    # ratio <= 0 (since a <= b).  It is NaN in two exponential cases, and the
-    # NaN fails the `wide` test below, so both take the narrow branch:
-    # - F(b) = 0 (a = b = 0 at the support end): −inf − (−inf); the narrow
-    #   branch returns the exact log P = −inf.
-    # - log F(a) NaN (a < 0, below the support): overwritten with R's pexp
-    #   value at the end (#164).
-    with np.errstate(invalid="ignore"):
-        ratio = log_Fa - log_Fb
-
-    # Wide-interval path: ratio well below 0 → log1p stable
-    ratio_safe = np.minimum(ratio, _LOG_DIFF_NDTR_RATIO_CAP)
-    wide = log_Fb + np.log1p(-np.exp(ratio_safe))
-
-    # Narrow-interval fallback: F(b)-F(a) ≈ f(mid)·(b−a).
-    # Zero-width intervals (a == b) give true probability 0 → log = -inf.
-    # Tiny negative widths can arise transiently when both bounds clip to
-    # ±_H_CLIP and round in opposite directions — mask out the invalid log.
-    mid = 0.5 * (a + b)
-    width = b - a
-    with np.errstate(divide="ignore", invalid="ignore"):
-        log_width = np.log(width)
-    narrow = dist.logpdf(mid) + log_width
-
-    # Use fallback when ratio > _LOG_DIFF_NDTR_NARROW_THRESHOLD  (F(a)/F(b)
-    # within 1e-6 of 1 — see constant definition for the rationale).
-    out = np.where(ratio < _LOG_DIFF_NDTR_NARROW_THRESHOLD, wide, narrow)
-
+    a, b = np.broadcast_arrays(np.asarray(a, dtype=float), np.asarray(b, dtype=float))
+    out = np.full_like(a, np.nan)
+    zero = a == b
+    out[zero] = -np.inf
+    left = np.isneginf(a) & ~zero
+    right = np.isposinf(b) & ~zero & ~left
+    out[left] = dist.logcdf(b[left])
+    out[right] = dist.logsf(a[right])
+    out[left & np.isposinf(b)] = 0.0
+    finite = np.isfinite(a) & np.isfinite(b) & ~zero
+    aa, bb = a[finite], b[finite]
+    width = bb - aa
+    narrow = _narrow_interval(aa, bb, dist)
+    vals = np.empty_like(aa)
+    vals[narrow] = dist.logpdf(aa[narrow] + width[narrow] / 2) + np.log(width[narrow])
+    wide = ~narrow
+    lo, hi, w = aa[wide], bb[wide], width[wide]
+    if dist.kind in ("min_extreme_value", "max_extreme_value"):
+        # exp(hi)-exp(lo) must itself avoid cancellation at the width split.
+        anchor = lo if dist.kind == "min_extreme_value" else -hi
+        vals[wide] = -np.exp(anchor) + _log1mexp(-np.exp(anchor) * np.expm1(w))
+        # At |log P| > 1e6, rounding exp(anchor) before adding the log-width
+        # correction can lose more than 1e-9. Keep the intermediate precision
+        # only for these rare extreme trial points (the output stays float64).
+        v = vals[wide]
+        for i in np.flatnonzero(np.isfinite(v) & (np.abs(v) > 1e6) & (w > 0)):
+            with localcontext() as ctx:
+                ctx.prec = 50
+                x = Decimal.from_float(float(anchor[i]))
+                width_d = Decimal.from_float(float(hi[i])) - Decimal.from_float(
+                    float(lo[i])
+                )
+                t = x.exp()
+                delta = t * (width_d.exp() - 1)
+                corr = Decimal(0) if delta > 200 else (1 - (-delta).exp()).ln()
+                v[i] = float(-t + corr)
+        vals[wide] = v
+    else:
+        upper = lo >= 0
+        v = np.empty_like(lo)
+        v[upper] = dist.logsf(lo[upper]) + _log1mexp(
+            dist.logsf(hi[upper]) - dist.logsf(lo[upper])
+        )
+        v[~upper] = dist.logcdf(hi[~upper]) + _log1mexp(
+            dist.logcdf(lo[~upper]) - dist.logcdf(hi[~upper])
+        )
+        if dist.kind == "laplace":
+            cross = (lo < 0) & (hi > 0)
+            v[cross] = np.log(-np.expm1(lo[cross]) - np.expm1(-hi[cross])) - _LOG2
+        vals[wide] = v
     if dist.kind == "exponential":
-        # R's pexp semantics below the support, F(h) = 0 for h ≤ 0 (ADR 0005,
-        # #164 amendment): log P = log F(b) if a < 0 < b, −inf if b ≤ 0.
-        # Continuous at a = 0, where the branches above already give
-        # log F(b).  A NaN b stays NaN (log F(NaN)).
-        below = a < 0.0
-        if np.any(below):
-            out = np.where(below, np.where(b <= 0.0, -np.inf, log_Fb), out)
-    return cast(NDArray[np.float64], out)
+        vals = np.where(aa < 0, dist.logcdf(bb), vals)
+        vals = np.where(bb <= 0, -np.inf, vals)
+    out[finite] = vals
+    if dist.kind == "exponential":
+        out = np.where(b <= 0, -np.inf, out)
+        out = np.where((a < 0) & np.isposinf(b), 0.0, out)
+    return out
 
 
 def _pair_density_weights(
@@ -568,6 +561,148 @@ def _pair_density_weights(
         np.nan_to_num(w_hi, nan=0.0),
         np.nan_to_num(w_lo, nan=0.0),
     )
+
+
+def _interval_location(
+    a: NDArray[np.float64],
+    b: NDArray[np.float64],
+    log_p: NDArray[np.float64],
+    dist: DistOps,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+]:
+    """First/second log-probability partials in midpoint/width coordinates.
+
+    Contract in these coordinates: endpoint Hessians contain O(width**-2)
+    terms which cancel in a common-shift direction, losing its curvature.
+    """
+    hi, lo = _pair_density_weights(a, b, log_p, dist)
+    dm = hi - lo
+    # expm1 retains a common-shift score when the two density weights nearly
+    # coincide. Preserve the exponential feasible-side support convention.
+    log_hi, log_lo = dist.logpdf(b) - log_p, dist.logpdf(a) - log_p
+    regular = np.isfinite(log_hi) & np.isfinite(log_lo)
+    if dist.kind == "exponential":
+        regular &= a >= -_EXPON_SUPPORT_TOL
+    delta = log_hi[regular] - log_lo[regular]
+    dm[regular] = np.where(
+        delta >= 0,
+        -hi[regular] * np.expm1(-np.maximum(delta, 0)),
+        lo[regular] * np.expm1(np.minimum(delta, 0)),
+    )
+    dw = (hi + lo) / 2
+    psi_a, psi_b = -_neg_score(a, dist), -_neg_score(b, dist)
+    mm = psi_b * hi - psi_a * lo - dm * dm
+    mw = (psi_b * hi + psi_a * lo) / 2 - dm * dw
+    ww = (psi_b * hi - psi_a * lo) / 4 - dw * dw
+    narrow = _narrow_interval(a, b, dist)
+    if dist.kind in ("min_extreme_value", "max_extreme_value"):
+        use = ~narrow & (b > a)
+        width = b[use] - a[use]
+        anchor = a[use] if dist.kind == "min_extreme_value" else -b[use]
+        t = np.exp(anchor)
+        z = t * np.expm1(width)
+        e, den = np.exp(-z), -np.expm1(-z)
+        q, k = z * e / den, z * z * e / (den * den)
+        q_minus_k = q - k
+        small = z < 1e-3
+        zs = z[small]
+        # Bernoulli series for z/(exp(z)-1) and its log-scale derivative;
+        # q-k must retain its O(z) term even when q and k both round to 1.
+        q[small] = 1 - zs / 2 + zs**2 / 12 - zs**4 / 720
+        k[small] = 1 - zs**2 / 12 + zs**4 / 240
+        q_minus_k[small] = -zs / 2 + zs**2 / 6 - zs**4 / 180
+        c = 1 / (-np.expm1(-width))
+        # Differentiate -t + log(1-exp(-z)) in (anchor,width), then
+        # anchor=mid-width/2 (reflect the midpoint for max-EV).
+        da, daa = -t + q, -t + q_minus_k
+        daw = q_minus_k * c
+        sign = 1 if dist.kind == "min_extreme_value" else -1
+        dm[use] = sign * da
+        dw[use] = q * c - da / 2
+        mm[use] = daa
+        mw[use] = sign * (daw - daa / 2)
+        ww[use] = q * c - k * c * c - daw + daa / 4
+    width = b[narrow] - a[narrow]
+    mid = a[narrow] + width / 2
+    dm[narrow] = -_neg_score(mid, dist)
+    dw[narrow] = 1 / width
+    mm[narrow] = _d2_logpdf(mid, dist)
+    mw[narrow] = 0
+    ww[narrow] = -((1 / width) ** 2)
+    return dm, dw, mm, mw, ww
+
+
+def _interval_derivatives(
+    a: NDArray[np.float64],
+    b: NDArray[np.float64],
+    B_lo: NDArray[np.float64],
+    B_hi: NDArray[np.float64],
+    X: NDArray[np.float64] | None,
+    dist: DistOps,
+    weights: NDArray[np.float64] | None,
+    scaling: NDArray[np.float64] | None = None,
+    factor: NDArray[np.float64] | None = None,
+    h0_lo: NDArray[np.float64] | None = None,
+    h0_hi: NDArray[np.float64] | None = None,
+    *,
+    log_p: NDArray[np.float64] | None = None,
+    want_hessian: bool = False,
+) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
+    """Weighted log-probability scores and optionally its aggregate Hessian.
+
+    Shared by observed intervals and truncation windows. Assemble the width
+    design before multiplying by 1/width, so shared shifts cancel exactly.
+    """
+    if log_p is None:
+        log_p = _log_diff_ndtr(a, b, dist)
+    dm, dw, mm, mw, ww = _interval_location(a, b, log_p, dist)
+    if weights is not None:
+        dm, dw, mm, mw, ww = (v * weights for v in (dm, dw, mm, mw, ww))
+    Bm, Bw = (B_hi + B_lo) / 2, B_hi - B_lo
+    p = B_lo.shape[1]
+    q = 0 if X is None else X.shape[1]
+    qs = 0 if scaling is None else scaling.shape[1]
+    jm = np.zeros((len(a), p + q + qs), dtype=np.float64)
+    jw = np.zeros_like(jm)
+    f = 1.0 if factor is None else factor[:, None]
+    jm[:, :p], jw[:, :p] = Bm * f, Bw * f
+    if X is not None:
+        jm[:, p : p + q] = X
+    if (
+        scaling is not None
+        and factor is not None
+        and h0_lo is not None
+        and h0_hi is not None
+    ):
+        hm, hw = (h0_hi + h0_lo) / 2, h0_hi - h0_lo
+        jm[:, p + q :] = scaling * (0.5 * factor * hm)[:, None]
+        jw[:, p + q :] = scaling * (0.5 * factor * hw)[:, None]
+    scores = jm * dm[:, None] + jw * dw[:, None]
+    H = None
+    if want_hessian:
+        H = jm.T @ (mm[:, None] * jm) + jw.T @ (ww[:, None] * jw)
+        cross = jm.T @ (mw[:, None] * jw)
+        H += cross + cross.T
+        if (
+            scaling is not None
+            and factor is not None
+            and h0_lo is not None
+            and h0_hi is not None
+        ):
+            # Nonlinear endpoint chain: d²h/d(theta_b,gamma), d²h/dgamma².
+            bg = (
+                0.5 * factor[:, None] * (dm[:, None] * Bm + dw[:, None] * Bw)
+            ).T @ scaling
+            H[:p, p + q :] += bg
+            H[p + q :, :p] += bg.T
+            gg = 0.25 * factor * (dm * hm + dw * hw)
+            H[p + q :, p + q :] += scaling.T @ (gg[:, None] * scaling)
+    return scores, H
 
 
 # ---------------------------------------------------------------------------
@@ -751,69 +886,6 @@ def _add_scaled_gamma_blocks_h(
         H[p + q_d : p + q_d + q_s, p : p + q_d] += H_dg.T
     c_g = 0.25 * h0_c * f_c * m_i
     H[p + q_d : p + q_d + q_s, p + q_d : p + q_d + q_s] += (S_c * c_g[:, None]).T @ S_c
-
-
-def _add_scaled_gamma_blocks_h_interval(
-    H: NDArray[np.float64],
-    B_lo: NDArray[np.float64],
-    B_hi: NDArray[np.float64],
-    X_c: NDArray[np.float64] | None,
-    S_c: NDArray[np.float64],
-    f_c: NDArray[np.float64],
-    h0_lo: NDArray[np.float64],
-    h0_hi: NDArray[np.float64],
-    a: NDArray[np.float64],
-    b: NDArray[np.float64],
-    c: NDArray[np.float64],
-    w_lo: NDArray[np.float64],
-    w_hi: NDArray[np.float64],
-    p: int,
-    q_d: int,
-    q_s: int,
-) -> None:
-    """In-place add (θ_b, γ), (β, γ), (γ, γ) NLL Hessian blocks for a
-    both-finite interval-censored sub-group.
-
-    Two-endpoint sibling of :func:`_add_scaled_gamma_blocks_h`.  A genuine
-    interval ``[h_l, h_u]`` couples both endpoints, so the chain runs through
-    a 2×2 endpoint Hessian rather than the single-endpoint kernel — this needs
-    its own helper and cannot reuse :func:`_add_scaled_gamma_blocks_h`.
-
-    The (already row-weighted) entries of the 2×2 Hessian of ``log p`` w.r.t.
-    ``(h_l, h_u)`` are ``a = ∂²/∂h_l²``, ``c = ∂²/∂h_u²``,
-    ``b = ∂²/∂h_l ∂h_u``; the NLL gradient coefficients are ``+w_lo`` (lower)
-    and ``-w_hi`` (upper), also row-weighted.  Writing
-    ``α_lo = a·h0_lo + b·h0_hi`` and ``α_hi = b·h0_lo + c·h0_hi``::
-
-        (θ_b, γ):  0.5·f·(w_lo − f·α_lo)·B_lo X_s'
-                 − 0.5·f·(w_hi + f·α_hi)·B_hi X_s'
-        (β,   γ): −0.5·f·(α_lo + α_hi)·X_d X_s'              (chain only)
-        (γ,   γ): −0.25·f²·(a·h0_lo² + 2b·h0_lo·h0_hi + c·h0_hi²)·X_s X_s'
-                 + 0.25·f·(w_lo·h0_lo − w_hi·h0_hi)·X_s X_s'
-
-    The (θ_b, θ_b), (θ_b, β), (β, β) sub-blocks are handled by the caller via
-    :func:`_outer` with ``B̃ = f·B``.
-    """
-    g0, g1 = p + q_d, p + q_d + q_s
-    alpha_lo = a * h0_lo + b * h0_hi
-    alpha_hi = b * h0_lo + c * h0_hi
-    # (θ_b, γ): 2D chain (−0.5·f²·α·B) plus bias (+0.5·f·w·B), per endpoint.
-    coef_b_lo = 0.5 * f_c * (w_lo - f_c * alpha_lo)
-    coef_b_hi = -0.5 * f_c * (w_hi + f_c * alpha_hi)
-    H_bg = (B_lo * coef_b_lo[:, None]).T @ S_c + (B_hi * coef_b_hi[:, None]).T @ S_c
-    H[:p, g0:g1] += H_bg
-    H[g0:g1, :p] += H_bg.T
-    # (β, γ): chain only (no bias — ∂²h/∂β∂γ = 0).
-    if X_c is not None and q_d > 0:
-        coef_dg = -0.5 * f_c * (alpha_lo + alpha_hi)
-        H_dg = (X_c * coef_dg[:, None]).T @ S_c
-        H[p:g0, g0:g1] += H_dg
-        H[g0:g1, p:g0] += H_dg.T
-    # (γ, γ): chain plus bias.
-    coef_gg = -0.25 * f_c * f_c * (
-        a * h0_lo * h0_lo + 2.0 * b * h0_lo * h0_hi + c * h0_hi * h0_hi
-    ) + 0.25 * f_c * (w_lo * h0_lo - w_hi * h0_hi)
-    H[g0:g1, g0:g1] += (S_c * coef_gg[:, None]).T @ S_c
 
 
 def _add_grad_censored(
@@ -1341,16 +1413,19 @@ def _truncation_grad_nll(
       where ``λ = f(h_l)/S(h_l)`` (hazard).
     """
     grad = np.zeros(p + q, dtype=np.float64)
-    w_lo_b, w_hi_b, w_hi_only, w_lo_only = _truncation_weights(ctx, dist)
+    _, _, w_hi_only, w_lo_only = _truncation_weights(ctx, dist)
 
     if ctx.both.any():
-        if weights is not None:
-            ww = weights[ctx.both]
-            w_hi_b = ww * w_hi_b
-            w_lo_b = ww * w_lo_b
-        grad[:p] += ctx.B_hi_b.T @ w_hi_b - ctx.B_lo_b.T @ w_lo_b
-        if ctx.X_b is not None:
-            grad[p:] += ctx.X_b.T @ (w_hi_b - w_lo_b)
+        rows, _ = _interval_derivatives(
+            ctx.h_lo_b,
+            ctx.h_hi_b,
+            ctx.B_lo_b,
+            ctx.B_hi_b,
+            ctx.X_b,
+            dist,
+            None if weights is None else weights[ctx.both],
+        )
+        grad += rows.sum(axis=0)
 
     if ctx.only_hi.any():
         wh = w_hi_only
@@ -1386,17 +1461,18 @@ def _truncation_scores(
     column sums equal the full weighted gradient of ``-Σ_i log P_i``.
     """
     out = np.zeros((n, p + q), dtype=np.float64)
-    w_lo_b, w_hi_b, w_hi_only, w_lo_only = _truncation_weights(ctx, dist)
+    _, _, w_hi_only, w_lo_only = _truncation_weights(ctx, dist)
 
     if ctx.both.any():
-        rows = np.flatnonzero(ctx.both)
-        if weights is not None:
-            ww = weights[ctx.both]
-            w_hi_b = ww * w_hi_b
-            w_lo_b = ww * w_lo_b
-        out[rows, :p] = ctx.B_hi_b * w_hi_b[:, None] - ctx.B_lo_b * w_lo_b[:, None]
-        if ctx.X_b is not None:
-            out[rows, p:] = ctx.X_b * (w_hi_b - w_lo_b)[:, None]
+        out[ctx.both], _ = _interval_derivatives(
+            ctx.h_lo_b,
+            ctx.h_hi_b,
+            ctx.B_lo_b,
+            ctx.B_hi_b,
+            ctx.X_b,
+            dist,
+            None if weights is None else weights[ctx.both],
+        )
 
     if ctx.only_hi.any():
         rows = np.flatnonzero(ctx.only_hi)
@@ -1434,29 +1510,21 @@ def _truncation_hess_nll(
     bounds.
     """
     H = np.zeros((p + q, p + q), dtype=np.float64)
-    w_lo_b, w_hi_b, w_hi_only, w_lo_only = _truncation_weights(ctx, dist)
+    _, _, w_hi_only, w_lo_only = _truncation_weights(ctx, dist)
 
     if ctx.both.any():
-        psi_lo = -_neg_score(ctx.h_lo_b, dist)
-        psi_hi = -_neg_score(ctx.h_hi_b, dist)
-        a = -psi_lo * w_lo_b - w_lo_b * w_lo_b
-        c = psi_hi * w_hi_b - w_hi_b * w_hi_b
-        b = w_hi_b * w_lo_b
-        if weights is not None:
-            ww = weights[ctx.both]
-            a = ww * a
-            b = ww * b
-            c = ww * c
-        # ∂²(log P)/∂θ² = chained 2x2 [a b; b c] outer product.  This is the
-        # SAME block computed by _hess_interval for the "both finite" path,
-        # added with the OPPOSITE sign (interval Hessian subtracts; truncation
-        # Hessian — which targets -ℓ_trunc = +log P — adds).
-        H += (
-            _outer(ctx.B_lo_b, ctx.X_b, ctx.B_lo_b, ctx.X_b, a, p, q)
-            + _outer(ctx.B_lo_b, ctx.X_b, ctx.B_hi_b, ctx.X_b, b, p, q)
-            + _outer(ctx.B_hi_b, ctx.X_b, ctx.B_lo_b, ctx.X_b, b, p, q)
-            + _outer(ctx.B_hi_b, ctx.X_b, ctx.B_hi_b, ctx.X_b, c, p, q)
+        _, block = _interval_derivatives(
+            ctx.h_lo_b,
+            ctx.h_hi_b,
+            ctx.B_lo_b,
+            ctx.B_hi_b,
+            ctx.X_b,
+            dist,
+            None if weights is None else weights[ctx.both],
+            want_hessian=True,
         )
+        if block is not None:
+            H += block
 
     if ctx.only_hi.any():
         # log P = log F(h_u);   ∂²log F/∂h² = -µ(µ - ψ).
@@ -1494,10 +1562,11 @@ def _truncation_intercept_score(
     * **only lower finite**: ``−λ`` (negative hazard at ``h_l``)
     """
     out = np.zeros(n, dtype=np.float64)
-    w_lo_b, w_hi_b, w_hi_only, w_lo_only = _truncation_weights(ctx, dist)
+    _, _, w_hi_only, w_lo_only = _truncation_weights(ctx, dist)
 
     if ctx.both.any():
-        vals = w_hi_b - w_lo_b
+        log_p = _log_diff_ndtr(ctx.h_lo_b, ctx.h_hi_b, dist)
+        vals = _interval_location(ctx.h_lo_b, ctx.h_hi_b, log_p, dist)[0]
         if weights is not None:
             vals = weights[ctx.both] * vals
         out[ctx.both] = vals
@@ -1983,17 +2052,21 @@ def _ll_and_grad_interval(
             else:
                 ll += np.sum(log_p_b)
             if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
-                w_hi_b, w_lo_b = _pair_density_weights(h_lo_b, h_hi_b, log_p_b, dist)
-                if ww_b is not None:
-                    w_hi_b = ww_b * w_hi_b
-                    w_lo_b = ww_b * w_lo_b
-                with np.errstate(invalid="ignore"):
-                    _add_grad_censored(
-                        grad, B_hi_b, X_b, S_b, f_b, h0_hi_b, -w_hi_b, p, q_d
-                    )
-                    _add_grad_censored(
-                        grad, B_lo_b, X_b, S_b, f_b, h0_lo_b, w_lo_b, p, q_d
-                    )
+                rows, _ = _interval_derivatives(
+                    h_lo_b,
+                    h_hi_b,
+                    B_lo_b,
+                    B_hi_b,
+                    X_b,
+                    dist,
+                    ww_b,
+                    S_b,
+                    f_b,
+                    h0_lo_b,
+                    h0_hi_b,
+                    log_p=log_p_b,
+                )
+                grad -= rows.sum(axis=0)
 
         if only_hi.any():
             X_o = X_c[only_hi] if X_c is not None else None
@@ -2279,23 +2352,19 @@ def _scores_interval(
             h_hi_b, B_hi_b, h0_hi_b, _ = _eval_h_censored(
                 hi[both], basis, theta_b, X_b, beta, S_b, gamma, o_b
             )
-            log_p_b = _log_diff_ndtr(h_lo_b, h_hi_b, dist=dist)
-            w_hi_b, w_lo_b = _pair_density_weights(h_lo_b, h_hi_b, log_p_b, dist)
-            if w_b is not None:
-                w_hi_b = w_b * w_hi_b
-                w_lo_b = w_b * w_lo_b
-            if f_b is None:
-                B_eff_lo = B_lo_b
-                B_eff_hi = B_hi_b
-            else:
-                B_eff_lo = B_lo_b * f_b[:, None]
-                B_eff_hi = B_hi_b * f_b[:, None]
-            scores[rows, :p] = B_eff_hi * w_hi_b[:, None] - B_eff_lo * w_lo_b[:, None]
-            if X_b is not None:
-                scores[rows, p : p + q_d] = X_b * (w_hi_b - w_lo_b)[:, None]
-            if S_b is not None and f_b is not None:
-                gamma_coef = 0.5 * f_b * (w_hi_b * h0_hi_b - w_lo_b * h0_lo_b)
-                scores[rows, p + q_d :] = S_b * gamma_coef[:, None]
+            scores[rows], _ = _interval_derivatives(
+                h_lo_b,
+                h_hi_b,
+                B_lo_b,
+                B_hi_b,
+                X_b,
+                dist,
+                w_b,
+                S_b,
+                f_b,
+                h0_lo_b,
+                h0_hi_b,
+            )
 
         if only_hi.any():
             rows = idx_c[only_hi]
@@ -2597,8 +2666,10 @@ def _hess_interval(
     correction ``b_lo·∂²h_lo + b_hi·∂²h_hi`` with NLL gradients
     ``b_lo = +w_lo`` and ``b_hi = -w_hi`` contributes to the γ blocks
     (``∂²h/∂θ_b∂γ`` and ``∂²h/∂γ²`` are non-zero) and is added inline.
-    Right-open / left-open sub-cases reduce to right / left censoring at
-    the finite endpoint.
+    The midpoint branch instead differentiates log f(mid) + log(width);
+    _interval_derivatives contracts both branches in location/width coordinates
+    to retain common-shift curvature. Right-open / left-open sub-cases reduce
+    to right / left censoring at the finite endpoint.
     """
     p = basis.order + 1
     q_d = X.shape[1] if X is not None else 0
@@ -2636,60 +2707,22 @@ def _hess_interval(
             h_hi_b, B_hi_b, h0_hi_b, _ = _eval_h_censored(
                 hi[both], basis, theta_b, X_b, beta, S_b, gamma, o_b
             )
-            log_p_b = _log_diff_ndtr(h_lo_b, h_hi_b, dist=dist)
-            w_hi_b, w_lo_b = _pair_density_weights(h_lo_b, h_hi_b, log_p_b, dist)
-
-            psi_lo = -_neg_score(h_lo_b, dist)
-            psi_hi = -_neg_score(h_hi_b, dist)
-            a = -psi_lo * w_lo_b - w_lo_b * w_lo_b
-            c = psi_hi * w_hi_b - w_hi_b * w_hi_b
-            b = w_hi_b * w_lo_b
-            if w_b is not None:
-                a = w_b * a
-                b = w_b * b
-                c = w_b * c
-                w_lo_w = w_b * w_lo_b
-                w_hi_w = w_b * w_hi_b
-            else:
-                w_lo_w = w_lo_b
-                w_hi_w = w_hi_b
-
-            # Shift block via _outer, with B̃ = f·B under scaling.
-            if f_b is None:
-                B_eff_lo = B_lo_b
-                B_eff_hi = B_hi_b
-            else:
-                B_eff_lo = B_lo_b * f_b[:, None]
-                B_eff_hi = B_hi_b * f_b[:, None]
-            block = (
-                _outer(B_eff_lo, X_b, B_eff_lo, X_b, a, p, q_d)
-                + _outer(B_eff_lo, X_b, B_eff_hi, X_b, b, p, q_d)
-                + _outer(B_eff_hi, X_b, B_eff_lo, X_b, b, p, q_d)
-                + _outer(B_eff_hi, X_b, B_eff_hi, X_b, c, p, q_d)
+            _, block = _interval_derivatives(
+                h_lo_b,
+                h_hi_b,
+                B_lo_b,
+                B_hi_b,
+                X_b,
+                dist,
+                w_b,
+                S_b,
+                f_b,
+                h0_lo_b,
+                h0_hi_b,
+                want_hessian=True,
             )
-            H[: p + q_d, : p + q_d] -= block  # NLL = -log p
-
-            if S_b is not None and f_b is not None:
-                # Two-endpoint γ-Hessian (2D chain + bias); see the helper for
-                # the per-block algebra.
-                _add_scaled_gamma_blocks_h_interval(
-                    H,
-                    B_lo_b,
-                    B_hi_b,
-                    X_b,
-                    S_b,
-                    f_b,
-                    h0_lo_b,
-                    h0_hi_b,
-                    a,
-                    b,
-                    c,
-                    w_lo_w,
-                    w_hi_w,
-                    p,
-                    q_d,
-                    q_s,
-                )
+            if block is not None:
+                H -= block
 
         if only_hi.any():
             # Left-open: same Hessian form as _hess_left at h_hi.
@@ -3974,8 +4007,7 @@ def _intercept_score_interval(
             h_lo_b = np.clip(h0_lo + shift_b, -_H_CLIP, _H_CLIP)
             h_hi_b = np.clip(h0_hi + shift_b, -_H_CLIP, _H_CLIP)
             log_p_b = _log_diff_ndtr(h_lo_b, h_hi_b, dist=dist)
-            w_hi_b, w_lo_b = _pair_density_weights(h_lo_b, h_hi_b, log_p_b, dist)
-            vals = w_hi_b - w_lo_b
+            vals = _interval_location(h_lo_b, h_hi_b, log_p_b, dist)[0]
             if w_c is not None:
                 vals = w_c[both] * vals
             out[rows] = vals

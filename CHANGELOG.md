@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Optimizer correctness
+
+- Correct upper-tail interval and truncation log-probabilities, including
+  Polr's logit, probit and cloglog links. Tail differences use survival
+  probabilities; only genuinely narrow intervals use a width-based midpoint
+  rule. Values, analytical gradients, Hessians, row scores and intercept
+  scores share the same rule, with stable derivatives at ulp-scale widths.
+  Extreme-value tail differences avoid cancellation at every width, with
+  higher intermediate precision for extreme trial log-probabilities.
+  Upper-tail and truncated fits and optimizer trajectories can change. (#193)
+
 ### Added
 
 - `scaling=` with `base_distribution="exponential"` **with a shift block or a

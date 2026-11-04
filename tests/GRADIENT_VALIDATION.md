@@ -59,7 +59,25 @@ To avoid overflow in the hazard computation for right-censored observations, the
 
 ### Taylor fallback in `_log_diff_ndtr`
 
-For narrow intervals where `F(upper) - F(lower)` is very small, `_log_diff_ndtr` switches to a Taylor approximation `f(mid) * width`. The gradient through this branch differs subtly from the standard branch. The interval-censored tests include both wide and narrow intervals to exercise both code paths.
+Upper-tail intervals use survival differences. The midpoint rule applies only
+when `width * (1 + max(abs(psi(lower)), abs(psi(upper)))) <= 1e-4`, where
+`psi = d log f / dh`; small tail mass alone never selects it. Laplace kink
+crossings and exponential support crossings use their exact probabilities.
+For the midpoint log-probability `log f(mid) + log(width)`, the derivatives
+are `L_mid = psi(mid)`, `L_width = 1/width`, `L_mid,mid = psi'(mid)`,
+`L_mid,width = 0`, and `L_width,width = -1/width**2`.
+
+Interval and truncation scores/Hessians contract in midpoint/width coordinates.
+This preserves the common-shift derivative without subtracting huge endpoint
+terms. Extreme-value differences use exact `expm1` identities at every width.
+For extreme min/max-EV log-probabilities beyond magnitude `1e6`, intermediate
+Decimal arithmetic avoids a float64 double-rounding error above the absolute
+`1e-9` trajectory gate; outputs remain float64. The independent reference
+uses 80-digit endpoint subtraction, separately calibrated on hex-encoded
+trajectory witnesses. `test_interval_tail.py` checks all seven links, widths down to
+`1e-14`, branch transitions, scaling and truncation against the independent
+oracle; `test_polr_tail.py` covers ordinal records and every log-difference
+call along deterministic fits on all three solvers.
 
 ### Monotonicity of h'
 
@@ -84,7 +102,7 @@ The file contains three test functions:
 
 1. **`test_analytical_gradient_matches_finite_difference`** (72 tests) — The full cross-product of censoring × base distribution × theta position × covariate mode. This is the primary correctness check.
 
-2. **`test_narrow_interval_triggers_taylor_branch`** (3 tests, normal + logistic + min_extreme_value) — Uses interval half-width 5e-7 to force `_log_diff_ndtr` into its Taylor branch. Documents and verifies that `_grad_interval` always uses the wide-formula gradient, with a relaxed tolerance (`rtol=5e-2`) because the Taylor LL and wide gradient are consistent only to O(width²).
+2. **`test_narrow_interval_triggers_taylor_branch`** (3 tests, normal + logistic + min_extreme_value) — Uses interval half-width 5e-7 to force `_log_diff_ndtr` into its Taylor branch. Exercises the midpoint branch. This older finite-difference test retains its relaxed tolerance; the independent oracle tests now enforce the tighter F1/F8 gates and branch-consistent derivatives.
 
 3. **`test_gradient_is_near_zero_at_converged_theta`** (4 tests, one per censoring type) — Sanity check that the analytical gradient norm is small at the optimizer's converged point. Catches sign errors that would be invisible to finite-difference comparison alone (if both analytical and finite-difference gradients are wrong in the same way).
 
@@ -170,7 +188,7 @@ All four analytical gradient functions (`_grad_none`, `_grad_right`, `_grad_left
 - All three theta positions — including at converged optima where the gradient is near zero and even small component-wise errors would show up
 - Both covariate modes — confirming gradients w.r.t. `beta` are correct in addition to gradients w.r.t. `theta_b`
 
-The one subtlety surfaced by the test suite is the deliberate inconsistency between `_log_diff_ndtr`'s Taylor branch (used in the LL) and the wide-formula gradient (always used by `_grad_interval`). These differ by O(width²), which is well within the relaxed tolerance for the narrow-interval test and represents a smoothness-preserving design choice rather than a bug.
+The former mismatch between midpoint values and endpoint-density derivatives was removed in issue #193. Values and derivatives now select the same branch for both observed intervals and truncation windows.
 
 **Conclusion**: The analytical gradients in `mltpy/likelihood.py` are mathematically correct. Any discrepancy observed in R-comparison validation (e.g. `case_06` Coxph) is not caused by gradient errors — it must be due to optimizer behavior, initialization, or numerical conditioning differences.
 

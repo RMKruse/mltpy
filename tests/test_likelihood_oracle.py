@@ -100,7 +100,7 @@ def test_interval_against_quadrature(link: str) -> None:
         assert_allclose(got, truth, rtol=0, atol=1e-10)
 
 
-@pytest.mark.parametrize("link", ("logistic", "normal", "min_extreme_value"))
+@pytest.mark.parametrize("link", O.LINKS)
 def test_narrow_interval_reference(link: str) -> None:
     """Reproduce the corpus grid, including widths of only a few ulps."""
     hi_a = 3.5 if link == "min_extreme_value" else 12.0
@@ -108,6 +108,13 @@ def test_narrow_interval_reference(link: str) -> None:
         for width in (1e-14, 1e-10, 1e-6, 1e-3, 1e-2, 0.1, 0.5, 2.0):
             b = a + width
             w = b - a  # The realised width matters at machine precision.
+            if link == "exponential" and b <= 0:
+                assert np.isneginf(
+                    O.interval_reference(np.array([a]), np.array([b]), link)[0]
+                )
+                continue
+            if link == "laplace" and a < 0 < b:
+                continue  # Smooth-branch quadrature only; kink calibration is separate.
             got = O.interval_reference(np.array([a]), np.array([b]), link)[0]
             if link == "logistic":
                 truth = (
@@ -115,6 +122,16 @@ def test_narrow_interval_reference(link: str) -> None:
                 )
             elif link == "min_extreme_value":
                 truth = -np.exp(a) + np.log(-np.expm1(-np.exp(a) * np.expm1(w)))
+            elif link == "max_extreme_value":
+                truth = -np.exp(-b) + np.log(-np.expm1(-np.exp(-b) * np.expm1(w)))
+            elif link == "exponential":
+                lo = max(a, 0.0)
+                truth = -lo + np.log(-np.expm1(-(b - lo)))
+            elif link == "laplace":
+                anchor = a if a >= 0 else -b
+                truth = -anchor - np.log(2) + np.log(-np.expm1(-w))
+            elif link == "cauchy":
+                truth = np.log(np.arctan2(w, 1 + a * b)) - np.log(np.pi)
             elif w < 1e-3:
                 mid = a + w / 2
                 truth = (
@@ -397,11 +414,34 @@ def test_witness_reference_values() -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Upper-tail interval midpoint defect; remediation P1",
+@pytest.mark.parametrize(
+    "a,b,expected",
+    [
+        ("0x1.4abbced82af3dp+4", "0x1.4abbced82db66p+4", -948935665.637537),
+        ("0x1.68521483636e7p+4", "0x1.6852148366310p+4", -6030158270.0736065),
+        ("0x1.55ce2cb7f70d7p+4", "0x1.55ce2cb80893ap+4", -1895665149.4628596),
+    ],
 )
+def test_extreme_ev_reference(a: str, b: str, expected: float) -> None:
+    """Trajectory witnesses independently evaluated at 80 decimal digits.
+
+    At these magnitudes a float64 ulp exceeds the absolute gate. The expected
+    values are the nearest representable log-probabilities, not rounded
+    differences of two already-rounded exponential endpoints.
+    """
+    from mltpy.likelihood import _get_dist, _log_diff_ndtr
+
+    lo, hi = float.fromhex(a), float.fromhex(b)
+    for link, lower, upper in (
+        ("min_extreme_value", lo, hi),
+        ("max_extreme_value", -hi, -lo),
+    ):
+        aa, bb = np.array([lower]), np.array([upper])
+        assert O.decimal_ev_interval(lower, upper, link) == expected
+        assert O.interval_reference(aa, bb, link)[0] == expected
+        assert _log_diff_ndtr(aa, bb, _get_dist(link))[0] == expected
+
+
 def test_library_normal_upper_tail_witness() -> None:
     from mltpy.basis import BernsteinBasis
     from mltpy.likelihood import negative_log_likelihood

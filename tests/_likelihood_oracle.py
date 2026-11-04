@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from math import comb
 from typing import Any, cast
@@ -382,7 +383,35 @@ def interval_reference(a: Arr, b: Arr, link: str) -> Arr:
         lp = np.real(logpdf(nodes, link)) + np.log(_GL_W)[None, :]
         m = np.max(lp, axis=1)
         gl = m + np.log(np.sum(np.exp(lp - m[:, None]), axis=1)) + np.log(half)
-    return np.where((b - a) * (1.0 + psi) < 1e-2, gl, tail)
+    use_gl = (b - a) * (1.0 + psi) < 1e-2
+    if link == "exponential":
+        # The full-line exact-row extension is not a density below support.
+        use_gl &= a >= 0
+    if link == "laplace":
+        use_gl &= ~((a < 0) & (b > 0))
+    out = np.where(use_gl, gl, tail)
+    if link in ("min_extreme_value", "max_extreme_value"):
+        # Tail subtraction in float64 ceases to be an absolute 1e-9 oracle
+        # once the log-survivals themselves are enormous (audit trajectories).
+        # Compute the textbook exponential difference at 80 decimal digits,
+        # independently of the production expm1 factorisation.
+        extreme = np.isfinite(a) & np.isfinite(b) & (b > a) & (np.abs(out) > 1e6)
+        for i in np.flatnonzero(extreme):
+            out[i] = decimal_ev_interval(float(a[i]), float(b[i]), link)
+    return out
+
+
+def decimal_ev_interval(a: float, b: float, link: str) -> float:
+    """High-precision extreme-value log interval for oracle calibration."""
+    if link == "max_extreme_value":
+        a, b = -b, -a
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ea, eb = Decimal.from_float(a).exp(), Decimal.from_float(b).exp()
+        delta = eb - ea
+        # exp(-200) is below the precision needed for a float64 log result.
+        correction = Decimal(0) if delta > 200 else (1 - (-delta).exp()).ln()
+        return float(-ea + correction)
 
 
 @dataclass
