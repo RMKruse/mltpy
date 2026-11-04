@@ -538,25 +538,39 @@ def test_confint_profile_parm_subset():
 
 
 @pytest.mark.parametrize("what", ["density", "hazard"])
-def test_confband_density_hazard_clip_extreme_h_warns(what):
-    """Saturated |h| > _H_CLIP on density/hazard must warn and stay finite.
-
-    Forces the condition by hand-setting theta_ to values that drive
-    h = B @ theta_b well past ±30 across the basis support, then checks
-    that the band is fully finite and a UserWarning mentioning the clip
-    fires from the model module (not leaking inf from dist.logsf(h)).
-    """
+def test_confband_density_hazard_unclipped(what):
+    """Bands and predictions evaluate the same normal model beyond ±30."""
     rng = np.random.default_rng(11)
-    y = rng.uniform(0.1, 0.9, 100)
-    model = MLT(order=4, support=(0.0, 1.0)).fit(y)
-    # Override theta with values spanning ±50 so h crosses ±_H_CLIP on the grid.
+    model = MLT(order=4, support=(0.0, 1.0)).fit(rng.uniform(0.1, 0.9, 100))
     model.theta_ = np.linspace(-50.0, 50.0, model.theta_.size)
-    # Invert the hessian at the original theta is still valid; keep hessian_
-    # from the fit so vcov() is non-singular.
     grid = np.linspace(0.01, 0.99, 25)
-    with pytest.warns(UserWarning, match="exceeds"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
         band = model.confband(grid, what=what, level=0.95)
     assert np.all(np.isfinite(band))
+    h = model.predict(grid, what="trafo")
+    expected = norm.logpdf(h) + np.log(100.0)
+    if what == "hazard":
+        expected -= norm.logsf(h)
+    np.testing.assert_allclose(band[:, 0], np.exp(expected), rtol=1e-12, atol=0)
+    np.testing.assert_allclose(
+        model.predict(grid, what="log" + what), expected, rtol=1e-12
+    )
+
+
+@pytest.mark.parametrize("tail", [1e8, 1e10])
+def test_normal_hazard_band_retains_tail_sensitivity(tail):
+    y = np.linspace(0.1, 0.9, 20)
+    X = np.tile([[-1.0], [1.0]], (10, 1))
+    model = MLT(order=1, support=(0.0, 1.0)).fit(y, X=X)
+    model.theta_ = np.array([0.0, 1.0, 0.0])
+    # Isolate shift uncertainty: d log(hazard)/d beta ~ 1/h, Var(beta)=h².
+    model.hessian_ = np.diag([1e20, 1e20, 1 / tail**2])
+    band = model.confband(
+        np.array([0.5]), X=np.array([1.0]), what="hazard", offset=np.array([tail - 0.5])
+    )
+    z = norm.ppf(0.975)
+    np.testing.assert_allclose(band[0], tail * np.exp([0.0, -z, z]), rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------

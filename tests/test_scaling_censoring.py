@@ -29,7 +29,7 @@ import pytest
 
 from mltpy import MLT
 from mltpy.basis import BernsteinBasis
-from mltpy.likelihood import _H_CLIP, negative_log_likelihood
+from mltpy.likelihood import negative_log_likelihood
 from mltpy.optimizer import OptimizerConfig
 from mltpy.variables import CensoredData, CensoringType
 
@@ -329,7 +329,7 @@ def test_boxcox_interval_scaled_matches_R(boxcox_interval_ref: dict) -> None:
 #   issue's repro fitted: it passed ``event`` as the *censored* argument of
 #   :meth:`CensoredData.right_censored`.  That leaves 30 exact rows tied at
 #   y = c and an unbounded likelihood; R stops at a positive logLik with
-#   convergence 0, and its θ puts the censored rows' h far beyond ±_H_CLIP.
+#   convergence 0, and its θ puts the censored rows' h far beyond ±30.0.
 #   R also scores mltpy's θ on this data (the issue's reported optimum).
 #
 # ctm's shifting term enters as + x_d·β, so β is sign-aligned (no flip).
@@ -438,7 +438,7 @@ def test_fixed_time_right_scaled_fit_matches_R(
 ) -> None:
     """The issue #162 design, correctly specified, fits R's optimum.
 
-    The fitted h stays well inside ±_H_CLIP, so the clip plays no part.  θ is
+    The fitted h stays well inside ±30.0, so the clip plays no part.  θ is
     compared at ``atol=5e-5``: on the normal fit every solver lands 3.5e-5
     from R in β (≈ 0.016), a flat direction where ℓ agrees with R to 3e-10.
     """
@@ -461,7 +461,7 @@ def test_fixed_time_right_scaled_fit_matches_R(
         model.result_.log_likelihood, ref["loglik"][dist], rtol=1e-6, atol=1e-10
     )
     np.testing.assert_allclose(model.theta_, ref["theta"][dist], rtol=1e-4, atol=5e-5)
-    assert np.abs(_fixed_time_h(ref, model.theta_)).max() < _H_CLIP / 5
+    assert np.abs(_fixed_time_h(ref, model.theta_)).max() < 30.0 / 5
 
 
 @pytest.mark.parametrize(("dist", "flipped"), _FIXED_TIME_FITS)
@@ -470,8 +470,8 @@ def test_fixed_time_loglik_at_R_theta_matches_R(
 ) -> None:
     """mltpy's ℓ at R's θ equals R's logLik, which R computes without a clip.
 
-    On the flipped fits the censored rows' h lies far beyond ±_H_CLIP, so this
-    checks that the clip does not change ℓ there; the exact rows stay inside.
+    On the flipped fits the censored rows' h lies far beyond ±30.0, so this
+    checks stable evaluation there; the exact rows stay inside ±30.
     """
     ref = fixed_time_ref
     stem = _fixed_time_stem(dist, flipped)
@@ -481,9 +481,9 @@ def test_fixed_time_loglik_at_R_theta_matches_R(
 
     censored = _fixed_time_censored(ref, flipped)
     h = _fixed_time_h(ref, theta)
-    assert np.abs(h[~censored]).max() < _H_CLIP
+    assert np.abs(h[~censored]).max() < 30.0
     if flipped:
-        assert np.abs(h[censored]).max() > _H_CLIP
+        assert np.abs(h[censored]).max() > 30.0
 
 
 @pytest.mark.parametrize("dist", _FIXED_TIME_DISTS)
@@ -502,7 +502,7 @@ def test_fixed_time_R_loglik_at_mltpy_theta(fixed_time_ref: dict, dist: str) -> 
 
     censored = _fixed_time_censored(ref, True)
     h = _fixed_time_h(ref, theta)
-    assert np.abs(h[~censored]).max() < _H_CLIP
+    assert np.abs(h[~censored]).max() < 30.0
     assert np.abs(h[censored]).max() > 1e9
 
 
@@ -510,7 +510,7 @@ def test_fixed_time_R_loglik_at_mltpy_theta(fixed_time_ref: dict, dist: str) -> 
 def test_fixed_time_gradient_matches_fd_beyond_clip(
     fixed_time_ref: dict, dist: str
 ) -> None:
-    """∂(−ℓ)/∂θ is the gradient of the evaluated ℓ where censored h is clipped.
+    """∂(−ℓ)/∂θ is the gradient of the evaluated ℓ beyond the former ±30 boundary.
 
     Central differences at R's flipped θ with a step of 1e-8 relative to
     |θ_j|.  That θ has scaling factors f up to e^10, so ∂h/∂θ_b ≈ B·f on the

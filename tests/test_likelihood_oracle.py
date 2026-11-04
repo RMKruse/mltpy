@@ -458,11 +458,6 @@ def test_library_normal_upper_tail_witness() -> None:
     assert_allclose(cast(float, got), O.mean_nll(d, t), rtol=0, atol=1e-9)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="h clipped at 30; remediation P2 (evaluation-domain contract)",
-)
 def test_library_exact_normal_clipping_witness() -> None:
     from mltpy.basis import BernsteinBasis
     from mltpy.likelihood import negative_log_likelihood

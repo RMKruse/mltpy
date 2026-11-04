@@ -1079,3 +1079,21 @@ unscaled, with `max_restarts = 0` and warnings raised as errors.
   the recommended diagnostic.
 - **Exponential + scaling remains incompatible with `InteractionBasis`**
   (ADR 0003 Decision 5).
+
+## Amendment (2026-11-04, #194) — Unclipped evaluation domain
+
+The accepted [evaluation-domain contract](https://github.com/RMKruse/mltpy/issues/182#issuecomment-6612981653)
+supersedes the ±30 clipping policy described above, including the #162 statement
+that clip semantics stand. All likelihood, derivative, score and prediction
+paths now evaluate the original transformation using stable tail formulas.
+No probability floor or replacement parameter-domain bound is introduced.
+Nonfinite evaluations take the explicit invalid-trial path and finite solver
+recovery penalties cannot be selected as model likelihoods.
+
+The earlier claims that clipping bounds the objective or freezes density terms
+are historical descriptions, not properties of the current implementation.
+The #162 conclusions about flipped censoring and its same-parameter R values
+remain: those censored contributions are already flat in the relevant tail.
+Genuine support violations, zero-probability positive-weight rows, the existing
+exponential boundary tolerance and the exact-row smooth extension retain their
+existing semantics. Simulation uniform clipping and quantile brackets remain.

@@ -76,11 +76,7 @@ INTERVAL (interval-censored [l_i, u_i]):
 
 Numerical stability
 -------------------
-- All h values are clipped to [-30, 30] before distribution calls.  R ``mlt``
-  does not clip.  The clip leaves ℓ unchanged where a term is flat past ±30
-  (``log S(h)`` for h < −30, ``log F(h)`` for h > 30).  For an exact row past
-  ±30, or a censored row on the falling side, the value is frozen while
-  ``log h'`` and the score are not (ADR 0005, #162 amendment).
+- Evaluate h without clipping; nonfinite likelihoods raise explicitly.
 - log CDF for normal is computed via scipy.special.log_ndtr, not log(cdf(...)).
 - log(1 − F) is computed via dist.logsf, not log(1 − cdf(...)).
 - log(F(b) − F(a)) uses a logsumexp trick with a Taylor fallback for
@@ -95,7 +91,7 @@ from typing import Any, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.special import expit, expm1, log1p, log_expit, log_ndtr, ndtr
+from scipy.special import erfcx, expit, expm1, log1p, log_expit, log_ndtr, ndtr
 from scipy.stats import cauchy as _cauchy
 from scipy.stats import expon as _expon
 from scipy.stats import gumbel_l as _mev
@@ -132,6 +128,27 @@ _LOG_PI: float = float(np.log(np.pi))
 _HALF_LOG_2PI: float = float(0.5 * np.log(2.0 * np.pi))
 
 
+def _cauchy_logsf(h: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Use the reciprocal-angle identity on the small-probability side."""
+    h = np.asarray(h, dtype=np.float64)
+    out = np.empty_like(h)
+    upper = h >= 0
+    out[upper] = np.log(np.arctan2(1.0, h[upper])) - _LOG_PI
+    out[~upper] = np.log1p(-np.arctan2(1.0, -h[~upper]) / np.pi)
+    return out
+
+
+def _log1mexp_negexp(log_x: NDArray[np.float64]) -> NDArray[np.float64]:
+    """log(1-exp(-exp(log_x))), preserving log probabilities below exp's range."""
+    log_x = np.asarray(log_x, dtype=np.float64)
+    out = np.empty_like(log_x)
+    small = log_x < -36.0  # The omitted correction is below float64 precision.
+    out[small] = log_x[small]
+    with np.errstate(over="ignore"):
+        out[~small] = _log1mexp(-np.exp(log_x[~small]))
+    return out
+
+
 @dataclass(frozen=True)
 class DistOps:
     """Typed wrapper around a scipy.stats distribution used by the likelihood.
@@ -151,7 +168,7 @@ class DistOps:
     ``log_expit``, ``expm1``, ``log1p``), dispatching on :attr:`kind`.  This
     avoids the ~20× ``rv_continuous`` wrapper tax of the corresponding
     ``scipy.stats`` methods in the optimiser's hot loop (issue #94).  Inputs
-    arrive clipped to ``±_H_CLIP``; results match the scipy objects to
+    are evaluated without transformation clipping; results match scipy to
     ``rtol≈1e-10`` (the one intentional divergence is exponential
     :meth:`logpdf`, which returns ``-h`` on the whole line rather than scipy's
     ``-inf`` for ``h < 0`` — see :func:`_ll_none`).
@@ -193,7 +210,7 @@ class DistOps:
         if kind == "laplace":
             return -np.abs(h) - _LOG2
         if kind == "cauchy":
-            return cast(NDArray[np.float64], -_LOG_PI - log1p(h * h))
+            return -_LOG_PI - 2 * np.log(np.hypot(1.0, h))
         raise AssertionError(f"unhandled dist.kind={kind!r}")
 
     def logcdf(self, h: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -204,7 +221,7 @@ class DistOps:
         if kind == "logistic":
             return cast(NDArray[np.float64], log_expit(h))
         if kind == "min_extreme_value":
-            return cast(NDArray[np.float64], np.log(-expm1(-np.exp(h))))
+            return _log1mexp_negexp(h)
         if kind == "max_extreme_value":
             return cast(NDArray[np.float64], -np.exp(-h))
         if kind == "exponential":
@@ -221,10 +238,10 @@ class DistOps:
             with np.errstate(divide="ignore", invalid="ignore"):
                 return cast(
                     NDArray[np.float64],
-                    np.where(h <= 0.0, h - _LOG2, log1p(-0.5 * np.exp(-h))),
+                    np.where(h <= 0.0, h - _LOG2, log1p(-0.5 * np.exp(-np.abs(h)))),
                 )
         if kind == "cauchy":
-            return cast(NDArray[np.float64], np.log(0.5 + np.arctan(h) / np.pi))
+            return _cauchy_logsf(-h)
         raise AssertionError(f"unhandled dist.kind={kind!r}")
 
     def logsf(self, h: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -237,17 +254,17 @@ class DistOps:
         if kind == "min_extreme_value":
             return cast(NDArray[np.float64], -np.exp(h))
         if kind == "max_extreme_value":
-            return cast(NDArray[np.float64], np.log(-expm1(-np.exp(-h))))
+            return _log1mexp_negexp(-h)
         if kind == "exponential":
             return -h
         if kind == "laplace":
             with np.errstate(divide="ignore", invalid="ignore"):
                 return cast(
                     NDArray[np.float64],
-                    np.where(h >= 0.0, -h - _LOG2, log1p(-0.5 * np.exp(h))),
+                    np.where(h >= 0.0, -h - _LOG2, log1p(-0.5 * np.exp(-np.abs(h)))),
                 )
         if kind == "cauchy":
-            return cast(NDArray[np.float64], np.log(0.5 - np.arctan(h) / np.pi))
+            return _cauchy_logsf(h)
         raise AssertionError(f"unhandled dist.kind={kind!r}")
 
     def cdf(self, h: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -266,7 +283,7 @@ class DistOps:
         if kind == "laplace":
             return cast(NDArray[np.float64], np.exp(self.logcdf(h)))
         if kind == "cauchy":
-            return 0.5 + np.arctan(h) / np.pi
+            return np.exp(self.logcdf(h))
         raise AssertionError(f"unhandled dist.kind={kind!r}")
 
     def pdf(self, h: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -357,7 +374,7 @@ class InfeasibleParameterError(ValueError):
 
 _INFEASIBLE_CAUSES = (
     "Possible causes: theta violates monotonicity (h'(y) ≤ 0), observations "
-    "outside basis support, or extreme h values despite clipping."
+    "outside basis support, zero-probability observations, or numerical overflow."
 )
 
 
@@ -387,9 +404,6 @@ def _check_finite_result(result: NDArray[np.float64], what: str) -> None:
             f"{what} produced non-finite entries.  {_INFEASIBLE_CAUSES}"
         )
 
-
-# Clipping range for h before distribution calls.
-_H_CLIP = 30.0
 
 # Exponential link (ADR 0005): the support rows h(a|x_i) ≥ 0 hold only to the
 # solvers' feasibility tolerance (AugLagOptions.feas_tol = 1e-7; SLSQP and
@@ -474,7 +488,9 @@ def _log_diff_ndtr(
     if dist.kind in ("min_extreme_value", "max_extreme_value"):
         # exp(hi)-exp(lo) must itself avoid cancellation at the width split.
         anchor = lo if dist.kind == "min_extreme_value" else -hi
-        vals[wide] = -np.exp(anchor) + _log1mexp(-np.exp(anchor) * np.expm1(w))
+        log_delta = (hi if dist.kind == "min_extreme_value" else -lo) + _log1mexp(-w)
+        with np.errstate(over="ignore"):
+            vals[wide] = -np.exp(anchor) + _log1mexp_negexp(log_delta)
         # At |log P| > 1e6, rounding exp(anchor) before adding the log-width
         # correction can lose more than 1e-9. Keep the intermediate precision
         # only for these rare extreme trial points (the output stays float64).
@@ -511,6 +527,7 @@ def _log_diff_ndtr(
     if dist.kind == "exponential":
         out = np.where(b <= 0, -np.inf, out)
         out = np.where((a < 0) & np.isposinf(b), 0.0, out)
+    out[b < a] = np.nan
     return out
 
 
@@ -580,34 +597,50 @@ def _interval_location(
     Contract in these coordinates: endpoint Hessians contain O(width**-2)
     terms which cancel in a common-shift direction, losing its curvature.
     """
-    hi, lo = _pair_density_weights(a, b, log_p, dist)
-    dm = hi - lo
-    # expm1 retains a common-shift score when the two density weights nearly
-    # coincide. Preserve the exponential feasible-side support convention.
-    log_hi, log_lo = dist.logpdf(b) - log_p, dist.logpdf(a) - log_p
-    regular = np.isfinite(log_hi) & np.isfinite(log_lo)
-    if dist.kind == "exponential":
-        regular &= a >= -_EXPON_SUPPORT_TOL
-    delta = log_hi[regular] - log_lo[regular]
-    dm[regular] = np.where(
-        delta >= 0,
-        -hi[regular] * np.expm1(-np.maximum(delta, 0)),
-        lo[regular] * np.expm1(np.minimum(delta, 0)),
-    )
-    dw = (hi + lo) / 2
-    psi_a, psi_b = -_neg_score(a, dist), -_neg_score(b, dist)
-    mm = psi_b * hi - psi_a * lo - dm * dm
-    mw = (psi_b * hi + psi_a * lo) / 2 - dm * dw
-    ww = (psi_b * hi - psi_a * lo) / 4 - dw * dw
     narrow = _narrow_interval(a, b, dist)
+    generic = ~narrow
+    if dist.kind in ("min_extreme_value", "max_extreme_value"):
+        generic &= False
+    elif dist.kind == "normal":
+        generic &= ~((a >= 30) | (b <= -30))
+    dm, dw, mm, mw, ww = (np.full_like(a, np.nan) for _ in range(5))
+    if generic.any():
+        aa, bb, lp = a[generic], b[generic], log_p[generic]
+        hi, lo = _pair_density_weights(aa, bb, lp, dist)
+        d = hi - lo
+        # Retain a common-shift score when density weights nearly coincide.
+        log_hi, log_lo = dist.logpdf(bb) - lp, dist.logpdf(aa) - lp
+        regular = np.isfinite(log_hi) & np.isfinite(log_lo)
+        if dist.kind == "exponential":
+            regular &= aa >= -_EXPON_SUPPORT_TOL
+        delta = log_hi[regular] - log_lo[regular]
+        d[regular] = np.where(
+            delta >= 0,
+            -hi[regular] * np.expm1(-np.maximum(delta, 0)),
+            lo[regular] * np.expm1(np.minimum(delta, 0)),
+        )
+        w = (hi + lo) / 2
+        psi_a, psi_b = -_neg_score(aa, dist), -_neg_score(bb, dist)
+        dm[generic], dw[generic] = d, w
+        mm[generic] = psi_b * hi - psi_a * lo - d * d
+        mw[generic] = (psi_b * hi + psi_a * lo) / 2 - d * w
+        ww[generic] = (psi_b * hi - psi_a * lo) / 4 - w * w
     if dist.kind in ("min_extreme_value", "max_extreme_value"):
         use = ~narrow & (b > a)
         width = b[use] - a[use]
         anchor = a[use] if dist.kind == "min_extreme_value" else -b[use]
         t = np.exp(anchor)
-        z = t * np.expm1(width)
-        e, den = np.exp(-z), -np.expm1(-z)
-        q, k = z * e / den, z * z * e / (den * den)
+        log_z = (b[use] if dist.kind == "min_extreme_value" else -a[use]) + _log1mexp(
+            -width
+        )
+        with np.errstate(over="ignore"):
+            z = np.exp(log_z)
+        q, k = np.zeros_like(z), np.zeros_like(z)
+        regular = (z >= 1e-3) & np.isfinite(z)
+        zr = z[regular]
+        e, den = np.exp(-zr), -np.expm1(-zr)
+        q[regular] = zr * e / den
+        k[regular] = (zr * e) * zr / (den * den)
         q_minus_k = q - k
         small = z < 1e-3
         zs = z[small]
@@ -627,6 +660,16 @@ def _interval_location(
         mm[use] = daa
         mw[use] = sign * (daw - daa / 2)
         ww[use] = q * c - k * c * c - daw + daa / 4
+    if dist.kind == "normal":
+        for upper in (True, False):
+            use = ~narrow & ((a >= 30) if upper else (b <= -30)) & (b > a)
+            if not use.any():
+                continue
+            aa, bb = (a[use], b[use]) if upper else (-b[use], -a[use])
+            nm, nw, nmm, nmw, nww = _normal_interval_location(aa, bb)
+            sign = 1 if upper else -1
+            dm[use], dw[use] = sign * nm, nw
+            mm[use], mw[use], ww[use] = nmm, sign * nmw, nww
     width = b[narrow] - a[narrow]
     mid = a[narrow] + width / 2
     dm[narrow] = -_neg_score(mid, dist)
@@ -822,7 +865,7 @@ def _eval_h_censored(
         f_i       := exp(0.5 · x_s,i · γ)             if scaling_c is given
         h_i       := h_0(y_i) · f_i + X_d,i · β       (+ offset_i)
 
-    Returns ``(h, B_c, h0, f)`` where ``h`` is clipped to ``[-_H_CLIP, _H_CLIP]``,
+    Returns ``(h, B_c, h0, f)`` at the stated parameter values, where
     ``B_c`` is the Bernstein evaluation matrix, ``h0`` is the unscaled / unshifted
     baseline transformation (``B_c · θ_b``), and ``f`` is the scaling factor
     vector (``None`` on the shift-only path).
@@ -839,7 +882,8 @@ def _eval_h_censored(
         h_raw = h_raw + X_c @ beta
     if offset_c is not None:
         h_raw = h_raw + offset_c
-    h = np.clip(h_raw, -_H_CLIP, _H_CLIP)
+    h = h_raw
+    _check_finite_result(h, "transformation h")
     return h, B_c, h0, f
 
 
@@ -1010,8 +1054,103 @@ def _neg_score(h: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
     if kind == "laplace":
         return cast(NDArray[np.float64], np.sign(h))
     if kind == "cauchy":
-        return 2.0 * h / (1.0 + h**2)
+        r = np.hypot(1.0, h)
+        return 2.0 * (h / r) / r
     raise AssertionError(f"unhandled dist.kind={kind!r}")
+
+
+# Inverse Mills expansion x + sum c_k/x^(2k+1), used only at x >= 30.
+_NORMAL_MILLS_COEFFS = (1.0, -2.0, 10.0, -74.0, 706.0, -8162.0, 110410.0)
+
+
+def _normal_tail_curvature(
+    h: NDArray[np.float64], weight: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Mills derivative, avoiding cancellation in lambda*(lambda-h)."""
+    out = np.empty_like(h)
+    large = h >= 30
+    x = 1 / h[large]
+    out[large] = 1.0
+    for k, coeff in enumerate(_NORMAL_MILLS_COEFFS):
+        out[large] -= (2 * k + 1) * coeff * x ** (2 * k + 2)
+    out[~large] = weight[~large] * (weight[~large] - h[~large])
+    return out
+
+
+def _normal_interval_location(
+    a: NDArray[np.float64], b: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], ...]:
+    """Upper-tail midpoint/width partials without squared-Mills cancellation."""
+    width = b - a
+    la = _tail_weight(a, _NORM_OPS, survival=True)
+    lb = _tail_weight(b, _NORM_OPS, survival=True)
+    ca, cb = _normal_tail_curvature(a, la), _normal_tail_curvature(b, lb)
+    # Divided differences of the Mills expansion retain lambda(b)-lambda(a)
+    # even when b-a is a few ulps and subtracting two ratios would lose it.
+    ia, ib = 1 / a, 1 / b
+    divided = np.zeros_like(a)
+    for k, coeff in enumerate(_NORMAL_MILLS_COEFFS):
+        n = 2 * k + 1
+        divided += coeff * sum(ia**j * ib ** (n - 1 - j) for j in range(n))
+    delta = width * (1 - ia * ib * divided)
+    log_r = -width * (a / 2 + b / 2) - np.log1p(delta / la)
+    u = np.exp(log_r) / (-np.expm1(log_r))
+    total = la + lb
+    dm = -la + u * delta
+    dw = la / 2 + u * total / 2
+    mm = -ca + u * (cb - ca) - (u * delta) * ((1 + u) * delta)
+    mw = ca / 2 + u * ((ca + cb) - delta * total * (1 + u)) / 2
+    ww = -ca / 4 + u * (cb - ca) / 4 - (u * total) * ((1 + u) * total) / 4
+    return dm, dw, mm, mw, ww
+
+
+def _log_tail_weight(
+    h: NDArray[np.float64], dist: DistOps, *, survival: bool
+) -> NDArray[np.float64]:
+    """log(f/S) or log(f/F), retaining EV's h term when exp(h) swamps it."""
+    if dist.kind == "normal":
+        x = h if survival else -h
+        out = np.empty_like(x)
+        upper = x >= 0
+        out[upper] = np.log(np.sqrt(2 / np.pi) / erfcx(x[upper] / np.sqrt(2)))
+        out[~upper] = dist.logpdf(x[~upper]) - dist.logsf(x[~upper])
+        return out
+    if dist.kind == "min_extreme_value" and survival:
+        return h
+    if dist.kind == "max_extreme_value" and not survival:
+        return -h
+    tail = dist.logsf(h) if survival else dist.logcdf(h)
+    return dist.logpdf(h) - tail
+
+
+def _tail_weight(
+    h: NDArray[np.float64], dist: DistOps, *, survival: bool
+) -> NDArray[np.float64]:
+    """f/S or f/F on the shared log-tail route."""
+    return np.exp(_log_tail_weight(h, dist, survival=survival))
+
+
+def _tail_curvature(
+    h: NDArray[np.float64],
+    dist: DistOps,
+    weight: NDArray[np.float64],
+    *,
+    survival: bool,
+) -> NDArray[np.float64]:
+    """Negative second derivative of log S / log F at a single endpoint."""
+    if dist.kind == "normal":
+        return _normal_tail_curvature(h if survival else -h, weight)
+    if (dist.kind == "min_extreme_value" and survival) or (
+        dist.kind == "max_extreme_value" and not survival
+    ):
+        return weight
+    # Evaluate only nonzero weights: a vanishing tail derivative times an
+    # overflowing density score is zero, rather than the undefined 0*inf.
+    out = np.zeros_like(weight)
+    use = weight != 0
+    psi = -_neg_score(h[use], dist)
+    out[use] = weight[use] * (weight[use] + psi if survival else weight[use] - psi)
+    return out
 
 
 def _d2_logpdf(h: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
@@ -1059,8 +1198,8 @@ def _d2_logpdf(h: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
     if kind == "laplace":
         return np.zeros_like(h)
     if kind == "cauchy":
-        denom = 1.0 + h**2
-        return 2.0 * (h**2 - 1.0) / denom**2
+        r = np.hypot(1.0, h)
+        return 2.0 * ((h / r) ** 2 - (1 / r) ** 2) / r / r
     raise AssertionError(f"unhandled dist.kind={kind!r}")
 
 
@@ -1265,7 +1404,7 @@ def _build_truncation_context(
     X: NDArray[np.float64] | None,
     offset: NDArray[np.float64] | None,
 ) -> _TruncContext:
-    """Evaluate basis matrices and clipped ``h`` at the truncation bounds.
+    """Evaluate basis matrices and unclipped ``h`` at the truncation bounds.
 
     Returns a :class:`_TruncContext` carrying the three sub-mask buffers.
     Empty subsets get zero-row arrays so downstream helpers can blindly
@@ -1294,7 +1433,8 @@ def _build_truncation_context(
         shift = (X_sub @ beta) if (X_sub is not None and beta is not None) else 0.0
         if offset is not None:
             shift = shift + offset[sub_mask]
-        h = np.clip(B @ theta_b + shift, -_H_CLIP, _H_CLIP)
+        h = B @ theta_b + shift
+        _check_finite_result(h, "truncation transformation h")
         return B, h, X_sub
 
     B_lo_b, h_lo_b, X_b = _eval(both, lo[both])
@@ -1376,17 +1516,12 @@ def _truncation_weights(
         w_lo_b = np.zeros(0, dtype=np.float64)
 
     if ctx.only_hi.any():
-        _logcdf = dist.logcdf
-        w_hi_only = np.exp(
-            np.minimum(dist.logpdf(ctx.h_hi_o) - _logcdf(ctx.h_hi_o), _LOG_FLOAT_MAX)
-        )
+        w_hi_only = _tail_weight(ctx.h_hi_o, dist, survival=False)
     else:
         w_hi_only = np.zeros(0, dtype=np.float64)
 
     if ctx.only_lo.any():
-        w_lo_only = np.exp(
-            np.minimum(dist.logpdf(ctx.h_lo_o) - dist.logsf(ctx.h_lo_o), _LOG_FLOAT_MAX)
-        )
+        w_lo_only = _tail_weight(ctx.h_lo_o, dist, survival=True)
     else:
         w_lo_only = np.zeros(0, dtype=np.float64)
 
@@ -1528,16 +1663,16 @@ def _truncation_hess_nll(
 
     if ctx.only_hi.any():
         # log P = log F(h_u);   ∂²log F/∂h² = -µ(µ - ψ).
-        psi = -_neg_score(ctx.h_hi_o, dist)
-        w_block = w_hi_only * (w_hi_only - psi)
+
+        w_block = _tail_curvature(ctx.h_hi_o, dist, w_hi_only, survival=False)
         if weights is not None:
             w_block = weights[ctx.only_hi] * w_block
         H -= _assemble_hessian(ctx.B_hi_o, w_block, ctx.X_only_hi, p, q)
 
     if ctx.only_lo.any():
         # log P = log S(h_l);   ∂²log S/∂h² = -λ(ψ + λ).
-        psi = -_neg_score(ctx.h_lo_o, dist)
-        w_block = w_lo_only * (psi + w_lo_only)
+
+        w_block = _tail_curvature(ctx.h_lo_o, dist, w_lo_only, survival=True)
         if weights is not None:
             w_block = weights[ctx.only_lo] * w_block
         H -= _assemble_hessian(ctx.B_lo_o, w_block, ctx.X_only_lo, p, q)
@@ -1826,7 +1961,8 @@ def _ll_and_grad_none(
     h_raw = _shift(h_raw, X, beta)
     if offset is not None:
         h_raw = h_raw + offset
-    h = np.clip(h_raw, -_H_CLIP, _H_CLIP)
+    h = h_raw
+    _check_finite_result(h, "transformation h")
 
     with np.errstate(invalid="ignore", divide="ignore"):
         # Smooth analytical extension for exponential at h<0 — see _ll_none.
@@ -1913,8 +2049,7 @@ def _ll_and_grad_right(
         else:
             ll += np.sum(logsf_c)
         if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
-            log_hazard = dist.logpdf(h_c) - logsf_c
-            hazard = np.exp(np.minimum(log_hazard, _LOG_FLOAT_MAX))
+            hazard = _tail_weight(h_c, dist, survival=True)
             whazard = hazard if w_c is None else w_c * hazard
             _add_grad_censored(grad, B_c, X_c, S_c, f_c, h0_c, whazard, p, q_d)
 
@@ -1976,7 +2111,7 @@ def _ll_and_grad_left(
         else:
             ll += np.sum(log_Fc)
         if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
-            inv_mills = np.exp(np.minimum(dist.logpdf(h_c) - log_Fc, _LOG_FLOAT_MAX))
+            inv_mills = _tail_weight(h_c, dist, survival=False)
             winv = inv_mills if w_c is None else w_c * inv_mills
             _add_grad_censored(grad, B_c, X_c, S_c, f_c, h0_c, -winv, p, q_d)
 
@@ -2083,9 +2218,7 @@ def _ll_and_grad_interval(
             else:
                 ll += np.sum(log_Fc)
             if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
-                inv_mills = np.exp(
-                    np.minimum(dist.logpdf(h_hi_o) - log_Fc, _LOG_FLOAT_MAX)
-                )
+                inv_mills = _tail_weight(h_hi_o, dist, survival=False)
                 if ww_o is not None:
                     inv_mills = ww_o * inv_mills
                 _add_grad_censored(
@@ -2106,8 +2239,7 @@ def _ll_and_grad_interval(
             else:
                 ll += np.sum(logsf_o)
             if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
-                log_hazard = dist.logpdf(h_lo_o) - logsf_o
-                hazard = np.exp(np.minimum(log_hazard, _LOG_FLOAT_MAX))
+                hazard = _tail_weight(h_lo_o, dist, survival=True)
                 if ww_o is not None:
                     hazard = ww_o * hazard
                 _add_grad_censored(grad, B_lo_o, X_o, S_o, f_o, h0_lo_o, hazard, p, q_d)
@@ -2161,7 +2293,8 @@ def _scores_none(
     h_raw = _shift(h_raw, X, beta)
     if offset is not None:
         h_raw = h_raw + offset
-    h = np.clip(h_raw, -_H_CLIP, _H_CLIP)
+    h = h_raw
+    _check_finite_result(h, "transformation h")
 
     psi = -_neg_score(h, dist)  # ψ(h) = d log f / dh, shape (n,)
     # ∂ℓ_i/∂θ_b = ψ(h_i) · B_i · f_i + D_i / h_0'(y_i)
@@ -2226,8 +2359,7 @@ def _scores_right(
             y_c, basis, theta_b, X_c, beta, S_c, gamma, o_c
         )
         # ∂ℓ_i/∂h = -λ(h) = -f(h)/S(h)
-        log_hazard = dist.logpdf(h_c) - dist.logsf(h_c)
-        hazard = np.exp(np.minimum(log_hazard, _LOG_FLOAT_MAX))
+        hazard = _tail_weight(h_c, dist, survival=True)
         if w_c is not None:
             hazard = w_c * hazard
         B_eff = B_c if f_c is None else B_c * f_c[:, None]
@@ -2278,8 +2410,8 @@ def _scores_left(
             y_c, basis, theta_b, X_c, beta, S_c, gamma, o_c
         )
         # ∂ℓ_i/∂h = µ(h) = f(h)/F(h)
-        _logcdf = dist.logcdf
-        inv_mills = np.exp(np.minimum(dist.logpdf(h_c) - _logcdf(h_c), _LOG_FLOAT_MAX))
+
+        inv_mills = _tail_weight(h_c, dist, survival=False)
         if w_c is not None:
             inv_mills = w_c * inv_mills
         B_eff = B_c if f_c is None else B_c * f_c[:, None]
@@ -2375,10 +2507,8 @@ def _scores_interval(
             h_hi_o, B_hi_o, h0_hi_o, f_o = _eval_h_censored(
                 hi[only_hi], basis, theta_b, X_o, beta, S_o, gamma, o_o
             )
-            _logcdf = dist.logcdf
-            inv_mills = np.exp(
-                np.minimum(dist.logpdf(h_hi_o) - _logcdf(h_hi_o), _LOG_FLOAT_MAX)
-            )
+
+            inv_mills = _tail_weight(h_hi_o, dist, survival=False)
             if w_o is not None:
                 inv_mills = w_o * inv_mills
             B_eff = B_hi_o if f_o is None else B_hi_o * f_o[:, None]
@@ -2399,8 +2529,7 @@ def _scores_interval(
             h_lo_o, B_lo_o, h0_lo_o, f_o = _eval_h_censored(
                 lo[only_lo], basis, theta_b, X_o, beta, S_o, gamma, o_o
             )
-            log_hazard = dist.logpdf(h_lo_o) - dist.logsf(h_lo_o)
-            hazard = np.exp(np.minimum(log_hazard, _LOG_FLOAT_MAX))
+            hazard = _tail_weight(h_lo_o, dist, survival=True)
             if w_o is not None:
                 hazard = w_o * hazard
             B_eff = B_lo_o if f_o is None else B_lo_o * f_o[:, None]
@@ -2495,7 +2624,8 @@ def _hess_none(
     h_raw = _shift(h_raw, X, beta)
     if offset is not None:
         h_raw = h_raw + offset
-    h = np.clip(h_raw, -_H_CLIP, _H_CLIP)
+    h = h_raw
+    _check_finite_result(h, "transformation h")
 
     w_chain = -_d2_logpdf(h, dist)  # -ψ'(h), ≥ 0 for log-concave f
     if weights is not None:
@@ -2563,10 +2693,9 @@ def _hess_right(
         h_c, B_c, h0_c, f_c = _eval_h_censored(
             y_c, basis, theta_b, X_c, beta, S_c, gamma, o_c
         )
-        log_hazard = dist.logpdf(h_c) - dist.logsf(h_c)
-        lam = np.exp(np.minimum(log_hazard, _LOG_FLOAT_MAX))
-        psi = -_neg_score(h_c, dist)
-        w_chain = lam * (psi + lam)  # = -d²logS/dh² → NLL contribution
+        lam = _tail_weight(h_c, dist, survival=True)
+
+        w_chain = _tail_curvature(h_c, dist, lam, survival=True)
         if w_c is not None:
             w_chain = w_c * w_chain
             lam_w = w_c * lam
@@ -2620,10 +2749,10 @@ def _hess_left(
         h_c, B_c, h0_c, f_c = _eval_h_censored(
             y_c, basis, theta_b, X_c, beta, S_c, gamma, o_c
         )
-        _logcdf = dist.logcdf
-        mu = np.exp(np.minimum(dist.logpdf(h_c) - _logcdf(h_c), _LOG_FLOAT_MAX))
-        psi = -_neg_score(h_c, dist)
-        w_chain = mu * (mu - psi)
+
+        mu = _tail_weight(h_c, dist, survival=False)
+
+        w_chain = _tail_curvature(h_c, dist, mu, survival=False)
         if w_c is not None:
             w_chain = w_c * w_chain
             mu_w = w_c * mu
@@ -2733,11 +2862,10 @@ def _hess_interval(
             h_hi_o, B_hi_o, h0_hi_o, f_o = _eval_h_censored(
                 hi[only_hi], basis, theta_b, X_o, beta, S_o, gamma, o_o
             )
-            _logcdf = dist.logcdf
-            log_mu = dist.logpdf(h_hi_o) - _logcdf(h_hi_o)
-            mu = np.exp(np.minimum(log_mu, _LOG_FLOAT_MAX))
-            psi = -_neg_score(h_hi_o, dist)
-            w_chain = mu * (mu - psi)
+
+            mu = _tail_weight(h_hi_o, dist, survival=False)
+
+            w_chain = _tail_curvature(h_hi_o, dist, mu, survival=False)
             if w_o is not None:
                 w_chain = w_o * w_chain
                 mu_w = w_o * mu
@@ -2759,10 +2887,9 @@ def _hess_interval(
             h_lo_o, B_lo_o, h0_lo_o, f_o = _eval_h_censored(
                 lo[only_lo], basis, theta_b, X_o, beta, S_o, gamma, o_o
             )
-            log_hazard = dist.logpdf(h_lo_o) - dist.logsf(h_lo_o)
-            lam = np.exp(np.minimum(log_hazard, _LOG_FLOAT_MAX))
-            psi = -_neg_score(h_lo_o, dist)
-            w_chain = lam * (psi + lam)
+            lam = _tail_weight(h_lo_o, dist, survival=True)
+
+            w_chain = _tail_curvature(h_lo_o, dist, lam, survival=True)
             if w_o is not None:
                 w_chain = w_o * w_chain
                 lam_w = w_o * lam
@@ -2853,7 +2980,8 @@ def _ll_interaction_none(
         hp = gp
     if offset is not None:
         h_raw = h_raw + offset
-    h = np.clip(h_raw, -_H_CLIP, _H_CLIP)
+    h = h_raw
+    _check_finite_result(h, "transformation h")
 
     with np.errstate(invalid="ignore", divide="ignore"):
         log_pdf_h = dist.logpdf(h)
@@ -2913,7 +3041,8 @@ def _ll_and_grad_interaction_none(
         hp = gp
     if offset is not None:
         h_raw = h_raw + offset
-    h = np.clip(h_raw, -_H_CLIP, _H_CLIP)
+    h = h_raw
+    _check_finite_result(h, "transformation h")
 
     ns = _neg_score(h, dist)
     wns = ns if weights is None else weights * ns
@@ -2983,6 +3112,7 @@ def _interaction_nll_and_grad(
         kron, theta, dist=dist, weights=weights, offset=offset, scaling=scaling
     )
     _check_finite_ll(ll_i)
+    _check_finite_result(grad_i, "negative_log_likelihood(gradient=True)")
     return float(-ll_i), grad_i
 
 
@@ -3203,6 +3333,7 @@ def _negative_log_likelihood_from_dist(
         grad = grad + _truncation_grad_nll(ctx, dist, weights, p, q)
 
     _check_finite_ll(ll)
+    _check_finite_result(grad, "negative_log_likelihood(gradient=True)")
 
     return float(-ll), grad
 
@@ -3533,7 +3664,8 @@ def _score_matrix_interaction(
     h_raw = (g * f) if f is not None else g
     if offset is not None:
         h_raw = h_raw + offset
-    h = np.clip(h_raw, -_H_CLIP, _H_CLIP)
+    h = h_raw
+    _check_finite_result(h, "transformation h")
 
     ns = _neg_score(h, dist)  # (n,) — negative score of log-density
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -3844,7 +3976,8 @@ def _intercept_score_exact(
     h_raw = _shift(h0, X, beta)
     if offset is not None:
         h_raw = h_raw + offset
-    h = np.clip(h_raw, -_H_CLIP, _H_CLIP)
+    h = h_raw
+    _check_finite_result(h, "transformation h")
     result = -_neg_score(h, dist)
     if weights is not None:
         result = weights * result
@@ -3890,9 +4023,9 @@ def _intercept_score_right(
         h_raw_c = _shift(h0_c, X_c, beta)
         if o_c is not None:
             h_raw_c = h_raw_c + o_c
-        h_c = np.clip(h_raw_c, -_H_CLIP, _H_CLIP)
-        log_hazard = dist.logpdf(h_c) - dist.logsf(h_c)
-        vals = -np.exp(np.minimum(log_hazard, _LOG_FLOAT_MAX))
+        h_c = h_raw_c
+        _check_finite_result(h_c, "transformation h")
+        vals = -_tail_weight(h_c, dist, survival=True)
         if w_c is not None:
             vals = w_c * vals
         out[mask_c] = vals
@@ -3939,10 +4072,10 @@ def _intercept_score_left(
         h_raw_c = _shift(h0_c, X_c, beta)
         if o_c is not None:
             h_raw_c = h_raw_c + o_c
-        h_c = np.clip(h_raw_c, -_H_CLIP, _H_CLIP)
-        _logcdf = dist.logcdf
-        log_inv_mills = dist.logpdf(h_c) - _logcdf(h_c)
-        vals = np.exp(np.minimum(log_inv_mills, _LOG_FLOAT_MAX))
+        h_c = h_raw_c
+        _check_finite_result(h_c, "transformation h")
+
+        vals = _tail_weight(h_c, dist, survival=False)
         if w_c is not None:
             vals = w_c * vals
         out[mask_c] = vals
@@ -4004,8 +4137,10 @@ def _intercept_score_interval(
             if f_b is not None:
                 h0_lo = h0_lo * f_b
                 h0_hi = h0_hi * f_b
-            h_lo_b = np.clip(h0_lo + shift_b, -_H_CLIP, _H_CLIP)
-            h_hi_b = np.clip(h0_hi + shift_b, -_H_CLIP, _H_CLIP)
+            h_lo_b = h0_lo + shift_b
+            _check_finite_result(h_lo_b, "transformation h")
+            h_hi_b = h0_hi + shift_b
+            _check_finite_result(h_hi_b, "transformation h")
             log_p_b = _log_diff_ndtr(h_lo_b, h_hi_b, dist=dist)
             vals = _interval_location(h_lo_b, h_hi_b, log_p_b, dist)[0]
             if w_c is not None:
@@ -4023,10 +4158,10 @@ def _intercept_score_interval(
             h0_hi_o = B_hi_o @ theta_b
             if f_o is not None:
                 h0_hi_o = h0_hi_o * f_o
-            h_hi_o = np.clip(h0_hi_o + shift_o, -_H_CLIP, _H_CLIP)
-            _logcdf = dist.logcdf
-            log_inv_mills = dist.logpdf(h_hi_o) - _logcdf(h_hi_o)
-            vals = np.exp(np.minimum(log_inv_mills, _LOG_FLOAT_MAX))
+            h_hi_o = h0_hi_o + shift_o
+            _check_finite_result(h_hi_o, "transformation h")
+
+            vals = _tail_weight(h_hi_o, dist, survival=False)
             if w_c is not None:
                 vals = w_c[only_hi] * vals
             out[rows] = vals
@@ -4042,9 +4177,9 @@ def _intercept_score_interval(
             h0_lo_o = B_lo_o @ theta_b
             if f_o is not None:
                 h0_lo_o = h0_lo_o * f_o
-            h_lo_o = np.clip(h0_lo_o + shift_o, -_H_CLIP, _H_CLIP)
-            log_hazard = dist.logpdf(h_lo_o) - dist.logsf(h_lo_o)
-            vals = -np.exp(np.minimum(log_hazard, _LOG_FLOAT_MAX))
+            h_lo_o = h0_lo_o + shift_o
+            _check_finite_result(h_lo_o, "transformation h")
+            vals = -_tail_weight(h_lo_o, dist, survival=True)
             if w_c is not None:
                 vals = w_c[only_lo] * vals
             out[rows] = vals

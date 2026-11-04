@@ -27,6 +27,6 @@ quadrature instead. Its derivative calibration applies on smooth branches;
 it does not certify Laplace kinks or the exponential support boundary.
 
 Run `pytest tests/test_likelihood_oracle.py`. The Hessian grid is marked `slow`
-and can be excluded with `-m 'not slow'`. The two strict xfails witness the
-upper-tail interval and h-clipping defects; remove each mark when its production
-fix lands. Their independent reference-value calibration remains a passing test.
+and can be excluded with `-m 'not slow'`. The retained normal upper-tail interval and exact h=40.5 witnesses now pass
+without xfail markers after #193 and #194. They remain regression tests against
+the calibrated oracle; the exact witness also matches the valid R evaluation.

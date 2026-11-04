@@ -490,17 +490,25 @@ class TestConvenienceSurface:
         got = fitted_synthetic.hazard(_T_GRID, X=_X_GRID, X_scale=x_s)
         assert_allclose(got, np.exp(h) * hp, rtol=1e-10, atol=1e-14)
 
-    @pytest.mark.filterwarnings("ignore:predict.*exceeds:UserWarning")
     @pytest.mark.parametrize("x_s_value", [-60.0, 60.0])
-    def test_extreme_scaling_stays_finite(
+    def test_extreme_scaling_matches_unclipped_model(
         self, fitted_synthetic: Coxph, x_s_value: float
     ) -> None:
-        """|x_s| large enough to push h past the ±30 clip stays well-defined."""
+        """Extreme scaling may produce an infinite hazard, never a clip floor."""
         x_s = np.full((_T_GRID.size, 1), x_s_value)
-        s = fitted_synthetic.survival(_T_GRID, X=_X_GRID, X_scale=x_s)
-        lam = fitted_synthetic.hazard(_T_GRID, X=_X_GRID, X_scale=x_s)
-        assert np.all(np.isfinite(s)) and np.all((s >= 0.0) & (s <= 1.0))
-        assert np.all(np.isfinite(lam)) and np.all(lam >= 0.0)
+        h, hp = _analytic_h(fitted_synthetic, _T_GRID, _X_GRID, x_s)
+        with np.errstate(over="ignore"):
+            survival = fitted_synthetic.survival(_T_GRID, X=_X_GRID, X_scale=x_s)
+            hazard = fitted_synthetic.hazard(_T_GRID, X=_X_GRID, X_scale=x_s)
+            assert_allclose(survival, np.exp(-np.exp(h)), rtol=1e-12, atol=0)
+            assert_allclose(hazard, np.exp(h) * hp, rtol=1e-12, atol=0)
+        assert_allclose(
+            fitted_synthetic.predict(
+                _T_GRID, X_new=_X_GRID, X_scale_new=x_s, what="loghazard"
+            ),
+            h + np.log(hp),
+            rtol=1e-12,
+        )
 
     @pytest.mark.parametrize("x_s_value", [-1.5, 0.0, 2.0])
     def test_quantile_inverts_survival(

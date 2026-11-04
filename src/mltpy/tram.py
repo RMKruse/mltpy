@@ -41,7 +41,7 @@ from mltpy.basis import (
     OneHotBasis,
     OrdinalBasis,
 )
-from mltpy.likelihood import _H_CLIP, BaseDistribution, _get_dist
+from mltpy.likelihood import BaseDistribution, _get_dist, _log_diff_ndtr
 from mltpy.model import MLT, ConditionalTransformationModel
 from mltpy.optimizer import OptimizerConfig
 from mltpy.variables import CensoringType, OrderedVariable
@@ -1693,18 +1693,13 @@ class Polr(ConditionalTransformationModel):
 
         # Linear predictors at each cutpoint, shape (m, K-1).
         eta = cutpoints[None, :] + xbeta[:, None]
-        eta = np.clip(eta, -_H_CLIP, _H_CLIP)
         dist = _get_dist(self._distribution)
-        cdf = dist.cdf(eta)  # F(θ_k + x'β)
-
-        # P(Y = level_k) = F(θ_k) − F(θ_{k-1}); θ_0=-∞ ⇒ F=0; θ_K=+∞ ⇒ F=1.
-        probs = np.empty((m, K), dtype=np.float64)
-        probs[:, 0] = cdf[:, 0]
-        if K > 2:
-            probs[:, 1 : K - 1] = np.diff(cdf, axis=1)
-        probs[:, K - 1] = 1.0 - cdf[:, K - 2]
-        # Guard against tiny negatives from floating-point rounding.
-        return cast(NDArray[np.float64], np.clip(probs, 0.0, 1.0))
+        # Evaluate tails and interior levels on the same log-probability route
+        # as the ordinal likelihood, retaining representable upper-tail mass.
+        bounds = np.concatenate(
+            [np.full((m, 1), -np.inf), eta, np.full((m, 1), np.inf)], axis=1
+        )
+        return np.exp(_log_diff_ndtr(bounds[:, :-1], bounds[:, 1:], dist))
 
     def predict_class(
         self,
