@@ -53,6 +53,23 @@ fires; the interaction paths omit it.
 `OptimizerConfig.max_iter` and `.tol` apply only to SLSQP / trust-constr; auglag
 has its own outer and inner budgets in `AugLagOptions`.
 
+Every fit backend and Newton-CG polish minimises `F = NLL / W`, with
+`W = sum(weights)` (or `n` without weights). Objective values, gradients,
+Hessians and invalid-trial penalty anchors use unit-sum weights, including
+interaction fits, scaled fits and pinned refits. Absolute stopping thresholds
+and auglag's penalty updates therefore act on the same objective scale under
+a uniform weight multiplier. SLSQP previously minimised `n * F`: its unchanged
+`tol` now bounds changes in `F`, so callers requiring the former accuracy may
+need a smaller value. No tolerance default changes.
+
+Candidate scoring, reported log-likelihood, observed information, row scores
+and profile likelihood ratios retain the original weights. Auglag multipliers
+are restored to original NLL units; `kkt_residual` and `rho_final` remain on
+the solver's `F` scale. Active covariance tests multipliers divided by `W`,
+so a uniform weight multiplier does not change the active rows.
+This objective-scale change does not implement the planned translation-invariant
+stall/invalid-trial rules or the solver-independent final convergence gate.
+
 On the shift path, trust-constr receives `likelihood.hessian` as its objective
 Hessian (#166), evaluated with the objective's weights, offset and scaling.
 With `fixed_params`, it reconstructs the full θ and returns the free/free

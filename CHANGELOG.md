@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- All three fit backends and auglag's Newton-CG polish now minimise
+  `F = NLL / sum(weights)` (`NLL / n` without weights), including shift,
+  interaction, scaling and pinned refits. Gradients, Hessians and penalty
+  anchors use the same scale. Reported likelihood, information, covariance,
+  scores and profile likelihood ratios retain the original statistical units;
+  auglag multipliers retain NLL units, while KKT residuals and penalty parameters
+  use `F`. Active covariance uses weight-normalised multipliers. Fitted values
+  retain the same mathematical target, but numerical estimates, stopping
+  statuses and restart counts can change. SLSQP's unchanged `ftol` now applies
+  to `F` rather than `n * F`, which can reduce accuracy at the same tolerance.
+  Final verification and translation-invariant stopping remain separate fixes.
+  (#201)
+
 - Fits with `random_state=None` now record their freshly drawn seed as
   `OptimizationResult.random_seed` (`model.result_.random_seed`). Reusing it
   with the same data and settings replays restarts bit-identically on the same

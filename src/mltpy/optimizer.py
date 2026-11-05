@@ -20,7 +20,6 @@ from numpy.typing import NDArray
 from scipy.optimize import (
     LinearConstraint,
     NonlinearConstraint,
-    OptimizeResult,
     minimize,
 )
 
@@ -131,9 +130,10 @@ class OptimizerConfig:
         Maximum number of iterations passed to scipy.
     tol:
         Convergence tolerance.  Mapped to ``ftol`` (SLSQP) or ``gtol``
-        (trust-constr).  SLSQP minimises the likelihood under weights
-        normalised to mean 1, so ``ftol`` means the same whatever the scale of
-        ``weights`` (issue #137).
+        (trust-constr). All backends minimise ``F = NLL / sum(weights)``
+        (``NLL / n`` without weights), with gradient and Hessian on that scale.
+        SLSQP's ``ftol`` now applies to ``F``, rather than the historical
+        ``n * F``; the same value can therefore stop at a less accurate point.
     max_restarts:
         Number of *additional* attempts after the first one.  Analogous to
         ``maxtry`` in R's ``mlt()``.  On each restart the starting point is
@@ -236,18 +236,21 @@ class OptimizationResult:
     kkt_residual:
         Final KKT residual reported by the auglag solver — the
         ``max(‖h(θ)‖∞, ‖min(g(θ), μ/ρ)‖∞, ‖∇L_A(θ)‖∞)`` value at the
-        returned ``theta``.  ``None`` for SLSQP / trust-constr fits.
+        solver's final point, using the mean-weight objective ``F``.
+        ``None`` for SLSQP / trust-constr fits.
         Useful when ``converged=False`` to judge how close the run got
         before exhausting its outer-iteration budget.
     rho_final:
-        Final penalty parameter ρ from the PHR auglag solver.  ``None``
+        Final penalty parameter ρ on the ``F`` scale. ``None``
         for SLSQP / trust-constr fits.
     mu_ineq:
-        Final inequality multipliers (≥ 0), shape ``(m_ineq,)``, from the
+        Final inequality multipliers (≥ 0), restored to the original NLL
+        scale, shape ``(m_ineq,)``, from the
         auglag solver.  For shift models ``m_ineq = order``; for interaction
         models ``m_ineq = order * q``.  ``None`` for SLSQP / trust-constr.
     lambda_eq:
-        Final equality multipliers, shape ``(m_eq,)``, from the auglag
+        Final equality multipliers on the original NLL scale, shape
+        ``(m_eq,)``, from the auglag
         solver.  Currently always shape ``(0,)`` for all built-in models
         (no equality constraints are imposed).  ``None`` for SLSQP /
         trust-constr fits.
@@ -476,60 +479,18 @@ def _make_true_nll(
 
 def _solver_weights(
     weights: NDArray[np.float64] | None,
-    solver: Literal["auglag", "slsqp", "trust-constr"],
-) -> tuple[NDArray[np.float64] | None, float]:
-    """Weights a scipy solver's objective is built with, and the factor removed.
+    n: int,
+) -> tuple[NDArray[np.float64], float]:
+    """Unit-sum solver weights and original total W (n without weights).
 
-    SLSQP's stopping test (``ftol``) is absolute in the objective, and its QP
-    subproblem sets the objective gradient against unit-scale monotonicity
-    rows.  A uniform weight ``w`` multiplies the NLL and its gradient by ``w``
-    without moving the MLE, yet from ``w ≈ 1e4`` the stopping test cannot be
-    met in floating point and from ``w ≈ 1e6`` the QP is reported
-    incompatible after one step (issue #137).  Normalising the weights to
-    mean 1 gives SLSQP an objective on the scale of an unweighted fit with
-    the same argmin; uniform weights normalise to exactly 1, so such a fit
-    takes the unweighted fit's path.
-
-    Only the objective the solver sees changes.  Candidates are still scored,
-    and the log-likelihood reported, under the caller's weights.
-
-    The normalisation covers an objective made large by its weights.  An
-    unweighted objective made large by sheer sample size (``|NLL| ≳ 1e6``,
-    millions of rows) still meets an absolute ``ftol``.
-
-    Parameters
-    ----------
-    weights : NDArray[np.float64] | None
-        Validated per-observation weights (finite, non-negative, at least one
-        positive entry), or ``None``.
-    solver : Literal["auglag", "slsqp", "trust-constr"]
-        ``config.solver``.  Only ``"slsqp"`` is normalised: trust-constr and
-        auglag reach the MLE at every weight scale and keep their objective.
-
-    Returns
-    -------
-    tuple[NDArray[np.float64] | None, float]
-        ``(weights / s, s)`` with ``s = mean(weights)`` for a weighted SLSQP
-        fit, otherwise ``(weights, 1.0)``.  The solver's objective times ``s``
-        is the NLL under the caller's weights.
+    All objective values, gradients, Hessians and penalty anchors use these
+    weights. Candidate scoring and statistical inference retain the caller's
+    weights, so normalisation changes stopping units without changing the model.
     """
-    if weights is None or solver != "slsqp":
-        return weights, 1.0
-    scale = float(np.mean(weights))
+    if weights is None:
+        return np.full(n, 1.0 / n), float(n)
+    scale = float(np.sum(weights))
     return weights / scale, scale
-
-
-def _unscale_scipy_result(result: OptimizeResult, scale: float) -> OptimizeResult:
-    """Restore ``.fun`` / ``.jac`` of a scipy result to the caller's weights.
-
-    Multiplies both by ``scale`` (from :func:`_solver_weights`) in place and
-    returns the same ``result``; a no-op when ``scale == 1``.
-    """
-    if scale != 1.0:
-        result.fun = result.fun * scale
-        if getattr(result, "jac", None) is not None:
-            result.jac = result.jac * scale
-    return result
 
 
 def _scipy_options(config: OptimizerConfig) -> dict[str, Any]:
@@ -996,8 +957,8 @@ def optimize(
         all defaults.
     weights:
         Optional finite, non-negative per-observation weights, shape ``(n,)``,
-        with at least one positive entry. Passed unchanged
-        to the likelihood; no normalisation is applied.
+        with at least one positive entry. Solvers use unit-sum weights;
+        reported likelihood and statistical inference retain the original scale.
     offset:
         Optional per-observation offset, shape ``(n,)``.  Added to ``h``
         before distribution calls on every likelihood evaluation.
@@ -1237,9 +1198,9 @@ def _optimize_scipy(
         )
         theta_init[fixed_idx] = fixed_vals
 
-    # SLSQP sees the likelihood under mean-1 weights (issue #137); scoring
-    # below keeps the caller's weights via ``true_nll``.
-    obj_weights, obj_scale = _solver_weights(weights, config.solver)
+    # Only solver callbacks use F; candidate scoring retains the original NLL.
+    n = int(y.n) if isinstance(y, CensoredData) else len(y)
+    obj_weights, _ = _solver_weights(weights, n)
     obj_true_nll = _make_true_nll(
         basis, y, X, censoring, dist, obj_weights, offset, scaling
     )
@@ -1367,17 +1328,14 @@ def _optimize_scipy(
                 # The finite penalty lets BFGS recover from an undefined NLL;
                 # its analytic Hessian is undefined at this start too.
                 hess_try, options_try = None, _scipy_options(config)
-        return _unscale_scipy_result(
-            minimize(
-                obj_used,
-                theta_try,
-                method=config.solver,
-                jac=jac,
-                hess=hess_try,
-                constraints=constraints_used,
-                options=options_try,
-            ),
-            obj_scale,
+        return minimize(
+            obj_used,
+            theta_try,
+            method=config.solver,
+            jac=jac,
+            hess=hess_try,
+            constraints=constraints_used,
+            options=options_try,
         )
 
     def _full_theta(x: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -1540,9 +1498,8 @@ def _optimize_interaction(
             kron, theta, dist, weights=weights, offset=offset, scaling=scaling
         )
 
-    # SLSQP sees the likelihood under mean-1 weights (issue #137); scoring
-    # keeps the caller's weights via ``true_nll``.
-    obj_weights, obj_scale = _solver_weights(weights, config.solver)
+    n = int(y.n) if isinstance(y, CensoredData) else len(y)
+    obj_weights, obj_scale = _solver_weights(weights, n)
     penalty = _infeasible_penalty(
         theta_init,
         lambda t: _interaction_nll(
@@ -1586,7 +1543,7 @@ def _optimize_interaction(
 
     def hess(theta: NDArray[np.float64]) -> NDArray[np.float64]:
         return _hessian_interaction_fd(
-            kron, theta, dist, weights=weights, offset=offset, scaling=scaling
+            kron, theta, dist, weights=obj_weights, offset=offset, scaling=scaling
         )
 
     if config.solver == "auglag":
@@ -1598,6 +1555,7 @@ def _optimize_interaction(
             cm=cm,
             config=config,
             perturb=perturb,
+            obj_scale=obj_scale,
         )
 
     return _interaction_scipy(
@@ -1607,7 +1565,6 @@ def _optimize_interaction(
         cm=cm,
         config=config,
         perturb=perturb,
-        obj_scale=obj_scale,
     )
 
 
@@ -1620,6 +1577,7 @@ def _interaction_auglag(
     cm: Any,
     config: OptimizerConfig,
     perturb: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+    obj_scale: float,
 ) -> OptimizationResult:
     """PHR augmented-Lagrangian path for the interaction basis.
 
@@ -1680,8 +1638,8 @@ def _interaction_auglag(
         n_outer_iter=best_result.n_outer_iter,
         kkt_residual=best_result.kkt_residual,
         rho_final=best_result.rho_final,
-        mu_ineq=best_result.mu_ineq,
-        lambda_eq=best_result.lambda_eq,
+        mu_ineq=best_result.mu_ineq * obj_scale,
+        lambda_eq=best_result.lambda_eq * obj_scale,
         constraint_A_ineq=cm.A_ineq,
         constraint_C_eq=ia_c_eq,
     )
@@ -1695,7 +1653,6 @@ def _interaction_scipy(
     cm: Any,
     config: OptimizerConfig,
     perturb: Callable[[NDArray[np.float64]], NDArray[np.float64]],
-    obj_scale: float,
 ) -> OptimizationResult:
     """SLSQP / trust-constr path for the interaction basis.
 
@@ -1704,8 +1661,6 @@ def _interaction_scipy(
     (Kronecker monotonicity, plus the exponential support rows whose
     right-hand side is ``−offset``) — SLSQP via a ``type='ineq'`` dict and
     trust-constr via a :class:`scipy.optimize.LinearConstraint`.
-    ``obj_scale`` is the factor ``obj`` was divided by
-    (:func:`_solver_weights`); it restores the solver's ``.fun`` / ``.jac``.
     """
     A_ineq = cm.A_ineq
     b_ineq = cm.b_ineq
@@ -1729,16 +1684,13 @@ def _interaction_scipy(
         theta_init,
         config,
         perturb,
-        lambda t: _unscale_scipy_result(
-            minimize(
-                obj,
-                t,
-                method=config.solver,
-                jac=True,
-                constraints=constraints,
-                options=options,
-            ),
-            obj_scale,
+        lambda t: minimize(
+            obj,
+            t,
+            method=config.solver,
+            jac=True,
+            constraints=constraints,
+            options=options,
         ),
         lambda r: bool(r.success),
         lambda r: true_nll(r.x),
@@ -2073,6 +2025,11 @@ def _optimize_auglag(
         intercept_lower = float(cm.b_ineq[support_row])
     true_nll = _make_true_nll(basis, y, X, censoring, dist, weights, offset, scaling)
 
+    n = int(y.n) if isinstance(y, CensoredData) else len(y)
+    obj_weights, obj_scale = _solver_weights(weights, n)
+    obj_true_nll = _make_true_nll(
+        basis, y, X, censoring, dist, obj_weights, offset, scaling
+    )
     # auglag always needs gradients for the L-BFGS-B inner solver
     obj = _make_objective(
         basis,
@@ -2082,10 +2039,10 @@ def _optimize_auglag(
         use_gradient=True,
         base_distribution=base_distribution,
         dist=dist,
-        weights=weights,
+        weights=obj_weights,
         offset=offset,
         scaling=scaling,
-        penalty=_infeasible_penalty(theta_init, true_nll),
+        penalty=_infeasible_penalty(theta_init, obj_true_nll),
     )
     auglag_opts = (
         config.auglag_options if config.auglag_options is not None else AugLagOptions()
@@ -2172,7 +2129,7 @@ def _optimize_auglag(
                 X,
                 censoring,
                 base_distribution,
-                weights=weights,
+                weights=obj_weights,
                 offset=offset,
                 scaling=scaling,
             )
@@ -2212,8 +2169,8 @@ def _optimize_auglag(
         n_outer_iter=best_auglag_result.n_outer_iter,
         kkt_residual=best_auglag_result.kkt_residual,
         rho_final=best_auglag_result.rho_final,
-        mu_ineq=mu_ineq,
-        lambda_eq=best_auglag_result.lambda_eq,
+        mu_ineq=mu_ineq * obj_scale,
+        lambda_eq=best_auglag_result.lambda_eq * obj_scale,
         constraint_A_ineq=a_ineq_report,
         constraint_C_eq=c_eq,
     )

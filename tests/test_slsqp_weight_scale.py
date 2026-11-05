@@ -6,8 +6,7 @@ the objective (``ftol``) and its QP subproblem mixes the objective gradient
 with unit-scale monotonicity rows, so a large objective used to break it:
 ``converged=False`` from ``w ≈ 1e4`` and a one-step exit ("Inequality
 constraints incompatible") near the start point from ``w ≈ 1e6``.  The SLSQP
-paths now minimise the likelihood under weights normalised to mean 1, which
-has the same argmin and the scale of an unweighted fit.
+paths now minimise F = NLL / sum(weights), which has the same argmin.
 """
 
 from __future__ import annotations
