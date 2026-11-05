@@ -33,7 +33,7 @@ jobs:
         run: ruff check src/ tests/
 
       - name: mypy
-        run: mypy src/mltpy --strict
+        run: mypy src/mltpy tests/_solver_checker.py tests/test_solver_checker.py --strict
 
   # ---------------------------------------------------------------------------
   # Job 2: Test matrix
