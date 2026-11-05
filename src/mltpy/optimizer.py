@@ -50,6 +50,7 @@ from mltpy.likelihood import (
     _InteractionDesign,
     _negative_log_likelihood_from_dist,
     _validate_likelihood_input,
+    _validate_weights_offset,
 )
 from mltpy.likelihood import (
     hessian as _hessian,
@@ -632,11 +633,47 @@ def _initial_theta(
     return cast(NDArray[np.float64], np.concatenate(parts))
 
 
+def _validate_parameter_pins(
+    config: OptimizerConfig, n_params: int, total_params: int
+) -> None:
+    """Reject conflicting equality pins before constructing a solver problem."""
+    pins = dict(config.fixed_params or {})
+    bad = sorted(i for i in pins if not (0 <= i < total_params))
+    if bad:
+        raise ValueError(
+            f"fixed_params indices must lie in [0, {total_params}); "
+            f"got out-of-range indices {bad}."
+        )
+    for i, fixed_value in pins.items():
+        if not np.isfinite(fixed_value):
+            raise ValueError(f"fixed_params[{i}] must be finite, got {fixed_value}.")
+    for i, name, value in (
+        (0, "lower", config.lower),
+        (n_params - 1, "upper", config.upper),
+    ):
+        if value is not None:
+            if not np.isfinite(value):
+                raise ValueError(f"{name} must be finite, got {value}.")
+            if i in pins and pins[i] != value:
+                raise ValueError(
+                    f"fixed_params[{i}] must equal {name}={value}, got {pins[i]}."
+                )
+            pins[i] = value
+    basis_indices = sorted(i for i in pins if i < n_params)
+    for left, right in zip(basis_indices, basis_indices[1:]):
+        if pins[left] > pins[right]:
+            raise ValueError(
+                "lower, upper and fixed_params must preserve monotonicity: "
+                f"expected theta[{left}] <= theta[{right}], "
+                f"got {pins[left]} > {pins[right]}."
+            )
+
+
 def _fixed_params_split(
     fixed_params: dict[int, float],
     total_params: int,
 ) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.float64]]:
-    """Validate a ``fixed_params`` mapping and split it into index/value arrays.
+    """Split a validated ``fixed_params`` mapping into index/value arrays.
 
     Used by the SLSQP / trust-constr branch of :func:`optimize` to reduce the
     problem to its free subvector (issue #86).  The auglag path keeps the
@@ -649,7 +686,7 @@ def _fixed_params_split(
     fixed_params:
         ``{index: value}`` pin mapping.  Caller is expected to gate on falsy
         values (``if config.fixed_params:``) so an empty dict never reaches
-        this function.
+        this function. Validated by :func:`optimize` before dispatch.
     total_params:
         Length of the full parameter vector ``[theta_b | beta | gamma]``.
 
@@ -662,19 +699,7 @@ def _fixed_params_split(
         * ``fixed_idx`` — sorted ``np.intp`` indices that ARE pinned.
         * ``fixed_vals`` — pin values in the same order as ``fixed_idx``.
 
-    Raises
-    ------
-    ValueError
-        If any index lies outside ``[0, total_params)``.  Message contains
-        ``"out-of-range"`` to match the auglag-path validation text so a
-        single test pattern covers both branches.
     """
-    bad = sorted(i for i in fixed_params if not (0 <= i < total_params))
-    if bad:
-        raise ValueError(
-            f"fixed_params indices must lie in [0, {total_params}); "
-            f"got out-of-range indices {bad}."
-        )
     fixed_idx = np.array(sorted(fixed_params.keys()), dtype=np.intp)
     fixed_vals = np.array([float(fixed_params[i]) for i in fixed_idx], dtype=np.float64)
     free_mask = np.ones(total_params, dtype=bool)
@@ -961,7 +986,8 @@ def optimize(
         Optimisation settings.  Defaults to :class:`OptimizerConfig` with
         all defaults.
     weights:
-        Optional per-observation weights, shape ``(n,)``.  Passed unchanged
+        Optional finite, non-negative per-observation weights, shape ``(n,)``,
+        with at least one positive entry. Passed unchanged
         to the likelihood; no normalisation is applied.
     offset:
         Optional per-observation offset, shape ``(n,)``.  Added to ``h``
@@ -977,6 +1003,9 @@ def optimize(
 
     Raises
     ------
+    ValueError
+        If weights are invalid, or boundary and fixed-parameter pins are
+        nonfinite, out of range or inconsistent with each other or monotonicity.
     NotImplementedError
         For an :class:`~mltpy.basis.InteractionBasis` when ``y`` is a
         :class:`~mltpy.variables.CensoredData` with censored rows (the
@@ -997,6 +1026,8 @@ def optimize(
     """
     # Fail fast for unsupported base distributions before entering scipy.
     dist = _get_dist(base_distribution)
+    n = int(y.n) if isinstance(y, CensoredData) else len(y)
+    weights, offset = _validate_weights_offset(weights, offset, n)
     _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     if config is None:
         config = OptimizerConfig()
@@ -1041,6 +1072,7 @@ def optimize(
     q_s = scaling.shape[1] if scaling is not None else 0
     n_params = basis.order + 1
     total_params = n_params + (X.shape[1] if X is not None else 0) + q_s
+    _validate_parameter_pins(config, n_params, total_params)
     nonneg_lower = base_distribution == "exponential"
 
     if isinstance(config.random_state, np.random.Generator):
@@ -1144,8 +1176,15 @@ def _optimize_scipy(
     # ``NonlinearConstraint`` with the analytic Jacobian (issue #116).
     constraints = build_constraints(
         n_params,
-        lower=config.lower,
-        upper=config.upper,
+        # A boundary eliminated by fixed_params would leave a zero equality row.
+        lower=None
+        if config.fixed_params and 0 in config.fixed_params
+        else config.lower,
+        upper=(
+            None
+            if config.fixed_params and n_params - 1 in config.fixed_params
+            else config.upper
+        ),
         solver=solver,
         total_params=total_params,
         nonneg_lower=nonneg_lower,
@@ -1972,12 +2011,6 @@ def _optimize_auglag(
     # already satisfies the new equalities (cuts down auglag's outer-loop
     # multiplier-update count).
     if config.fixed_params:
-        bad = [i for i in config.fixed_params if not (0 <= i < total_params)]
-        if bad:
-            raise ValueError(
-                f"fixed_params indices must lie in [0, {total_params}); "
-                f"got out-of-range indices {bad}."
-            )
         extra_rows = np.zeros((len(config.fixed_params), total_params))
         extra_rhs = np.empty(len(config.fixed_params), dtype=np.float64)
         for row, (idx, val) in enumerate(config.fixed_params.items()):
