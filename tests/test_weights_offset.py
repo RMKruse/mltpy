@@ -15,12 +15,16 @@ from __future__ import annotations
 
 import pathlib
 
+import _likelihood_oracle as O
 import numpy as np
 import pytest
 
-from mltpy import MLT, CensoredData
+from mltpy import MLT, CensoredData, ConditionalTransformationModel
+from mltpy.basis import BernsteinBasis, InteractionBasis, LogBasis, OrdinalBasis
 from mltpy.likelihood import (
     _validate_weights_offset,
+    hessian,
+    intercept_score,
     log_likelihood,
     negative_log_likelihood,
     score_matrix,
@@ -30,6 +34,485 @@ from mltpy.tram import BoxCox, Colr, Coxph
 from mltpy.variables import CensoringType
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
+
+
+def _oracle_scores(d: O.Design, theta: O.Arr) -> O.Arr:
+    gradient = O.grad_richardson if d.link == "laplace" else O.grad_complex_step
+    scores = np.empty((d.n, len(theta)))
+    for i in range(d.n):
+
+        def row(t: O.CArr) -> O.Scalar:
+            weight = 1.0 if d.weights is None else d.weights[i]
+            return O.row_loglik(d, t)[i] * weight
+
+        scores[i] = gradient(row, theta)
+    return scores
+
+
+@pytest.mark.parametrize(
+    "censoring", [CensoringType.RIGHT, CensoringType.LEFT, CensoringType.INTERVAL]
+)
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("link", O.LINKS)
+def test_zero_weight_censored_rows(
+    link: str, scaled: bool, censoring: CensoringType
+) -> None:
+    exact = np.array([0.3, 0.0, np.nan, np.nan, np.nan, np.nan])
+    lo = np.array([0.3, 0.0, 0.4, 0.5, 0.2, 0.2])
+    hi = np.array([0.3, 0.0, np.inf, np.inf, 0.7, 0.7])
+    if censoring is CensoringType.LEFT:
+        lo[2:] = -np.inf
+        hi[2:] = 0.6
+    elif censoring is CensoringType.RIGHT:
+        hi[2:] = np.inf
+    else:
+        lo = np.append(lo, [-np.inf, -np.inf])
+        hi = np.append(hi, [0.6, 0.6])
+        exact = np.append(exact, [np.nan, np.nan])
+    n = len(exact)
+    weights = np.tile([2.0, 0.0], n // 2)
+    X = np.ones((n, 1))
+    scaling = np.linspace(-0.2, 0.2, n)[:, None] if scaled else None
+    offset = np.zeros(n)
+    # Exponential has literal zero probabilities below its support; the EV
+    # links have zero tails at these otherwise finite parameter values.
+    offset[3::2] = -1000.0 if link in ("exponential", "max_extreme_value") else 1000.0
+    theta = np.array([0.0, 0.0, 2.0, 0.1] + ([0.2] if scaled else []))
+    cd = CensoredData(exact, lo, hi)
+    active = weights > 0
+    basis = BernsteinBasis(2, (0.0, 1.0))
+    d = O.Design(
+        link,
+        2,
+        basis.support,
+        exact[active],
+        lo[active],
+        hi[active],
+        X=X[active],
+        Xs=None if scaling is None else scaling[active],
+        offset=offset[active],
+        weights=weights[active],
+    )
+
+    def objective(t: O.CArr) -> O.Scalar:
+        return O.mean_nll(d, t) * d.W
+
+    kwargs = dict(
+        X=X,
+        weights=weights,
+        offset=offset,
+        scaling=scaling,
+        censoring=censoring,
+        base_distribution=link,
+    )
+    value, grad = negative_log_likelihood(theta, basis, cd, gradient=True, **kwargs)
+    np.testing.assert_allclose(value, objective(theta), rtol=1e-6, atol=1e-10)
+    assert log_likelihood(theta, basis, cd, **kwargs) == -value
+    assert negative_log_likelihood(theta, basis, cd, **kwargs) == value
+    reference_grad = O.grad_richardson if link == "laplace" else O.grad_complex_step
+    expected_grad = reference_grad(objective, theta)
+    np.testing.assert_allclose(grad, expected_grad, rtol=1e-6, atol=1e-10)
+    expected_hess = (
+        O.hess_richardson_of_grad(lambda t: O.grad_richardson(objective, t), theta)
+        if link == "laplace"
+        else O.hess_cs_richardson(objective, theta)
+    )
+    np.testing.assert_allclose(
+        hessian(theta, basis, cd, **kwargs), expected_hess, rtol=1e-6, atol=1e-8
+    )
+    scores = score_matrix(theta, basis, cd, **kwargs)
+    np.testing.assert_array_equal(scores[~active], 0.0)
+    np.testing.assert_allclose(
+        scores[active], _oracle_scores(d, theta), rtol=1e-6, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        scores.sum(axis=0), -expected_grad, rtol=1e-6, atol=1e-10
+    )
+    intercept = intercept_score(theta, basis, cd, **kwargs)
+    np.testing.assert_array_equal(intercept[~active], 0.0)
+    np.testing.assert_allclose(intercept, scores[:, 3], rtol=1e-6, atol=1e-10)
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.parametrize("encoded", [False, True])
+@pytest.mark.parametrize("middle", [0.0, -0.2])
+def test_zero_weight_invalid_exact_jacobian(
+    scaled: bool, encoded: bool, middle: float
+) -> None:
+    # h(y) = 2*y**2: h'(0) = 0 is irrelevant only on the weight-zero row.
+    basis = BernsteinBasis(2, (0.0, 1.0))
+    theta = np.array([0.0, middle, 2.0] + ([10.0] if scaled else []))
+    y = np.array([0.3, 0.0, 0.7])
+    weights = np.array([2.0, 0.0, 0.5])
+    active = weights > 0
+    scaling = np.array([[0.0], [1e308], [0.0]]) if scaled else None
+    response = CensoredData.from_exact(y) if encoded else y
+    d = O.Design(
+        "normal",
+        2,
+        basis.support,
+        y[active],
+        y[active],
+        y[active],
+        weights=weights[active],
+        Xs=None if scaling is None else scaling[active],
+    )
+
+    def objective(t: O.CArr) -> O.Scalar:
+        return O.mean_nll(d, t) * d.W
+
+    expected_value = objective(theta)
+    expected_grad = O.grad_complex_step(objective, theta)
+    expected_hess = O.hess_cs_richardson(objective, theta)
+
+    np.testing.assert_allclose(
+        log_likelihood(theta, basis, response, weights=weights, scaling=scaling),
+        -expected_value,
+    )
+    value, grad = negative_log_likelihood(
+        theta,
+        basis,
+        response,
+        weights=weights,
+        scaling=scaling,
+        gradient=True,
+    )
+    np.testing.assert_allclose(value, expected_value)
+    np.testing.assert_allclose(grad, expected_grad, rtol=1e-6, atol=1e-10)
+    np.testing.assert_allclose(
+        hessian(theta, basis, response, weights=weights, scaling=scaling),
+        expected_hess,
+        rtol=1e-6,
+        atol=1e-10,
+    )
+    scores = score_matrix(theta, basis, response, weights=weights, scaling=scaling)
+    assert scores.shape == (3, len(theta))
+    np.testing.assert_array_equal(scores[~active], 0.0)
+    np.testing.assert_allclose(
+        scores[active], _oracle_scores(d, theta), rtol=1e-6, atol=1e-10
+    )
+    np.testing.assert_allclose(scores.sum(axis=0), -expected_grad)
+    np.testing.assert_array_equal(
+        intercept_score(theta, basis, response, weights=weights, scaling=scaling)[
+            ~active
+        ],
+        0.0,
+    )
+
+
+@pytest.mark.parametrize("kind", ["left", "right", "both"])
+@pytest.mark.parametrize(
+    "link", ["normal", "min_extreme_value", "max_extreme_value", "exponential"]
+)
+def test_zero_weight_truncation(link: str, kind: str) -> None:
+    exact = np.array([0.4, 0.4, np.nan, np.nan])
+    lo = np.array(
+        [
+            0.4,
+            0.4,
+            -np.inf if kind == "right" else 0.5,
+            -np.inf if kind == "right" else 0.5,
+        ]
+    )
+    hi = np.array(
+        [0.4, 0.4, np.inf if kind == "left" else 0.7, np.inf if kind == "left" else 0.7]
+    )
+    tl = None if kind == "right" else np.full(4, 0.1)
+    tu = None if kind == "left" else np.full(4, 0.9)
+    cd = CensoredData(exact, lo, hi, trunc_lower=tl, trunc_upper=tu)
+    weights = np.array([0.3, 0.0, 2.0, 0.0])
+    active = weights > 0
+    X = np.ones((4, 1))
+    bad_offset = -1000.0 if link in ("exponential", "max_extreme_value") else 1000.0
+    offset = np.array([0.0, bad_offset, 0.0, bad_offset])
+    basis = BernsteinBasis(1, (0.0, 1.0))
+    theta = np.array([0.5, 2.0, 0.1])
+    d = O.Design(
+        link,
+        1,
+        basis.support,
+        exact[active],
+        lo[active],
+        hi[active],
+        X=X[active],
+        offset=offset[active],
+        weights=weights[active],
+        tl=None if tl is None else tl[active],
+        tu=None if tu is None else tu[active],
+    )
+
+    def objective(t: O.CArr) -> O.Scalar:
+        return O.mean_nll(d, t) * d.W
+
+    kwargs = dict(
+        X=X,
+        weights=weights,
+        offset=offset,
+        censoring=CensoringType.INTERVAL,
+        base_distribution=link,
+    )
+    value, grad = negative_log_likelihood(theta, basis, cd, gradient=True, **kwargs)
+    np.testing.assert_allclose(value, objective(theta), rtol=1e-6, atol=1e-10)
+    assert log_likelihood(theta, basis, cd, **kwargs) == -value
+    np.testing.assert_allclose(
+        grad, O.grad_complex_step(objective, theta), rtol=1e-6, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        hessian(theta, basis, cd, **kwargs),
+        O.hess_cs_richardson(objective, theta),
+        rtol=1e-6,
+        atol=1e-9,
+    )
+    scores = score_matrix(theta, basis, cd, **kwargs)
+    np.testing.assert_array_equal(scores[~active], 0.0)
+    np.testing.assert_allclose(
+        scores[active], _oracle_scores(d, theta), rtol=1e-6, atol=1e-10
+    )
+    np.testing.assert_allclose(scores.sum(axis=0), -grad, rtol=1e-6, atol=1e-10)
+    intercept = intercept_score(theta, basis, cd, **kwargs)
+    np.testing.assert_array_equal(intercept[~active], 0.0)
+    np.testing.assert_allclose(intercept, scores[:, 2], rtol=1e-6, atol=1e-10)
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+@pytest.mark.filterwarnings("ignore:scaling= with InteractionBasis:UserWarning")
+def test_zero_weight_interaction(scaled: bool) -> None:
+    basis = InteractionBasis(
+        BernsteinBasis(2, (0.0, 1.0)), BernsteinBasis(1, (0.0, 1.0))
+    )
+    theta = np.array([0.0, 0.0, 0.0, 0.0, 2.0, 3.0] + ([10.0] if scaled else []))
+    y = np.array([0.3, 0.0, 0.7])
+    X = np.array([[0.2], [0.5], [0.8]])
+    weights = np.array([2.0, 0.0, 0.5])
+    active = weights > 0
+    scaling = np.array([[0.1], [1e308], [-0.1]]) if scaled else None
+    A, D = O.bernstein(y[active], 2, (0.0, 1.0))
+    B = np.column_stack([1 - X[active, 0], X[active, 0]])
+    design = np.einsum("ij,ik->ijk", A, B).reshape(2, 6)
+    derivative = np.einsum("ij,ik->ijk", D, B).reshape(2, 6)
+
+    def objective(t: O.CArr) -> O.Scalar:
+        f = np.exp(0.5 * scaling[active] @ t[6:]) if scaled else 1.0
+        h = (design @ t[:6]) * f
+        hp = (derivative @ t[:6]) * f
+        return -np.sum(weights[active] * (O.logpdf(h, "normal") + np.log(hp)))
+
+    kwargs = dict(X=X, weights=weights, scaling=scaling)
+    value, grad = negative_log_likelihood(theta, basis, y, gradient=True, **kwargs)
+    np.testing.assert_allclose(value, objective(theta), rtol=1e-6, atol=1e-10)
+    assert log_likelihood(theta, basis, y, **kwargs) == -value
+    assert negative_log_likelihood(theta, basis, y, **kwargs) == value
+    np.testing.assert_allclose(
+        grad, O.grad_complex_step(objective, theta), rtol=1e-6, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        hessian(theta, basis, y, **kwargs),
+        O.hess_cs_richardson(objective, theta),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    scores = score_matrix(theta, basis, y, **kwargs)
+    np.testing.assert_array_equal(scores[~active], 0.0)
+    np.testing.assert_allclose(scores.sum(axis=0), -grad, rtol=1e-6, atol=1e-10)
+
+
+@pytest.mark.parametrize("interacting", [False, True])
+def test_fit_ignores_zero_weight_numerical_overflow(interacting: bool) -> None:
+    rng = np.random.default_rng(195)
+    y = rng.uniform(0.1, 0.9, 50)
+    X = rng.uniform(0.1, 0.9, (50, 1))
+    weights = np.ones(50)
+    weights[1] = 0.0
+    offset = np.zeros(50)
+    offset[1] = 1e308
+    # The interacting fit uses the optimizer's cached-design route.
+    basis = BernsteinBasis(2, (0.0, 1.0))
+    if interacting:
+        basis = InteractionBasis(basis, BernsteinBasis(1, (0.0, 1.0)))
+    model = ConditionalTransformationModel(basis).fit(y, X, weights, offset)
+    assert np.isfinite(model.score(y, X, weights, offset))
+    np.testing.assert_array_equal(model.estfun()[1], 0.0)
+
+
+def test_zero_weight_row_still_constrains_fitting_setup() -> None:
+    # The last row forces h(0) >= 3 through its offset, despite weight zero.
+    y = np.array([0.2, 0.4, 0.6, 0.8])
+    weights = np.array([1.0, 1.0, 1.0, 0.0])
+    model = MLT(order=1, support=(0.0, 1.0), base_distribution="exponential").fit(
+        y,
+        weights=weights,
+        offset=np.array([0.0, 0.0, 0.0, -3.0]),
+    )
+    assert model.theta_[0] >= 3.0 - 1e-6
+    assert model.n_obs_ == 4
+    np.testing.assert_array_equal(model.weights_, weights)
+    np.testing.assert_array_equal(model.estfun()[3], 0.0)
+
+
+@pytest.mark.parametrize(
+    "evaluate",
+    [log_likelihood, negative_log_likelihood, hessian, score_matrix, intercept_score],
+)
+@pytest.mark.parametrize(
+    "bad_weights", [[1.0, -1.0], [1.0, np.nan], [1.0, np.inf], [0.0, 0.0]]
+)
+def test_likelihood_entry_points_reject_invalid_weights(evaluate, bad_weights) -> None:
+    with pytest.raises(ValueError, match="weights"):
+        evaluate(
+            np.array([0.0, 1.0]),
+            BernsteinBasis(1, (0.0, 1.0)),
+            np.array([0.3, 0.6]),
+            weights=np.array(bad_weights),
+        )
+
+
+@pytest.mark.parametrize(
+    "evaluate",
+    [log_likelihood, negative_log_likelihood, hessian, score_matrix, intercept_score],
+)
+def test_zero_weight_row_does_not_bypass_offset_validation(evaluate) -> None:
+    with pytest.raises(ValueError, match="offset must be finite"):
+        evaluate(
+            np.array([0.0, 1.0]),
+            BernsteinBasis(1, (0.0, 1.0)),
+            np.array([0.3, 0.6]),
+            weights=np.array([1.0, 0.0]),
+            offset=np.array([0.0, np.nan]),
+        )
+
+
+def test_zero_weight_row_does_not_bypass_observation_validation() -> None:
+    with pytest.raises(ValueError, match="lower must be <= upper"):
+        cd = CensoredData(
+            np.array([0.3, np.nan]), np.array([0.3, 0.6]), np.array([0.3, 0.5])
+        )
+        MLT(censoring=CensoringType.INTERVAL).fit(cd, weights=np.array([1.0, 0.0]))
+    with pytest.raises(ValueError, match="outside support"):
+        MLT().fit(np.array([0.3, 2.0]), weights=np.array([1.0, 0.0]))
+
+
+@pytest.mark.parametrize(
+    "evaluate",
+    [log_likelihood, negative_log_likelihood, hessian, score_matrix, intercept_score],
+)
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "support",
+        "response",
+        "covariate",
+        "scaling",
+        "zero_width",
+        "exact_inf",
+        "declaration",
+    ],
+)
+def test_zero_weight_rows_still_validate_direct_inputs(evaluate, invalid: str) -> None:
+    y = np.array([0.3, 0.6])
+    X = np.ones((2, 1))
+    scaling = np.zeros((2, 1))
+    if invalid == "support":
+        y = CensoredData.right_censored(np.array([0.3, 2.0]), np.array([False, True]))
+    elif invalid == "response":
+        y[1] = np.nan
+    elif invalid == "covariate":
+        X[1] = np.nan
+    elif invalid == "zero_width":
+        y = CensoredData(
+            np.array([0.3, np.nan]), np.array([0.3, 0.6]), np.array([0.3, 0.6])
+        )
+    elif invalid == "exact_inf":
+        y = CensoredData.from_exact(np.array([0.3, np.inf]))
+    elif invalid == "declaration":
+        y = CensoredData.right_censored(y, np.array([False, True]))
+    else:
+        scaling[1] = np.nan
+    with pytest.raises(ValueError):
+        evaluate(
+            np.array([0.0, 1.0, 0.0, 0.0]),
+            BernsteinBasis(1, (0.0, 1.0)),
+            y,
+            X=X,
+            scaling=scaling,
+            censoring=CensoringType.NONE
+            if invalid == "declaration"
+            else CensoringType.RIGHT,
+            weights=np.array([1.0, 0.0]),
+        )
+
+
+@pytest.mark.parametrize("interacting", [False, True])
+def test_zero_weight_rows_skip_basis_derivative_overflow(interacting: bool) -> None:
+    basis = LogBasis(support=(1e-321, 1.0))
+    theta = np.array([1.0])
+    y = np.array([0.3, 1e-320])
+    weights = np.array([1.0, 0.0])
+    kwargs = {}
+    if interacting:
+        basis = InteractionBasis(basis, BernsteinBasis(1, (0.0, 1.0)))
+        theta = np.array([1.0, 1.0])
+        kwargs = dict(X=np.array([[0.2], [0.8]]))
+    active_kwargs = {k: v[:1] for k, v in kwargs.items()}
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        for evaluate in (
+            log_likelihood,
+            negative_log_likelihood,
+            hessian,
+            score_matrix,
+        ):
+            result = evaluate(theta, basis, y, weights=weights, **kwargs)
+            expected = evaluate(theta, basis, y[:1], **active_kwargs)
+            if evaluate is score_matrix:
+                np.testing.assert_allclose(result[:1], expected, rtol=1e-6, atol=1e-10)
+                np.testing.assert_array_equal(result[1:], 0.0)
+            else:
+                np.testing.assert_allclose(result, expected, rtol=1e-6, atol=1e-10)
+        value, grad = negative_log_likelihood(
+            theta, basis, y, weights=weights, gradient=True, **kwargs
+        )
+        ref_value, ref_grad = negative_log_likelihood(
+            theta, basis, y[:1], gradient=True, **active_kwargs
+        )
+        assert value == ref_value
+        np.testing.assert_allclose(grad, ref_grad, rtol=1e-6, atol=1e-10)
+
+
+@pytest.mark.parametrize(
+    "evaluate", [log_likelihood, negative_log_likelihood, hessian, score_matrix]
+)
+def test_zero_weight_interaction_still_validates_covariates(evaluate) -> None:
+    basis = InteractionBasis(
+        BernsteinBasis(1, (0.0, 1.0)), BernsteinBasis(1, (0.0, 1.0))
+    )
+    with pytest.raises(ValueError, match="X.*nan"):
+        evaluate(
+            np.array([0.0, 0.0, 1.0, 1.0]),
+            basis,
+            np.array([0.3, 0.6]),
+            X=np.array([[0.2], [np.nan]]),
+            weights=np.array([1.0, 0.0]),
+        )
+
+
+@pytest.mark.parametrize(
+    "evaluate",
+    [log_likelihood, negative_log_likelihood, hessian, score_matrix, intercept_score],
+)
+def test_zero_weight_ordinal_rows_still_validate_cut_positions(evaluate) -> None:
+    cd = CensoredData(
+        exact=np.array([np.nan, np.nan]),
+        lower=np.array([-np.inf, 0.5]),
+        upper=np.array([1.0, 1.5]),
+    )
+    with pytest.raises(ValueError, match="integer cut positions"):
+        evaluate(
+            np.array([0.0, 1.0]),
+            OrdinalBasis(K=3),
+            cd,
+            weights=np.array([1.0, 0.0]),
+            censoring=CensoringType.INTERVAL,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Helpers
