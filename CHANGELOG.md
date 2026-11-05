@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Exponential `trust-constr` fits with observation-wise support constraints
+  use CSR constraint Jacobians and the `AugmentedSystem` factorization, avoiding
+  SciPy's quadratic dense slack block. This includes scaled nonlinear rows,
+  interaction models and pinned refits. Other fits retain their dense routing.
+  The feasible set is unchanged; estimates can move at the gradient stopping
+  tolerance. Independent convergence verification remains a separate fix. (#210)
+
 - All three fit backends and auglag's Newton-CG polish now minimise
   `F = NLL / sum(weights)` (`NLL / n` without weights), including shift,
   interaction, scaling and pinned refits. Gradients, Hessians and penalty
