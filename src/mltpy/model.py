@@ -820,8 +820,9 @@ class ConditionalTransformationModel:
             last ``q`` entries of ``theta_`` are regression coefficients.
         weights:
             Optional non-negative per-observation weights of shape ``(n,)``.
-            The weighted log-likelihood ``Σ w_i · ℓ_i`` is maximised; no
-            normalisation is applied.  ``None`` is equivalent to all-ones.
+            The weighted log-likelihood ``Σ w_i · ℓ_i`` is maximised. Solvers
+            use its mean per unit weight; reporting and inference use the
+            original weights. ``None`` is equivalent to all-ones.
             Zero-weight rows contribute nothing to likelihoods or scores,
             but still undergo validation and participate in fitting setup
             (support, constraints and initialization). Filter rows before
@@ -1909,7 +1910,7 @@ class ConditionalTransformationModel:
             K = \\begin{bmatrix} H & A_a^\\top \\\\ A_a & 0 \\end{bmatrix},
 
         where ``A_a`` collects the rows of ``_A_ineq_`` whose KKT multiplier
-        (``result_.mu_ineq``) exceeds :attr:`_ACTIVE_CONSTRAINT_TOL`.  For a
+        (``result_.mu_ineq / W``) exceeds :attr:`_ACTIVE_CONSTRAINT_TOL`. For a
         non-singular ``H`` this equals the standard projection
         ``H⁻¹ − H⁻¹A_aᵀ(A_a H⁻¹A_aᵀ)⁻¹A_a H⁻¹``; it is the ρ→∞ limit of the
         penalty form ``(H + ρ·A_aᵀA_a)⁻¹`` and matches R ``mlt::vcov.mlt`` on
@@ -1928,9 +1929,15 @@ class ConditionalTransformationModel:
             self._A_ineq_ is None
             or self.result_ is None
             or self.result_.mu_ineq is None
+            or self.n_obs_ is None
         ):
             return None
-        active_mask = self.result_.mu_ineq > self._ACTIVE_CONSTRAINT_TOL
+        W = (
+            float(self.n_obs_)
+            if self._weights_train_ is None
+            else float(np.sum(self._weights_train_))
+        )
+        active_mask = self.result_.mu_ineq / W > self._ACTIVE_CONSTRAINT_TOL
         if not np.any(active_mask):
             return None
         A_active = self._A_ineq_[active_mask, :]

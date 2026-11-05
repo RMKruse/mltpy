@@ -159,7 +159,6 @@ def test_interaction_scipy_omits_empty_rows(
         cm=build_constraint_matrices(1),
         config=OptimizerConfig(solver=solver, max_restarts=0),
         perturb=lambda t: t,
-        obj_scale=1.0,
     )
     assert result.converged
     assert_allclose(result.theta, [0.0], rtol=0, atol=1e-8)
