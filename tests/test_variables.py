@@ -109,9 +109,14 @@ class TestCensoredDataIntervalCensored:
         assert cd.n_censored == 3
         assert cd.is_interval_censored_mask.all()
 
-    def test_equal_bounds_allowed(self):
-        # degenerate interval = point mass
-        cd = CensoredData.interval_censored(np.array([1.0]), np.array([1.0]))
+    def test_equal_bounds_rejected(self):
+        with pytest.raises(ValueError, match="positive width"):
+            CensoredData.interval_censored(np.array([1.0]), np.array([1.0]))
+
+    def test_narrow_positive_width_allowed(self):
+        cd = CensoredData.interval_censored(
+            np.array([1.0]), np.array([np.nextafter(1.0, np.inf)])
+        )
         assert cd.is_interval_censored_mask[0]
 
     def test_inverted_bounds_raises(self):

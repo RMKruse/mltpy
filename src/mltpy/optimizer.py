@@ -1038,6 +1038,9 @@ def optimize(
             nonneg_lower=base_distribution == "exponential",
         )
 
+    if isinstance(y, CensoredData):
+        y._validate_censoring(censoring)
+
     # ADR 0005 Decision 2 — under scaling the exponential support rule
     # h(a|x_i) ≥ 0 reads θ_b[0]·f_i + x_i·β ≥ −offset_i with
     # f_i = exp(0.5·x_s,i·γ).  Without a shift block and with a zero offset

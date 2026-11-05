@@ -29,7 +29,7 @@ class CensoredData:
     * **Exact**:           ``exact[i]`` is finite
     * **Right-censored**:  ``exact[i]`` is NaN, ``lower[i]`` finite, ``upper[i]`` = +inf
     * **Left-censored**:   ``exact[i]`` is NaN, ``lower[i]`` = -inf, ``upper[i]`` finite
-    * **Interval-censored**: ``exact[i]`` is NaN, both bounds finite
+    * **Interval-censored**: ``exact[i]`` is NaN, both bounds finite, lower < upper
 
     Truncation bounds constrain the *observable* range: only observations
     inside ``[trunc_lower[i], trunc_upper[i]]`` can appear in the sample.
@@ -64,6 +64,14 @@ class CensoredData:
             raise ValueError("exact, lower, and upper must all have the same length")
         if np.any(self.lower > self.upper):
             raise ValueError("lower must be <= upper for every observation")
+        zero_width = self.is_interval_censored_mask & (self.lower == self.upper)
+        if np.any(zero_width):
+            i = int(np.flatnonzero(zero_width)[0])
+            raise ValueError(
+                f"CensoredData row {i} bounds must have positive width; "
+                f"got lower=upper={self.lower[i]}. "
+                "Encode exact observations with a finite exact value or from_exact()."
+            )
         if self.trunc_lower is not None:
             self.trunc_lower = np.asarray(self.trunc_lower, dtype=float)
             if len(self.trunc_lower) != n:
@@ -113,6 +121,26 @@ class CensoredData:
                     f"trunc_upper[{first}]={tu[first]!r} "
                     f"({len(bad)} row(s) violate the constraint)."
                 )
+
+    def _validate_censoring(self, censoring: CensoringType) -> None:
+        """Reject rows the declared likelihood would otherwise omit."""
+        allowed = self.is_exact_mask
+        if censoring in (CensoringType.RIGHT, CensoringType.INTERVAL):
+            allowed = allowed | self.is_right_censored_mask
+        if censoring in (CensoringType.LEFT, CensoringType.INTERVAL):
+            allowed = allowed | self.is_left_censored_mask
+        if censoring is CensoringType.INTERVAL:
+            allowed = allowed | (
+                self.is_interval_censored_mask & (self.lower < self.upper)
+            )
+        if np.any(~allowed):
+            i = int(np.flatnonzero(~allowed)[0])
+            raise ValueError(
+                f"CensoredData row {i} is incompatible with "
+                f"censoring={censoring.name}; "
+                f"got exact={self.exact[i]}, lower={self.lower[i]}, "
+                f"upper={self.upper[i]}."
+            )
 
     # ------------------------------------------------------------------
     # Constructors

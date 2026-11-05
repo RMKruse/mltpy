@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Reject `CensoredData` rows incompatible with the declared censoring regime
+  before optimization and in direct likelihoods, derivatives and scores,
+  including zero-weight rows and inherited tram wrappers. `NONE` accepts
+  exact rows, `RIGHT` exact/right, `LEFT` exact/left, and `INTERVAL` all four
+  patterns. Plain arrays remain exact data regardless of the declaration.
+  Censored rows with equal finite bounds now raise `ValueError`; explicitly
+  exact observations and positive-width intervals remain supported. (#196)
+
 - Zero-weight observations contribute zero to likelihood values, gradients,
   Hessians and row-aligned scores, including supported truncation, scaling
   and interaction paths. They are masked before undefined numerical
