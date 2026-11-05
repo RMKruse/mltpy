@@ -1476,7 +1476,7 @@ def _optimize_interaction(
     # penalty-anchor and polish-Hessian evaluation of this fit (issue #147).
     # Only the closures below hold ``kron``, so it is released when this
     # function returns; it is never stored on the result or the model.
-    kron = _InteractionDesign.build(basis, y, x_arr)
+    kron = _InteractionDesign.build(basis, y, x_arr, weights)
 
     def true_nll(theta: NDArray[np.float64]) -> float:
         # Unpenalised, like ``_make_true_nll``: an infeasible θ raises.

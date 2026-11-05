@@ -822,6 +822,10 @@ class ConditionalTransformationModel:
             Optional non-negative per-observation weights of shape ``(n,)``.
             The weighted log-likelihood ``Σ w_i · ℓ_i`` is maximised; no
             normalisation is applied.  ``None`` is equivalent to all-ones.
+            Zero-weight rows contribute nothing to likelihoods or scores,
+            but still undergo validation and participate in fitting setup
+            (support, constraints and initialization). Filter rows before
+            fitting when row-deletion behavior is required.
         offset:
             Optional per-observation offset of shape ``(n,)``.  Added to
             ``h(y|x)`` before distribution calls on every likelihood

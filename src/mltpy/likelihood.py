@@ -814,6 +814,13 @@ def _split_theta_scaled(
     return theta_b, beta, gamma
 
 
+def _weighted_mask(
+    mask: NDArray[np.bool_], weights: NDArray[np.float64] | None
+) -> NDArray[np.bool_]:
+    """Exclude zero-weight rows before evaluating a likelihood contribution."""
+    return mask if weights is None else mask & (weights > 0)
+
+
 def _slice_optional(
     mask: NDArray[np.bool_],
     X: NDArray[np.float64] | None,
@@ -1282,6 +1289,99 @@ def _validate_offset(
     return offset
 
 
+def _validate_zero_weight_rows(
+    basis: BernsteinBasis | InteractionBasis,
+    y: NDArray[np.float64] | CensoredData,
+    X: NDArray[np.float64] | None,
+    weights: NDArray[np.float64] | None,
+    scaling: NDArray[np.float64] | None,
+    censoring: CensoringType,
+) -> None:
+    """Keep input validation on rows whose numerical evaluation is skipped."""
+    if weights is None or not np.any(weights == 0):
+        return
+    zero = weights == 0
+    values: tuple[tuple[str, NDArray[np.float64] | None], ...]
+    if isinstance(y, CensoredData):
+        if isinstance(basis, InteractionBasis) and y.n_censored:
+            raise NotImplementedError(
+                "InteractionBasis supports exact data only; "
+                f"got {y.n_censored} censored row(s)."
+            )
+        allowed = y.is_exact_mask
+        if censoring in (CensoringType.RIGHT, CensoringType.INTERVAL):
+            allowed = allowed | y.is_right_censored_mask
+        if censoring in (CensoringType.LEFT, CensoringType.INTERVAL):
+            allowed = allowed | y.is_left_censored_mask
+        if censoring is CensoringType.INTERVAL:
+            allowed = allowed | y.is_interval_censored_mask
+        bad = zero & ~allowed
+        if bad.any():
+            i = int(np.flatnonzero(bad)[0])
+            raise ValueError(
+                f"CensoredData row {i} is incompatible with "
+                f"censoring={censoring.name}; "
+                f"got exact={y.exact[i]}, lower={y.lower[i]}, upper={y.upper[i]}."
+            )
+        bad = zero & y.is_exact_mask & ~np.isfinite(y.exact)
+        if bad.any():
+            i = int(np.flatnonzero(bad)[0])
+            raise ValueError(
+                f"CensoredData.exact[{i}] must be finite; got {y.exact[i]}."
+            )
+        if np.any(zero & ~y.is_exact_mask & (y.lower == y.upper)):
+            i = int(np.flatnonzero(zero & ~y.is_exact_mask & (y.lower == y.upper))[0])
+            raise ValueError(
+                f"CensoredData row {i} bounds must have positive width; "
+                f"got lower=upper={y.lower[i]}."
+            )
+        values = (
+            ("exact", y.exact),
+            ("lower", y.lower),
+            ("upper", y.upper),
+            ("trunc_lower", y.trunc_lower),
+            ("trunc_upper", y.trunc_upper),
+        )
+    else:
+        if not np.all(np.isfinite(np.asarray(y).ravel()[zero])):
+            i = int(np.flatnonzero(zero & ~np.isfinite(np.asarray(y).ravel()))[0])
+            raise ValueError(
+                f"y[{i}] must be finite for exact observations; "
+                f"got {np.asarray(y).ravel()[i]}."
+            )
+        values = (("y", np.asarray(y).ravel()),)
+    a, b = basis.support
+    y_basis = basis.y_basis if isinstance(basis, InteractionBasis) else basis
+    for name, column in values:
+        if column is not None:
+            finite = column[zero & np.isfinite(column)]
+            bad_values = finite[(finite < a) | (finite > b)]
+            if bad_values.size:
+                raise ValueError(
+                    f"{name} must lie within basis support [{a}, {b}]; "
+                    f"got {bad_values[0]} on a zero-weight row."
+                )
+            if finite.size:
+                y_basis.evaluate(finite)
+    if X is not None:
+        x_rows = (
+            basis._coerce_x(X)[zero] if isinstance(basis, InteractionBasis) else X[zero]
+        )
+        bad_values = x_rows[~np.isfinite(x_rows)]
+        if bad_values.size:
+            raise ValueError(
+                f"X must be finite; got {bad_values[0]} on a zero-weight row."
+            )
+        if isinstance(basis, InteractionBasis):
+            basis.x_basis.evaluate(x_rows)
+    if scaling is not None:
+        bad_values = scaling[zero][~np.isfinite(scaling[zero])]
+        if bad_values.size:
+            raise ValueError(
+                f"scaling must be finite; got {bad_values[0]} on a zero-weight row."
+            )
+
+
 def _inverse_hp(
     hp: NDArray[np.float64], weights: NDArray[np.float64] | None
 ) -> NDArray[np.float64]:
@@ -1403,6 +1503,7 @@ def _build_truncation_context(
     basis: BernsteinBasis,
     X: NDArray[np.float64] | None,
     offset: NDArray[np.float64] | None,
+    weights: NDArray[np.float64] | None = None,
 ) -> _TruncContext:
     """Evaluate basis matrices and unclipped ``h`` at the truncation bounds.
 
@@ -1416,9 +1517,9 @@ def _build_truncation_context(
     lo, hi = _trunc_bounds(cd)
     fin_lo = np.isfinite(lo)
     fin_hi = np.isfinite(hi)
-    both = fin_lo & fin_hi
-    only_hi = ~fin_lo & fin_hi
-    only_lo = fin_lo & ~fin_hi
+    both = _weighted_mask(fin_lo & fin_hi, weights)
+    only_hi = _weighted_mask(~fin_lo & fin_hi, weights)
+    only_lo = _weighted_mask(fin_lo & ~fin_hi, weights)
 
     def _eval(
         sub_mask: NDArray[np.bool_], y_vals: NDArray[np.float64]
@@ -1946,6 +2047,12 @@ def _ll_and_grad_none(
     q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
 
+    if weights is not None and np.any(weights == 0):
+        active = weights > 0
+        y = y[active]
+        X, weights, offset, scaling = _slice_optional(
+            active, X, weights, offset, scaling
+        )
     B, D = basis.evaluate_with_derivative(y)
     h0 = B @ theta_b
     hp0 = D @ theta_b
@@ -2017,7 +2124,7 @@ def _ll_and_grad_right(
     ll = np.float64(0.0)
     grad = np.zeros(p + q_d + q_s, dtype=np.float64) if want_grad else None
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         y_e = cd.exact[mask_e]
         X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
@@ -2036,7 +2143,7 @@ def _ll_and_grad_right(
         if grad is not None and grad_e is not None:
             grad += grad_e
 
-    mask_c = cd.is_right_censored_mask
+    mask_c = _weighted_mask(cd.is_right_censored_mask, weights)
     if mask_c.any():
         y_c = cd.lower[mask_c]
         X_c, w_c, o_c, S_c = _slice_optional(mask_c, X, weights, offset, scaling)
@@ -2078,7 +2185,7 @@ def _ll_and_grad_left(
     ll = np.float64(0.0)
     grad = np.zeros(p + q_d + q_s, dtype=np.float64) if want_grad else None
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         y_e = cd.exact[mask_e]
         X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
@@ -2097,7 +2204,7 @@ def _ll_and_grad_left(
         if grad is not None and grad_e is not None:
             grad += grad_e
 
-    mask_c = cd.is_left_censored_mask
+    mask_c = _weighted_mask(cd.is_left_censored_mask, weights)
     if mask_c.any():
         y_c = cd.upper[mask_c]
         X_c, w_c, o_c, S_c = _slice_optional(mask_c, X, weights, offset, scaling)
@@ -2140,7 +2247,7 @@ def _ll_and_grad_interval(
     ll = np.float64(0.0)
     grad = np.zeros(p + q_d + q_s, dtype=np.float64) if want_grad else None
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         y_e = cd.exact[mask_e]
         X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
@@ -2159,7 +2266,7 @@ def _ll_and_grad_interval(
         if grad is not None and grad_e is not None:
             grad += grad_e
 
-    mask_c = ~cd.is_exact_mask
+    mask_c = _weighted_mask(~cd.is_exact_mask, weights)
     if mask_c.any():
         lo = cd.lower[mask_c]
         hi = cd.upper[mask_c]
@@ -2279,7 +2386,14 @@ def _scores_none(
     q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
 
-    B, D = basis.evaluate_with_derivative(y)  # (n, p)
+    n = len(y)
+    active = np.ones(n, dtype=bool) if weights is None else weights > 0
+    if weights is not None:
+        y = y[active]
+        X, weights, offset, scaling = _slice_optional(
+            active, X, weights, offset, scaling
+        )
+    B, D = basis.evaluate_with_derivative(y)
     h0 = B @ theta_b
     hp0 = D @ theta_b
     if scaling is not None and gamma is not None:
@@ -2303,7 +2417,7 @@ def _scores_none(
     else:
         scores_b = B * psi[:, None] + D / hp[:, None]
 
-    scores = np.empty((len(y), p + q_d + q_s), dtype=np.float64)
+    scores = np.empty((len(B), p + q_d + q_s), dtype=np.float64)
     scores[:, :p] = scores_b
     if X is not None:
         # ∂ℓ_i/∂β = x_d,i · ψ(h_i)
@@ -2314,7 +2428,11 @@ def _scores_none(
         scores[:, p + q_d :] = scaling * gamma_factor[:, None]
     if weights is not None:
         scores *= weights[:, None]
-    return scores
+    else:
+        return scores
+    out = np.zeros((n, p + q_d + q_s), dtype=np.float64)
+    out[active] = scores
+    return out
 
 
 def _scores_right(
@@ -2343,7 +2461,7 @@ def _scores_right(
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     scores = np.zeros((n, p + q_d + q_s), dtype=np.float64)
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         y_e = cd.exact[mask_e]
         X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
@@ -2351,7 +2469,7 @@ def _scores_right(
             y_e, theta, basis, X_e, dist=dist, weights=w_e, offset=o_e, scaling=S_e
         )
 
-    mask_c = cd.is_right_censored_mask
+    mask_c = _weighted_mask(cd.is_right_censored_mask, weights)
     if mask_c.any():
         y_c = cd.lower[mask_c]
         X_c, w_c, o_c, S_c = _slice_optional(mask_c, X, weights, offset, scaling)
@@ -2394,7 +2512,7 @@ def _scores_left(
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     scores = np.zeros((n, p + q_d + q_s), dtype=np.float64)
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         y_e = cd.exact[mask_e]
         X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
@@ -2402,7 +2520,7 @@ def _scores_left(
             y_e, theta, basis, X_e, dist=dist, weights=w_e, offset=o_e, scaling=S_e
         )
 
-    mask_c = cd.is_left_censored_mask
+    mask_c = _weighted_mask(cd.is_left_censored_mask, weights)
     if mask_c.any():
         y_c = cd.upper[mask_c]
         X_c, w_c, o_c, S_c = _slice_optional(mask_c, X, weights, offset, scaling)
@@ -2452,7 +2570,7 @@ def _scores_interval(
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     scores = np.zeros((n, p + q_d + q_s), dtype=np.float64)
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         y_e = cd.exact[mask_e]
         X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
@@ -2460,7 +2578,7 @@ def _scores_interval(
             y_e, theta, basis, X_e, dist=dist, weights=w_e, offset=o_e, scaling=S_e
         )
 
-    mask_c = ~cd.is_exact_mask
+    mask_c = _weighted_mask(~cd.is_exact_mask, weights)
     if mask_c.any():
         idx_c = np.flatnonzero(mask_c)
         lo = cd.lower[mask_c]
@@ -2612,7 +2730,13 @@ def _hess_none(
     q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
 
-    B, D = basis.evaluate_with_derivative(y)  # (n, p)
+    if weights is not None and np.any(weights == 0):
+        active = weights > 0
+        y = y[active]
+        X, weights, offset, scaling = _slice_optional(
+            active, X, weights, offset, scaling
+        )
+    B, D = basis.evaluate_with_derivative(y)
     h0 = B @ theta_b
     hp0 = D @ theta_b
     if scaling is not None and gamma is not None:
@@ -2678,7 +2802,7 @@ def _hess_right(
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     H = np.zeros((p + q_d + q_s, p + q_d + q_s), dtype=np.float64)
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         y_e = cd.exact[mask_e]
         X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
@@ -2686,7 +2810,7 @@ def _hess_right(
             y_e, theta, basis, X_e, dist=dist, weights=w_e, offset=o_e, scaling=S_e
         )
 
-    mask_c = cd.is_right_censored_mask
+    mask_c = _weighted_mask(cd.is_right_censored_mask, weights)
     if mask_c.any():
         y_c = cd.lower[mask_c]
         X_c, w_c, o_c, S_c = _slice_optional(mask_c, X, weights, offset, scaling)
@@ -2734,7 +2858,7 @@ def _hess_left(
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     H = np.zeros((p + q_d + q_s, p + q_d + q_s), dtype=np.float64)
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         y_e = cd.exact[mask_e]
         X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
@@ -2742,7 +2866,7 @@ def _hess_left(
             y_e, theta, basis, X_e, dist=dist, weights=w_e, offset=o_e, scaling=S_e
         )
 
-    mask_c = cd.is_left_censored_mask
+    mask_c = _weighted_mask(cd.is_left_censored_mask, weights)
     if mask_c.any():
         y_c = cd.upper[mask_c]
         X_c, w_c, o_c, S_c = _slice_optional(mask_c, X, weights, offset, scaling)
@@ -2806,7 +2930,7 @@ def _hess_interval(
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     H = np.zeros((p + q_d + q_s, p + q_d + q_s), dtype=np.float64)
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         y_e = cd.exact[mask_e]
         X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
@@ -2814,7 +2938,7 @@ def _hess_interval(
             y_e, theta, basis, X_e, dist=dist, weights=w_e, offset=o_e, scaling=S_e
         )
 
-    mask_c = ~cd.is_exact_mask
+    mask_c = _weighted_mask(~cd.is_exact_mask, weights)
     if mask_c.any():
         lo = cd.lower[mask_c]
         hi = cd.upper[mask_c]
@@ -2930,6 +3054,9 @@ class _InteractionDesign:
     points (:func:`log_likelihood`, :func:`hessian`, :func:`score_matrix`)
     build one per call.  Holders should drop it when the fit ends; it is never
     stored on a fitted model.
+
+    With weights, zero-weight rows retain zero-filled buffers without
+    evaluating their basis derivatives.
     """
 
     design: NDArray[np.float64]
@@ -2941,6 +3068,7 @@ class _InteractionDesign:
         basis: InteractionBasis,
         y: NDArray[np.float64] | CensoredData,
         X: NDArray[np.float64],
+        weights: NDArray[np.float64] | None = None,
     ) -> _InteractionDesign:
         """Evaluate ``a(y) ⊗ b(x)`` and ``a'(y) ⊗ b(x)`` for exact data.
 
@@ -2950,6 +3078,14 @@ class _InteractionDesign:
         y_arr = (
             np.asarray(y, dtype=float).ravel() if isinstance(y, np.ndarray) else y.exact
         )
+        if weights is not None and np.any(weights == 0):
+            _validate_zero_weight_rows(basis, y, X, weights, None, CensoringType.NONE)
+            active = weights > 0
+            design, d_design = basis.evaluate_with_derivative(y_arr[active], X[active])
+            full_design = np.zeros((len(y_arr), design.shape[1]), dtype=np.float64)
+            full_derivative = np.zeros_like(full_design)
+            full_design[active], full_derivative[active] = design, d_design
+            return cls(design=full_design, d_design=full_derivative)
         design, d_design = basis.evaluate_with_derivative(y_arr, X)  # (n, p*q)
         return cls(design=design, d_design=d_design)
 
@@ -2969,6 +3105,12 @@ def _ll_interaction_none(
     ``h(y|x,x_s) = ([a(y)⊗b(x)]ᵀ vec(Θ)) · exp(0.5·x_s·γ)`` (ADR 0003).
     """
     design, d_design = kron.design, kron.d_design  # (n, p*q)
+    if weights is not None and np.any(weights == 0):
+        active = weights > 0
+        design, d_design = design[active], d_design[active]
+        _, weights, offset, scaling = _slice_optional(
+            active, None, weights, offset, scaling
+        )
     theta_T, f = _interaction_baseline_factor(theta, design.shape[1], scaling)
     g = design @ theta_T
     gp = d_design @ theta_T
@@ -3030,6 +3172,12 @@ def _ll_and_grad_interaction_none(
     (see :func:`_ll_and_grad_none`).
     """
     design, d_design = kron.design, kron.d_design  # (n, p*q)
+    if weights is not None and np.any(weights == 0):
+        active = weights > 0
+        design, d_design = design[active], d_design[active]
+        _, weights, offset, scaling = _slice_optional(
+            active, None, weights, offset, scaling
+        )
     theta_T, f = _interaction_baseline_factor(theta, design.shape[1], scaling)
     g = design @ theta_T
     gp = d_design @ theta_T
@@ -3133,13 +3281,14 @@ def _log_likelihood_from_dist(
     both the shift path (issue #70 tracer slice) and the interaction-basis
     path (``theta = [vec_C(Θ) | γ]``, ADR 0003 / issue #103).
     """
+    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
     if isinstance(basis, InteractionBasis):
         if X is None:
             raise ValueError(
                 "InteractionBasis requires X to be provided for likelihood evaluation."
             )
         result = _ll_interaction_none(
-            _InteractionDesign.build(basis, y, X),
+            _InteractionDesign.build(basis, y, X, weights),
             theta,
             dist=dist,
             weights=weights,
@@ -3208,7 +3357,7 @@ def _log_likelihood_from_dist(
             )
 
         if _has_truncation(y):
-            ctx = _build_truncation_context(y, theta, basis, X, offset)
+            ctx = _build_truncation_context(y, theta, basis, X, offset, weights)
             result = result + _truncation_ll(ctx, dist, weights)
 
     _check_finite_ll(result)
@@ -3233,12 +3382,13 @@ def _negative_log_likelihood_from_dist(
     both the shift path (issue #70 tracer slice) and the interaction-basis
     path (``theta = [vec_C(Θ) | γ]``, ADR 0003 / issue #103).
     """
+    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
     if isinstance(basis, InteractionBasis):
         if X is None:
             raise ValueError(
                 "InteractionBasis requires X to be provided for likelihood evaluation."
             )
-        kron = _InteractionDesign.build(basis, y, X)
+        kron = _InteractionDesign.build(basis, y, X, weights)
         if not gradient:
             return _interaction_nll(
                 kron, theta, dist, weights=weights, offset=offset, scaling=scaling
@@ -3328,7 +3478,7 @@ def _negative_log_likelihood_from_dist(
     if isinstance(y, CensoredData) and _has_truncation(y):
         p = basis.order + 1
         q = X.shape[1] if X is not None else 0
-        ctx = _build_truncation_context(y, theta, basis, X, offset)
+        ctx = _build_truncation_context(y, theta, basis, X, offset, weights)
         ll = ll + _truncation_ll(ctx, dist, weights)
         grad = grad + _truncation_grad_nll(ctx, dist, weights, p, q)
 
@@ -3561,12 +3711,13 @@ def hessian(
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
+    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
 
     if isinstance(basis, InteractionBasis):
         if X is None:
             raise ValueError("InteractionBasis requires X for hessian computation.")
         return _hessian_interaction_fd(
-            _InteractionDesign.build(basis, y, X),
+            _InteractionDesign.build(basis, y, X, weights),
             theta,
             dist=dist,
             weights=weights,
@@ -3634,7 +3785,7 @@ def hessian(
     if isinstance(y, CensoredData) and _has_truncation(y):
         p = basis.order + 1
         q = X.shape[1] if X is not None else 0
-        ctx = _build_truncation_context(y, theta, basis, X, offset)
+        ctx = _build_truncation_context(y, theta, basis, X, offset, weights)
         result = result + _truncation_hess_nll(ctx, dist, weights, p, q)
 
     _check_finite_result(result, "hessian()")
@@ -3658,6 +3809,12 @@ def _score_matrix_interaction(
     in :func:`_ll_and_grad_interaction_none`.
     """
     design, d_design = kron.design, kron.d_design  # (n, p*q)
+    if weights is not None:
+        active = weights > 0
+        design, d_design = design[active], d_design[active]
+        _, weights, offset, scaling = _slice_optional(
+            active, None, weights, offset, scaling
+        )
     theta_T, f = _interaction_baseline_factor(theta, design.shape[1], scaling)
     g = design @ theta_T
     gp = d_design @ theta_T
@@ -3677,9 +3834,11 @@ def _score_matrix_interaction(
         # ∂ℓ_i/∂γ = 0.5 · x_s,i · (1 − ns_i · g_i · f_i)
         score_g = 0.5 * scaling * (1.0 - ns * g * f)[:, None]  # (n, q_s)
         score = np.concatenate([score, score_g], axis=1)
-    if weights is not None:
-        score = weights[:, None] * score
-    return score
+    if weights is None:
+        return score
+    out = np.zeros((len(kron.design), len(theta)), dtype=np.float64)
+    out[active] = weights[:, None] * score
+    return out
 
 
 def score_matrix(
@@ -3725,6 +3884,7 @@ def score_matrix(
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
+    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
 
     if isinstance(basis, InteractionBasis):
         if X is None:
@@ -3732,7 +3892,7 @@ def score_matrix(
                 "InteractionBasis requires X for score_matrix computation."
             )
         result = _score_matrix_interaction(
-            _InteractionDesign.build(basis, y, X),
+            _InteractionDesign.build(basis, y, X, weights),
             theta,
             dist=dist,
             weights=weights,
@@ -3805,7 +3965,7 @@ def score_matrix(
     if isinstance(y, CensoredData) and _has_truncation(y):
         p = basis.order + 1
         q = X.shape[1] if X is not None else 0
-        ctx = _build_truncation_context(y, theta, basis, X, offset)
+        ctx = _build_truncation_context(y, theta, basis, X, offset, weights)
         result = result - _truncation_scores(ctx, dist, weights, n, p, q)
 
     _check_finite_result(result, "score_matrix()")
@@ -3873,6 +4033,7 @@ def intercept_score(
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
+    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
     p = basis.order + 1
     if scaling is None:
         theta_b, beta = _split_theta(theta, p, X)
@@ -3886,7 +4047,9 @@ def intercept_score(
         # Scaling factor f_i = exp(0.5 · x_s_i · γ).  ``intercept_score``
         # evaluates the per-row score at the scaled h, so the only effect
         # of γ on the score is via this multiplicative factor on ``h_0``.
-        scale_factor = np.exp(0.5 * scaling @ gamma_arr)
+        active = np.ones(n, dtype=bool) if weights is None else weights > 0
+        scale_factor = np.ones(n, dtype=np.float64)
+        scale_factor[active] = np.exp(0.5 * scaling[active] @ gamma_arr)
 
     if isinstance(y, np.ndarray):
         y_arr = np.asarray(y, dtype=float).ravel()
@@ -3951,7 +4114,7 @@ def intercept_score(
         )
 
     if isinstance(y, CensoredData) and _has_truncation(y):
-        ctx = _build_truncation_context(y, theta, basis, X, offset)
+        ctx = _build_truncation_context(y, theta, basis, X, offset, weights)
         result = result - _truncation_intercept_score(ctx, dist, weights, n)
 
     _check_finite_result(result, "intercept_score()")
@@ -3969,6 +4132,13 @@ def _intercept_score_exact(
     offset: NDArray[np.float64] | None = None,
     scale_factor: NDArray[np.float64] | None = None,
 ) -> NDArray[np.float64]:
+    n = len(y)
+    active = np.ones(n, dtype=bool) if weights is None else weights > 0
+    if weights is not None:
+        y = y[active]
+        X, weights, offset, scale_factor = _slice_optional(
+            active, X, weights, offset, scale_factor
+        )
     B = basis.evaluate(y)
     h0 = B @ theta_b
     if scale_factor is not None:
@@ -3981,7 +4151,11 @@ def _intercept_score_exact(
     result = -_neg_score(h, dist)
     if weights is not None:
         result = weights * result
-    return result
+    else:
+        return result
+    out = np.zeros(n, dtype=np.float64)
+    out[active] = result
+    return out
 
 
 def _intercept_score_right(
@@ -3997,7 +4171,7 @@ def _intercept_score_right(
 ) -> NDArray[np.float64]:
     out = np.zeros(cd.n, dtype=np.float64)
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         X_e, w_e, o_e, f_e = _slice_optional(mask_e, X, weights, offset, scale_factor)
         out[mask_e] = _intercept_score_exact(
@@ -4012,7 +4186,7 @@ def _intercept_score_right(
             scale_factor=f_e,
         )
 
-    mask_c = cd.is_right_censored_mask
+    mask_c = _weighted_mask(cd.is_right_censored_mask, weights)
     if mask_c.any():
         y_c = cd.lower[mask_c]
         X_c, w_c, o_c, f_c = _slice_optional(mask_c, X, weights, offset, scale_factor)
@@ -4046,7 +4220,7 @@ def _intercept_score_left(
 ) -> NDArray[np.float64]:
     out = np.zeros(cd.n, dtype=np.float64)
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         X_e, w_e, o_e, f_e = _slice_optional(mask_e, X, weights, offset, scale_factor)
         out[mask_e] = _intercept_score_exact(
@@ -4061,7 +4235,7 @@ def _intercept_score_left(
             scale_factor=f_e,
         )
 
-    mask_c = cd.is_left_censored_mask
+    mask_c = _weighted_mask(cd.is_left_censored_mask, weights)
     if mask_c.any():
         y_c = cd.upper[mask_c]
         X_c, w_c, o_c, f_c = _slice_optional(mask_c, X, weights, offset, scale_factor)
@@ -4096,7 +4270,7 @@ def _intercept_score_interval(
 ) -> NDArray[np.float64]:
     out = np.zeros(cd.n, dtype=np.float64)
 
-    mask_e = cd.is_exact_mask
+    mask_e = _weighted_mask(cd.is_exact_mask, weights)
     if mask_e.any():
         X_e, w_e, o_e, f_e = _slice_optional(mask_e, X, weights, offset, scale_factor)
         out[mask_e] = _intercept_score_exact(
@@ -4111,7 +4285,7 @@ def _intercept_score_interval(
             scale_factor=f_e,
         )
 
-    mask_c = ~cd.is_exact_mask
+    mask_c = _weighted_mask(~cd.is_exact_mask, weights)
     if mask_c.any():
         idx_c = np.flatnonzero(mask_c)
         lo = cd.lower[mask_c]

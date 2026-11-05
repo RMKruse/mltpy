@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Zero-weight observations contribute zero to likelihood values, gradients,
+  Hessians and row-aligned scores, including supported truncation, scaling
+  and interaction paths. They are masked before undefined numerical
+  contributions are evaluated. Input validation and fitting setup still use
+  these rows: neutrality at fixed parameters and geometry does not promise
+  the same fit as deleting them. (#195)
+
 - Remove the ±30 transformation clip from likelihoods, derivatives, row
   scores, prediction, residuals, confidence bands and Polr probabilities.
   Stable extreme-value and Cauchy tails preserve representable log-probabilities;
