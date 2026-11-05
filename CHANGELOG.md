@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Scaling with truncation and `InteractionBasis` with truncation now raise
+  `NotImplementedError` before solver setup or likelihood evaluation,
+  including derivatives, row scores and inherited tram fits. Explicitly
+  exact truncated observations and interaction with scaling reject too.
+  Unscaled shift truncation and untruncated scaling/interaction remain
+  supported. (#197)
+
 - Reject `CensoredData` rows incompatible with the declared censoring regime
   before optimization and in direct likelihoods, derivatives and scores,
   including zero-weight rows and inherited tram wrappers. `NONE` accepts

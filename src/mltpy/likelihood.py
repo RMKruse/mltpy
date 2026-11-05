@@ -1297,8 +1297,19 @@ def _validate_likelihood_input(
     scaling: NDArray[np.float64] | None,
     censoring: CensoringType,
 ) -> None:
-    """Validate the declaration and rows whose numerical evaluation is skipped."""
+    """Validate supported combinations, censoring and skipped numerical rows."""
     if isinstance(y, CensoredData):
+        if _has_truncation(y):
+            if isinstance(basis, InteractionBasis):
+                raise NotImplementedError(
+                    "InteractionBasis does not support truncation; "
+                    "got CensoredData with truncation bounds."
+                )
+            if scaling is not None:
+                raise NotImplementedError(
+                    "scaling= does not support truncation; "
+                    "got CensoredData with truncation bounds."
+                )
         if isinstance(basis, InteractionBasis) and y.n_censored:
             raise NotImplementedError(
                 "InteractionBasis supports exact data only; "

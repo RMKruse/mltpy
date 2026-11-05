@@ -49,6 +49,7 @@ from mltpy.likelihood import (
     _interaction_nll_and_grad,
     _InteractionDesign,
     _negative_log_likelihood_from_dist,
+    _validate_likelihood_input,
 )
 from mltpy.likelihood import (
     hessian as _hessian,
@@ -996,19 +997,11 @@ def optimize(
     """
     # Fail fast for unsupported base distributions before entering scipy.
     dist = _get_dist(base_distribution)
+    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     if config is None:
         config = OptimizerConfig()
 
     if isinstance(basis, InteractionBasis):
-        if isinstance(y, CensoredData) and y.n_censored > 0:
-            # The interaction likelihood evaluates y.exact only; censored rows
-            # there are NaN and would surface as an opaque NaN log-likelihood.
-            raise NotImplementedError(
-                "InteractionBasis supports exact (uncensored) data only; got "
-                f"CensoredData with {y.n_censored} censored row(s) out of {y.n}. "
-                "Censored likelihoods are not implemented on the interaction "
-                "path."
-            )
         if scaling is not None and base_distribution == "exponential":
             # ADR 0003, Decision 5 — the exponential link's support row
             # becomes non-linear in γ per interacting column; carried over
@@ -1037,9 +1030,6 @@ def optimize(
             scaling=scaling,
             nonneg_lower=base_distribution == "exponential",
         )
-
-    if isinstance(y, CensoredData):
-        y._validate_censoring(censoring)
 
     # ADR 0005 Decision 2 — under scaling the exponential support rule
     # h(a|x_i) ≥ 0 reads θ_b[0]·f_i + x_i·β ≥ −offset_i with
