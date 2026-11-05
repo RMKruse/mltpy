@@ -148,11 +148,13 @@ class OptimizerConfig:
         If an ``int``, seeds the RNG used to perturb restart starting points
         so repeated fits with the same config and data are bit-identical.
         If a :class:`numpy.random.Generator`, it is used directly.
-        If ``None`` (default), draws are non-reproducible across runs.
+        If ``None`` (default), a fresh seed is drawn for each fit and recorded
+        in :attr:`OptimizationResult.random_seed` for replay on the same platform.
     auglag_options:
         :class:`~mltpy._auglag.AugLagOptions` controlling the PHR outer loop.
         Only consulted when ``solver="auglag"``; ignored otherwise.  ``None``
-        (default) uses :class:`AugLagOptions` defaults (alabama parity).
+        (default) uses :class:`AugLagOptions` defaults. The inner solver is
+        L-BFGS-B; alabama 2025.1.0 defaults to BFGS.
     lower:
         If not ``None``, fixes ``θ[0] = lower`` as an equality constraint
         (pins the lower-boundary Bernstein coefficient).  Honoured by every
@@ -262,6 +264,12 @@ class OptimizationResult:
         by ``fixed_params`` (arbitrary-index pins, issue #85), stacked in
         that order.  ``None`` when no equality constraints were imposed or
         when the solver is not auglag.
+    random_seed:
+        Integer seed used for restart perturbations, including a freshly drawn
+        seed when ``config.random_state=None``. Pass it as
+        ``OptimizerConfig(random_state=result.random_seed)`` with the same data
+        and other settings to replay the fit on the same platform. ``None`` when
+        a :class:`numpy.random.Generator` was supplied; its state is not recorded.
     """
 
     theta: NDArray[np.float64]
@@ -277,6 +285,7 @@ class OptimizationResult:
     lambda_eq: NDArray[np.float64] | None = None
     constraint_A_ineq: NDArray[np.float64] | None = None
     constraint_C_eq: NDArray[np.float64] | None = None
+    random_seed: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1031,6 +1040,15 @@ def optimize(
     _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     if config is None:
         config = OptimizerConfig()
+    if config.random_state is None:
+        config = replace(
+            config, random_state=cast(int, np.random.SeedSequence().entropy)
+        )
+    random_seed = (
+        None
+        if isinstance(config.random_state, np.random.Generator)
+        else config.random_state
+    )
 
     if isinstance(basis, InteractionBasis):
         if scaling is not None and base_distribution == "exponential":
@@ -1050,7 +1068,7 @@ def optimize(
                 "fixed_params= is not supported with InteractionBasis "
                 "(auglag shift-basis path only in this release)."
             )
-        return _optimize_interaction(
+        result = _optimize_interaction(
             basis=basis,
             y=y,
             X=X,
@@ -1061,6 +1079,8 @@ def optimize(
             scaling=scaling,
             nonneg_lower=base_distribution == "exponential",
         )
+        result.random_seed = random_seed
+        return result
 
     # ADR 0005 Decision 2 — under scaling the exponential support rule
     # h(a|x_i) ≥ 0 reads θ_b[0]·f_i + x_i·β ≥ −offset_i with
@@ -1095,7 +1115,7 @@ def optimize(
     )
 
     if config.solver == "auglag":
-        return _optimize_auglag(
+        result = _optimize_auglag(
             basis=basis,
             y=y,
             X=X,
@@ -1113,8 +1133,10 @@ def optimize(
             theta_init=theta_init,
             scaling=scaling,
         )
+        result.random_seed = random_seed
+        return result
 
-    return _optimize_scipy(
+    result = _optimize_scipy(
         basis=basis,
         y=y,
         X=X,
@@ -1132,6 +1154,8 @@ def optimize(
         theta_init=theta_init,
         scaling=scaling,
     )
+    result.random_seed = random_seed
+    return result
 
 
 def _optimize_scipy(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import warnings
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -351,8 +352,16 @@ class TestInitialThetaSupportFloor:
 
         seen: dict[str, np.ndarray] = {}
 
-        def capture(**kwargs: object) -> None:
+        def capture(**kwargs: object) -> OptimizationResult:
             seen["theta_init"] = np.array(kwargs["theta_init"])
+            return OptimizationResult(
+                theta=seen["theta_init"],
+                log_likelihood=0.0,
+                converged=True,
+                n_iter=0,
+                n_restarts=0,
+                solver_message="captured",
+            )
 
         target = "_optimize_auglag" if solver == "auglag" else "_optimize_scipy"
         monkeypatch.setattr(optimizer_module, target, capture)
@@ -529,17 +538,7 @@ class TestOptimizeRestarts:
 
 
 class TestOptimizeReproducibility:
-    """``OptimizerConfig.random_state`` controls the restart-perturbation RNG.
-
-    Pinned to ``solver="slsqp"``: the restart-RNG plumbing is shared with the
-    auglag path, but ``max_iter=1`` is the SLSQP-specific knob that forces
-    scipy to bail early and trigger the restart loop.  Auglag has its own outer
-    budget via :class:`~mltpy._auglag.AugLagOptions` and does not honour
-    ``max_iter``; on this easy fixture it converges on the first attempt so the
-    RNG is never consulted.  Testing the same code path through SLSQP is
-    sufficient — both solvers wrap the same ``_perturb_and_project`` /
-    ``np.random.default_rng`` machinery in ``optimize()``.
-    """
+    """Replay restart perturbations for shift/interaction fits on every solver."""
 
     def _run(self, random_state):
         cfg = OptimizerConfig(
@@ -567,6 +566,67 @@ class TestOptimizeReproducibility:
         r_int = self._run(7)
         r_gen = self._run(np.random.default_rng(7))
         np.testing.assert_allclose(r_int.theta, r_gen.theta)
+        assert r_int.random_seed == 7
+        assert r_gen.random_seed is None
+
+    @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+    @pytest.mark.parametrize("interaction", [False, True])
+    @pytest.mark.parametrize("random_state", [None, 42])
+    def test_recorded_seed_replays_restarts(self, solver, interaction, random_state):
+        basis = make_basis(order=2)
+        X = None
+        if interaction:
+            basis = InteractionBasis(basis, make_basis(order=1))
+            X = simple_data(n=20, seed=1)[:, None]
+        y = simple_data(n=20)
+        cfg = OptimizerConfig(
+            solver=solver,
+            random_state=random_state,
+            max_iter=1,
+            max_restarts=2,
+            polish=False,
+            auglag_options=AugLagOptions(
+                max_outer_iter=1, inner_options={"maxiter": 1}
+            ),
+        )
+        first = optimize(basis, y, X, config=cfg)
+        assert cfg.random_state is random_state
+        assert isinstance(first.random_seed, int)
+        if random_state is not None:
+            assert first.random_seed == random_state
+        replay = optimize(
+            basis, y, X, config=replace(cfg, random_state=first.random_seed)
+        )
+        assert first.n_restarts == replay.n_restarts == 2
+        np.testing.assert_array_equal(first.theta, replay.theta)
+        assert first.log_likelihood == replay.log_likelihood
+
+    def test_unseeded_config_draws_a_fresh_seed_per_fit(self):
+        cfg = OptimizerConfig(solver="slsqp", max_restarts=0)
+        first = optimize(make_basis(), simple_data(), config=cfg)
+        second = optimize(make_basis(), simple_data(), config=cfg)
+        assert first.random_seed != second.random_seed
+        assert cfg.random_state is None
+
+    @pytest.mark.parametrize("interaction", [False, True])
+    def test_fallback_records_seed(self, monkeypatch, interaction):
+        def fail(*args, **kwargs):
+            raise np.linalg.LinAlgError("forced solver failure")
+
+        monkeypatch.setattr("mltpy.optimizer.minimize", fail)
+        basis = make_basis()
+        X = None
+        if interaction:
+            basis = InteractionBasis(basis, make_basis(order=1))
+            X = simple_data()[:, None]
+        result = optimize(
+            basis,
+            simple_data(),
+            X,
+            config=OptimizerConfig(solver="slsqp", max_restarts=1),
+        )
+        assert not result.converged
+        assert isinstance(result.random_seed, int)
 
 
 # ---------------------------------------------------------------------------

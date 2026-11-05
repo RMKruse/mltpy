@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Fits with `random_state=None` now record their freshly drawn seed as
+  `OptimizationResult.random_seed` (`model.result_.random_seed`). Reusing it
+  with the same data and settings replays restarts bit-identically on the same
+  platform. Explicit integer seeds are recorded too; NumPy generators retain
+  their existing behavior and report no seed. Correct the auglag documentation:
+  mltpy's L-BFGS-B inner solver intentionally differs from the pinned alabama
+  2025.1.0 / mlt 1.8-4 BFGS default; the solver itself does not change. (#200)
+
 - `optimize()` validates finite, non-negative weights with a positive total
   before solver dispatch, using the same checks as `model.fit()`. Nonfinite
   pins, out-of-range fixed indices, conflicting boundary/fixed pins and pins
