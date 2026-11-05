@@ -76,6 +76,8 @@ def test_constraint_routing(
         calls.append(kwargs)
         options = kwargs["options"]
         expected = {"maxiter": 1000, "ftol" if solver == "slsqp" else "gtol": 1e-8}
+        if solver == "trust-constr":
+            expected["xtol"] = 1e-8
         if solver == "trust-constr" and not path.startswith("interaction"):
             expected["initial_barrier_parameter"] = 1e-8
         if sparse:
@@ -115,6 +117,8 @@ def test_constraint_routing(
         base_distribution=link,
         config=opt.OptimizerConfig(
             solver=solver,
+            tol=1e-8,
+            polish=False,
             max_restarts=0,
             random_state=210,
             fixed_params={3: 0.1} if pinned else None,
@@ -131,7 +135,8 @@ def test_sparse_options_survive_undefined_start(
         assert kwargs["hess"] is None
         assert kwargs["options"] == {
             "maxiter": 1000,
-            "gtol": 1e-8,
+            "gtol": 1e-12,
+            "xtol": 1e-12,
             "sparse_jacobian": True,
             "factorization_method": "AugmentedSystem",
         }
@@ -147,7 +152,7 @@ def test_sparse_options_survive_undefined_start(
         X=np.array([[-1.0], [0.0], [1.0]]),
         base_distribution="exponential",
         config=opt.OptimizerConfig(
-            solver="trust-constr", fixed_params={1: 0.0}, max_restarts=0
+            solver="trust-constr", fixed_params={1: 0.0}, max_restarts=0, polish=False
         ),
     )
 
@@ -229,9 +234,10 @@ def test_dense_sparse_equivalence_passes_independent_gates(
 
     def dense_minimize(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
         for c in kwargs["constraints"]:
-            c.A = c.A.toarray()
-        kwargs["options"].pop("sparse_jacobian")
-        kwargs["options"].pop("factorization_method")
+            if isspmatrix_csr(c.A):
+                c.A = c.A.toarray()
+        kwargs["options"].pop("sparse_jacobian", None)
+        kwargs["options"].pop("factorization_method", None)
         return minimize(fun, x0, **kwargs)
 
     monkeypatch.setattr(opt, "minimize", dense_minimize)

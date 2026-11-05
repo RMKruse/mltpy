@@ -58,9 +58,30 @@ Every fit backend and Newton-CG polish minimises `F = NLL / W`, with
 Hessians and invalid-trial penalty anchors use unit-sum weights, including
 interaction fits, scaled fits and pinned refits. Absolute stopping thresholds
 and auglag's penalty updates therefore act on the same objective scale under
-a uniform weight multiplier. SLSQP previously minimised `n * F`: its unchanged
+a uniform weight multiplier. SLSQP previously minimised `n * F`: an explicit
 `tol` now bounds changes in `F`, so callers requiring the former accuracy may
-need a smaller value. No tolerance default changes.
+need a smaller value. The SciPy default is now `tol=1e-12`; trust-constr uses
+it for both `gtol` and `xtol`.
+
+The fit-scoped auglag defaults use `rho_init=0.1` (`1` for exponential
+interaction support rows), `outer_tol=feas_tol=1e-10`, `theta_tol=1e-12` and
+inner `gtol=1e-12`, `ftol=1e-15`, `maxiter=500`. This balances penalty curvature
+against the mean objective and retains reference precision. Standalone auglag
+defaults and explicitly supplied `auglag_options` are unchanged. Saved outer
+iterates prefer feasibility before KKT residual, so a pin-violating iterate
+cannot displace a feasible one solely because its mixed residual is smaller.
+
+With `polish=True`, a raw SciPy success gets one SLSQP refinement using the
+same `F` callbacks and the remaining per-attempt iteration budget. Resetting
+SLSQP's curvature avoids a measured false success after an early nearly flat
+Bernstein step; refining trust-constr removes the small-problem sparse-route
+parameter drift in the weight sweep. Constraint feasibility and finite original
+NLL are rechecked, and NLL must not increase. Rejected refinement iterations
+still count; accepted messages retain both stages. This is a hybrid solve, not
+a new convergence certificate. `polish=False` skips the refinement.
+Dense SLSQP refinement is limited to at most 1000 constraint rows; larger
+systems retain the sparse backend's point and budget. The 100,000-row probe
+exposed a >90-second dense refinement, so large fits await sparse polishing.
 
 Candidate scoring, reported log-likelihood, observed information, row scores
 and profile likelihood ratios retain the original weights. Auglag multipliers

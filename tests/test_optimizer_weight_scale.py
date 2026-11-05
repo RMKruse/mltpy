@@ -7,11 +7,12 @@ import _solver_checker as S
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from scipy.optimize import OptimizeResult
 
 import mltpy.optimizer as opt
 from mltpy import MLT, OptimizerConfig
 from mltpy.basis import BernsteinBasis, InteractionBasis, OrdinalBasis
-from mltpy.likelihood import negative_log_likelihood
+from mltpy.likelihood import InfeasibleParameterError, negative_log_likelihood
 from mltpy.variables import CensoredData, CensoringType
 
 SOLVERS = ["auglag", "slsqp", "trust-constr"]
@@ -19,11 +20,18 @@ PATHS = [
     "shift",
     "scaled",
     "pinned",
+    "scaled_pinned",
+    "left",
+    "right",
     "interval",
     "truncated",
+    "truncated_left",
+    "truncated_right",
     "interaction",
     "scaled_interaction",
     "exponential",
+    "exponential_shift",
+    "exponential_interaction",
     "ordinal",
 ]
 
@@ -38,21 +46,30 @@ def problem(path, weights):
     kwargs = dict(X=X, weights=weights, offset=0.1 * X[:, 0])
     d.offset = kwargs["offset"]
     pins = {}
-    if path in ("scaled", "scaled_interaction", "exponential"):
+    if path in ("scaled", "scaled_pinned", "scaled_interaction", "exponential"):
         kwargs["scaling"] = xs
         d.Xs = xs
-    if path == "pinned":
+    if path in ("pinned", "scaled_pinned"):
         pins = {2: 0.2}
-    if path in ("interval", "truncated"):
-        y = CensoredData.from_exact(y)
+    if path in ("left", "right", "interval") or path.startswith("truncated"):
+        if path == "left":
+            cut = np.quantile(y, 0.25)
+            y = CensoredData.left_censored(np.maximum(y, cut), y < cut)
+            kwargs["censoring"] = CensoringType.LEFT
+        elif path == "right":
+            cut = np.quantile(y, 0.75)
+            y = CensoredData.right_censored(np.minimum(y, cut), y > cut)
+            kwargs["censoring"] = CensoringType.RIGHT
+        else:
+            y = CensoredData.from_exact(y)
         if path == "interval":
             y.exact[::3] = np.nan
             y.lower[::3] -= 0.05
             y.upper[::3] += 0.05
             kwargs["censoring"] = CensoringType.INTERVAL
-        else:
-            y.trunc_lower = np.full(y.n, 0.05)
-            y.trunc_upper = np.full(y.n, 0.95)
+        elif path.startswith("truncated"):
+            y.trunc_lower = None if path == "truncated_right" else np.full(y.n, 0.05)
+            y.trunc_upper = None if path == "truncated_left" else np.full(y.n, 0.95)
             d.tl, d.tu = y.trunc_lower, y.trunc_upper
         d.exact, d.lower, d.upper = y.exact, y.lower, y.upper
     if "interaction" in path:
@@ -62,9 +79,18 @@ def problem(path, weights):
         a, ad = O.bernstein(y, 1, (0.0, 1.0))
         bx, _ = O.bernstein(X, 1, (0.0, 1.0))
         d = O.InteractionDesign(
-            "normal", a, ad, bx, Xs=d.Xs, offset=d.offset, weights=weights
+            "exponential" if path == "exponential_interaction" else "normal",
+            a,
+            ad,
+            bx,
+            Xs=d.Xs,
+            offset=d.offset,
+            weights=weights,
         )
         A = np.kron([[-1.0, 1.0]], np.eye(2))
+        if path == "exponential_interaction":
+            kwargs["base_distribution"] = "exponential"
+            A = np.vstack([A, np.pad(bx, ((0, 0), (0, 2)))])
         anchor = np.array([0.0, 0.0, 1.0, 1.0])
         F = d.F
     elif path == "ordinal":
@@ -85,8 +111,10 @@ def problem(path, weights):
     else:
         A = np.array([[-1.0, 1.0, 0.0]])
         anchor = np.array([0.0, 1.0, 0.0])
-        if path == "exponential":
+        if path in ("exponential", "exponential_shift"):
             d.link = kwargs["base_distribution"] = "exponential"
+        if path == "exponential_shift":
+            A = np.vstack([A, np.column_stack([np.ones(len(y)), np.zeros(len(y)), X])])
 
         def F(t):
             return O.mean_nll(d, t)
@@ -112,12 +140,15 @@ def problem(path, weights):
         )
         return value, J
 
+    rhs = np.zeros(len(A))
+    if path in ("exponential_shift", "exponential_interaction"):
+        rhs[-len(y) :] = -kwargs["offset"]
     prob = S.Problem(
         d.W,
         library,
         reference,
         A,
-        np.zeros(len(A)),
+        rhs,
         C,
         np.array(list(pins.values())),
         anchor,
@@ -229,3 +260,62 @@ def test_active_covariance_keeps_statistical_units():
             assert not np.allclose(V, model.vcov(regularize=None))
             baseline = V
         assert_allclose(V, baseline, rtol=2e-5, atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["better", "worse", "infeasible", "undefined", "nonfinite", "failed", "linalg"],
+)
+def test_polish_keeps_only_valid_improvements(case, monkeypatch):
+    initial = OptimizeResult(x=np.array([1.0]), nit=4, success=True, message="initial")
+    endpoint = {"worse": 2.0, "infeasible": -0.5}.get(case, 0.5)
+    constraints = [{"type": "ineq", "fun": lambda t: t, "jac": lambda t: np.eye(1)}]
+
+    def score(t):
+        if t[0] == 0.5 and case == "undefined":
+            raise InfeasibleParameterError("undefined test likelihood")
+        return np.nan if t[0] == 0.5 and case == "nonfinite" else float(t @ t)
+
+    def solve(fun, x, **kwargs):
+        assert kwargs["options"] == {"maxiter": 6, "ftol": 1e-12}
+        if case == "linalg":
+            raise np.linalg.LinAlgError("test failure")
+        return OptimizeResult(
+            x=np.array([endpoint]), nit=2, success=case != "failed", message="polished"
+        )
+
+    monkeypatch.setattr(opt, "minimize", solve)
+    result = opt._scipy_polish(
+        initial,
+        score,
+        score,
+        constraints,
+        OptimizerConfig(solver="slsqp", max_iter=10),
+        True,
+    )
+    assert_allclose(result.x, [0.5 if case == "better" else 1.0])
+    assert result.nit == (4 if case == "linalg" else 6)
+    assert (
+        "polish" in result.message if case == "better" else result.message == "initial"
+    )
+
+
+@pytest.mark.parametrize("case", ["disabled", "budget", "failed", "large"])
+def test_polish_preserves_disabled_failed_and_budget_exits(case, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("polish exceeded the requested scope or budget")
+
+    monkeypatch.setattr(opt, "minimize", unexpected)
+    config = OptimizerConfig(
+        solver="slsqp",
+        polish=case != "disabled",
+        max_iter=4 if case == "budget" else 10,
+    )
+    initial = OptimizeResult(x=np.ones(1), nit=4, success=case != "failed")
+    constraints = (
+        [{"type": "ineq", "fun": lambda t: np.ones(1001)}] if case == "large" else []
+    )
+    assert (
+        opt._scipy_polish(initial, unexpected, unexpected, constraints, config, True)
+        is initial
+    )

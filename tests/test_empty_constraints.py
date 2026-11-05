@@ -105,7 +105,7 @@ def test_binary_fits_pass_independent_gate(
         checked = S.check(problem, model.theta_)
         assert checked["verdict"] == "accepted", checked
         assert_allclose(model.theta_, expected, rtol=0, atol=1e-6)
-    assert calls == ["slsqp", "trust-constr"]
+    assert calls == ["slsqp", "slsqp", "trust-constr", "slsqp"]
 
 
 @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
