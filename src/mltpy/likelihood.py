@@ -1245,13 +1245,18 @@ def _validate_weights_offset(
         if weights.shape != (n,):
             raise ValueError(f"weights must have shape ({n},), got {weights.shape}.")
         if not np.all(np.isfinite(weights)):
-            raise ValueError("weights must be finite (no NaN or inf).")
+            raise ValueError(
+                "weights must be finite (no NaN or inf), "
+                f"got {weights[~np.isfinite(weights)][0]}."
+            )
         if np.any(weights < 0.0):
-            raise ValueError("weights must be non-negative.")
+            raise ValueError(
+                f"weights must be non-negative, got minimum {weights.min()}."
+            )
         if not np.any(weights > 0.0):
             raise ValueError(
                 "weights must have at least one positive entry; "
-                "all-zero weights provide no information."
+                "got all-zero weights, which provide no information."
             )
     if offset is not None:
         offset = _validate_offset(offset, n)

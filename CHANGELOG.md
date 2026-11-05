@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- `optimize()` validates finite, non-negative weights with a positive total
+  before solver dispatch, using the same checks as `model.fit()`. Nonfinite
+  pins, out-of-range fixed indices, conflicting boundary/fixed pins and pins
+  that violate monotonicity now raise `ValueError` consistently on auglag,
+  SLSQP and trust-constr. Errors name the parameter, expected input and
+  received value. Matching boundary/fixed pins remain supported without
+  redundant equality rows on the SciPy routes. (#199)
+
 - Binary `Polr` and `OrdinalBasis(K=2)` fits now work with `trust-constr`.
   SciPy constraint assembly omits zero-row monotonicity blocks, including
   the interaction path, while retaining boundary and support constraints. (#198)

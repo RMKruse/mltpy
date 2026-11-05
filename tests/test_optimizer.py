@@ -72,6 +72,99 @@ class TestOptimizerConfig:
         assert cfg.verbose is True
 
 
+@pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+class TestOptimizeInputValidation:
+    @pytest.mark.parametrize("bad_weight", [0.0, -1.0, np.nan, np.inf, -np.inf])
+    @pytest.mark.parametrize("path", ["shift", "censored", "interaction"])
+    def test_invalid_weights(self, solver, bad_weight, path, monkeypatch):
+        def unexpected_dispatch(**kwargs):
+            pytest.fail("invalid weights reached a solver")
+
+        monkeypatch.setattr("mltpy.optimizer._optimize_auglag", unexpected_dispatch)
+        monkeypatch.setattr("mltpy.optimizer._optimize_scipy", unexpected_dispatch)
+        monkeypatch.setattr(
+            "mltpy.optimizer._optimize_interaction", unexpected_dispatch
+        )
+        basis = make_basis()
+        y = simple_data()
+        X = None
+        if path == "censored":
+            y = CensoredData.from_exact(y)
+        elif path == "interaction":
+            basis = InteractionBasis(basis, make_basis(order=1))
+            X = simple_data()[:, None]
+        weights = np.ones(60)
+        if bad_weight == 0.0:
+            weights[:] = 0.0
+        else:
+            weights[0] = bad_weight
+        with pytest.raises(ValueError, match="weights.*got"):
+            optimize(
+                basis,
+                y,
+                X,
+                weights=weights,
+                config=OptimizerConfig(solver=solver),
+            )
+
+    @pytest.mark.parametrize(
+        "kwargs, parameter",
+        [
+            ({"lower": 2.0, "upper": -2.0}, "lower"),
+            ({"lower": 0.0, "fixed_params": {0: 1.0}}, "fixed_params"),
+            ({"upper": 0.0, "fixed_params": {3: -1.0}}, "fixed_params"),
+            ({"lower": 0.0, "fixed_params": {2: -1.0}}, "fixed_params"),
+            ({"upper": 0.0, "fixed_params": {1: 1.0}}, "fixed_params"),
+            ({"fixed_params": {1: 1.0, 2: -1.0}}, "fixed_params"),
+            ({"fixed_params": {-1: 0.0}}, "fixed_params"),
+            ({"fixed_params": {4: 0.0}}, "fixed_params"),
+            ({"fixed_params": {1: np.nan}}, "fixed_params"),
+            ({"fixed_params": {1: np.inf}}, "fixed_params"),
+            ({"lower": np.nan}, "lower"),
+            ({"upper": np.inf}, "upper"),
+        ],
+    )
+    def test_conflicting_pins(self, solver, kwargs, parameter, monkeypatch):
+        def unexpected_dispatch(**kwargs):
+            pytest.fail("conflicting pins reached a solver")
+
+        monkeypatch.setattr("mltpy.optimizer._optimize_auglag", unexpected_dispatch)
+        monkeypatch.setattr("mltpy.optimizer._optimize_scipy", unexpected_dispatch)
+        with pytest.raises(ValueError, match=parameter + ".*got"):
+            optimize(
+                make_basis(),
+                simple_data(),
+                config=OptimizerConfig(solver=solver, **kwargs),
+            )
+
+    def test_compatible_boundary_pins(self, solver):
+        y = simple_data()
+        config = OptimizerConfig(solver=solver, lower=-1.0, upper=1.0, random_state=0)
+        expected = optimize(make_basis(), y, config=config)
+        config.fixed_params = {0: -1.0, 3: 1.0}
+        result = optimize(make_basis(), y, config=config)
+        np.testing.assert_allclose(result.theta, expected.theta, atol=1e-6)
+        np.testing.assert_allclose(result.log_likelihood, expected.log_likelihood)
+
+    def test_fixed_shift_and_scale_are_not_monotone_coefficients(self, solver):
+        y = simple_data()
+        X = simple_data(seed=1)[:, None]
+        result = optimize(
+            make_basis(),
+            y,
+            X,
+            scaling=X,
+            weights=np.r_[0.0, np.ones(59)],
+            config=OptimizerConfig(
+                solver=solver,
+                fixed_params={4: 1.0, 5: -1.0},
+                random_state=0,
+            ),
+        )
+        np.testing.assert_allclose(result.theta[4:], [1.0, -1.0], atol=1e-7)
+        assert np.isfinite(result.log_likelihood)
+
+
 # ---------------------------------------------------------------------------
 # OptimizationResult structure
 # ---------------------------------------------------------------------------
