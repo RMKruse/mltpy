@@ -31,7 +31,8 @@ Outer (multiplier) updates after each inner solve at θ⁺:
 
 Convergence: max(‖h‖_∞, ‖min(g, μ/ρ)‖_∞, ‖∇L_A‖_∞) < outer_tol.
 
-Default parameters are chosen to match R's alabama::auglag behaviour.
+The outer-loop defaults follow R's alabama::auglag. The inner solver is
+L-BFGS-B, intentionally differing from alabama 2025.1.0's BFGS default.
 """
 
 from __future__ import annotations
@@ -101,7 +102,8 @@ class AugLagOptions:
         ``1e-8``.
     inner_method:
         ``scipy.optimize.minimize`` method used for each unconstrained inner
-        solve.  Default ``"L-BFGS-B"`` matches alabama's inner solver.
+        solve. Default ``"L-BFGS-B"`` intentionally differs from the default
+        ``"BFGS"`` in alabama 2025.1.0 (used with mlt 1.8-4).
     inner_options:
         Options dict passed to ``scipy.optimize.minimize`` for the inner
         solve.  Default ``{"gtol": 1e-8, "ftol": 1e-15, "maxiter": 500}`` —

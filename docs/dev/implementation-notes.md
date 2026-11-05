@@ -16,6 +16,8 @@ the operational detail that has no ADR of its own.
 `_auglag.py`, which mirrors R `mlt`'s `alabama::auglag` for the closest
 reference-implementation parity. `"slsqp"` and `"trust-constr"` remain opt-in
 alternatives behind the same `OptimizerConfig`.
+The inner solver intentionally differs: mltpy defaults to L-BFGS-B, while the
+pinned alabama 2025.1.0 / mlt 1.8-4 reference stack defaults to BFGS.
 
 `optimize()` is a thin validate-and-dispatch shell. It fails fast on the base
 distribution, then routes to one of three sibling helpers:
@@ -35,7 +37,13 @@ All four solver paths share two helpers:
   raised `LinAlgError`.
 
 The `random_state` plumbing and the `ConvergenceWarning` semantics are shared by
-all paths.
+all paths. With `random_state=None`, `optimize()` draws a fresh integer seed
+without mutating the caller's config and records it as
+`OptimizationResult.random_seed` (also available on `model.result_`). Passing
+that seed as `OptimizerConfig(random_state=...)`, with the same data and other
+settings, replays the fit including its restarts on the same platform. Explicit
+integer seeds are also recorded; supplied NumPy generators are used directly
+and report `random_seed=None` because their state is not captured.
 
 The auglag paths also report `n_outer_iter` and `kkt_residual` on
 `OptimizationResult`; both are `None` for the scipy solvers. The shift-basis
