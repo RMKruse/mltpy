@@ -22,6 +22,7 @@ from scipy.optimize import (
     NonlinearConstraint,
     minimize,
 )
+from scipy.sparse import csr_matrix
 
 from mltpy._auglag import (
     AugLagOptions,
@@ -493,7 +494,9 @@ def _solver_weights(
     return weights / scale, scale
 
 
-def _scipy_options(config: OptimizerConfig) -> dict[str, Any]:
+def _scipy_options(
+    config: OptimizerConfig, *, sparse_jacobian: bool = False
+) -> dict[str, Any]:
     """Build the dictionary of configuration options passed directly to
     `scipy.optimize.minimize`.
 
@@ -501,6 +504,8 @@ def _scipy_options(config: OptimizerConfig) -> dict[str, Any]:
     ----------
     config : OptimizerConfig
         Object containing settings for the optimization run.
+    sparse_jacobian : bool
+        Use sparse trust-constr factorization for observation-wise support rows.
 
     Returns
     -------
@@ -509,7 +514,10 @@ def _scipy_options(config: OptimizerConfig) -> dict[str, Any]:
     """
     if config.solver == "slsqp":
         return {"maxiter": config.max_iter, "ftol": config.tol}
-    return {"maxiter": config.max_iter, "gtol": config.tol}
+    options: dict[str, Any] = {"maxiter": config.max_iter, "gtol": config.tol}
+    if sparse_jacobian:
+        options.update(sparse_jacobian=True, factorization_method="AugmentedSystem")
+    return options
 
 
 def _initial_theta(
@@ -1219,7 +1227,15 @@ def _optimize_scipy(
         penalty=_infeasible_penalty(theta_init, obj_true_nll),
     )
     jac = True if config.use_gradient else None
-    options = _scipy_options(config)
+    sparse_jacobian = (
+        solver == "trust-constr"
+        and nonneg_lower
+        and (
+            (X is not None and X.shape[1] > 0)
+            or any(isinstance(c, NonlinearConstraint) for c in constraints)
+        )
+    )
+    options = _scipy_options(config, sparse_jacobian=sparse_jacobian)
 
     obj_used: Callable[[NDArray[np.float64]], Any] = obj
     constraints_used: Any = constraints
@@ -1302,6 +1318,15 @@ def _optimize_scipy(
 
             constraints_used = [_slice_lc(lc) for lc in constraints]
 
+    if sparse_jacobian:
+        # Convert after pin reduction so SciPy never builds a dense slack block.
+        for constraint in constraints_used:
+            if isinstance(constraint, LinearConstraint):
+                constraint.A = csr_matrix(constraint.A)
+            else:
+                dense_jac = constraint.jac
+                constraint.jac = lambda t, _j=dense_jac: csr_matrix(_j(t))
+
     def _perturb(t: NDArray[np.float64]) -> NDArray[np.float64]:
         theta_try_full = _perturb_and_project(
             t,
@@ -1327,7 +1352,10 @@ def _optimize_scipy(
             except InfeasibleParameterError:
                 # The finite penalty lets BFGS recover from an undefined NLL;
                 # its analytic Hessian is undefined at this start too.
-                hess_try, options_try = None, _scipy_options(config)
+                hess_try, options_try = (
+                    None,
+                    _scipy_options(config, sparse_jacobian=sparse_jacobian),
+                )
         return minimize(
             obj_used,
             theta_try,
@@ -1565,6 +1593,7 @@ def _optimize_interaction(
         cm=cm,
         config=config,
         perturb=perturb,
+        nonneg_lower=nonneg_lower,
     )
 
 
@@ -1653,6 +1682,7 @@ def _interaction_scipy(
     cm: Any,
     config: OptimizerConfig,
     perturb: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+    nonneg_lower: bool = False,
 ) -> OptimizationResult:
     """SLSQP / trust-constr path for the interaction basis.
 
@@ -1664,6 +1694,7 @@ def _interaction_scipy(
     """
     A_ineq = cm.A_ineq
     b_ineq = cm.b_ineq
+    sparse_jacobian = config.solver == "trust-constr" and nonneg_lower
 
     constraints: Any = []
     if A_ineq.shape[0]:
@@ -1676,9 +1707,15 @@ def _interaction_scipy(
                 }
             ]
         else:  # trust-constr
-            constraints = [LinearConstraint(A_ineq, lb=b_ineq, ub=np.inf)]
+            constraints = [
+                LinearConstraint(
+                    csr_matrix(A_ineq) if sparse_jacobian else A_ineq,
+                    lb=b_ineq,
+                    ub=np.inf,
+                )
+            ]
 
-    options = _scipy_options(config)
+    options = _scipy_options(config, sparse_jacobian=sparse_jacobian)
 
     best_scipy_result, best_nll, n_restarts_used = _restart_loop(
         theta_init,

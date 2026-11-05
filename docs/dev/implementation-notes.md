@@ -83,6 +83,20 @@ An attempt starting at an undefined NLL also retains BFGS and its original
 barrier options, so the finite objective penalty can recover from, for example,
 a fixed parameter making the initial derivative zero.
 
+When observation-wise exponential support rows are present, trust-constr uses
+CSR Jacobians for every constraint block and pins
+`factorization_method="AugmentedSystem"` (#210). This prevents SciPy's barrier
+subproblem from allocating a dense slack block quadratic in the number of rows;
+an optional scikit-sparse installation cannot change the selected factorization.
+The switch covers shift linear rows, scaled nonlinear rows and interaction
+support rows, with no sample-size threshold. Shift constraints convert after
+fixed-parameter reduction, and a fallback to BFGS retains the sparse options.
+Nonlinear constraint Hessians remain dense parameter-sized matrices. The
+single-row intercept/scale-only simplifications and all non-exponential fits
+keep their existing dense constraints and options. This changes representation,
+not the feasible set, and does not certify convergence or fix the scaled
+all-active-start stall. Numerical estimates can move at the stopping tolerance.
+
 Auglag can report `converged=False` with strict KKT residuals around 1e-5 on
 degenerate active sets, for example stacked monotonicity boundaries, even when
 θ matches R to many decimals. Treat the flag as informational and check
