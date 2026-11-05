@@ -419,8 +419,9 @@ def test_zero_weight_rows_still_validate_direct_inputs(evaluate, invalid: str) -
         X[1] = np.nan
     elif invalid == "zero_width":
         y = CensoredData(
-            np.array([0.3, np.nan]), np.array([0.3, 0.6]), np.array([0.3, 0.6])
+            np.array([0.3, np.nan]), np.array([0.3, 0.6]), np.array([0.3, 0.7])
         )
+        y.upper[1] = y.lower[1]
     elif invalid == "exact_inf":
         y = CensoredData.from_exact(np.array([0.3, np.inf]))
     elif invalid == "declaration":

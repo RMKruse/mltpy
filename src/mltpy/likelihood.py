@@ -1289,7 +1289,7 @@ def _validate_offset(
     return offset
 
 
-def _validate_zero_weight_rows(
+def _validate_likelihood_input(
     basis: BernsteinBasis | InteractionBasis,
     y: NDArray[np.float64] | CensoredData,
     X: NDArray[np.float64] | None,
@@ -1297,43 +1297,24 @@ def _validate_zero_weight_rows(
     scaling: NDArray[np.float64] | None,
     censoring: CensoringType,
 ) -> None:
-    """Keep input validation on rows whose numerical evaluation is skipped."""
-    if weights is None or not np.any(weights == 0):
-        return
-    zero = weights == 0
-    values: tuple[tuple[str, NDArray[np.float64] | None], ...]
+    """Validate the declaration and rows whose numerical evaluation is skipped."""
     if isinstance(y, CensoredData):
         if isinstance(basis, InteractionBasis) and y.n_censored:
             raise NotImplementedError(
                 "InteractionBasis supports exact data only; "
                 f"got {y.n_censored} censored row(s)."
             )
-        allowed = y.is_exact_mask
-        if censoring in (CensoringType.RIGHT, CensoringType.INTERVAL):
-            allowed = allowed | y.is_right_censored_mask
-        if censoring in (CensoringType.LEFT, CensoringType.INTERVAL):
-            allowed = allowed | y.is_left_censored_mask
-        if censoring is CensoringType.INTERVAL:
-            allowed = allowed | y.is_interval_censored_mask
-        bad = zero & ~allowed
-        if bad.any():
-            i = int(np.flatnonzero(bad)[0])
-            raise ValueError(
-                f"CensoredData row {i} is incompatible with "
-                f"censoring={censoring.name}; "
-                f"got exact={y.exact[i]}, lower={y.lower[i]}, upper={y.upper[i]}."
-            )
+        y._validate_censoring(censoring)
+    if weights is None or not np.any(weights == 0):
+        return
+    zero = weights == 0
+    values: tuple[tuple[str, NDArray[np.float64] | None], ...]
+    if isinstance(y, CensoredData):
         bad = zero & y.is_exact_mask & ~np.isfinite(y.exact)
         if bad.any():
             i = int(np.flatnonzero(bad)[0])
             raise ValueError(
                 f"CensoredData.exact[{i}] must be finite; got {y.exact[i]}."
-            )
-        if np.any(zero & ~y.is_exact_mask & (y.lower == y.upper)):
-            i = int(np.flatnonzero(zero & ~y.is_exact_mask & (y.lower == y.upper))[0])
-            raise ValueError(
-                f"CensoredData row {i} bounds must have positive width; "
-                f"got lower=upper={y.lower[i]}."
             )
         values = (
             ("exact", y.exact),
@@ -3079,7 +3060,7 @@ class _InteractionDesign:
             np.asarray(y, dtype=float).ravel() if isinstance(y, np.ndarray) else y.exact
         )
         if weights is not None and np.any(weights == 0):
-            _validate_zero_weight_rows(basis, y, X, weights, None, CensoringType.NONE)
+            _validate_likelihood_input(basis, y, X, weights, None, CensoringType.NONE)
             active = weights > 0
             design, d_design = basis.evaluate_with_derivative(y_arr[active], X[active])
             full_design = np.zeros((len(y_arr), design.shape[1]), dtype=np.float64)
@@ -3281,7 +3262,7 @@ def _log_likelihood_from_dist(
     both the shift path (issue #70 tracer slice) and the interaction-basis
     path (``theta = [vec_C(Θ) | γ]``, ADR 0003 / issue #103).
     """
-    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
+    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     if isinstance(basis, InteractionBasis):
         if X is None:
             raise ValueError(
@@ -3382,7 +3363,7 @@ def _negative_log_likelihood_from_dist(
     both the shift path (issue #70 tracer slice) and the interaction-basis
     path (``theta = [vec_C(Θ) | γ]``, ADR 0003 / issue #103).
     """
-    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
+    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     if isinstance(basis, InteractionBasis):
         if X is None:
             raise ValueError(
@@ -3711,7 +3692,7 @@ def hessian(
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
-    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
+    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
 
     if isinstance(basis, InteractionBasis):
         if X is None:
@@ -3884,7 +3865,7 @@ def score_matrix(
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
-    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
+    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
 
     if isinstance(basis, InteractionBasis):
         if X is None:
@@ -4033,7 +4014,7 @@ def intercept_score(
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
-    _validate_zero_weight_rows(basis, y, X, weights, scaling, censoring)
+    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     p = basis.order + 1
     if scaling is None:
         theta_b, beta = _split_theta(theta, p, X)
