@@ -11,6 +11,29 @@ from numpy.typing import NDArray
 from mltpy._auglag import AugLagOptions, _projected_stationarity, auglag_minimize
 from mltpy.constraints import ConstraintMatrices, build_constraint_matrices
 
+
+def test_best_iterate_prefers_feasibility(monkeypatch):
+    """A smaller mixed KKT residual must not replace a feasible saved point."""
+    from scipy.optimize import OptimizeResult
+
+    candidates = iter([np.array([-1e-9]), np.array([1.0])])
+
+    def inner(*args, **kwargs):
+        return OptimizeResult(x=next(candidates), nit=1)
+
+    monkeypatch.setattr("mltpy._auglag.minimize", inner)
+    result = auglag_minimize(
+        quadratic_obj(np.array([0.1])),
+        np.array([0.5]),
+        A_ineq=np.ones((1, 1)),
+        b_ineq=np.zeros(1),
+        C_eq=None,
+        d_eq=None,
+        options=AugLagOptions(max_outer_iter=2, outer_tol=1e-14, feas_tol=1e-10),
+    )
+    np.testing.assert_array_equal(result.theta, [1.0])
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

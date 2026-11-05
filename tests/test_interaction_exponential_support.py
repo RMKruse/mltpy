@@ -246,9 +246,13 @@ class TestFitRespectsSupport:
             rtol=1e-10,
         )
 
-    def test_auglag_converges(self, auglag_fit: ConditionalTransformationModel) -> None:
+    def test_auglag_reports_stricter_stall_status(
+        self, auglag_fit: ConditionalTransformationModel
+    ) -> None:
         assert auglag_fit.result_ is not None
-        assert auglag_fit.result_.converged
+        # Fitted-value and support parity are checked separately below.
+        assert not auglag_fit.result_.converged
+        assert "stalled" in auglag_fit.result_.solver_message.lower()
 
     def test_solvers_agree(self) -> None:
         x, y = _repro_data()

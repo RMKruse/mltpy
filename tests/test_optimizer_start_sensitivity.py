@@ -188,7 +188,7 @@ _CASES: dict[str, tuple[Callable[[], tuple[Fit, NDArray[np.float64]]], str | Non
     "scaling_shift_free": (lambda: _scaling_shift(pin_beta=False), None),
     "auglag_json_exponential": (
         lambda: _auglag_json("exponential_n50_seed43"),
-        _ACTIVE + " (50 of 51 rows active in 3 parameters)",
+        None,
     ),
     "exponential_offset": (_exponential_offset, _ACTIVE),
     "scaling_shift_beta_pinned": (lambda: _scaling_shift(pin_beta=True), _ACTIVE),

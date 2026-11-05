@@ -646,6 +646,7 @@ def auglag_minimize(
     # exit on.  Seeded with the starting point so this is never ``None``.
     best_theta = theta.copy()
     best_kkt = np.inf
+    best_feasible = False
     best_lambda_eq = lambda_eq.copy()
     best_mu_ineq = mu_ineq.copy()
     nu_lower = np.zeros(n, dtype=np.float64)
@@ -733,7 +734,11 @@ def auglag_minimize(
         feasibility = max(eq_viol, ineq_viol, box_viol)
         kkt_residual = max(kkt_residual, box_viol)
 
-        if kkt_residual < best_kkt:
+        feasible = feasibility < options.feas_tol
+        if (feasible and not best_feasible) or (
+            feasible == best_feasible and kkt_residual < best_kkt
+        ):
+            best_feasible = feasible
             best_kkt = kkt_residual
             best_theta = theta.copy()
             best_lambda_eq = lambda_eq.copy()

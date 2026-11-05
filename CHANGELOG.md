@@ -23,8 +23,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   auglag multipliers retain NLL units, while KKT residuals and penalty parameters
   use `F`. Active covariance uses weight-normalised multipliers. Fitted values
   retain the same mathematical target, but numerical estimates, stopping
-  statuses and restart counts can change. SLSQP's unchanged `ftol` now applies
-  to `F` rather than `n * F`, which can reduce accuracy at the same tolerance.
+  statuses and restart counts can change. An explicitly supplied SLSQP `ftol`
+  now applies to `F` rather than `n * F`, which can reduce accuracy at the same
+  tolerance. Fit defaults are calibrated for `F`: SciPy `tol=1e-12`,
+  trust-constr `xtol=tol`, and tighter auglag fit tolerances with a smaller
+  initial penalty. Explicit auglag options and standalone defaults are unchanged.
+  SciPy raw successes receive an SLSQP polish within the existing iteration
+  budget for at most 1000 constraint rows unless `polish=False`; accepted
+  stages retain both messages. This
+  fixes the measured SLSQP exponential shift/scale likelihood regression and
+  sparse trust-constr weight-sweep parameter drift. Auglag's saved outer
+  iterates now prefer feasibility before KKT residual.
+  Status compatibility is separate: exponential shift/scale examples (including
+  the right-censored fixture) and the exponential interaction fixture report a rejected auglag
+  stall while retaining their fitted-value comparisons. One exponential
+  start-sensitivity expected failure now passes. Likelihood/parameter parity
+  tolerances are unchanged. The exponential no-shift boundary guard now requires
+  the ported independent checker's acceptance instead of an exact nonnegative
+  floating-point coefficient.
   Final verification and translation-invariant stopping remain separate fixes.
   (#201)
 

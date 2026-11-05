@@ -22,7 +22,7 @@ from scipy.optimize import (
     NonlinearConstraint,
     minimize,
 )
-from scipy.sparse import csr_matrix
+from scipy.sparse import csr_matrix, issparse
 
 from mltpy._auglag import (
     AugLagOptions,
@@ -128,10 +128,11 @@ class OptimizerConfig:
         and trust-constr remain opt-in alternatives — SLSQP is faster on
         easy problems, trust-constr handles ill-conditioned ones better.
     max_iter:
-        Maximum number of iterations passed to scipy.
+        Maximum number of iterations per SciPy attempt, including polish.
     tol:
         Convergence tolerance.  Mapped to ``ftol`` (SLSQP) or ``gtol``
-        (trust-constr). All backends minimise ``F = NLL / sum(weights)``
+        and ``xtol`` (trust-constr). Default ``1e-12``. All backends minimise
+        ``F = NLL / sum(weights)``
         (``NLL / n`` without weights), with gradient and Hessian on that scale.
         SLSQP's ``ftol`` now applies to ``F``, rather than the historical
         ``n * F``; the same value can therefore stop at a less accurate point.
@@ -154,8 +155,11 @@ class OptimizerConfig:
     auglag_options:
         :class:`~mltpy._auglag.AugLagOptions` controlling the PHR outer loop.
         Only consulted when ``solver="auglag"``; ignored otherwise.  ``None``
-        (default) uses :class:`AugLagOptions` defaults. The inner solver is
-        L-BFGS-B; alabama 2025.1.0 defaults to BFGS.
+        (default) uses calibrated fit defaults: ``rho_init=0.1`` (``1`` for
+        exponential interaction support rows), ``outer_tol=feas_tol=1e-10``,
+        ``theta_tol=1e-12`` and inner ``gtol=1e-12``. Standalone
+        :class:`AugLagOptions` defaults and explicitly supplied options retain
+        their meanings. The inner solver is L-BFGS-B; alabama 2025.1.0 uses BFGS.
     lower:
         If not ``None``, fixes ``θ[0] = lower`` as an equality constraint
         (pins the lower-boundary Bernstein coefficient).  Honoured by every
@@ -170,8 +174,12 @@ class OptimizerConfig:
         fits).  Uses ``trust-ncg`` seeded at auglag's θ-hat with the
         analytical Hessian from :func:`~mltpy.likelihood.hessian`.  The
         polished θ is accepted only when NLL does not increase by more than
-        ``1e-12`` and the monotonicity cone is preserved.  Has no effect on
-        ``slsqp`` / ``trust-constr`` solvers.
+        ``1e-12`` and the monotonicity cone is preserved. For SLSQP and
+        trust-constr, refine a raw success with a fresh SLSQP solve within
+        the attempt's remaining ``max_iter`` budget. Accept only a finite,
+        feasible result with non-increasing original NLL. Iterations include
+        rejected refinements; messages retain both solver stages on acceptance.
+        Fits with more than 1000 constraint rows skip the dense refinement.
     fixed_params:
         Optional ``{index: value}`` mapping that pins arbitrary entries of
         the full parameter vector ``[theta_b | beta | gamma]`` at the given
@@ -199,7 +207,7 @@ class OptimizerConfig:
 
     solver: Literal["auglag", "slsqp", "trust-constr"] = "auglag"
     max_iter: int = 1000
-    tol: float = 1e-8
+    tol: float = 1e-12
     max_restarts: int = 3
     use_gradient: bool = True
     verbose: bool = False
@@ -514,10 +522,112 @@ def _scipy_options(
     """
     if config.solver == "slsqp":
         return {"maxiter": config.max_iter, "ftol": config.tol}
-    options: dict[str, Any] = {"maxiter": config.max_iter, "gtol": config.tol}
+    options: dict[str, Any] = {
+        "maxiter": config.max_iter,
+        "gtol": config.tol,
+        "xtol": config.tol,
+    }
     if sparse_jacobian:
         options.update(sparse_jacobian=True, factorization_method="AugmentedSystem")
     return options
+
+
+def _scipy_polish(
+    result: Any,
+    obj: Callable[[NDArray[np.float64]], Any],
+    true_nll: Callable[[NDArray[np.float64]], float],
+    constraints: Any,
+    config: OptimizerConfig,
+    jac: bool | None,
+) -> Any:
+    """SLSQP refinement within the original attempt's remaining budget."""
+    if not (config.polish and result.success):
+        return result
+    remaining = config.max_iter - int(result.nit)
+    if remaining <= 0:
+        return result
+    # shortcut: cap dense polishing at 1000 rows; use sparse polishing above that.
+    n_rows = sum(
+        np.size(c["fun"](result.x))
+        if isinstance(c, dict)
+        else c.A.shape[0]
+        if isinstance(c, LinearConstraint)
+        else np.size(c.fun(result.x))
+        for c in constraints
+    )
+    if n_rows > 1000:
+        return result
+    try:
+        before = true_nll(result.x)
+        if not np.isfinite(before):
+            return result
+        polish_constraints = []
+        for constraint in constraints:
+            if isinstance(constraint, NonlinearConstraint):
+
+                def dense_jac(
+                    t: NDArray[np.float64], _jac: Any = constraint.jac
+                ) -> Any:
+                    J = _jac(t)
+                    return J.toarray() if issparse(J) else J
+
+                constraint = NonlinearConstraint(
+                    constraint.fun, constraint.lb, constraint.ub, jac=dense_jac
+                )
+            polish_constraints.append(constraint)
+        polished = minimize(
+            obj,
+            result.x,
+            method="slsqp",
+            jac=jac,
+            constraints=polish_constraints,
+            options={"ftol": config.tol, "maxiter": remaining},
+        )
+        result.nit += int(polished.nit)
+        polished.nit = result.nit
+        after = true_nll(polished.x)
+        if not polished.success or not np.isfinite(after) or after > before:
+            return result
+        for constraint in constraints:
+            if isinstance(constraint, dict):
+                residual = np.asarray(constraint["fun"](polished.x))
+                violation = (
+                    np.abs(residual)
+                    if constraint["type"] == "eq"
+                    else np.maximum(0.0, -residual)
+                )
+            else:
+                value = (
+                    constraint.A @ polished.x
+                    if isinstance(constraint, LinearConstraint)
+                    else constraint.fun(polished.x)
+                )
+                violation = np.maximum(
+                    0.0, np.maximum(constraint.lb - value, value - constraint.ub)
+                )
+            if not np.all(np.isfinite(violation)) or np.any(violation > 1e-8):
+                return result
+        polished.message = (
+            f"{config.solver}: {result.message}; SLSQP polish: {polished.message}"
+        )
+        return polished
+    except (InfeasibleParameterError, LinAlgError):
+        return result
+
+
+def _fit_auglag_options(
+    config: OptimizerConfig, *, rho_init: float = 0.1
+) -> AugLagOptions:
+    """Fit defaults on F; standalone and explicit auglag options keep theirs."""
+    if config.auglag_options is not None:
+        return config.auglag_options
+    return AugLagOptions(
+        rho_init=rho_init,
+        outer_tol=1e-10,
+        feas_tol=1e-10,
+        theta_tol=1e-12,
+        inner_options={"gtol": 1e-12, "ftol": 1e-15, "maxiter": 500},
+    )
 
 
 def _initial_theta(
@@ -1356,7 +1466,7 @@ def _optimize_scipy(
                     None,
                     _scipy_options(config, sparse_jacobian=sparse_jacobian),
                 )
-        return minimize(
+        result = minimize(
             obj_used,
             theta_try,
             method=config.solver,
@@ -1364,6 +1474,14 @@ def _optimize_scipy(
             hess=hess_try,
             constraints=constraints_used,
             options=options_try,
+        )
+        return _scipy_polish(
+            result,
+            obj_used,
+            lambda t: true_nll(_full_theta(t)),
+            constraints_used,
+            config,
+            jac,
         )
 
     def _full_theta(x: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -1584,6 +1702,7 @@ def _optimize_interaction(
             config=config,
             perturb=perturb,
             obj_scale=obj_scale,
+            nonneg_lower=nonneg_lower,
         )
 
     return _interaction_scipy(
@@ -1607,6 +1726,7 @@ def _interaction_auglag(
     config: OptimizerConfig,
     perturb: Callable[[NDArray[np.float64]], NDArray[np.float64]],
     obj_scale: float,
+    nonneg_lower: bool = False,
 ) -> OptimizationResult:
     """PHR augmented-Lagrangian path for the interaction basis.
 
@@ -1614,9 +1734,7 @@ def _interaction_auglag(
     ``obj``, ``true_nll`` and ``hess`` all evaluate on the same fit-scoped
     designs built in :func:`_optimize_interaction`.
     """
-    auglag_opts = (
-        config.auglag_options if config.auglag_options is not None else AugLagOptions()
-    )
+    auglag_opts = _fit_auglag_options(config, rho_init=1.0 if nonneg_lower else 0.1)
 
     best_result, best_nll, n_restarts_used = _restart_loop(
         theta_init,
@@ -1717,18 +1835,22 @@ def _interaction_scipy(
 
     options = _scipy_options(config, sparse_jacobian=sparse_jacobian)
 
-    best_scipy_result, best_nll, n_restarts_used = _restart_loop(
-        theta_init,
-        config,
-        perturb,
-        lambda t: minimize(
+    def run(theta: NDArray[np.float64]) -> Any:
+        result = minimize(
             obj,
-            t,
+            theta,
             method=config.solver,
             jac=True,
             constraints=constraints,
             options=options,
-        ),
+        )
+        return _scipy_polish(result, obj, true_nll, constraints, config, True)
+
+    best_scipy_result, best_nll, n_restarts_used = _restart_loop(
+        theta_init,
+        config,
+        perturb,
+        run,
         lambda r: bool(r.success),
         lambda r: true_nll(r.x),
         label="optimizer.py (interaction)",
@@ -2081,9 +2203,7 @@ def _optimize_auglag(
         scaling=scaling,
         penalty=_infeasible_penalty(theta_init, obj_true_nll),
     )
-    auglag_opts = (
-        config.auglag_options if config.auglag_options is not None else AugLagOptions()
-    )
+    auglag_opts = _fit_auglag_options(config)
 
     def run_linear(t: NDArray[np.float64]) -> AugLagResult:
         return auglag_minimize(

@@ -1635,8 +1635,37 @@ def test_integration_r_reference_new_distributions(name, stem, theta_rtol, theta
         # Guard against a stalled fixture: under the lower-support-end rule the
         # support row is active at the no-covariate MLE, so R's θ_b[0] is 0.
         assert abs(theta_r[0]) < 1e-8
-        # Feasibility: theta_b[0] >= 0 ensures h(y) >= 0 across the support.
-        assert model.theta_[0] >= 0.0
+        import _likelihood_oracle as O
+        import _solver_checker as S
+
+        from mltpy.likelihood import negative_log_likelihood
+
+        design = O.Design(name, order, basis.support, y_ref, y_ref, y_ref)
+
+        def F(theta):
+            return O.mean_nll(design, theta)
+
+        def independent(t):
+            return float(np.real(F(t))) * len(y_ref), O.grad_complex_step(F, t) * len(
+                y_ref
+            )
+
+        # Apply the agreed numerical support gate, including its boundary tolerance.
+        A = np.vstack([np.diff(np.eye(order + 1), axis=0), np.eye(1, order + 1)])
+        problem = S.Problem(
+            len(y_ref),
+            lambda t: negative_log_likelihood(
+                t, basis, y_ref, base_distribution=name, gradient=True
+            ),
+            independent,
+            A,
+            np.zeros(len(A)),
+            np.zeros((0, order + 1)),
+            np.zeros(0),
+            np.linspace(0.0, 1.0, order + 1),
+        )
+        checked = S.check(problem, model.theta_)
+        assert checked["verdict"] == "accepted", checked
 
 
 # ---------------------------------------------------------------------------

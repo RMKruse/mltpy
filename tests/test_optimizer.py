@@ -55,7 +55,7 @@ class TestOptimizerConfig:
         # which uses `alabama::auglag`.  SLSQP / trust-constr remain opt-in.
         assert cfg.solver == "auglag"
         assert cfg.max_iter == 1000
-        assert cfg.tol == 1e-8
+        assert cfg.tol == 1e-12
         assert cfg.max_restarts == 3
         assert cfg.use_gradient is True
         assert cfg.verbose is False
@@ -1082,12 +1082,14 @@ class TestPolishStep:
         theta_b = result.theta[:n_params]
         assert np.all(np.diff(theta_b) >= -1e-8)
 
-    def test_polish_skipped_for_slsqp(self, interior_setup):
-        """polish flag has no effect on non-auglag solvers."""
+    @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
+    def test_scipy_polish_does_not_regress_nll(self, interior_setup, solver):
+        """Fresh solver state must improve the fit within the same budget."""
         basis, y = interior_setup
-        r_no = optimize(basis, y, config=OptimizerConfig(solver="slsqp", polish=False))
-        r_yes = optimize(basis, y, config=OptimizerConfig(solver="slsqp", polish=True))
-        np.testing.assert_array_equal(r_no.theta, r_yes.theta)
+        r_no = optimize(basis, y, config=OptimizerConfig(solver=solver, polish=False))
+        r_yes = optimize(basis, y, config=OptimizerConfig(solver=solver, polish=True))
+        assert r_yes.log_likelihood >= r_no.log_likelihood
+        assert r_yes.n_iter <= OptimizerConfig().max_iter
 
     def test_polish_skipped_when_constraints_active(self):
         """Coxph has active monotonicity constraints — polish must be skipped."""
@@ -1300,7 +1302,7 @@ def test_trust_constr_objective_hessian(
         weights=np.linspace(0.0, 4.0, 20),
         offset=np.linspace(0.1, 0.2, 20),
         scaling=x if scaled else None,
-        config=OptimizerConfig(solver="trust-constr", fixed_params=pins),
+        config=OptimizerConfig(solver="trust-constr", fixed_params=pins, polish=False),
     )
     if pins:
         for j, value in pins.items():
