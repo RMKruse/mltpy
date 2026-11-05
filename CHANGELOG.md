@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Binary `Polr` and `OrdinalBasis(K=2)` fits now work with `trust-constr`.
+  SciPy constraint assembly omits zero-row monotonicity blocks, including
+  the interaction path, while retaining boundary and support constraints. (#198)
+
 - Scaling with truncation and `InteractionBasis` with truncation now raise
   `NotImplementedError` before solver setup or likelihood evaluation,
   including derivatives, row scores and inherited tram fits. Explicitly

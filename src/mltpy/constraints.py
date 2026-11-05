@@ -1365,7 +1365,7 @@ def build_constraints(
 ) -> list[dict[str, Any]] | list[LinearConstraint | NonlinearConstraint]:
     r"""Build all optimisation constraints for a Bernstein model.
 
-    Always includes the monotonicity constraint (non-decreasing ``theta``).
+    Includes nonempty monotonicity constraints (non-decreasing ``theta``).
     Optionally adds boundary equality constraints when ``lower`` or ``upper``
     are specified, and support-feasibility inequalities when ``nonneg_lower``
     is set (see below).
@@ -1500,13 +1500,15 @@ def build_constraints(
     )
 
     if solver == "slsqp":
-        result: list[dict[str, Any]] = [
-            {
-                "type": "ineq",
-                "fun": lambda theta, _D=D: _D @ theta,
-                "jac": lambda theta, _D=D: _D,
-            }
-        ]
+        result: list[dict[str, Any]] = []
+        if D.shape[0]:
+            result.append(
+                {
+                    "type": "ineq",
+                    "fun": lambda theta, _D=D: _D @ theta,
+                    "jac": lambda theta, _D=D: _D,
+                }
+            )
         if support_rows is not None and support_rhs is not None:
             result.append(
                 {
@@ -1535,9 +1537,9 @@ def build_constraints(
         return result
 
     else:  # trust-constr
-        lcs: list[LinearConstraint | NonlinearConstraint] = [
-            LinearConstraint(D, lb=0.0, ub=np.inf)
-        ]
+        lcs: list[LinearConstraint | NonlinearConstraint] = []
+        if D.shape[0]:
+            lcs.append(LinearConstraint(D, lb=0.0, ub=np.inf))
         if support_rows is not None and support_rhs is not None:
             lcs.append(LinearConstraint(support_rows, lb=support_rhs, ub=np.inf))
         if nonlinear is not None:

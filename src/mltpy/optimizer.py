@@ -1647,16 +1647,18 @@ def _interaction_scipy(
     A_ineq = cm.A_ineq
     b_ineq = cm.b_ineq
 
-    if config.solver == "slsqp":
-        constraints: Any = [
-            {
-                "type": "ineq",
-                "fun": lambda theta, _A=A_ineq, _b=b_ineq: _A @ theta - _b,
-                "jac": lambda theta, _A=A_ineq: _A,
-            }
-        ]
-    else:  # trust-constr
-        constraints = [LinearConstraint(A_ineq, lb=b_ineq, ub=np.inf)]
+    constraints: Any = []
+    if A_ineq.shape[0]:
+        if config.solver == "slsqp":
+            constraints = [
+                {
+                    "type": "ineq",
+                    "fun": lambda theta, _A=A_ineq, _b=b_ineq: _A @ theta - _b,
+                    "jac": lambda theta, _A=A_ineq: _A,
+                }
+            ]
+        else:  # trust-constr
+            constraints = [LinearConstraint(A_ineq, lb=b_ineq, ub=np.inf)]
 
     options = _scipy_options(config)
 
