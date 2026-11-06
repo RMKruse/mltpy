@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- `OptimizationResult.converged` now describes the returned point's independent
+  smooth first-order gate, after polishing, on `F = NLL / sum(weights)`.
+  All solvers require finite original likelihood, normalised primal violation
+  at most `1e-8`, nonnegative multipliers within `1e-8`, stationarity and summed
+  complementarity at most `1e-6` at all three activity thresholds. Dependent or
+  rank-sensitive rows and activity-sensitive results remain inconclusive;
+  the returned parameters are never projected to obtain a pass. Raw success
+  can become nonconvergence and raw failure can become verified convergence.
+  `raw_success`, `raw_status`, `solver_message` and `verification` keep these
+  facts separate, and convergence warnings include the verification reason.
+  Movable positive-weight Laplace exact rows at zero (or unresolved rounding
+  cancellation) remain unverified; censored zero endpoints alone do not block
+  smooth verification. Fitted values and restart ordering are unchanged. (#203)
+  Cox R parity checks use a deterministic, verified SLSQP fit at unchanged
+  tolerances; the seed-sensitive default auglag fit is retained as an explicit
+  rejected-convergence regression.
+
 - Auglag's stall tolerance no longer grows with `abs(F)`. Adding an objective
   constant cannot make the same nonstationary stall converge. Fit callbacks
   center valid `F` values at their first valid evaluation and use a fixed finite

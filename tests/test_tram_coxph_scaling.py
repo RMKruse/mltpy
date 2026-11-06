@@ -23,6 +23,7 @@ import pathlib
 import numpy as np
 import pytest
 
+from mltpy.optimizer import OptimizerConfig
 from mltpy.tram import Coxph
 from mltpy.variables import CensoredData
 
@@ -88,12 +89,29 @@ def fitted_coxph(coxph_scaling_ref: dict) -> Coxph:
         support=coxph_scaling_ref["support"],
         order=p - 1,
         scaling=coxph_scaling_ref["x_s"],
+        optimizer_config=OptimizerConfig(solver="slsqp", random_state=0),
     )
     cd = CensoredData.right_censored(
         coxph_scaling_ref["y"], ~coxph_scaling_ref["event"]
     )
     model.fit(cd, X=coxph_scaling_ref["x_d"])
+    assert model.result_.converged
     return model
+
+
+def test_default_coxph_seed_zero_is_unverified(coxph_scaling_ref: dict) -> None:
+    """Retain the default solver's reproducible active-set precision limit."""
+    ref = coxph_scaling_ref
+    model = Coxph(
+        support=ref["support"],
+        order=ref["p"] - 1,
+        scaling=ref["x_s"],
+        optimizer_config=OptimizerConfig(random_state=0),
+    )
+    model.fit(CensoredData.right_censored(ref["y"], ~ref["event"]), X=ref["x_d"])
+    assert not model.result_.converged
+    assert model.result_.verification["verdict"] == "rejected"
+    assert "stalled" in model.result_.solver_message
 
 
 @pytest.mark.parametrize("constant", [0.0, 1e6, -1e6])

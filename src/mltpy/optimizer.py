@@ -11,7 +11,7 @@ restart mechanism in ``mlt()``.
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, cast
 
 import numpy as np
@@ -31,6 +31,7 @@ from mltpy._auglag import (
     _objective_center,
     auglag_minimize,
 )
+from mltpy._convergence import Verification, laplace_differentiable, verify
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.constraints import (
     ConstraintMatrices,
@@ -191,7 +192,8 @@ class OptimizationResult:
     log_likelihood:
         Log-likelihood value at the optimum (i.e. ``−nll``).
     converged:
-        Whether scipy reported successful convergence on at least one attempt.
+        Whether the returned point passes the solver-independent smooth
+        first-order gate, regardless of raw backend success.
     n_iter:
         Number of iterations used by the final (best) scipy run.
     n_restarts:
@@ -243,6 +245,17 @@ class OptimizationResult:
         ``OptimizerConfig(random_state=result.random_seed)`` with the same data
         and other settings to replay the fit on the same platform. ``None`` when
         a :class:`numpy.random.Generator` was supplied; its state is not recorded.
+    raw_success:
+        Backend success before independent verification, or ``None`` if no
+        usable attempt returned. ``solver_message`` retains its raw reason.
+    raw_status:
+        SciPy termination code of the selected attempt before polishing. ``None`` for
+        auglag or a fallback without a usable backend result.
+    verification:
+        Final certificate: verdict (``verified``, ``rejected``, ``inconclusive``),
+        reason, raw/normalised row residuals and, when regular, multipliers and
+        residuals at all three activity thresholds. This checks the library
+        likelihood; independent model calibration lives in the test suite.
     """
 
     theta: NDArray[np.float64]
@@ -259,6 +272,47 @@ class OptimizationResult:
     constraint_A_ineq: NDArray[np.float64] | None = None
     constraint_C_eq: NDArray[np.float64] | None = None
     random_seed: int | None = None
+    raw_success: bool | None = None
+    raw_status: int | None = None
+    verification: Verification | None = field(default=None, repr=False)
+
+
+def _verify_fit(
+    result: OptimizationResult,
+    objective: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
+    cm: ConstraintMatrices,
+    anchor: NDArray[np.float64],
+    weight_sum: float,
+    *,
+    nonsmooth: bool = False,
+) -> OptimizationResult:
+    """Verify the actual final point after every selected solver/polish stage."""
+    try:
+        value, grad = objective(result.theta)
+        evidence = verify(result.theta, value, grad / weight_sum, cm, anchor)
+    except (InfeasibleParameterError, FloatingPointError, LinAlgError) as exc:
+        evidence = {
+            "verdict": "rejected",
+            "reason": f"original NLL/gradient failed: {exc}",
+        }
+    if nonsmooth and evidence.get("primal_violation", np.inf) <= 1e-8:
+        evidence = {
+            **evidence,
+            "verdict": "inconclusive",
+            "reason": (
+                "Laplace exact-row kink or unresolved roundoff; "
+                "smooth gate inapplicable"
+            ),
+        }
+    if result.raw_success is None:
+        evidence = {
+            **evidence,
+            "verdict": "inconclusive",
+            "reason": "no usable backend result",
+        }
+    result.verification = evidence
+    result.converged = evidence["verdict"] == "verified"
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +634,7 @@ def _scipy_polish(
         polished.message = (
             f"{config.solver}: {result.message}; SLSQP polish: {polished.message}"
         )
+        polished.raw_status = getattr(result, "status", None)
         return polished
     except (InfeasibleParameterError, LinAlgError):
         return result
@@ -1164,6 +1219,7 @@ def optimize(
         support_floor=support_floor,
     )
 
+    anchor = theta_init.copy()
     if config.solver == "auglag":
         result = _optimize_auglag(
             basis=basis,
@@ -1183,29 +1239,84 @@ def optimize(
             theta_init=theta_init,
             scaling=scaling,
         )
-        result.random_seed = random_seed
-        return result
+    else:
+        result = _optimize_scipy(
+            basis=basis,
+            y=y,
+            X=X,
+            censoring=censoring,
+            config=config,
+            dist=dist,
+            base_distribution=base_distribution,
+            weights=weights,
+            offset=offset,
+            n_params=n_params,
+            total_params=total_params,
+            nonneg_lower=nonneg_lower,
+            support_floor=support_floor,
+            rng=rng,
+            theta_init=theta_init,
+            scaling=scaling,
+        )
 
-    result = _optimize_scipy(
-        basis=basis,
-        y=y,
-        X=X,
-        censoring=censoring,
-        config=config,
-        dist=dist,
-        base_distribution=base_distribution,
-        weights=weights,
-        offset=offset,
-        n_params=n_params,
+    cm = build_constraint_matrices(
+        n_params,
+        lower=None
+        if config.fixed_params and 0 in config.fixed_params
+        else config.lower,
+        upper=None
+        if config.fixed_params and n_params - 1 in config.fixed_params
+        else config.upper,
         total_params=total_params,
         nonneg_lower=nonneg_lower,
-        support_floor=support_floor,
-        rng=rng,
-        theta_init=theta_init,
-        scaling=scaling,
+        X=X if nonneg_lower else None,
+        offset=offset if nonneg_lower else None,
+        q_s=q_s,
+        X_scale=scaling if nonneg_lower else None,
     )
+    if config.fixed_params:
+        indices = list(config.fixed_params)
+        cm = replace(
+            cm,
+            C_eq=np.vstack([cm.C_eq, np.eye(total_params)[indices]]),
+            d_eq=np.r_[cm.d_eq, list(config.fixed_params.values())],
+        )
+        anchor[indices] = list(config.fixed_params.values())
+
+    def original(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+        return cast(
+            tuple[float, NDArray[np.float64]],
+            _negative_log_likelihood_from_dist(
+                t,
+                basis,
+                y,
+                X,
+                censoring,
+                True,
+                dist,
+                weights=weights,
+                offset=offset,
+                scaling=scaling,
+            ),
+        )
+
     result.random_seed = random_seed
-    return result
+    pins = dict(config.fixed_params or {})
+    if config.lower is not None:
+        pins[0] = config.lower
+    if config.upper is not None:
+        pins[n_params - 1] = config.upper
+    return _verify_fit(
+        result,
+        original,
+        cm,
+        anchor,
+        float(n if weights is None else weights.sum()),
+        nonsmooth=base_distribution == "laplace"
+        and not laplace_differentiable(
+            result.theta, basis, y, X, weights, offset, scaling, pins
+        ),
+    )
 
 
 def _optimize_scipy(
@@ -1516,6 +1627,10 @@ def _optimize_scipy(
         theta=_full_theta(best_scipy_result.x),
         log_likelihood=float(-best_nll),
         converged=bool(best_scipy_result.success),
+        raw_success=bool(best_scipy_result.success),
+        raw_status=getattr(
+            best_scipy_result, "raw_status", getattr(best_scipy_result, "status", None)
+        ),
         n_iter=int(getattr(best_scipy_result, "nit", 0)),
         n_restarts=n_restarts_used,
         solver_message=str(best_scipy_result.message),
@@ -1658,7 +1773,7 @@ def _optimize_interaction(
         )
 
     if config.solver == "auglag":
-        return _interaction_auglag(
+        result = _interaction_auglag(
             obj=obj,
             true_nll=true_nll,
             hess=hess,
@@ -1670,14 +1785,37 @@ def _optimize_interaction(
             nonneg_lower=nonneg_lower,
         )
 
-    return _interaction_scipy(
-        obj=obj,
-        true_nll=true_nll,
-        theta_init=theta_init,
-        cm=cm,
-        config=config,
-        perturb=perturb,
-        nonneg_lower=nonneg_lower,
+    else:
+        result = _interaction_scipy(
+            obj=obj,
+            true_nll=true_nll,
+            theta_init=theta_init,
+            cm=cm,
+            config=config,
+            perturb=perturb,
+            nonneg_lower=nonneg_lower,
+        )
+
+    def original(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+        return _interaction_nll_and_grad(
+            kron,
+            t,
+            dist,
+            weights=weights,
+            offset=offset,
+            scaling=scaling,
+        )
+
+    return _verify_fit(
+        result,
+        original,
+        cm,
+        theta_init,
+        obj_scale,
+        nonsmooth=dist.name == "laplace"
+        and not laplace_differentiable(
+            result.theta, basis, y, X, weights, offset, scaling, {}
+        ),
     )
 
 
@@ -1744,6 +1882,7 @@ def _interaction_auglag(
         theta=ia_final_theta,
         log_likelihood=float(-ia_final_nll),
         converged=best_result.converged,
+        raw_success=best_result.converged,
         n_iter=best_result.n_inner_iter,
         n_restarts=n_restarts_used,
         solver_message=best_result.message,
@@ -1834,6 +1973,10 @@ def _interaction_scipy(
         theta=best_scipy_result.x,
         log_likelihood=float(-best_nll),
         converged=bool(best_scipy_result.success),
+        raw_success=bool(best_scipy_result.success),
+        raw_status=getattr(
+            best_scipy_result, "raw_status", getattr(best_scipy_result, "status", None)
+        ),
         n_iter=int(getattr(best_scipy_result, "nit", 0)),
         n_restarts=n_restarts_used,
         solver_message=str(best_scipy_result.message),
@@ -2281,6 +2424,7 @@ def _optimize_auglag(
         theta=final_theta,
         log_likelihood=float(-final_nll),
         converged=best_auglag_result.converged,
+        raw_success=best_auglag_result.converged,
         n_iter=best_auglag_result.n_inner_iter,
         n_restarts=n_restarts_used,
         solver_message=best_auglag_result.message,

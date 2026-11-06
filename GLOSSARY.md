@@ -4,6 +4,17 @@ Language for assessing fitted solutions and completion of optimizer remediation.
 
 ## Language
 
+**Raw solver status**:
+The backend's termination verdict and reason, including success, stall or budget
+exit. It does not establish convergence of the returned point.
+_Avoid_: Verified convergence
+
+**Verified first-order convergence**:
+The returned point passes all applicable smooth feasibility, stationarity,
+multiplier-sign and complementarity checks, with inconclusive checks excluded.
+This is neither full audit acceptance nor a claim of local or global optimality.
+_Avoid_: Raw solver success, accepted solution
+
 **Accepted solution**:
 A fitted point that passes the applicable independent model, evaluation and
 constrained-solution checks. Resource compliance or raw solver success alone

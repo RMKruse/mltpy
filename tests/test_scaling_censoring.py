@@ -101,8 +101,10 @@ def test_coxph_right_scaled_matches_R(coxph_ref: dict) -> None:
         censoring=CensoringType.RIGHT,
         base_distribution="min_extreme_value",
         scaling=coxph_ref["x_s"],
+        optimizer_config=OptimizerConfig(solver="slsqp", random_state=0),
     )
     model.fit(cd, X=coxph_ref["x_d"])
+    assert model.result_.converged
 
     np.testing.assert_allclose(
         model.theta_[:p], coxph_ref["theta_b"], rtol=1e-4, atol=1e-5

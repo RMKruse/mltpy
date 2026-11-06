@@ -881,9 +881,14 @@ class ConditionalTransformationModel:
         )
 
         if not result.converged:
+            verification = (
+                f" Final verification: {result.verification['reason']}."
+                if result.verification is not None
+                else ""
+            )
             warnings.warn(
                 f"Optimization did not converge after {result.n_restarts} "
-                f"restarts. Solver message: {result.solver_message}. "
+                f"restarts. Solver message: {result.solver_message}.{verification} "
                 "The result is the best found, but may not be the MLE.",
                 ConvergenceWarning,
                 stacklevel=2,
