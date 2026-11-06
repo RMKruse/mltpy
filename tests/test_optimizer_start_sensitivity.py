@@ -190,7 +190,7 @@ _CASES: dict[str, tuple[Callable[[], tuple[Fit, NDArray[np.float64]]], str | Non
         lambda: _auglag_json("exponential_n50_seed43"),
         None,
     ),
-    "exponential_offset": (_exponential_offset, _ACTIVE),
+    "exponential_offset": (_exponential_offset, None),
     "scaling_shift_beta_pinned": (lambda: _scaling_shift(pin_beta=True), _ACTIVE),
     "boxcox_interacting_scaling": (_boxcox_interacting_scaling, _INTERIOR),
 }

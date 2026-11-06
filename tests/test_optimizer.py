@@ -14,11 +14,8 @@ from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.constraints import MonotonicityConstraint
 from mltpy.likelihood import InfeasibleParameterError, negative_log_likelihood
 from mltpy.optimizer import (
-    _INFEASIBLE_NLL,
-    _INFEASIBLE_NLL_HEADROOM,
     OptimizationResult,
     OptimizerConfig,
-    _infeasible_penalty,
     _initial_theta,
     _make_objective,
     _perturb_and_project,
@@ -763,27 +760,8 @@ class TestMakeObjectivePenalty:
         assert np.all(D @ theta >= -1e-9)
 
 
-class TestInfeasiblePenaltyScale:
-    """The penalty must dominate this fit's feasible objective values whatever
-    their scale (review of #136: with large weights a fixed 1e10 sat *below*
-    the likelihood and became the solver's minimum)."""
-
-    def test_floor_for_ordinary_objective(self):
-        theta = np.zeros(2)
-        assert _infeasible_penalty(theta, lambda t: 923.0) == _INFEASIBLE_NLL
-
-    @pytest.mark.parametrize("f_init", [9.2e10, -9.2e10])
-    def test_scales_with_objective_magnitude(self, f_init):
-        penalty = _infeasible_penalty(np.zeros(2), lambda t: f_init)
-        assert penalty == _INFEASIBLE_NLL_HEADROOM * (1.0 + abs(f_init))
-        assert penalty > abs(f_init)
-
-    def test_infeasible_or_nonfinite_start_falls_back_to_floor(self):
-        def raises(t):
-            raise InfeasibleParameterError("h' <= 0")
-
-        assert _infeasible_penalty(np.zeros(2), raises) == _INFEASIBLE_NLL
-        assert _infeasible_penalty(np.zeros(2), lambda t: np.inf) == _INFEASIBLE_NLL
+class TestInfeasiblePenalty:
+    """A custom recovery value still applies to the centered objective."""
 
     def test_make_objective_returns_given_penalty(self):
         basis = BernsteinBasis(order=3, support=(0.0, 1.0))

@@ -1168,10 +1168,8 @@ class TestComposition:
         g = _support_values(model, ref["x_d"], ref["x_s"], ref["offset"])
         assert g.min() >= -_FEAS_TOL
         assert np.all(np.diff(model.theta_[:_P]) >= -_FEAS_TOL)
-        # F-scale defaults reject this right-censored stall; parity is separate.
-        assert model.result_.converged is (censoring is not CensoringType.RIGHT)
-        if censoring is CensoringType.RIGHT:
-            assert "Inner solver stalled" in model.result_.solver_message
+        # Centered inner solves now also resolve the right-censored stall.
+        assert model.result_.converged
         ref_ll = _trust_constr_reference(ref, data, ref["x_d"], censoring)
         assert model.result_.log_likelihood >= ref_ll - 1e-6
         np.testing.assert_allclose(model.result_.log_likelihood, ref_ll, rtol=1e-6)

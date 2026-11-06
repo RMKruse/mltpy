@@ -28,6 +28,7 @@ from mltpy._auglag import (
     AugLagOptions,
     AugLagResult,
     NonlinearInequality,
+    _objective_center,
     auglag_minimize,
 )
 from mltpy.basis import BernsteinBasis, InteractionBasis
@@ -64,50 +65,10 @@ from mltpy.variables import CensoredData, CensoringType
 # subgradient of the monotonicity-violation penalty — see ``_make_objective``
 # and ``_optimize_interaction``.
 #
-# ``_INFEASIBLE_NLL`` is only the *floor*.  A weighted likelihood can exceed
-# any fixed constant (n = 1000 with every weight 1e8 sits near 9e10), and a
-# penalty below the feasible objective turns the infeasible region into the
-# minimum the solver descends to.  Each fit therefore scales the penalty to
-# its own objective via ``_infeasible_penalty``, and ``_restart_loop`` checks
-# the true likelihood before retaining a candidate (ADR 0004, Decision 1).
+# Valid solver values are F minus its first valid evaluation, so additive
+# constants and uniform weight multipliers cannot change this recovery signal.
+# It is never a likelihood: _restart_loop re-scores the original NLL (ADR 0006).
 _INFEASIBLE_NLL = 1e10
-# Penalty headroom over ``1 + |NLL(θ_init)|``.  The unweighted R-parity fits
-# see a penalty-to-objective ratio of ~1e6–1e7 (1e10 against |f| ~ 1e3), so
-# the floor keeps those fits unchanged and a rescaled objective gets the same
-# ratio.
-_INFEASIBLE_NLL_HEADROOM = 1e6
-
-
-def _infeasible_penalty(
-    theta_init: NDArray[np.float64],
-    true_nll: Callable[[NDArray[np.float64]], float],
-) -> float:
-    """Penalty value for an infeasible θ, scaled to this fit's objective.
-
-    Parameters
-    ----------
-    theta_init : NDArray[np.float64]
-        The feasible starting point every restart is derived from.
-    true_nll : Callable[[NDArray[np.float64]], float]
-        Unpenalised negative log-likelihood; raises
-        :class:`~mltpy.likelihood.InfeasibleParameterError` when θ is
-        infeasible.
-
-    Returns
-    -------
-    float
-        ``max(_INFEASIBLE_NLL, _INFEASIBLE_NLL_HEADROOM · (1 + |NLL(θ_init)|))``.
-        Falls back to the floor when the start itself is infeasible or its
-        likelihood is not finite; ``_restart_loop`` still rejects any penalty
-        value that a solver returns as its result.
-    """
-    try:
-        f_init = float(true_nll(theta_init))
-    except InfeasibleParameterError:
-        return _INFEASIBLE_NLL
-    if not np.isfinite(f_init):
-        return _INFEASIBLE_NLL
-    return max(_INFEASIBLE_NLL, _INFEASIBLE_NLL_HEADROOM * (1.0 + abs(f_init)))
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +301,8 @@ def _make_objective(
 ) -> Callable[[NDArray[np.float64]], Any]:
     """Return a closure suitable for ``scipy.optimize.minimize``.
 
-    When ``use_gradient=True`` the closure returns ``(nll, grad)`` and
+    Valid values are centered at the first valid evaluation. When
+    ``use_gradient=True`` the closure returns ``(nll - anchor, grad)`` and
     ``jac=True`` should be passed to scipy.  When False it returns a scalar
     and ``jac=None`` should be used.
 
@@ -374,15 +336,14 @@ def _make_objective(
         Per-observation offsets added to ``h`` before distribution calls
         (already validated by the caller).
     penalty : float, default=_INFEASIBLE_NLL
-        Value returned for an infeasible ``theta``.  Solver paths pass
-        :func:`_infeasible_penalty` so that it dominates this fit's feasible
-        objective values whatever their scale (e.g. large weights).
+        Finite recovery signal returned for an infeasible ``theta``, in the
+        centered objective's units. It is never a selectable likelihood.
 
     Returns
     -------
     Callable[[NDArray[np.float64]], Any]
         Objective function mapping a parameter vector ``theta`` to a scalar
-        negative log-likelihood (and optionally its gradient vector).
+        centered negative log-likelihood (and optionally its gradient vector).
     """
     resolved_dist = _get_dist(base_distribution) if dist is None else dist
     n_params = basis.order + 1
@@ -391,23 +352,28 @@ def _make_objective(
     # cross-module coupling in the hot path.  Shape (n_params-1, n_params);
     # empty when n_params < 2 (order=0 — monotonicity is vacuous).
     _D = np.diff(np.eye(n_params), axis=0) if n_params >= 2 else None
+    center = _objective_center()
 
     if use_gradient:
 
         def obj(theta: NDArray[np.float64]) -> Any:
             try:
-                return _negative_log_likelihood_from_dist(
-                    theta,
-                    basis,
-                    y,
-                    X,
-                    censoring,
-                    gradient=True,
-                    dist=resolved_dist,
-                    weights=weights,
-                    offset=offset,
-                    scaling=scaling,
+                value, grad = cast(
+                    tuple[float, NDArray[np.float64]],
+                    _negative_log_likelihood_from_dist(
+                        theta,
+                        basis,
+                        y,
+                        X,
+                        censoring,
+                        gradient=True,
+                        dist=resolved_dist,
+                        weights=weights,
+                        offset=offset,
+                        scaling=scaling,
+                    ),
                 )
+                return center(float(value)), grad
             except InfeasibleParameterError:
                 # Subgradient of the quadratic monotonicity-violation penalty
                 # P(theta_b) = 0.5 · ||max(0, -(D @ theta_b))||².
@@ -426,17 +392,22 @@ def _make_objective(
 
         def obj(theta: NDArray[np.float64]) -> Any:
             try:
-                return _negative_log_likelihood_from_dist(
-                    theta,
-                    basis,
-                    y,
-                    X,
-                    censoring,
-                    gradient=False,
-                    dist=resolved_dist,
-                    weights=weights,
-                    offset=offset,
-                    scaling=scaling,
+                return center(
+                    cast(
+                        float,
+                        _negative_log_likelihood_from_dist(
+                            theta,
+                            basis,
+                            y,
+                            X,
+                            censoring,
+                            gradient=False,
+                            dist=resolved_dist,
+                            weights=weights,
+                            offset=offset,
+                            scaling=scaling,
+                        ),
+                    )
                 )
             except InfeasibleParameterError:
                 return penalty
@@ -458,10 +429,9 @@ def _make_true_nll(
 
     Unlike the solver objective, it does not absorb
     :class:`~mltpy.likelihood.InfeasibleParameterError` into a penalty: an
-    infeasible θ raises.  Used to anchor :func:`_infeasible_penalty`, to
-    verify candidates in :func:`_restart_loop`, and to score the
-    fallback / polished θ, so that a reported log-likelihood is always a real
-    one.
+    infeasible θ raises. Used to verify candidates in :func:`_restart_loop`,
+    check the Hessian's domain, and score the fallback / polished θ, so that
+    a reported log-likelihood is always a real one.
     """
 
     def true_nll(theta: NDArray[np.float64]) -> float:
@@ -626,7 +596,8 @@ def _fit_auglag_options(
         outer_tol=1e-10,
         feas_tol=1e-10,
         theta_tol=1e-12,
-        inner_options={"gtol": 1e-12, "ftol": 1e-15, "maxiter": 500},
+        # A relative-function exit loses support/multiplier accuracy after centering.
+        inner_options={"gtol": 1e-12, "ftol": 0.0, "maxiter": 500},
     )
 
 
@@ -1334,7 +1305,6 @@ def _optimize_scipy(
         weights=obj_weights,
         offset=offset,
         scaling=scaling,
-        penalty=_infeasible_penalty(theta_init, obj_true_nll),
     )
     jac = True if config.use_gradient else None
     sparse_jacobian = (
@@ -1633,7 +1603,7 @@ def _optimize_interaction(
 
     # The dense Kronecker designs a(y)⊗b(x) and a'(y)⊗b(x) do not depend on θ:
     # build them once and share them across every objective, gradient,
-    # penalty-anchor and polish-Hessian evaluation of this fit (issue #147).
+    # polish-Hessian evaluation of this fit (issue #147).
     # Only the closures below hold ``kron``, so it is released when this
     # function returns; it is never stored on the result or the model.
     kron = _InteractionDesign.build(basis, y, x_arr, weights)
@@ -1646,16 +1616,11 @@ def _optimize_interaction(
 
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
     obj_weights, obj_scale = _solver_weights(weights, n)
-    penalty = _infeasible_penalty(
-        theta_init,
-        lambda t: _interaction_nll(
-            kron, t, dist, weights=obj_weights, offset=offset, scaling=scaling
-        ),
-    )
+    center = _objective_center()
 
     def obj(theta: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         try:
-            return _interaction_nll_and_grad(
+            value, grad = _interaction_nll_and_grad(
                 kron,
                 theta,
                 dist,
@@ -1663,6 +1628,7 @@ def _optimize_interaction(
                 offset=offset,
                 scaling=scaling,
             )
+            return center(float(value)), grad
         except InfeasibleParameterError:
             # Same contract as the shift path's ``_make_objective``: a finite
             # penalty plus the subgradient of the column-wise monotonicity
@@ -1673,11 +1639,10 @@ def _optimize_interaction(
             # unmoved start point as converged (issue #134).  When θ is inside
             # the cone (h' = 0 at a data point without a negative difference)
             # the subgradient is zero and the finite value alone makes the
-            # line search backtrack.  ``penalty`` is scaled to this fit's
-            # objective so that it stays above every feasible value even
-            # under large weights (see ``_infeasible_penalty``).
+            # line search backtrack. Valid values are centered separately;
+            # invalid trials never set that reference.
             viol = np.minimum(cm.A_ineq @ theta - cm.b_ineq, 0.0)
-            return penalty, cm.A_ineq.T @ viol
+            return _INFEASIBLE_NLL, cm.A_ineq.T @ viol
 
     def perturb(theta_seed: NDArray[np.float64]) -> NDArray[np.float64]:
         # Perturb-and-project only the vec(Θ) block; leave γ untouched.
@@ -2186,9 +2151,6 @@ def _optimize_auglag(
 
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
     obj_weights, obj_scale = _solver_weights(weights, n)
-    obj_true_nll = _make_true_nll(
-        basis, y, X, censoring, dist, obj_weights, offset, scaling
-    )
     # auglag always needs gradients for the L-BFGS-B inner solver
     obj = _make_objective(
         basis,
@@ -2201,7 +2163,6 @@ def _optimize_auglag(
         weights=obj_weights,
         offset=offset,
         scaling=scaling,
-        penalty=_infeasible_penalty(theta_init, obj_true_nll),
     )
     auglag_opts = _fit_auglag_options(config)
 

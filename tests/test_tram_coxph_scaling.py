@@ -96,6 +96,71 @@ def fitted_coxph(coxph_scaling_ref: dict) -> Coxph:
     return model
 
 
+@pytest.mark.parametrize("constant", [0.0, 1e6, -1e6])
+def test_audit_nonstationary_cox_stall_is_rejected(
+    coxph_scaling_ref, constant, monkeypatch
+):
+    """Freeze the audit's 0.0242-stationarity witness, including its slack rows."""
+    from scipy.optimize import OptimizeResult
+
+    from mltpy._auglag import auglag_minimize
+    from mltpy.basis import BernsteinBasis
+    from mltpy.constraints import build_constraint_matrices
+    from mltpy.likelihood import negative_log_likelihood
+    from mltpy.variables import CensoringType
+
+    ref = coxph_scaling_ref
+    # Audit solver correctness and convergence reporting, finding 4:
+    # https://github.com/RMKruse/mltpy/issues/174#issuecomment-6564406063
+    theta = np.array(
+        [
+            -2.3704376377759138,
+            1.295088893445682,
+            1.2951156973802291,
+            1.295152216566744,
+            1.295175495959272,
+            1.7971797865718075,
+            0.35540846280500976,
+            -0.19095624660048702,
+        ]
+    )
+    basis = BernsteinBasis(ref["p"] - 1, ref["support"])
+    y = CensoredData.right_censored(ref["y"], ~ref["event"])
+
+    def objective(t):
+        value, grad = negative_log_likelihood(
+            t,
+            basis,
+            y,
+            ref["x_d"],
+            CensoringType.RIGHT,
+            gradient=True,
+            base_distribution="min_extreme_value",
+            scaling=ref["x_s"],
+            weights=np.full(len(ref["y"]), 1.0 / len(ref["y"])),
+        )
+        return value + constant, grad
+
+    cm = build_constraint_matrices(ref["p"], total_params=len(theta), q_s=1)
+    assert np.min(cm.A_ineq @ theta - cm.b_ineq) > 1e-6
+    assert np.max(np.abs(objective(theta)[1])) == pytest.approx(0.0242477144677)
+    monkeypatch.setattr(
+        "mltpy._auglag.minimize",
+        lambda fun, x, **kwargs: OptimizeResult(x=x.copy(), nit=0),
+    )
+    result = auglag_minimize(
+        objective,
+        theta,
+        A_ineq=cm.A_ineq,
+        b_ineq=cm.b_ineq,
+        C_eq=cm.C_eq,
+        d_eq=cm.d_eq,
+    )
+    assert not result.converged
+    assert "stalled" in result.message
+    np.testing.assert_array_equal(result.theta, theta)
+
+
 def test_coxph_accepts_scaling_kwarg(coxph_scaling_ref: dict) -> None:
     """Coxph(support=..., scaling=X_s).fit(cd, X=X_d) runs without raising."""
     p = coxph_scaling_ref["p"]

@@ -194,12 +194,16 @@ def test_solver_callbacks_use_F(solver, path, weighted, monkeypatch):
     scipy_minimize = opt.minimize
     auglag_minimize = opt.auglag_minimize
     seen = []
+    anchor = None
 
     def inspect(fun, x, hess=None):
+        nonlocal anchor
         t = np.insert(x, 2, pins[2]) if pins and len(x) == 2 else x
         free = [0, 1] if len(t) != len(x) else list(range(len(t)))
         value, grad = fun(x)
-        assert_allclose(value, np.real(F(t)), rtol=1e-12, atol=1e-12)
+        if anchor is None:
+            anchor = np.real(F(t))
+        assert_allclose(value, np.real(F(t)) - anchor, rtol=1e-12, atol=1e-12)
         assert_allclose(grad, O.grad_complex_step(F, t)[free], rtol=1e-7, atol=1e-8)
         if callable(hess):
             expected = O.hess_cs_richardson(F, t)[np.ix_(free, free)]
