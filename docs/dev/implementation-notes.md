@@ -85,6 +85,40 @@ Dense SLSQP refinement is limited to at most 1000 constraint rows; larger
 systems retain the sparse backend's point and budget. The 100,000-row probe
 exposed a >90-second dense refinement, so large fits await sparse polishing.
 
+After the selected attempt and every polish, `_convergence.py` verifies the
+actual returned point independently of backend status. It recomputes the
+original, unpenalised NLL and analytical gradient, using `gradient / W` for
+stationarity. Canonical linear/equality rows have fixed scales
+`max(1, abs(rhs), sum(abs(row)))`; nonlinear rows use
+`max(1, abs(g(anchor)), sum(abs(J(anchor))))` at the common package start
+(with pins restored), never at the returned point. Pins and support rows are
+included. No projection or extra solve changes the returned parameters.
+
+Verification requires normalised primal violation <= `1e-8`, negative
+inequality multiplier part <= `1e-8`, stationarity infinity norm <= `1e-6`
+and the **sum** of absolute multiplier/slack products <= `1e-6`. Multipliers
+are independently refitted by BVLS at slack thresholds `1e-8`, `1e-7`, `1e-6`,
+with free equality multipliers and nonnegative inequality multipliers.
+The active Jacobian must have full column rank under the audit's rank tolerance
+and its 10x/0.1x perturbations at every threshold. Dependent rows, an unstable
+rank, failed refits or mixed threshold verdicts are inconclusive. Rank is
+checked before BVLS to avoid fitting thousands of dependent support multipliers.
+
+`result.converged` is true only for a verified certificate. `raw_success`,
+`raw_status` (the selected SciPy attempt's code before polish), and
+`solver_message` retain backend termination; `verification` stores the separate
+verdict, reason and raw/normalised residual evidence. A backend failure may
+verify, and a backend success may fail verification. A fallback without a usable
+backend result remains inconclusive. The production gate uses library
+derivatives; the separately maintained, calibrated test oracle checks their
+mathematical validity. This is smooth first-order convergence, not full audit
+acceptance, second-order sufficiency or global optimality. Laplace movable
+positive-weight exact rows at zero or within the floating-point summation error
+bound make smooth verification inapplicable. Zero-weight rows, transformations
+fixed by pins and censored zero endpoints alone do not create that obstacle.
+Restart ordering, stale raw auglag diagnostics and profile-refit policy have
+their own remediation tickets; this gate does not change them.
+
 Candidate scoring, reported log-likelihood, observed information, row scores
 and profile likelihood ratios retain the original weights. Auglag multipliers
 are restored to original NLL units; `kkt_residual` and `rho_final` remain on
