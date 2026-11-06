@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Auglag's stall tolerance no longer grows with `abs(F)`. Adding an objective
+  constant cannot make the same nonstationary stall converge. Fit callbacks
+  center valid `F` values at their first valid evaluation and use a fixed finite
+  invalid-trial signal; undefined starts cannot set that reference. Standalone
+  auglag also centers its inner objective for L-BFGS-B's relative stopping test.
+  Fit-scoped L-BFGS-B defaults use `ftol=0` to preserve support feasibility and
+  multiplier accuracy after centering; explicit auglag options are unchanged.
+  Gradients, Hessians, original-weight likelihood reporting and candidate scores
+  retain their units. Stricter stall statuses and changed restarts or estimates
+  are intentional; independent convergence verification remains separate work.
+  ADR 0006 supersedes ADR 0004's objective-magnitude policies. (#202)
+  The right-censored exponential shift/scale fixture now passes the independent
+  checker, and the exponential-offset fixture matches R from all eleven starts.
+  The exponential interaction fixture passes residual thresholds but remains
+  independently inconclusive because of dependent active rows.
+
 - Exponential `trust-constr` fits with observation-wise support constraints
   use CSR constraint Jacobians and the `AugmentedSystem` factorization, avoiding
   SciPy's quadratic dense slack block. This includes scaled nonlinear rows,
@@ -41,7 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   tolerances are unchanged. The exponential no-shift boundary guard now requires
   the ported independent checker's acceptance instead of an exact nonnegative
   floating-point coefficient.
-  Final verification and translation-invariant stopping remain separate fixes.
+  Final verification remains a separate fix; translation invariance is covered
+  above.
   (#201)
 
 - Fits with `random_state=None` now record their freshly drawn seed as

@@ -95,11 +95,10 @@ class AugLagOptions:
         of ∇f left after the best fit of equality normals (any sign) and
         working-set inequality normals (rows with ``g_i ≤ feas_tol`` or
         ``max(0, μ_i − ρ g_i) > 0``; non-negative multipliers) — and the
-        duality gap ``μ*ᵀ max(g, 0)`` of that fit both meet the companion
-        Gill–Murray–Wright test ``≤ theta_tol^(2/3) · (1 + |f|)``.  A stall
-        that fails it still has a feasible descent direction, i.e. the inner
-        solve failed, and the loop stops with ``converged=False``.  Default
-        ``1e-8``.
+        duality gap ``μ*ᵀ max(g, 0)`` of that fit meet absolute tolerances
+        ``1e-6`` and ``min(1e-6, outer_tol)``, respectively, in objective units.
+        A stall that fails either check stops with ``converged=False``.
+        Default ``1e-8``.
     inner_method:
         ``scipy.optimize.minimize`` method used for each unconstrained inner
         solve. Default ``"L-BFGS-B"`` intentionally differs from the default
@@ -107,10 +106,10 @@ class AugLagOptions:
     inner_options:
         Options dict passed to ``scipy.optimize.minimize`` for the inner
         solve.  Default ``{"gtol": 1e-8, "ftol": 1e-15, "maxiter": 500}`` —
-        a near-zero ``ftol`` prevents L-BFGS-B from terminating on the
-        function-value criterion (which would leave the gradient looser
-        than the requested ``gtol``) and would otherwise stall the outer
-        KKT check at ``stationarity ≈ 1e-5``.
+        a near-zero ``ftol`` reduces early function-value exits that leave
+        the gradient looser than the requested ``gtol``. Inner values are
+        centered at the first finite evaluation of each inner solve so this
+        relative function tolerance does not depend on an additive constant.
     """
 
     rho_init: float = 10.0
@@ -183,6 +182,21 @@ class AugLagResult:
     nu_upper: NDArray[np.float64] = field(
         default_factory=lambda: np.zeros(0, dtype=np.float64)
     )
+
+
+def _objective_center() -> Callable[[float], float]:
+    """Subtract the first finite value; undefined trials cannot set the anchor."""
+    anchor: float | None = None
+
+    def center(value: float) -> float:
+        nonlocal anchor
+        if anchor is None:
+            if not np.isfinite(value):
+                return value
+            anchor = value
+        return value - anchor
+
+    return center
 
 
 def _make_auglag_obj(
@@ -657,8 +671,14 @@ def auglag_minimize(
     for outer_iter in range(options.max_outer_iter):
         n_outer_iter = outer_iter + 1
 
+        center = _objective_center()
+
+        def centered_fun(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+            value, gradient = fun(t)
+            return center(float(value)), gradient
+
         inner_obj = _make_auglag_obj(
-            fun,
+            centered_fun,
             lambda_eq,
             mu_ineq,
             rho,
@@ -699,7 +719,7 @@ def auglag_minimize(
             A_cur = np.vstack([A_, J_nl])
 
         # Gradient of L_A at new θ with current multipliers
-        f_val, grad_f = fun(theta)
+        _, grad_f = fun(theta)
         grad_L_A = np.array(grad_f, dtype=np.float64)
         if m_eq > 0:
             grad_L_A = grad_L_A - C_.T @ lambda_eq + rho * (C_.T @ h)
@@ -751,36 +771,8 @@ def auglag_minimize(
             message = "KKT conditions satisfied."
             break
 
-        # Stall-based convergence (alabama parity): a feasible iterate whose
-        # parameters have stopped moving between outer iterations is accepted
-        # even when the augmented-Lagrangian stationarity has floored above
-        # ``outer_tol``.  This is the documented degenerate-active-set regime
-        # (stacked monotonicity boundaries) — further outer iterations only
-        # perturb θ within noise while inflating wasted work.  Guard with
-        # ``outer_iter >= 1`` so the very first (often large) inner step never
-        # short-circuits the loop.
-        #
-        # A stall is only evidence of a floored KKT residual if the gradient
-        # that remains is explained by the constraints that are actually
-        # active, *direction by direction*: an equality on θ₁ says nothing
-        # about ∇f in θ₂.  ``_projected_stationarity`` re-fits the best
-        # multipliers for ∇f — λ free, μ ≥ 0 on the working set 𝒜 of rows that
-        # exert force in the inner problem (φᵢ = max(0, μᵢ − ρgᵢ) > 0) or sit
-        # on their boundary (gᵢ ≤ feas_tol) — and returns the unexplained
-        # residual r and the duality gap μ*ᵀmax(g, 0) of the slack rows it
-        # used.  r ≠ 0 means −r is a feasible descent direction the inner
-        # solve failed to take.  Both are held to the companion gradient test
-        # of Gill, Murray & Wright (1981, §8.2.3), applied — as they do for
-        # linear constraints — to the projected gradient: with the step test
-        # read as U2 (θ_tol = √τ_F, τ_F the relative precision of f), U3 is
-        # ‖r‖∞ ≤ τ_F^(1/3)·(1 + |f|) = θ_tol^(2/3)·(1 + |f|).  That accepts the
-        # gradient floor of a large-|f| likelihood fit (~1e-6 at |f| ~ 1e3)
-        # yet rejects a stall far from stationarity — issue #134, where an
-        # infeasible trial step stalls L-BFGS-B's line search at ‖∇f‖∞ ≈ 366.
-        # Nothing changes between outer iterations at a feasible stalled
-        # iterate that fails this test, so repeating the inner solve is
-        # futile: stop and report non-convergence instead.  Rationale and
-        # evidence: docs/adr/0004-auglag-stall-acceptance.md.
+        # A small step needs projected stationarity and a small duality gap;
+        # an objective constant cannot enlarge either tolerance (ADR 0006).
         stalled = outer_iter >= 1 and (
             theta_step <= options.theta_tol * (1.0 + float(np.max(np.abs(theta))))
         )
@@ -803,15 +795,15 @@ def auglag_minimize(
                     ]
                 )
             projected, gap = _projected_stationarity(grad_f, C_, A_work, g_work)
-            stationarity_floor = options.theta_tol ** (2.0 / 3.0) * (
-                1.0 + abs(float(f_val))
-            )
-            if max(projected, gap) > stationarity_floor:
+            stationarity_floor = 1e-6
+            gap_tol = min(1e-6, options.outer_tol)
+            if projected > stationarity_floor or gap > gap_tol:
                 message = (
                     "Inner solver stalled: parameters stopped moving at a "
                     "feasible point whose gradient the active constraints do "
                     f"not explain (projected stationarity {projected:.2e}, "
-                    f"duality gap {gap:.2e}, floor {stationarity_floor:.2e}; "
+                    f"duality gap {gap:.2e}, tolerances {stationarity_floor:.2e} "
+                    f"and {gap_tol:.2e}; "
                     f"KKT residual {kkt_residual:.2e})."
                 )
                 break
@@ -819,8 +811,8 @@ def auglag_minimize(
             message = (
                 "Converged: feasible and parameter change below tolerance "
                 f"(KKT residual {kkt_residual:.2e}; projected stationarity "
-                f"{projected:.2e} and duality gap {gap:.2e} within the floor "
-                f"{stationarity_floor:.2e})."
+                f"{projected:.2e} and duality gap {gap:.2e} within tolerances "
+                f"{stationarity_floor:.2e} and {gap_tol:.2e})."
             )
             # The current θ is the converged point; record it as best.
             best_kkt = kkt_residual

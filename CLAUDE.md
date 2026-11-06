@@ -115,8 +115,9 @@ __init__.py     sole public surface
 - **Quantiles:** found by bisection. The bracket is the ends of θ_b (shift) or
   h(a, x), h(b, x) per row (interaction). `simulate()` clips the uniform draws
   to `(1e-10, 1 − 1e-10)`.
-- **auglag** (the default solver): `converged=False` with a KKT residual near
-  1e-5 is informational; check log-lik and Δθ (ADR 0004).
+- **auglag** (the default solver): a stall above the absolute projected
+  stationarity/gap tolerance is nonconvergence (ADR 0006). Fitted-value parity
+  alone does not establish convergence.
 - **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is
@@ -124,8 +125,8 @@ __init__.py     sole public surface
 
 ## Where the detail lives
 
-- `docs/adr/0001`–`0005`: interaction basis, scaling, scaling × interaction,
-  auglag stall, exponential support rule.
+- `docs/adr/0001`–`0006`: interaction basis, scaling, scaling × interaction,
+  auglag stall, exponential support rule, objective translation invariance.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API and the exponential per-path map.
 - `docs/examples/01`–`07`: worked notebooks.

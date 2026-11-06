@@ -55,7 +55,7 @@ has its own outer and inner budgets in `AugLagOptions`.
 
 Every fit backend and Newton-CG polish minimises `F = NLL / W`, with
 `W = sum(weights)` (or `n` without weights). Objective values, gradients,
-Hessians and invalid-trial penalty anchors use unit-sum weights, including
+Hessians use unit-sum weights, including
 interaction fits, scaled fits and pinned refits. Absolute stopping thresholds
 and auglag's penalty updates therefore act on the same objective scale under
 a uniform weight multiplier. SLSQP previously minimised `n * F`: an explicit
@@ -65,7 +65,9 @@ it for both `gtol` and `xtol`.
 
 The fit-scoped auglag defaults use `rho_init=0.1` (`1` for exponential
 interaction support rows), `outer_tol=feas_tol=1e-10`, `theta_tol=1e-12` and
-inner `gtol=1e-12`, `ftol=1e-15`, `maxiter=500`. This balances penalty curvature
+inner `gtol=1e-12`, `ftol=0`, `maxiter=500`. Zero function tolerance avoids
+premature relative-function exits that degrade support feasibility and multiplier
+accuracy after centering. This balances penalty curvature
 against the mean objective and retains reference precision. Standalone auglag
 defaults and explicitly supplied `auglag_options` are unchanged. Saved outer
 iterates prefer feasibility before KKT residual, so a pin-violating iterate
@@ -88,8 +90,12 @@ and profile likelihood ratios retain the original weights. Auglag multipliers
 are restored to original NLL units; `kkt_residual` and `rho_final` remain on
 the solver's `F` scale. Active covariance tests multipliers divided by `W`,
 so a uniform weight multiplier does not change the active rows.
-This objective-scale change does not implement the planned translation-invariant
-stall/invalid-trial rules or the solver-independent final convergence gate.
+Valid solver values are centered at their first valid evaluation; that fixed
+reference is shared across restarts and polishing. Undefined trials return a
+fixed finite recovery signal and cannot set the reference. Standalone auglag
+also centers its inner objective, and the stall stationarity/gap tolerance is
+absolute (ADR 0006). Reported likelihoods and candidate scores remain uncentered.
+The solver-independent final convergence gate remains separate work.
 
 On the shift path, trust-constr receives `likelihood.hessian` as its objective
 Hessian (#166), evaluated with the objective's weights, offset and scaling.
@@ -118,10 +124,11 @@ keep their existing dense constraints and options. This changes representation,
 not the feasible set, and does not certify convergence or fix the scaled
 all-active-start stall. Numerical estimates can move at the stopping tolerance.
 
-Auglag can report `converged=False` with strict KKT residuals around 1e-5 on
-degenerate active sets, for example stacked monotonicity boundaries, even when
-θ matches R to many decimals. Treat the flag as informational and check
-`log_likelihood` / Δθ when triaging (ADR 0004).
+Auglag can report `converged=False` on degenerate active sets even when θ
+matches R to many decimals. The stall exit requires projected stationarity and
+the duality gap below absolute tolerances `1e-6` and `min(1e-6, outer_tol)`,
+respectively (ADR 0006).
+Fitted-value parity alone does not establish convergence.
 
 The shift-basis optimiser starts from `np.linspace(0, 1, p)`, which is already
 feasible. On failure it restarts from perturbed points projected back onto the

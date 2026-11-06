@@ -23,6 +23,8 @@ from __future__ import annotations
 import copy
 import warnings
 
+import _likelihood_oracle as O
+import _solver_checker as S
 import numpy as np
 import pytest
 from numpy.typing import NDArray
@@ -34,6 +36,7 @@ from mltpy.basis import (
     OneHotBasis,
 )
 from mltpy.constraints import build_constraint_matrices_interaction
+from mltpy.likelihood import negative_log_likelihood
 from mltpy.model import ConditionalTransformationModel
 from mltpy.optimizer import OptimizerConfig
 
@@ -246,13 +249,52 @@ class TestFitRespectsSupport:
             rtol=1e-10,
         )
 
-    def test_auglag_reports_stricter_stall_status(
+    def test_auglag_stall_is_not_an_independent_certificate(
         self, auglag_fit: ConditionalTransformationModel
     ) -> None:
         assert auglag_fit.result_ is not None
-        # Fitted-value and support parity are checked separately below.
-        assert not auglag_fit.result_.converged
-        assert "stalled" in auglag_fit.result_.solver_message.lower()
+        x, y = _repro_data()
+        a, ad = O.bernstein(y, 3, _SUPPORT)
+        bx, _ = O.bernstein(x, 2, _SUPPORT)
+        design = O.InteractionDesign("exponential", a, ad, bx)
+
+        def library(t):
+            return negative_log_likelihood(
+                t,
+                auglag_fit.basis,
+                y,
+                x[:, None],
+                gradient=True,
+                base_distribution="exponential",
+            )
+
+        def independent(t):
+            return (
+                float(np.real(design.F(t))) * design.W,
+                O.grad_complex_step(design.F, t) * design.W,
+            )
+
+        A = np.vstack(
+            [
+                np.kron(np.diff(np.eye(4), axis=0), np.eye(3)),
+                np.pad(bx, ((0, 0), (0, 9))),
+            ]
+        )
+        problem = S.Problem(
+            design.W,
+            library,
+            independent,
+            A,
+            np.zeros(len(A)),
+            np.zeros((0, 12)),
+            np.zeros(0),
+            np.outer(np.linspace(0, 1, 4), np.ones(3)).ravel(),
+        )
+        checked = S.check(problem, auglag_fit.theta_)
+        # Centering improves the residuals; dependent rows still prevent a
+        # certificate. The production final gate remains separate work (#203).
+        assert checked["verdict"] == "inconclusive", checked
+        assert all(row["pass"] for row in checked["per_threshold"].values())
 
     def test_solvers_agree(self) -> None:
         x, y = _repro_data()

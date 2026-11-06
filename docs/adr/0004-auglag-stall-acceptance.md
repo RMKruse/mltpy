@@ -1,7 +1,10 @@
 # ADR 0004 — Auglag Stall Acceptance and the Infeasible-Objective Contract
 
 **Date:** 2026-10-31  
-**Status:** Accepted  
+**Status:** Superseded by [ADR 0006](0006-objective-translation-invariance.md) for
+objective-magnitude-based stopping and invalid-trial scaling. The remaining
+constraint-projection and true-likelihood recovery rules are retained.
+
 **Deciders:** RMKruse  
 **Issue:** [#134 auglag stalls early on InteractionBasis fits and reports converged=True](https://github.com/RMKruse/mltpy/issues/134)
 

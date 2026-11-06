@@ -387,10 +387,9 @@ class TestStallConvergenceProjectedStationarity:
     @pytest.mark.parametrize(
         "f0,slope,expect_converged",
         [
-            # Bound θ_tol^(2/3)·(1+|f|) ≈ 4.6e-6 · 1001 ≈ 4.6e-3.
-            (1000.0, 1e-6, True),  # numerical floor of a large-|f| fit
+            # The absolute bound is 1e-6 for every objective constant.
+            (1000.0, 1e-6, True),
             (1000.0, 1e-1, False),  # far above the floor
-            # |f| ≈ 0: bound ≈ 4.6e-6.
             (0.0, 1e-6, True),
             (0.0, 1e-4, False),
         ],
@@ -398,10 +397,7 @@ class TestStallConvergenceProjectedStationarity:
     def test_stall_stationarity_bound(
         self, f0: float, slope: float, expect_converged: bool
     ) -> None:
-        """An unexplained gradient is tolerated only up to the
-        Gill–Murray–Wright U3 floor ‖r‖∞ ≤ θ_tol^(2/3)·(1 + |f|) — the
-        gradient floor attainable when f itself is only resolved to relative
-        precision θ_tol²."""
+        """An objective constant cannot loosen the absolute stall tolerance."""
         result = auglag_minimize(
             _pinned_obj(_X0, f0=f0, grad=slope),
             _X0,
