@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Laplace fits at a kink are reported unverified. When a movable,
+  positive-weight exact row has `h = 0`, or rounding cannot resolve its sign,
+  the smooth gate does not apply, and no nonsmooth check exists yet. A finite,
+  feasible point is then returned with `converged=False`, verdict
+  `inconclusive` and a reason starting `unverified:`. `fit()` emits a
+  `ConvergenceWarning` naming the raw solver message and that reason. The
+  derivative chosen through `sign(0)=0` never certifies such a point: at
+  `|t| + 0.5t` it would reject a true minimum, and where it vanishes it would
+  accept the kink. A demonstrated primal violation is still `rejected`.
+  Differentiable Laplace fits, including censored rows with endpoints at
+  `h = 0`, use the ordinary gate and can verify. **Some Laplace fits that
+  reported success before now report unconverged with a warning.** (#205)
+
 - auglag diagnostics now describe the returned θ. `mu_ineq` and `lambda_eq`
   are the PHR estimates `max(0, μ − ρg(θ))` and `λ − ρh(θ)` at that θ: the
   multipliers whose stationarity `kkt_residual` reports. `rho_final` is the

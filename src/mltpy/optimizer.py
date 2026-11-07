@@ -194,7 +194,9 @@ class OptimizationResult:
         Log-likelihood value at the optimum (i.e. ``−nll``).
     converged:
         Whether the returned point passes the solver-independent smooth
-        first-order gate, regardless of raw backend success.
+        first-order gate, regardless of raw backend success. A Laplace fit
+        with a movable, positive-weight exact row at ``h = 0`` sits on a kink
+        that no available check can certify, so it is ``False`` there.
     n_iter:
         Number of iterations used by the final (best) scipy run.
     n_restarts:
@@ -307,8 +309,9 @@ def _verify_fit(
             **evidence,
             "verdict": "inconclusive",
             "reason": (
-                "Laplace exact-row kink or unresolved roundoff; "
-                "smooth gate inapplicable"
+                "unverified: Laplace exact-row kink or unresolved roundoff; "
+                "smooth gate inapplicable and no nonsmooth first-order check "
+                "is available"
             ),
         }
     if result.raw_success is None:

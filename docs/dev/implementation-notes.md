@@ -116,6 +116,14 @@ acceptance, second-order sufficiency or global optimality. Laplace movable
 positive-weight exact rows at zero or within the floating-point summation error
 bound make smooth verification inapplicable. Zero-weight rows, transformations
 fixed by pins and censored zero endpoints alone do not create that obstacle.
+At such a kink no nonsmooth first-order check exists yet, so a finite, feasible
+point is returned unverified (`converged=False`, verdict `inconclusive`, a
+reason starting `unverified:`) with its raw status kept and a
+`ConvergenceWarning` from `fit()`. The smooth evidence stays in `verification`
+but certifies nothing: `sign(0)=0` can make it reject a true minimum
+(`|t| + 0.5t`) or accept through a chosen zero slope. A primal violation above
+`1e-8` is still `rejected`. Some Laplace fits that reported success before
+v0.6.0 now report unconverged.
 Restart ordering and profile-refit policy have their own remediation tickets;
 this gate does not change them.
 
