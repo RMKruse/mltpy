@@ -8,6 +8,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- auglag diagnostics now describe the returned θ. `mu_ineq` and `lambda_eq`
+  are the PHR estimates `max(0, μ − ρg(θ))` and `λ − ρh(θ)` at that θ: the
+  multipliers whose stationarity `kkt_residual` reports. `rho_final` is the
+  penalty in force there. When the lowest-KKT iterate is returned instead of the
+  last one, an unconverged message names it. An accepted Newton-CG polish is a
+  new candidate. Its KKT residual and multipliers are recomputed at the
+  polished θ, and the message records both stages. A `LinAlgError` from the
+  inner solver ends the run with `converged=False` and its own message (it was
+  reported as "Maximum outer iterations" after 3 of 50). Inner solves that
+  report `success=False` (mostly L-BFGS-B line-search exits) are counted in
+  `AugLagResult.n_inner_failures` and named in any unconverged message. They are
+  not fatal, because the KKT and stall tests judge θ itself. Outer-loop iterates
+  are unchanged. The polish and active-covariance gates now read the updated
+  multipliers. On the 76 auglag fits of the #174 audit corpus, θ is
+  bit-identical in 75 and no status or verdict changes. The literal #162 normal
+  design (rejected either way) is now polished. Active rows change only on the
+  unconverged nonzero-offset exponential interval designs. On stall exits, the
+  reported multipliers now certify exactly the
+  reported KKT residual, which can be looser than the stale ones did. For
+  example, the exponential shift/scale R fixture's NLL-scale stationarity
+  residual is 2.8e-5 instead of 2e-7; its multipliers still match R to rtol
+  1e-6. Interaction trust-constr still takes no small initial barrier: as on the
+  shift path, the barrier goes only with the exact Hessian, and on BFGS it left
+  exponential support rows infeasible (NLL 183.5 instead of 3.2 on the audit
+  case). The gate reports that case as unverified. (#204)
+
 - `OptimizationResult.converged` now describes the returned point's independent
   smooth first-order gate, after polishing, on `F = NLL / sum(weights)`.
   All solvers require finite original likelihood, normalised primal violation

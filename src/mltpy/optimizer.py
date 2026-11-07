@@ -30,6 +30,7 @@ from mltpy._auglag import (
     NonlinearInequality,
     _objective_center,
     auglag_minimize,
+    auglag_reevaluate,
 )
 from mltpy._convergence import Verification, laplace_differentiable, verify
 from mltpy.basis import BernsteinBasis, InteractionBasis
@@ -199,32 +200,38 @@ class OptimizationResult:
     n_restarts:
         Number of restarts that were needed (0 if first attempt succeeded).
     solver_message:
-        scipy's ``result.message`` from the best attempt, unchanged.
+        The backend's message for the selected attempt.  When a polish
+        replaced θ it names both stages.  An auglag message that does not
+        report convergence also names inner-solver failures and, when the
+        returned iterate is not the last one, which iterate it is.
     n_outer_iter:
         Number of PHR outer iterations the auglag solver used.  ``None``
         for SLSQP / trust-constr fits (those solvers have no outer loop).
         Appears in ``repr()`` so users can see at a glance how many
         Lagrange-multiplier updates the fit required.
     kkt_residual:
-        Final KKT residual reported by the auglag solver — the
-        ``max(‖h(θ)‖∞, ‖min(g(θ), μ/ρ)‖∞, ‖∇L_A(θ)‖∞)`` value at the
-        solver's final point, using the mean-weight objective ``F``.
+        auglag KKT residual at the returned θ (after any polish) — the
+        ``max(‖h(θ)‖∞, ‖min(g(θ), μ/ρ)‖∞, ‖∇L_A(θ)‖∞)`` value on the
+        mean-weight objective ``F``, with the multipliers ``(λ, μ)`` and
+        penalty ``ρ`` in force when θ was computed.  A polished θ is scored
+        as the next outer iteration would score it.
         ``None`` for SLSQP / trust-constr fits.
         Useful when ``converged=False`` to judge how close the run got
         before exhausting its outer-iteration budget.
     rho_final:
-        Final penalty parameter ρ on the ``F`` scale. ``None``
-        for SLSQP / trust-constr fits.
+        Penalty parameter ρ on the ``F`` scale in force when the returned
+        θ was computed. ``None`` for SLSQP / trust-constr fits.
     mu_ineq:
-        Final inequality multipliers (≥ 0), restored to the original NLL
-        scale, shape ``(m_ineq,)``, from the
-        auglag solver.  For shift models ``m_ineq = order``; for interaction
-        models ``m_ineq = order * q``.  ``None`` for SLSQP / trust-constr.
+        Inequality multiplier estimates (≥ 0) at the returned θ, restored to
+        the original NLL scale, shape ``(m_ineq,)``, from the auglag solver:
+        the PHR update ``max(0, μ − ρ g(θ))``, i.e. the multipliers whose
+        stationarity ``kkt_residual`` reports.  For shift models
+        ``m_ineq = order``; for interaction models ``m_ineq = order * q``.
+        ``None`` for SLSQP / trust-constr.
     lambda_eq:
-        Final equality multipliers on the original NLL scale, shape
-        ``(m_eq,)``, from the auglag
-        solver.  Currently always shape ``(0,)`` for all built-in models
-        (no equality constraints are imposed).  ``None`` for SLSQP /
+        Equality multiplier estimates ``λ − ρ h(θ)`` at the returned θ on the
+        original NLL scale, shape ``(m_eq,)``, from the auglag solver: one per
+        ``lower`` / ``upper`` / ``fixed_params`` pin.  ``None`` for SLSQP /
         trust-constr fits.
     constraint_A_ineq:
         Inequality constraint matrix used during optimisation, shape
@@ -1867,15 +1874,28 @@ def _interaction_auglag(
         )
 
     # Newton-CG polish: only when all Kronecker-constraint multipliers are inactive
-    ia_final_theta = best_result.theta
     ia_final_nll = best_nll
     if config.polish and np.all(best_result.mu_ineq < 1e-6):
         theta_polished = _ncg_polish(
             best_result.theta, obj, hess, 0, A_ineq=cm.A_ineq, b_ineq=cm.b_ineq
         )
         if theta_polished is not None:
-            ia_final_theta = theta_polished
+
+            def reevaluate(t: NDArray[np.float64], res: AugLagResult) -> AugLagResult:
+                return auglag_reevaluate(
+                    obj,
+                    t,
+                    res,
+                    A_ineq=cm.A_ineq,
+                    b_ineq=cm.b_ineq,
+                    C_eq=cm.C_eq,
+                    d_eq=cm.d_eq,
+                    options=auglag_opts,
+                )
+
+            best_result = _accept_auglag_polish(best_result, theta_polished, reevaluate)
             ia_final_nll = true_nll(theta_polished)
+    ia_final_theta = best_result.theta
 
     ia_c_eq: NDArray[np.float64] | None = cm.C_eq if cm.C_eq.shape[0] > 0 else None
     return OptimizationResult(
@@ -1938,6 +1958,11 @@ def _interaction_scipy(
             ]
 
     options = _scipy_options(config, sparse_jacobian=sparse_jacobian)
+    # No ``initial_barrier_parameter``: as on the shift path, the small barrier
+    # goes only with trust-constr's exact Hessian, and this path runs on BFGS.
+    # With BFGS it leaves exponential support rows infeasible (#204: NLL 183.5
+    # instead of 3.2 on the audit's offset case); the gate reports the
+    # resulting barrier bias as unverified instead.
 
     def run(theta: NDArray[np.float64]) -> Any:
         result = minimize(
@@ -2057,6 +2082,30 @@ def _ncg_polish(
     return theta_new
 
 
+def _accept_auglag_polish(
+    result: AugLagResult,
+    theta_polished: NDArray[np.float64],
+    reevaluate: Callable[[NDArray[np.float64], AugLagResult], AugLagResult],
+) -> AugLagResult:
+    """Treat an accepted polish as a new candidate with its own diagnostics.
+
+    The KKT residual and multiplier estimates are recomputed at the polished θ
+    (``reevaluate``), and the message records both stages.  The raw status
+    stays the auglag status; the verification gate judges the polished θ.
+    """
+    if np.array_equal(theta_polished, result.theta):
+        return result
+    step = float(np.max(np.abs(theta_polished - result.theta)))
+    out = reevaluate(theta_polished, result)
+    return replace(
+        out,
+        message=(
+            f"auglag: {result.message}; Newton-CG polish moved θ by {step:.2e} "
+            f"(max abs); KKT residual at the polished θ {out.kkt_residual:.2e}."
+        ),
+    )
+
+
 def _increment_auglag(
     obj: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
     cm: ConstraintMatrices,
@@ -2066,7 +2115,10 @@ def _increment_auglag(
     options: AugLagOptions,
     *,
     intercept_lower: float = -np.inf,
-) -> Callable[[NDArray[np.float64]], AugLagResult]:
+) -> tuple[
+    Callable[[NDArray[np.float64]], AugLagResult],
+    Callable[[NDArray[np.float64], AugLagResult], AugLagResult],
+]:
     """auglag runner for the scaled exponential paths (issues #115, #161).
 
     Solves in the increment coordinates
@@ -2103,12 +2155,16 @@ def _increment_auglag(
 
     Returns
     -------
-    Callable
+    run : Callable
         ``θ₀ ↦ AugLagResult`` with ``theta`` mapped back to θ.  Multipliers
         refer to the same constraint functions (``A_ineq`` rows, then the
         support rows; equality rows; ``nu_lower[k]`` is the bound
         ``δ_k ≥ 0``, i.e. monotonicity row ``k − 1``, and ``nu_lower[0]`` the
         bound ``θ_b[0] ≥ intercept_lower``), so they need no transformation.
+    reevaluate : Callable
+        ``(θ, result) ↦ AugLagResult``: ``result``'s diagnostics recomputed
+        at a new θ in the same increment coordinates
+        (:func:`~mltpy._auglag.auglag_reevaluate`), with ``theta`` set to θ.
 
     Raises
     ------
@@ -2197,7 +2253,22 @@ def _increment_auglag(
         )
         return replace(res, theta=np.asarray(T_inv @ res.theta, dtype=np.float64))
 
-    return run
+    def reevaluate(theta: NDArray[np.float64], res: AugLagResult) -> AugLagResult:
+        out = auglag_reevaluate(
+            obj_d,
+            T @ theta,
+            res,
+            A_ineq=A_d,
+            b_ineq=cm.b_ineq,
+            C_eq=C_d,
+            d_eq=cm.d_eq,
+            options=options,
+            bounds=box,
+            nonlinear_ineq=support_d,
+        )
+        return replace(out, theta=np.array(theta, dtype=np.float64))
+
+    return run, reevaluate
 
 
 def _optimize_auglag(
@@ -2320,6 +2391,18 @@ def _optimize_auglag(
             options=auglag_opts,
         )
 
+    def reevaluate_linear(t: NDArray[np.float64], res: AugLagResult) -> AugLagResult:
+        return auglag_reevaluate(
+            obj,
+            t,
+            res,
+            A_ineq=cm.A_ineq,
+            b_ineq=cm.b_ineq,
+            C_eq=cm.C_eq,
+            d_eq=cm.d_eq,
+            options=auglag_opts,
+        )
+
     # Every scaled exponential fit (#114 scale-only, #115 shift / offset)
     # solves in increment coordinates, where D θ_b ≥ 0 is a hard box in each
     # inner solve.  As a PHR row only, a violated monotonicity row lets
@@ -2328,8 +2411,11 @@ def _optimize_auglag(
     # θ-coordinate solve unchanged.
     use_increment_coords = nonneg_lower and scaling is not None
     run_auglag: Callable[[NDArray[np.float64]], AugLagResult] = run_linear
+    reevaluate: Callable[[NDArray[np.float64], AugLagResult], AugLagResult] = (
+        reevaluate_linear
+    )
     if use_increment_coords:
-        run_auglag = _increment_auglag(
+        run_auglag, reevaluate = _increment_auglag(
             obj,
             cm,
             support_nl,
@@ -2366,19 +2452,22 @@ def _optimize_auglag(
     # Newton-CG polish: only for interior-MLE fits (no active inequalities, no
     # equality constraints — the unconstrained trust-ncg would violate lower/upper
     # boundary pins if cm.C_eq has rows).
-    mu_ineq = best_auglag_result.mu_ineq
-    if use_increment_coords:
+    def row_multipliers(res: AugLagResult) -> NDArray[np.float64]:
+        if not use_increment_coords:
+            return res.mu_ineq
         # Increment coordinates (_increment_auglag): monotonicity row k is the
         # bound δ_{k+1} ≥ 0, whose multiplier is ν_lo[k+1]; the PHR copy of
         # the row (the first n_params − 1 rows of A_ineq) never goes
         # infeasible and keeps a zero multiplier.
-        mu_ineq = mu_ineq.copy()
-        mu_ineq[: n_params - 1] += best_auglag_result.nu_lower[1:n_params]
+        mu = res.mu_ineq.copy()
+        mu[: n_params - 1] += res.nu_lower[1:n_params]
         if support_row is not None:
             # Likewise the boxed support row θ_b[0] ≥ b (scale-only path):
             # its force is the bound multiplier on δ_0 = θ_b[0].
-            mu_ineq[support_row] += best_auglag_result.nu_lower[0]
-    final_theta = best_auglag_result.theta
+            mu[support_row] += res.nu_lower[0]
+        return mu
+
+    mu_ineq = row_multipliers(best_auglag_result)
     final_nll = best_nll
     if config.polish and cm.C_eq.shape[0] == 0 and np.all(mu_ineq < 1e-6):
 
@@ -2408,8 +2497,12 @@ def _optimize_auglag(
             nonlinear_ineq=support_nl,
         )
         if theta_polished is not None:
-            final_theta = theta_polished
+            best_auglag_result = _accept_auglag_polish(
+                best_auglag_result, theta_polished, reevaluate
+            )
+            mu_ineq = row_multipliers(best_auglag_result)
             final_nll = true_nll(theta_polished)
+    final_theta = best_auglag_result.theta
 
     # Reported inequality rows line up with ``mu_ineq`` (linear rows, then the
     # nonlinear block).  The nonlinear rows enter as their linearisation

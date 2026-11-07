@@ -1539,3 +1539,153 @@ class TestInteractionDesignReuse:
         gc.collect()
         assert refs
         assert all(r() is None for r in refs)
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics describe the returned θ after polish; failures surface (#204)
+# ---------------------------------------------------------------------------
+
+
+def _f_scale_residual(
+    result: OptimizationResult,
+    basis: BernsteinBasis | InteractionBasis,
+    y: np.ndarray,
+    X: np.ndarray | None = None,
+) -> float:
+    """‖∇F(θ) − Aᵀμ/W‖∞ with the reported multipliers at the reported θ."""
+    _, grad = negative_log_likelihood(result.theta, basis, y, X, gradient=True)
+    assert result.constraint_A_ineq is not None and result.mu_ineq is not None
+    resid = (np.asarray(grad) - result.constraint_A_ineq.T @ result.mu_ineq) / len(y)
+    return float(np.max(np.abs(resid)))
+
+
+class TestDiagnosticsAfterPolish:
+    """A polished θ is a new candidate with its own KKT value and message."""
+
+    def test_shift_polish_recomputes_kkt(self) -> None:
+        """One loose outer step leaves ‖∇F‖ ≈ 1e-2; trust-ncg then polishes.
+
+        The pre-polish KKT residual must not be reported for the polished θ.
+        """
+        rng = np.random.default_rng(42)
+        y = np.clip(rng.logistic(0.0, 1.0, 300), -5.0, 5.0)
+        basis = BernsteinBasis(order=6, support=(-5.0, 5.0))
+        loose = AugLagOptions(
+            outer_tol=1e-1,
+            max_outer_iter=1,
+            inner_options={"maxiter": 20, "gtol": 1e-2, "ftol": 1e-3},
+        )
+        unpolished = optimize(
+            basis, y, config=OptimizerConfig(auglag_options=loose, polish=False)
+        )
+        result = optimize(basis, y, config=OptimizerConfig(auglag_options=loose))
+        assert unpolished.kkt_residual is not None and result.kkt_residual is not None
+        assert "Newton-CG polish moved θ" in result.solver_message
+        assert unpolished.solver_message in result.solver_message
+        # Before: KKT residual ≈ 1e-2; after the polish: ≈ 6e-6.
+        assert result.kkt_residual < 1e-3 * unpolished.kkt_residual
+        assert _f_scale_residual(result, basis, y) <= result.kkt_residual * (1 + 1e-9)
+
+    def test_interaction_polish_recomputes_kkt(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A polish that moves θ off the optimum gets a large KKT value."""
+        import mltpy.optimizer as opt
+
+        # Interior fit: every Kronecker multiplier is zero, so the polish runs.
+        rng = np.random.default_rng(2)
+        x = rng.uniform(0.0, 1.0, 400)
+        y = np.clip(rng.normal(0.0, 1.0, 400) + x, -4.0, 5.0)
+        X = x[:, None]
+        basis = InteractionBasis(make_basis(3, (-4.0, 5.0)), make_basis(1))
+        # Shift every column up by 1e-3: monotone and feasible, not stationary.
+        monkeypatch.setattr(opt, "_ncg_polish", lambda theta, *a, **kw: theta + 1e-3)
+        result = optimize(basis, y, X, config=OptimizerConfig(random_state=0))
+        assert result.kkt_residual is not None
+        assert "Newton-CG polish moved θ by 1.00e-03" in result.solver_message
+        assert result.kkt_residual > 1e-4
+        assert _f_scale_residual(result, basis, y, X) <= result.kkt_residual * (
+            1 + 1e-9
+        )
+        assert not result.converged
+
+    def test_increment_reevaluate_keeps_theta_and_certifies_kkt(self) -> None:
+        """Scaled exponential route: diagnostics in increment coordinates."""
+        from mltpy.constraints import ConstraintMatrices
+        from mltpy.optimizer import _increment_auglag
+
+        center = np.array([0.5, 0.2, 1.0])
+
+        def obj(t: np.ndarray) -> tuple[float, np.ndarray]:
+            d = t - center
+            return 0.5 * float(d @ d), d.copy()
+
+        cm = ConstraintMatrices(
+            A_ineq=MonotonicityConstraint(3).as_matrix(),
+            b_ineq=np.zeros(2),
+            C_eq=np.zeros((0, 3)),
+            d_eq=np.zeros(0),
+        )
+        run, reevaluate = _increment_auglag(obj, cm, None, 3, 3, AugLagOptions())
+        solved = run(np.array([0.0, 1.0, 2.0]))
+        assert solved.converged
+        theta = solved.theta + np.array([0.1, 0.3, 0.2])
+        out = reevaluate(theta, solved)
+        np.testing.assert_array_equal(out.theta, theta)
+        # δ = Tθ with T the first-difference map; ∇_δ F = T⁻ᵀ∇_θ F.
+        T_inv = np.tril(np.ones((3, 3)))
+        grad_d = T_inv.T @ obj(theta)[1]
+        resid = grad_d - (cm.A_ineq @ T_inv).T @ out.mu_ineq
+        resid = resid - out.nu_lower + out.nu_upper
+        assert np.max(np.abs(resid)) <= out.kkt_residual
+        assert out.kkt_residual > 1e-2
+
+    def test_auglag_linalg_error_reaches_solver_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def broken(*args: object, **kwargs: object) -> None:
+            raise np.linalg.LinAlgError("injected singular matrix")
+
+        monkeypatch.setattr("mltpy._auglag.minimize", broken)
+        result = optimize(
+            make_basis(),
+            simple_data(),
+            config=OptimizerConfig(max_restarts=0, random_state=0),
+        )
+        assert not result.converged and result.raw_success is False
+        assert "raised LinAlgError at outer iteration 1" in result.solver_message
+        assert "injected singular matrix" in result.solver_message
+        assert "Maximum outer iterations" not in result.solver_message
+
+
+def test_interaction_barrier_bias_case_is_reported_truthfully() -> None:
+    """The audit's interaction_exp_offset_cubic case (#174 finding 5, #204).
+
+    Interaction trust-constr runs on BFGS and so takes no small initial barrier
+    (the shift path pairs it with the exact Hessian; on BFGS it leaves support
+    rows infeasible here). Its dependent support rows make the gate
+    inconclusive, so the fit must not claim convergence, yet the estimate must
+    agree with SLSQP's.
+    """
+    rng = np.random.default_rng(3)
+    x = rng.uniform(0.0, 0.4, 200)
+    y = rng.uniform(0.05, 0.95, 200)
+    basis = InteractionBasis(make_basis(3), make_basis(2))
+    fits = {
+        solver: optimize(
+            basis,
+            y,
+            x[:, None],
+            config=OptimizerConfig(solver=solver, random_state=0),
+            offset=-(x**3),
+            base_distribution="exponential",
+        )
+        for solver in ("trust-constr", "slsqp")
+    }
+    result = fits["trust-constr"]
+    assert result.verification is not None
+    assert result.verification["verdict"] == "inconclusive"
+    assert not result.converged
+    np.testing.assert_allclose(
+        result.log_likelihood, fits["slsqp"].log_likelihood, rtol=1e-10
+    )

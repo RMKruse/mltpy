@@ -37,7 +37,7 @@ L-BFGS-B, intentionally differing from alabama 2025.1.0's BFGS default.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 import numpy as np
@@ -141,20 +141,28 @@ class AugLagResult:
     n_inner_iter:
         Total inner (L-BFGS-B) iterations summed across all outer steps.
     converged:
-        Whether the KKT residual fell below ``outer_tol``.
+        Whether the KKT residual fell below ``outer_tol``, or the verified
+        stall test passed (see :class:`AugLagOptions`).
     kkt_residual:
-        KKT residual at θ:
-        ``max(‖h‖_∞, ‖min(g, μ/ρ)‖_∞, ‖∇L_A‖_∞)``.
+        KKT residual at the returned θ:
+        ``max(‖h‖_∞, ‖min(g, μ/ρ)‖_∞, ‖∇L_A‖_∞)``, with the multipliers
+        ``(λ, μ)`` and penalty ``ρ`` in force when θ was computed.
     message:
-        Human-readable convergence status.
+        Human-readable status.  Unless converged, it also names the iterate
+        returned when that is not the last one, and any inner-solver
+        failures (count and last message).
     lambda_eq:
-        Final equality multipliers, shape (m_eq,).
+        Equality multiplier estimates at the returned θ, shape (m_eq,):
+        ``λ − ρ h(θ)``, the PHR update of the multipliers in force.
     mu_ineq:
-        Final inequality multipliers (≥ 0), shape (m_ineq + m_nl,): the
-        linear rows of ``A_ineq`` first, then the rows of ``nonlinear_ineq``
-        (``m_nl = 0`` without one).
+        Inequality multiplier estimates (≥ 0) at the returned θ,
+        ``max(0, μ − ρ g(θ))``, shape (m_ineq + m_nl,): the linear rows of
+        ``A_ineq`` first, then the rows of ``nonlinear_ineq`` (``m_nl = 0``
+        without one).  With ``lambda_eq`` and the box multipliers they give
+        ``∇L_A(θ) = ∇f − Cᵀλ − Gᵀμ − ν_lo + ν_up``, the stationarity part of
+        ``kkt_residual``.
     rho_final:
-        Final penalty parameter ρ.
+        Penalty parameter ρ in force when the returned θ was computed.
     nu_lower:
         Multipliers (≥ 0) of the lower box bounds ``θ ≥ lb``, shape (n,) as
         returned by :func:`auglag_minimize`; zero on coordinates whose bound
@@ -164,6 +172,11 @@ class AugLagResult:
     nu_upper:
         Multipliers (≥ 0) of the upper box bounds ``θ ≤ ub``, shape (n,);
         same conventions as ``nu_lower``.
+    n_inner_failures:
+        Number of outer iterations whose inner solve reported
+        ``success=False``.  Such a solve is not fatal: the KKT and stall
+        tests judge its θ directly.  A ``LinAlgError`` raised by the inner
+        solver ends the loop with ``converged=False`` and its own message.
     """
 
     theta: NDArray[np.float64]
@@ -182,6 +195,7 @@ class AugLagResult:
     nu_upper: NDArray[np.float64] = field(
         default_factory=lambda: np.zeros(0, dtype=np.float64)
     )
+    n_inner_failures: int = 0
 
 
 def _objective_center() -> Callable[[float], float]:
@@ -299,6 +313,109 @@ def _eval_nonlinear(
             f"({g.shape[0]}, {n}); got shape {J.shape}."
         )
     return g, J
+
+
+@dataclass(frozen=True)
+class _KKTState:
+    """First-order state of the PHR system at one θ.
+
+    ``lambda_eq`` / ``mu_ineq`` are the updated estimates ``λ − ρh(θ)`` and
+    ``max(0, μ − ρg(θ))`` built from the multipliers ``(λ, μ, ρ)`` in force
+    when θ was computed; ``grad_L_A = ∇f − Cᵀλ_new − Gᵀμ_new − ν_lo + ν_up``
+    is the stationarity part of ``kkt_residual`` for exactly these
+    multipliers.
+    """
+
+    grad_f: NDArray[np.float64]
+    g: NDArray[np.float64]
+    A_cur: NDArray[np.float64]
+    kkt_residual: float
+    feasibility: float
+    lambda_eq: NDArray[np.float64]
+    mu_ineq: NDArray[np.float64]
+    nu_lower: NDArray[np.float64]
+    nu_upper: NDArray[np.float64]
+    active_lower: NDArray[np.bool_]
+    active_upper: NDArray[np.bool_]
+
+
+def _kkt_state(
+    fun: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
+    theta: NDArray[np.float64],
+    lambda_eq: NDArray[np.float64],
+    mu_ineq: NDArray[np.float64],
+    rho: float,
+    *,
+    A_: NDArray[np.float64],
+    b_: NDArray[np.float64],
+    C_: NDArray[np.float64],
+    d_: NDArray[np.float64],
+    box: tuple[NDArray[np.float64], NDArray[np.float64]] | None,
+    nonlinear_ineq: NonlinearInequality | None,
+    m_nl: int,
+    feas_tol: float,
+) -> _KKTState:
+    """Evaluate the PHR KKT residual and multiplier estimates at ``theta``.
+
+    ``kkt_residual = max(‖h‖∞, ‖min(g, μ/ρ)‖∞, ‖∇L_A‖∞, box violation)``
+    with ``∇L_A`` projected on the box (see :func:`auglag_minimize` Notes),
+    and ``feasibility = max(‖h‖∞, ‖max(0, −g)‖∞, box violation)``.
+    """
+    n = theta.size
+    m_eq = C_.shape[0]
+    h = C_ @ theta - d_ if m_eq > 0 else np.zeros(0, dtype=np.float64)
+    g = A_ @ theta - b_ if A_.shape[0] > 0 else np.zeros(0, dtype=np.float64)
+    # Stacked inequality Jacobian at θ: A_ itself without nonlinear rows.
+    A_cur = A_
+    if m_nl > 0 and nonlinear_ineq is not None:
+        g_nl, J_nl = _eval_nonlinear(nonlinear_ineq, theta, n, m_nl)
+        g = np.concatenate([g, g_nl])
+        A_cur = np.vstack([A_, J_nl])
+
+    _, grad = fun(theta)
+    grad_f = np.array(grad, dtype=np.float64)
+    lambda_new = lambda_eq - rho * h if m_eq > 0 else lambda_eq.copy()
+    mu_new = np.maximum(0.0, mu_ineq - rho * g)
+    # Same operation order as the update; algebraically ∇f − Cᵀλ_new − Gᵀμ_new.
+    grad_L_A = grad_f.copy()
+    if m_eq > 0:
+        grad_L_A = grad_L_A - C_.T @ lambda_eq + rho * (C_.T @ h)
+    if g.size:
+        grad_L_A = grad_L_A - A_cur.T @ mu_new
+
+    # Box bounds: multipliers read off ∇L_A on active coordinates;
+    # stationarity is measured on the box-projected gradient.
+    box_viol = 0.0
+    nu_lower = np.zeros(n, dtype=np.float64)
+    nu_upper = np.zeros(n, dtype=np.float64)
+    active_lower = np.zeros(n, dtype=bool)
+    active_upper = np.zeros(n, dtype=bool)
+    if box is not None:
+        nu_lower, nu_upper, active_lower, active_upper = _bound_multipliers(
+            theta, grad_L_A, box[0], box[1], feas_tol
+        )
+        grad_L_A = grad_L_A - nu_lower + nu_upper
+        box_viol = float(
+            np.max(np.maximum(0.0, np.maximum(box[0] - theta, theta - box[1])))
+        )
+
+    eq_viol = float(np.max(np.abs(h))) if m_eq > 0 else 0.0
+    ineq_kkt = float(np.max(np.abs(np.minimum(g, mu_ineq / rho)))) if g.size else 0.0
+    ineq_viol = float(np.max(np.maximum(0.0, -g))) if g.size else 0.0
+    stationarity = float(np.max(np.abs(grad_L_A))) if n else 0.0
+    return _KKTState(
+        grad_f=grad_f,
+        g=g,
+        A_cur=A_cur,
+        kkt_residual=max(eq_viol, ineq_kkt, stationarity, box_viol),
+        feasibility=max(eq_viol, ineq_viol, box_viol),
+        lambda_eq=lambda_new,
+        mu_ineq=mu_new,
+        nu_lower=nu_lower,
+        nu_upper=nu_upper,
+        active_lower=active_lower,
+        active_upper=active_upper,
+    )
 
 
 def _projected_stationarity(
@@ -495,6 +612,20 @@ def _bound_multipliers(
     return nu_lower, nu_upper, active_lower, active_upper
 
 
+def _as_rows(
+    M: NDArray[np.float64] | None,
+    rhs: NDArray[np.float64] | None,
+    n: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Concrete ``(M, rhs)``: zero rows when absent, zero ``rhs`` when omitted."""
+    if M is None or np.asarray(M).shape[0] == 0:
+        return np.zeros((0, n), dtype=np.float64), np.zeros(0, dtype=np.float64)
+    M_ = np.asarray(M, dtype=np.float64)
+    if rhs is None:
+        return M_, np.zeros(M_.shape[0], dtype=np.float64)
+    return M_, np.asarray(rhs, dtype=np.float64)
+
+
 def auglag_minimize(
     fun: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
     x0: NDArray[np.float64],
@@ -604,32 +735,10 @@ def auglag_minimize(
         inner_bounds = Bounds(box[0], box[1])
         x0_arr = np.clip(x0_arr, box[0], box[1])
 
-    # Normalise both sides to concrete arrays; zero-row when absent.
-    if A_ineq is None or np.asarray(A_ineq).shape[0] == 0:
-        m_ineq = 0
-        A_ = np.zeros((0, n), dtype=np.float64)
-        b_ = np.zeros(0, dtype=np.float64)
-    else:
-        A_ = np.asarray(A_ineq, dtype=np.float64)
-        m_ineq = A_.shape[0]
-        b_ = (
-            np.zeros(m_ineq, dtype=np.float64)
-            if b_ineq is None
-            else np.asarray(b_ineq, dtype=np.float64)
-        )
-
-    if C_eq is None or np.asarray(C_eq).shape[0] == 0:
-        m_eq = 0
-        C_ = np.zeros((0, n), dtype=np.float64)
-        d_ = np.zeros(0, dtype=np.float64)
-    else:
-        C_ = np.asarray(C_eq, dtype=np.float64)
-        m_eq = C_.shape[0]
-        d_ = (
-            np.zeros(m_eq, dtype=np.float64)
-            if d_eq is None
-            else np.asarray(d_eq, dtype=np.float64)
-        )
+    A_, b_ = _as_rows(A_ineq, b_ineq, n)
+    C_, d_ = _as_rows(C_eq, d_eq, n)
+    m_ineq = A_.shape[0]
+    m_eq = C_.shape[0]
 
     m_nl = 0
     if nonlinear_ineq is not None:
@@ -651,22 +760,39 @@ def auglag_minimize(
     n_outer_iter = 0
     n_inner_iter = 0
     converged = False
-    kkt_residual = np.inf
     message = "Maximum outer iterations reached without convergence."
+    inner_failures: list[tuple[int, str]] = []
+
+    def state_at(
+        t: NDArray[np.float64],
+        lam: NDArray[np.float64],
+        mu: NDArray[np.float64],
+        rho_t: float,
+    ) -> _KKTState:
+        return _kkt_state(
+            fun,
+            t,
+            lam,
+            mu,
+            rho_t,
+            A_=A_,
+            b_=b_,
+            C_=C_,
+            d_=d_,
+            box=box,
+            nonlinear_ineq=nonlinear_ineq,
+            m_nl=m_nl,
+            feas_tol=options.feas_tol,
+        )
 
     # Track the best (lowest-KKT) feasible iterate seen.  On degenerate active
     # sets the per-outer-iteration KKT residual can bounce around its floor; we
     # return the best iterate rather than whichever one the loop happened to
-    # exit on.  Seeded with the starting point so this is never ``None``.
-    best_theta = theta.copy()
+    # exit on.  Its state holds the KKT residual and the multiplier estimates
+    # of that iterate itself (not those of a later multiplier update).
+    best: tuple[NDArray[np.float64], _KKTState, float, int] | None = None
     best_kkt = np.inf
     best_feasible = False
-    best_lambda_eq = lambda_eq.copy()
-    best_mu_ineq = mu_ineq.copy()
-    nu_lower = np.zeros(n, dtype=np.float64)
-    nu_upper = np.zeros(n, dtype=np.float64)
-    best_nu_lower = nu_lower.copy()
-    best_nu_upper = nu_upper.copy()
 
     for outer_iter in range(options.max_outer_iter):
         n_outer_iter = outer_iter + 1
@@ -700,59 +826,36 @@ def auglag_minimize(
                 bounds=inner_bounds,
                 options=options.inner_options,
             )
-        except LinAlgError:
+        except LinAlgError as exc:
+            message = (
+                f"Inner solver ({options.inner_method}) raised LinAlgError at "
+                f"outer iteration {n_outer_iter} of {options.max_outer_iter}: "
+                f"{exc}."
+            )
             break
         theta_new = np.asarray(result.x, dtype=np.float64)
         n_inner_iter += int(getattr(result, "nit", 0))
+        if not result.success:
+            # Recorded, not fatal: the KKT and stall tests below judge θ itself.
+            inner_failures.append((n_outer_iter, str(result.message)))
+        if not np.isfinite(theta_new).all():
+            message = (
+                f"Inner solver ({options.inner_method}) returned non-finite "
+                f"parameters at outer iteration {n_outer_iter}: "
+                f"{result.message}."
+            )
+            break
         # Step taken by this outer iteration, used by the stall test below.
         theta_step = float(np.max(np.abs(theta_new - theta))) if theta.size else 0.0
         theta = theta_new
 
-        # Constraint residuals at new θ
-        h = C_ @ theta - d_ if m_eq > 0 else np.zeros(0, dtype=np.float64)
-        g = A_ @ theta - b_ if m_ineq > 0 else np.zeros(0, dtype=np.float64)
-        # Stacked inequality Jacobian at θ: A_ itself without nonlinear rows.
-        A_cur = A_
-        if m_nl > 0 and nonlinear_ineq is not None:
-            g_nl, J_nl = _eval_nonlinear(nonlinear_ineq, theta, n, m_nl)
-            g = np.concatenate([g, g_nl])
-            A_cur = np.vstack([A_, J_nl])
-
-        # Gradient of L_A at new θ with current multipliers
-        _, grad_f = fun(theta)
-        grad_L_A = np.array(grad_f, dtype=np.float64)
-        if m_eq > 0:
-            grad_L_A = grad_L_A - C_.T @ lambda_eq + rho * (C_.T @ h)
-        if m_all > 0:
-            phi = np.maximum(0.0, mu_ineq - rho * g)
-            grad_L_A = grad_L_A - A_cur.T @ phi
-
-        # Box bounds (Notes): multipliers read off ∇L_A on active coordinates;
-        # stationarity is measured on the box-projected gradient.
-        box_viol = 0.0
-        active_lower = np.zeros(n, dtype=bool)
-        active_upper = np.zeros(n, dtype=bool)
-        if box is not None:
-            nu_lower, nu_upper, active_lower, active_upper = _bound_multipliers(
-                theta, grad_L_A, box[0], box[1], options.feas_tol
-            )
-            grad_L_A = grad_L_A - nu_lower + nu_upper
-            box_viol = float(
-                np.max(np.maximum(0.0, np.maximum(box[0] - theta, theta - box[1])))
-            )
-
-        # KKT residual: equality violation, inequality complementarity, and
-        # stationarity.  ``feasibility`` is the raw primal constraint violation
-        # (no complementarity), used by the penalty update and the stall test.
-        eq_viol = float(np.max(np.abs(h))) if m_eq > 0 else 0.0
-        ineq_kkt = (
-            float(np.max(np.abs(np.minimum(g, mu_ineq / rho)))) if m_all > 0 else 0.0
-        )
-        ineq_viol = float(np.max(np.maximum(0.0, -g))) if m_all > 0 else 0.0
-        stationarity = float(np.max(np.abs(grad_L_A)))
-        kkt_residual = max(eq_viol, ineq_kkt, stationarity)
-        feasibility = max(eq_viol, ineq_viol, box_viol)
-        kkt_residual = max(kkt_residual, box_viol)
+        # KKT residual (equality violation, inequality complementarity,
+        # stationarity) with the multipliers in force; ``feasibility`` is the raw
+        # primal violation, used by the penalty update and the stall test.
+        state = state_at(theta, lambda_eq, mu_ineq, rho)
+        g = state.g
+        kkt_residual = state.kkt_residual
+        feasibility = state.feasibility
 
         feasible = feasibility < options.feas_tol
         if (feasible and not best_feasible) or (
@@ -760,11 +863,7 @@ def auglag_minimize(
         ):
             best_feasible = feasible
             best_kkt = kkt_residual
-            best_theta = theta.copy()
-            best_lambda_eq = lambda_eq.copy()
-            best_mu_ineq = mu_ineq.copy()
-            best_nu_lower = nu_lower.copy()
-            best_nu_upper = nu_upper.copy()
+            best = (theta.copy(), state, rho, n_outer_iter)
 
         if kkt_residual < options.outer_tol:
             converged = True
@@ -777,24 +876,26 @@ def auglag_minimize(
             theta_step <= options.theta_tol * (1.0 + float(np.max(np.abs(theta))))
         )
         if stalled and feasibility < options.feas_tol:
-            working = (np.maximum(0.0, mu_ineq - rho * g) > 0.0) | (
-                g <= options.feas_tol
-            )
+            working = (state.mu_ineq > 0.0) | (g <= options.feas_tol)
             # Active box bounds join the working set as rows ±e_j with
             # slacks θ_j − lb_j (lower) and ub_j − θ_j (upper).
-            A_work = A_cur[working]
+            A_work = state.A_cur[working]
             g_work = g[working]
-            if box is not None and (active_lower.any() or active_upper.any()):
+            if box is not None and (
+                state.active_lower.any() or state.active_upper.any()
+            ):
                 eye = np.eye(n, dtype=np.float64)
-                A_work = np.vstack([A_work, eye[active_lower], -eye[active_upper]])
+                A_work = np.vstack(
+                    [A_work, eye[state.active_lower], -eye[state.active_upper]]
+                )
                 g_work = np.concatenate(
                     [
                         g_work,
-                        (theta - box[0])[active_lower],
-                        (box[1] - theta)[active_upper],
+                        (theta - box[0])[state.active_lower],
+                        (box[1] - theta)[state.active_upper],
                     ]
                 )
-            projected, gap = _projected_stationarity(grad_f, C_, A_work, g_work)
+            projected, gap = _projected_stationarity(state.grad_f, C_, A_work, g_work)
             stationarity_floor = 1e-6
             gap_tol = min(1e-6, options.outer_tol)
             if projected > stationarity_floor or gap > gap_tol:
@@ -816,18 +917,12 @@ def auglag_minimize(
             )
             # The current θ is the converged point; record it as best.
             best_kkt = kkt_residual
-            best_theta = theta.copy()
-            best_lambda_eq = lambda_eq.copy()
-            best_mu_ineq = mu_ineq.copy()
-            best_nu_lower = nu_lower.copy()
-            best_nu_upper = nu_upper.copy()
+            best = (theta.copy(), state, rho, n_outer_iter)
             break
 
-        # Multiplier updates
-        if m_eq > 0:
-            lambda_eq = lambda_eq - rho * h
-        if m_all > 0:
-            mu_ineq = np.maximum(0.0, mu_ineq - rho * g)
+        # Multiplier updates: the estimates the state already holds.
+        lambda_eq = state.lambda_eq
+        mu_ineq = state.mu_ineq
 
         # Penalty update: grow ρ only when the iterate is still infeasible AND
         # the violation failed to shrink by the required factor AND ρ is below
@@ -849,10 +944,29 @@ def auglag_minimize(
             rho = min(options.rho_growth * rho, options.rho_max)
         prev_max_violation = current_max_violation
 
-    theta = best_theta
-    lambda_eq = best_lambda_eq
-    mu_ineq = best_mu_ineq
-    kkt_residual = best_kkt
+    if best is None:
+        # No inner solve completed: report the start with its own diagnostics.
+        best = (x0_arr.copy(), state_at(x0_arr, lambda_eq, mu_ineq, rho), rho, 0)
+    theta, state, rho_best, best_iter = best
+    if not converged:
+        if best_iter != n_outer_iter:
+            where = (
+                "the starting point"
+                if best_iter == 0
+                else f"outer iteration {best_iter} of {n_outer_iter}"
+            )
+            kind = "feasible" if best_feasible else "infeasible"
+            message += (
+                f" Returned the lowest-KKT {kind} iterate from {where} "
+                f"(KKT residual {state.kkt_residual:.2e})."
+            )
+        if inner_failures:
+            last_iter, last_message = inner_failures[-1]
+            message += (
+                f" The inner solver ({options.inner_method}) reported failure in "
+                f"{len(inner_failures)} of {n_outer_iter} outer iterations "
+                f"(last at outer iteration {last_iter}: {last_message!r})."
+            )
     f_final = float(fun(theta)[0])
 
     return AugLagResult(
@@ -861,11 +975,96 @@ def auglag_minimize(
         n_outer_iter=n_outer_iter,
         n_inner_iter=n_inner_iter,
         converged=converged,
-        kkt_residual=float(kkt_residual),
+        kkt_residual=float(state.kkt_residual),
         message=message,
-        lambda_eq=lambda_eq,
-        mu_ineq=mu_ineq,
-        rho_final=rho,
-        nu_lower=best_nu_lower,
-        nu_upper=best_nu_upper,
+        lambda_eq=state.lambda_eq,
+        mu_ineq=state.mu_ineq,
+        rho_final=rho_best,
+        nu_lower=state.nu_lower,
+        nu_upper=state.nu_upper,
+        n_inner_failures=len(inner_failures),
+    )
+
+
+def auglag_reevaluate(
+    fun: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
+    theta: NDArray[np.float64],
+    result: AugLagResult,
+    *,
+    A_ineq: NDArray[np.float64] | None,
+    b_ineq: NDArray[np.float64] | None,
+    C_eq: NDArray[np.float64] | None,
+    d_eq: NDArray[np.float64] | None,
+    options: AugLagOptions | None = None,
+    bounds: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None,
+    nonlinear_ineq: NonlinearInequality | None = None,
+) -> AugLagResult:
+    """Recompute an :class:`AugLagResult`'s diagnostics at a new ``theta``.
+
+    Used when a later stage (e.g. a polish step) replaces the solver's θ: the
+    new θ is scored as the next outer iteration would score it, with the
+    result's multipliers ``(λ, μ)`` and penalty ``ρ`` in force.
+
+    Parameters
+    ----------
+    fun:
+        Objective returning ``(f, ∇f)``, as passed to :func:`auglag_minimize`.
+    theta:
+        New parameter vector, shape (n,).
+    result:
+        The solver result whose θ is replaced.
+    A_ineq, b_ineq, C_eq, d_eq, options, bounds, nonlinear_ineq:
+        The constraint system and options of the original solve.
+
+    Returns
+    -------
+    AugLagResult
+        ``result`` with ``theta``, ``fun``, ``kkt_residual``, ``lambda_eq``,
+        ``mu_ineq``, ``nu_lower`` and ``nu_upper`` evaluated at ``theta``
+        (multipliers updated as in :func:`auglag_minimize`); the status,
+        message and counters are unchanged.
+
+    Raises
+    ------
+    ValueError
+        If ``theta`` does not have the solver's shape (n,), or the constraint
+        system is malformed (see :func:`auglag_minimize`).
+    """
+    if options is None:
+        options = AugLagOptions()
+    t = np.asarray(theta, dtype=np.float64)
+    if t.shape != result.theta.shape:
+        raise ValueError(
+            f"theta must have the solver's shape {result.theta.shape}; got "
+            f"shape {t.shape}."
+        )
+    n = t.size
+    box = _validate_bounds(bounds, n, options.inner_method)
+    A_, b_ = _as_rows(A_ineq, b_ineq, n)
+    C_, d_ = _as_rows(C_eq, d_eq, n)
+    m_nl = result.mu_ineq.size - A_.shape[0]
+    state = _kkt_state(
+        fun,
+        t,
+        result.lambda_eq,
+        result.mu_ineq,
+        result.rho_final,
+        A_=A_,
+        b_=b_,
+        C_=C_,
+        d_=d_,
+        box=box,
+        nonlinear_ineq=nonlinear_ineq,
+        m_nl=m_nl,
+        feas_tol=options.feas_tol,
+    )
+    return replace(
+        result,
+        theta=t.copy(),
+        fun=float(fun(t)[0]),
+        kkt_residual=state.kkt_residual,
+        lambda_eq=state.lambda_eq,
+        mu_ineq=state.mu_ineq,
+        nu_lower=state.nu_lower,
+        nu_upper=state.nu_upper,
     )

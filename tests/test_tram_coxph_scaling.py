@@ -164,7 +164,7 @@ def test_audit_nonstationary_cox_stall_is_rejected(
     assert np.max(np.abs(objective(theta)[1])) == pytest.approx(0.0242477144677)
     monkeypatch.setattr(
         "mltpy._auglag.minimize",
-        lambda fun, x, **kwargs: OptimizeResult(x=x.copy(), nit=0),
+        lambda fun, x, **kwargs: OptimizeResult(x=x.copy(), nit=0, success=True),
     )
     result = auglag_minimize(
         objective,

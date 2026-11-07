@@ -725,7 +725,14 @@ class TestRParity:
     def test_kkt_stationarity(
         self, fitted: MLT, ref: dict[str, NDArray[np.float64]]
     ) -> None:
-        """∇NLL(θ̂) = A(θ̂)ᵀμ with the reported rows ``[D ; J(θ̂)]``."""
+        """∇NLL(θ̂) = A(θ̂)ᵀμ with the reported rows ``[D ; J(θ̂)]``.
+
+        The reported multipliers are the PHR estimates at θ̂ (#204), so the
+        residual is the stationarity part of ``kkt_residual`` (on ``F``, in
+        increment coordinates): at most ``2·W·kkt_residual`` on the NLL scale,
+        since ``Tᵀ`` has two unit entries per column.  This stall exit keeps a
+        raw support slack ≈ 3e-8, which ρ = 1e3 turns into ≈ 3e-5.
+        """
         sup = ref["support"]
         basis = BernsteinBasis(order=_ORDER, support=(float(sup[0]), float(sup[1])))
         _, grad = negative_log_likelihood(
@@ -742,8 +749,11 @@ class TestRParity:
         mu = fitted.result_.mu_ineq
         assert A is not None and mu is not None
         resid = np.asarray(grad) - A.T @ mu
-        # |∇f| ≈ 1.6e2; the residual is ≈ 2e-6 (≈ 1e-8 relative).
-        assert np.max(np.abs(resid)) < 1e-5
+        kkt = fitted.result_.kkt_residual
+        assert kkt is not None
+        # |∇f| ≈ 1.6e2; the residual is ≈ 3e-5 (≈ 2e-7 relative).
+        assert np.max(np.abs(resid)) <= 2.0 * ref["y"].size * kkt * (1 + 1e-9)
+        assert np.max(np.abs(resid)) < 1e-4
 
 
 class TestFeasibility:

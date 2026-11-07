@@ -116,8 +116,22 @@ acceptance, second-order sufficiency or global optimality. Laplace movable
 positive-weight exact rows at zero or within the floating-point summation error
 bound make smooth verification inapplicable. Zero-weight rows, transformations
 fixed by pins and censored zero endpoints alone do not create that obstacle.
-Restart ordering, stale raw auglag diagnostics and profile-refit policy have
-their own remediation tickets; this gate does not change them.
+Restart ordering and profile-refit policy have their own remediation tickets;
+this gate does not change them.
+
+Raw auglag diagnostics describe the returned θ (#204). `_kkt_state` is the
+single evaluation used both by the outer loop and by `auglag_reevaluate`. It
+returns the KKT residual with the multipliers `(λ, μ, ρ)` in force, and the
+updated estimates `λ − ρh(θ)` and `max(0, μ − ρg(θ))` that the residual's
+stationarity term certifies. Those estimates are what the result reports. An
+accepted Newton-CG polish is re-evaluated with `_accept_auglag_polish`, as the
+next outer iteration would score it. On the scaled exponential route, this
+happens in increment coordinates through the closure that `_increment_auglag`
+returns. Inner `success=False` is counted, not fatal. An inner `LinAlgError`
+stops the run with its own message, and `_restart_loop` then sees an ordinary
+unconverged attempt. Interaction trust-constr has no exact Hessian yet, so it
+takes no `initial_barrier_parameter`. The shift path sets it only alongside the
+exact Hessian; on BFGS it left the audit's exponential offset case infeasible.
 
 Candidate scoring, reported log-likelihood, observed information, row scores
 and profile likelihood ratios retain the original weights. Auglag multipliers

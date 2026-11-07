@@ -8,7 +8,13 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from mltpy._auglag import AugLagOptions, _projected_stationarity, auglag_minimize
+from mltpy._auglag import (
+    AugLagOptions,
+    AugLagResult,
+    _projected_stationarity,
+    auglag_minimize,
+    auglag_reevaluate,
+)
 from mltpy.constraints import ConstraintMatrices, build_constraint_matrices
 
 
@@ -19,7 +25,7 @@ def test_best_iterate_prefers_feasibility(monkeypatch):
     candidates = iter([np.array([-1e-9]), np.array([1.0])])
 
     def inner(*args, **kwargs):
-        return OptimizeResult(x=next(candidates), nit=1)
+        return OptimizeResult(x=next(candidates), nit=1, success=True)
 
     monkeypatch.setattr("mltpy._auglag.minimize", inner)
     result = auglag_minimize(
@@ -1210,3 +1216,231 @@ class TestNonlinearInequality:
         )
         assert result.converged
         np.testing.assert_allclose(result.theta, [1.0, 0.0], atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Inner failures surface; diagnostics belong to the returned θ (#204)
+# ---------------------------------------------------------------------------
+
+# min ½(x − 0.1)² s.t. x ≥ 1: solution x = 1 with μ = 0.9.
+_ROW: dict[str, NDArray[np.float64] | None] = {
+    "A_ineq": np.ones((1, 1)),
+    "b_ineq": np.ones(1),
+    "C_eq": None,
+    "d_eq": None,
+}
+
+_Objective = Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]]
+
+
+def _scripted_inner(monkeypatch: pytest.MonkeyPatch, outcomes: list[object]) -> None:
+    """Replace the inner solver with scripted outcomes.
+
+    An outcome is an exception to raise or a tuple ``(x, success, message)``.
+    """
+    from scipy.optimize import OptimizeResult
+
+    script = iter(outcomes)
+
+    def inner(fun: object, x: NDArray[np.float64], **kwargs: object) -> object:
+        outcome = next(script)
+        if isinstance(outcome, Exception):
+            raise outcome
+        assert isinstance(outcome, tuple)
+        x_new, success, message = outcome
+        return OptimizeResult(
+            x=np.atleast_1d(np.asarray(x_new, dtype=np.float64)),
+            nit=1,
+            success=success,
+            message=message,
+        )
+
+    monkeypatch.setattr("mltpy._auglag.minimize", inner)
+
+
+class TestInnerFailures:
+    """Inner failures are recorded and named; ``LinAlgError`` ends the loop."""
+
+    def test_failed_inner_solves_are_named_on_nonconvergence(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scripted_inner(monkeypatch, [(0.5, False, "injected failure")] * 3)
+        result = auglag_minimize(
+            quadratic_obj(np.array([0.1])),
+            np.array([0.5]),
+            **_ROW,
+            options=AugLagOptions(max_outer_iter=3),
+        )
+        assert not result.converged
+        assert result.n_inner_failures == 3
+        assert "failure in 3 of 3 outer iterations" in result.message
+        assert "'injected failure'" in result.message
+
+    def test_failed_inner_solve_does_not_block_convergence(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The KKT test judges θ itself, so an inexact inner exit is not fatal."""
+        _scripted_inner(monkeypatch, [(0.1, False, "ABNORMAL: ")])
+        result = auglag_minimize(
+            quadratic_obj(np.array([0.1])),
+            np.array([0.5]),
+            A_ineq=None,
+            b_ineq=None,
+            C_eq=None,
+            d_eq=None,
+        )
+        assert result.converged
+        assert result.n_inner_failures == 1
+        assert result.message == "KKT conditions satisfied."
+
+    def test_linalg_error_surfaces_with_its_own_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scripted_inner(
+            monkeypatch,
+            [(0.8, True, "ok"), np.linalg.LinAlgError("injected singular matrix")],
+        )
+        result = auglag_minimize(
+            quadratic_obj(np.array([0.1])), np.array([0.5]), **_ROW
+        )
+        assert not result.converged
+        assert result.n_outer_iter == 2
+        assert "raised LinAlgError at outer iteration 2 of 50" in result.message
+        assert "injected singular matrix" in result.message
+        assert "Maximum outer iterations" not in result.message
+        np.testing.assert_array_equal(result.theta, [0.8])
+        assert np.isfinite(result.kkt_residual)
+
+    def test_linalg_error_before_any_iterate_reports_the_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """At x0 = 0.5 with μ = 0, ρ = 10: g = −0.5, μ⁺ = 5, ∇L_A = 0.4 − 5."""
+        _scripted_inner(monkeypatch, [np.linalg.LinAlgError("singular")])
+        result = auglag_minimize(
+            quadratic_obj(np.array([0.1])), np.array([0.5]), **_ROW
+        )
+        assert not result.converged
+        np.testing.assert_array_equal(result.theta, [0.5])
+        np.testing.assert_allclose(result.mu_ineq, [5.0], rtol=1e-15)
+        np.testing.assert_allclose(result.kkt_residual, 4.6, rtol=1e-15)
+        assert result.rho_final == 10.0
+        assert "the starting point" in result.message
+
+    def test_nonfinite_inner_point_stops_with_its_reason(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scripted_inner(monkeypatch, [(np.nan, False, "NaN result")])
+        result = auglag_minimize(
+            quadratic_obj(np.array([0.1])), np.array([0.5]), **_ROW
+        )
+        assert not result.converged
+        assert "non-finite parameters at outer iteration 1" in result.message
+        np.testing.assert_array_equal(result.theta, [0.5])
+
+
+class TestDiagnosticsBelongToReturnedTheta:
+    """Multipliers, KKT residual, ρ and message describe the returned θ."""
+
+    def test_inequality_multiplier_is_the_update_at_theta(self) -> None:
+        """min ½x² s.t. x ≥ 1 from 2, one outer step with μ = 0, ρ = 10:
+        x = 10/11 and g = −1/11, so μ⁺ = 10/11 and ∇f − μ⁺ = 0."""
+        result = auglag_minimize(
+            quadratic_obj(np.zeros(1)),
+            np.array([2.0]),
+            **_ROW,
+            options=AugLagOptions(max_outer_iter=1),
+        )
+        np.testing.assert_allclose(result.theta, [10 / 11], atol=1e-8)
+        np.testing.assert_allclose(result.mu_ineq, [10 / 11], atol=1e-7)
+        assert abs(result.theta[0] - result.mu_ineq[0]) <= result.kkt_residual
+        np.testing.assert_allclose(result.kkt_residual, 1 / 11, atol=1e-8)
+        assert result.rho_final == 10.0
+
+    def test_equality_multiplier_is_the_update_at_theta(self) -> None:
+        """min ½‖x‖² s.t. x₁ + x₂ = 1, one outer step with λ = 0, ρ = 10:
+        x = (10/21)(1, 1) and h = −1/21, so λ⁺ = 10/21 and ∇f − Cᵀλ⁺ = 0."""
+        result = auglag_minimize(
+            quadratic_obj(np.zeros(2)),
+            np.zeros(2),
+            A_ineq=None,
+            b_ineq=None,
+            C_eq=np.ones((1, 2)),
+            d_eq=np.ones(1),
+            options=AugLagOptions(max_outer_iter=1),
+        )
+        np.testing.assert_allclose(result.theta, [10 / 21] * 2, atol=1e-8)
+        np.testing.assert_allclose(result.lambda_eq, [10 / 21], atol=1e-7)
+        stationarity = np.max(np.abs(result.theta - result.lambda_eq[0]))
+        assert stationarity <= result.kkt_residual
+
+    def test_earlier_best_iterate_is_named(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """min ½(x − 0.1)² s.t. x ≥ 0: iterates 1 (KKT 0.9) then 2 (KKT 1.9)."""
+        _scripted_inner(monkeypatch, [(1.0, True, "ok"), (2.0, True, "ok")])
+        result = auglag_minimize(
+            quadratic_obj(np.array([0.1])),
+            np.array([0.5]),
+            A_ineq=np.ones((1, 1)),
+            b_ineq=np.zeros(1),
+            C_eq=None,
+            d_eq=None,
+            options=AugLagOptions(max_outer_iter=2),
+        )
+        np.testing.assert_array_equal(result.theta, [1.0])
+        np.testing.assert_allclose(result.kkt_residual, 0.9, rtol=1e-15)
+        expected = "lowest-KKT feasible iterate from outer iteration 1 of 2"
+        assert expected in result.message
+
+
+class TestAuglagReevaluate:
+    """``auglag_reevaluate`` scores a new θ as the next outer iteration would."""
+
+    _A = np.array([[1.0, 0.0]])
+
+    @pytest.fixture
+    def solved(self) -> tuple[_Objective, AugLagResult]:
+        obj = quadratic_obj(np.array([0.0, 2.0]))
+        result = auglag_minimize(
+            obj,
+            np.array([2.0, 0.0]),
+            A_ineq=self._A,
+            b_ineq=np.ones(1),
+            C_eq=None,
+            d_eq=None,
+        )
+        assert result.converged
+        return obj, result
+
+    def test_matches_phr_update_at_new_theta(
+        self, solved: tuple[_Objective, AugLagResult]
+    ) -> None:
+        obj, result = solved
+        t = result.theta + np.array([1e-3, -2e-3])
+        out = auglag_reevaluate(
+            obj, t, result, A_ineq=self._A, b_ineq=np.ones(1), C_eq=None, d_eq=None
+        )
+        slack = t[0] - 1.0
+        expected_mu = np.maximum(0.0, result.mu_ineq - result.rho_final * slack)
+        np.testing.assert_allclose(out.mu_ineq, expected_mu, rtol=1e-15)
+        f, grad = obj(t)
+        assert np.max(np.abs(grad - self._A[0] * out.mu_ineq[0])) <= out.kkt_residual
+        assert out.kkt_residual > 1e-3
+        np.testing.assert_array_equal(out.theta, t)
+        assert out.fun == f
+        assert (out.converged, out.message) == (result.converged, result.message)
+
+    def test_shape_mismatch_raises(
+        self, solved: tuple[_Objective, AugLagResult]
+    ) -> None:
+        obj, result = solved
+        with pytest.raises(ValueError, match="theta must have the solver's shape"):
+            auglag_reevaluate(
+                obj,
+                np.zeros(3),
+                result,
+                A_ineq=self._A,
+                b_ineq=np.ones(1),
+                C_eq=None,
+                d_eq=None,
+            )

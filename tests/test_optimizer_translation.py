@@ -25,7 +25,9 @@ def test_stall_cannot_use_force_on_a_slack_row_to_hide_the_gap(constant, monkeyp
     steps = iter([-0.1, 5e-7, 5e-7])
     monkeypatch.setattr(
         "mltpy._auglag.minimize",
-        lambda fun, x, **kwargs: OptimizeResult(x=np.array([next(steps)]), nit=1),
+        lambda fun, x, **kwargs: OptimizeResult(
+            x=np.array([next(steps)]), nit=1, success=True
+        ),
     )
     result = auglag_minimize(
         lambda x: (constant + float(x[0]), np.ones(1)),
@@ -45,7 +47,7 @@ def test_smooth_stall_classification(constant, slope, monkeypatch):
     # A failed inner solve leaves this smooth quadratic at the same point.
     monkeypatch.setattr(
         "mltpy._auglag.minimize",
-        lambda fun, x, **kwargs: OptimizeResult(x=x.copy(), nit=0),
+        lambda fun, x, **kwargs: OptimizeResult(x=x.copy(), nit=0, success=True),
     )
 
     def fun(x):
