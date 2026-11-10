@@ -1192,10 +1192,12 @@ class ConditionalTransformationModel:
                 return self._predict_quantile_interaction(
                     y_arr, X_arr, offset=offset_arr, X_scale=X_scale_arr
                 )
-            design = self.basis.evaluate(y_arr, x_1d)  # (m, p*q)
-            d_design = self.basis.derivative(y_arr, x_1d)  # (m, p*q)
-            h = design @ theta_vec
-            hp = d_design @ theta_vec
+            A, dA = self.basis.y_basis.evaluate_with_derivative(y_arr)  # (m, p)
+            Theta = theta_vec.reshape(self.basis.n_y_params, self.basis.n_x_params)
+            # Contract x first, as in quantile prediction, avoiding (m, p*q).
+            theta_rows = self.basis.x_basis.evaluate(x_1d) @ Theta.T  # (m, p)
+            h = np.einsum("ij,ij->i", A, theta_rows)
+            hp = np.einsum("ij,ij->i", dA, theta_rows)
             if ia_scale is not None:
                 h = h * ia_scale
                 hp = hp * ia_scale
