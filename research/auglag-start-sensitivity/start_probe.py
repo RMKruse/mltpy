@@ -116,7 +116,7 @@ def _wrap_polish(orig: Callable[..., Any]) -> Callable[..., Any]:
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         out = orig(*args, **kwargs)
         if _current["fit"] is not None:
-            _current["fit"]["polish"] = "accepted" if out is not None else "rejected"
+            _current["fit"]["polish"] = "accepted" if out is not args[0] else "rejected"
         return out
 
     return wrapper
@@ -155,7 +155,7 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     opt._restart_loop = _wrap_restart_loop(opt._restart_loop)  # type: ignore[assignment]
     opt.auglag_minimize = _wrap_auglag(opt.auglag_minimize)  # type: ignore[assignment]
-    opt._ncg_polish = _wrap_polish(opt._ncg_polish)  # type: ignore[assignment]
+    opt._accept_auglag_polish = _wrap_polish(opt._accept_auglag_polish)  # type: ignore[assignment]
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:

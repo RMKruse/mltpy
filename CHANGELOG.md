@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Restart selection prefers verified first-order convergence, then the lowest
+  original NLL among finite, feasible attempts. Raw backend success and finite
+  trial penalties cannot bypass the final checks. Only verified convergence
+  stops retries early; attempt and iteration limits are unchanged. Fits whose
+  raw success remains unverified can therefore take more retries. If none
+  verifies, the best finite, feasible attempt is explicitly unconverged; if
+  none is usable, `optimize()` and `fit()` raise `RuntimeError` instead of
+  returning the start as a fitted solution. SciPy and auglag polished points
+  compete with their originals under the same ranking, preserving the selected
+  attempt's raw status and messages. (#206)
+  The old audit's offset candidates are inconclusive under today's stricter
+  rank gate, so its negative-offset accepted-point control does not retain
+  that exact point with the production gate; see the
+  [recorded and current-gate replay](research/restart-selection/README.md).
+
 - Laplace fits at a kink are reported unverified. When a movable,
   positive-weight exact row has `h = 0`, or rounding cannot resolve its sign,
   the smooth gate does not apply, and no nonsmooth check exists yet. A finite,

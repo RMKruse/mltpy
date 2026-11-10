@@ -27,7 +27,6 @@ from scipy.sparse import csr_matrix, issparse
 from mltpy._auglag import (
     AugLagOptions,
     AugLagResult,
-    NonlinearInequality,
     _objective_center,
     auglag_minimize,
     auglag_reevaluate,
@@ -101,8 +100,9 @@ class OptimizerConfig:
         ``n * F``; the same value can therefore stop at a less accurate point.
     max_restarts:
         Number of *additional* attempts after the first one.  Analogous to
-        ``maxtry`` in R's ``mlt()``.  On each restart the starting point is
-        perturbed and projected back to the feasible region.
+        ``maxtry`` in R's ``mlt()``. Only verified first-order convergence
+        ends the loop early; raw success alone does not. On each restart the
+        starting point is perturbed and projected back to the feasible region.
     use_gradient:
         If ``True`` (default), the analytical gradient from
         :func:`~mltpy.likelihood.negative_log_likelihood` is passed to scipy.
@@ -255,11 +255,11 @@ class OptimizationResult:
         and other settings to replay the fit on the same platform. ``None`` when
         a :class:`numpy.random.Generator` was supplied; its state is not recorded.
     raw_success:
-        Backend success before independent verification, or ``None`` if no
-        usable attempt returned. ``solver_message`` retains its raw reason.
+        Backend success of the selected attempt before polishing and independent
+        verification. ``solver_message`` retains its raw reason.
     raw_status:
         SciPy termination code of the selected attempt before polishing. ``None`` for
-        auglag or a fallback without a usable backend result.
+        auglag.
     verification:
         Final certificate: verdict (``verified``, ``rejected``, ``inconclusive``),
         reason, raw/normalised row residuals and, when regular, multipliers and
@@ -286,19 +286,19 @@ class OptimizationResult:
     verification: Verification | None = field(default=None, repr=False)
 
 
-def _verify_fit(
-    result: OptimizationResult,
+def _verify_point(
+    theta: NDArray[np.float64],
     objective: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
     cm: ConstraintMatrices,
     anchor: NDArray[np.float64],
     weight_sum: float,
     *,
     nonsmooth: bool = False,
-) -> OptimizationResult:
-    """Verify the actual final point after every selected solver/polish stage."""
+) -> Verification:
+    """Verify a candidate in the original model coordinates and likelihood."""
     try:
-        value, grad = objective(result.theta)
-        evidence = verify(result.theta, value, grad / weight_sum, cm, anchor)
+        value, grad = objective(theta)
+        evidence = verify(theta, value, grad / weight_sum, cm, anchor)
     except (InfeasibleParameterError, FloatingPointError, LinAlgError) as exc:
         evidence = {
             "verdict": "rejected",
@@ -314,15 +314,14 @@ def _verify_fit(
                 "is available"
             ),
         }
-    if result.raw_success is None:
-        evidence = {
-            **evidence,
-            "verdict": "inconclusive",
-            "reason": "no usable backend result",
-        }
-    result.verification = evidence
-    result.converged = evidence["verdict"] == "verified"
-    return result
+    return evidence
+
+
+def _candidate_rank(nll: float, evidence: Verification) -> tuple[int, float]:
+    """Order verified, finite feasible, then unusable candidates by original NLL."""
+    if not np.isfinite(nll) or not evidence.get("primal_violation", np.inf) <= 1e-8:
+        return (2, np.inf)
+    return (0 if evidence["verdict"] == "verified" else 1, nll)
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +572,7 @@ def _scipy_polish(
     constraints: Any,
     config: OptimizerConfig,
     jac: bool | None,
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
 ) -> Any:
     """SLSQP refinement within the original attempt's remaining budget."""
     if not (config.polish and result.success):
@@ -620,31 +620,14 @@ def _scipy_polish(
         result.nit += int(polished.nit)
         polished.nit = result.nit
         after = true_nll(polished.x)
-        if not polished.success or not np.isfinite(after) or after > before:
+        rank = _candidate_rank(after, verification_fn(polished.x))
+        if rank[0] == 2 or rank > _candidate_rank(before, verification_fn(result.x)):
             return result
-        for constraint in constraints:
-            if isinstance(constraint, dict):
-                residual = np.asarray(constraint["fun"](polished.x))
-                violation = (
-                    np.abs(residual)
-                    if constraint["type"] == "eq"
-                    else np.maximum(0.0, -residual)
-                )
-            else:
-                value = (
-                    constraint.A @ polished.x
-                    if isinstance(constraint, LinearConstraint)
-                    else constraint.fun(polished.x)
-                )
-                violation = np.maximum(
-                    0.0, np.maximum(constraint.lb - value, value - constraint.ub)
-                )
-            if not np.all(np.isfinite(violation)) or np.any(violation > 1e-8):
-                return result
         polished.message = (
             f"{config.solver}: {result.message}; SLSQP polish: {polished.message}"
         )
         polished.raw_status = getattr(result, "status", None)
+        polished.raw_success = bool(result.success)
         return polished
     except (InfeasibleParameterError, LinAlgError):
         return result
@@ -921,78 +904,35 @@ def _restart_loop(
     success_fn: Callable[[Any], bool],
     nll_fn: Callable[[Any], float],
     *,
+    verification_fn: Callable[[Any], Verification],
     label: str = "optimizer.py",
     message_fn: Callable[[Any], str] | None = None,
 ) -> tuple[Any, float, int]:
-    """Run the shared perturb-and-project restart loop and return the best result.
+    """Select verified, then finite feasible attempts, using original NLL.
 
-    Every solver path (auglag / SLSQP / trust-constr, shift and interaction
-    bases) wraps the same skeleton: attempt 0 starts from ``theta_init``;
-    each subsequent attempt perturbs and re-projects the start, retrying up to
-    ``config.max_restarts`` extra times.  A :class:`numpy.linalg.LinAlgError`
-    from any attempt is caught and (optionally) warned, then skipped.  The best
-    result by *verified* negative log-likelihood is retained even when
-    convergence is never reported, so the caller can return
-    ``converged=False`` with the closest fit rather than nothing.
+    Attempt 0 uses ``theta_init``; at most ``max_restarts`` retries perturb
+    that same start. Only verified convergence ends the loop early, regardless
+    of ``success_fn`` (the raw backend status, retained for diagnostics).
+    ``nll_fn`` must evaluate the unpenalised likelihood; ``verification_fn``
+    checks the full returned point against the common anchor and all rows.
+    Numerical failures and unusable candidates are skipped. If none survives,
+    raise rather than presenting an invalid fallback as a fitted solution.
 
-    The solver's own ``.fun`` is not trusted for this: on an infeasible θ the
-    objective returns a finite penalty, which is an ordinary number to the
-    solver and to a comparison.  Each result is re-scored with ``nll_fn``
-    (the unpenalised likelihood), and a result whose θ is infeasible or whose
-    likelihood is not finite is discarded like a ``LinAlgError`` attempt — it
-    is neither retained nor allowed to end the loop as converged.
-
-    Parameters
-    ----------
-    theta_init : NDArray[np.float64]
-        Feasible starting point.  Attempt 0 uses ``theta_init.copy()``; later
-        attempts call ``perturb_fn(theta_init)``.
-    config : OptimizerConfig
-        Supplies ``max_restarts`` and ``verbose``.
-    perturb_fn : Callable[[NDArray[np.float64]], NDArray[np.float64]]
-        Maps the (unperturbed) ``theta_init`` to a fresh feasible start for a
-        restart attempt.
-    run_fn : Callable[[NDArray[np.float64]], Any]
-        Runs the underlying solver on a trial start and returns a result object
-        exposing a ``.fun`` attribute.  May raise ``LinAlgError`` to signal a
-        recoverable numerical failure.
-    success_fn : Callable[[Any], bool]
-        Predicate marking a result as converged (``r.success`` for scipy,
-        ``r.converged`` for auglag).  A truthy value breaks the loop.
-    nll_fn : Callable[[Any], float]
-        Unpenalised negative log-likelihood at a result's θ.  Raises
-        :class:`~mltpy.likelihood.InfeasibleParameterError` (or returns a
-        non-finite value) when that θ is infeasible.
-    label : str, default="optimizer.py"
-        Prefix for the ``RuntimeWarning`` messages (e.g.
-        ``"optimizer.py (interaction)"``).
-    message_fn : Callable[[Any], str] | None, default=None
-        When provided *and* ``config.verbose``, emits a "did not converge"
-        warning carrying ``message_fn(result)`` after each unsuccessful
-        attempt.  ``None`` suppresses that warning (the interaction paths).
-
-    Returns
-    -------
-    tuple[Any, float, int]
-        ``(best_result, best_nll, n_restarts_used)``.  ``best_nll`` is the
-        verified likelihood of ``best_result``.  ``best_result`` is ``None``
-        (and ``best_nll`` is ``inf``) only when every attempt raised
-        ``LinAlgError`` or ended at an infeasible θ.
+    Returns ``(best_result, original_nll, n_restarts_used)``. Backend result
+    objects and their raw statuses are left unchanged.
     """
     best_result: Any = None
-    best_nll = float("inf")
+    best_rank = (2, np.inf)
     n_restarts_used = 0
+    last_failure = "no finite, feasible candidate"
 
     for attempt in range(config.max_restarts + 1):
-        if attempt == 0:
-            theta_try = theta_init.copy()
-        else:
-            n_restarts_used = attempt
-            theta_try = perturb_fn(theta_init)
-
+        n_restarts_used = attempt
+        theta_try = theta_init.copy() if attempt == 0 else perturb_fn(theta_init)
         try:
             result = run_fn(theta_try)
         except LinAlgError as exc:
+            last_failure = repr(exc)
             if config.verbose:
                 warnings.warn(
                     f"{label}: attempt {attempt + 1} hit {exc!r}; retrying",
@@ -1003,81 +943,41 @@ def _restart_loop(
 
         try:
             nll = float(nll_fn(result))
-        except InfeasibleParameterError:
-            nll = float("nan")
-        if not np.isfinite(nll):
+            evidence = verification_fn(result)
+            rank = _candidate_rank(nll, evidence)
+            last_failure = str(evidence["reason"])
+        except (InfeasibleParameterError, FloatingPointError, LinAlgError) as exc:
+            rank = (2, np.inf)
+            last_failure = str(exc)
+        if rank[0] == 2:
             if config.verbose:
                 warnings.warn(
-                    f"{label}: attempt {attempt + 1} ended at an infeasible θ "
-                    f"(objective {float(result.fun):.6g} is the infeasibility "
-                    "penalty, not a likelihood); discarding it",
+                    f"{label}: attempt {attempt + 1} has nonfinite original NLL "
+                    f"or failed final feasibility; discarding it ({last_failure})",
                     RuntimeWarning,
                     stacklevel=2,
                 )
             continue
 
-        if nll < best_nll:
-            best_nll = nll
-            best_result = result
-
-        if success_fn(result):
+        if rank < best_rank:
+            best_rank, best_result = rank, result
+        if rank[0] == 0:
             break
-
         if config.verbose and message_fn is not None:
             warnings.warn(
                 f"{label}: attempt {attempt + 1}/{config.max_restarts + 1} "
-                f"did not converge — {message_fn(result)}",
+                f"did not converge — {message_fn(result)} "
+                f"(raw success={success_fn(result)}; {last_failure})",
                 RuntimeWarning,
                 stacklevel=2,
             )
 
-    return best_result, best_nll, n_restarts_used
-
-
-def _fallback_result(
-    theta_init: NDArray[np.float64],
-    n_restarts_used: int,
-    message: str,
-    compute_nll: Callable[[], float],
-) -> OptimizationResult:
-    """Build the ``converged=False`` result when no restart left a usable θ.
-
-    That is, every attempt raised ``LinAlgError`` or ended at an infeasible θ.
-
-    Returns ``theta_init`` (the only feasible point we are certain of) with its
-    log-likelihood, leaving the auglag-only diagnostic fields at their ``None``
-    defaults.  The caller (``model.py``) decides whether to warn or raise.
-
-    Parameters
-    ----------
-    theta_init : NDArray[np.float64]
-        Feasible starting point returned as the fallback ``theta``.
-    n_restarts_used : int
-        Number of restarts attempted before giving up.
-    message : str
-        ``solver_message`` describing why the fit fell back.
-    compute_nll : Callable[[], float]
-        Thunk returning the negative log-likelihood at ``theta_init``.  Deferred
-        so the (path-specific) likelihood call is only made on the failure path.
-
-    Returns
-    -------
-    OptimizationResult
-        Fallback result with ``converged=False`` and ``n_iter=0``.
-    """
-    return OptimizationResult(
-        theta=theta_init,
-        log_likelihood=float(-compute_nll()),
-        converged=False,
-        n_iter=0,
-        n_restarts=n_restarts_used,
-        solver_message=message,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
+    if best_result is None:
+        raise RuntimeError(
+            f"{label}: no finite, feasible candidate after "
+            f"{n_restarts_used + 1} optimisation attempts. Last failure: {last_failure}"
+        )
+    return best_result, float(best_rank[1]), n_restarts_used
 
 
 def optimize(
@@ -1121,15 +1021,17 @@ def optimize(
     -------
     :class:`OptimizationResult`
         Contains the optimised parameters, convergence status, and diagnostics.
-        If all restarts fail, the best result found so far is returned with
-        ``converged=False``.  The caller (``model.py``) decides whether to
-        raise or warn.
+        Verified candidates take priority, then original likelihood. If none
+        verifies, the lowest-NLL finite, feasible attempt is returned with
+        ``converged=False``; ``model.fit()`` emits a convergence warning.
 
     Raises
     ------
     ValueError
         If weights are invalid, or boundary and fixed-parameter pins are
         nonfinite, out of range or inconsistent with each other or monotonicity.
+    RuntimeError
+        If no attempt has finite original likelihood and passes final feasibility.
     NotImplementedError
         For an :class:`~mltpy.basis.InteractionBasis` when ``y`` is a
         :class:`~mltpy.variables.CensoredData` with censored rows (the
@@ -1230,45 +1132,6 @@ def optimize(
     )
 
     anchor = theta_init.copy()
-    if config.solver == "auglag":
-        result = _optimize_auglag(
-            basis=basis,
-            y=y,
-            X=X,
-            censoring=censoring,
-            config=config,
-            dist=dist,
-            base_distribution=base_distribution,
-            weights=weights,
-            offset=offset,
-            n_params=n_params,
-            total_params=total_params,
-            nonneg_lower=nonneg_lower,
-            support_floor=support_floor,
-            rng=rng,
-            theta_init=theta_init,
-            scaling=scaling,
-        )
-    else:
-        result = _optimize_scipy(
-            basis=basis,
-            y=y,
-            X=X,
-            censoring=censoring,
-            config=config,
-            dist=dist,
-            base_distribution=base_distribution,
-            weights=weights,
-            offset=offset,
-            n_params=n_params,
-            total_params=total_params,
-            nonneg_lower=nonneg_lower,
-            support_floor=support_floor,
-            rng=rng,
-            theta_init=theta_init,
-            scaling=scaling,
-        )
-
     cm = build_constraint_matrices(
         n_params,
         lower=None
@@ -1310,23 +1173,70 @@ def optimize(
             ),
         )
 
-    result.random_seed = random_seed
     pins = dict(config.fixed_params or {})
     if config.lower is not None:
         pins[0] = config.lower
     if config.upper is not None:
         pins[n_params - 1] = config.upper
-    return _verify_fit(
-        result,
-        original,
-        cm,
-        anchor,
-        float(n if weights is None else weights.sum()),
-        nonsmooth=base_distribution == "laplace"
-        and not laplace_differentiable(
-            result.theta, basis, y, X, weights, offset, scaling, pins
-        ),
-    )
+
+    def verification(t: NDArray[np.float64]) -> Verification:
+        return _verify_point(
+            t,
+            original,
+            cm,
+            anchor,
+            float(n if weights is None else weights.sum()),
+            nonsmooth=base_distribution == "laplace"
+            and not laplace_differentiable(
+                t, basis, y, X, weights, offset, scaling, pins
+            ),
+        )
+
+    if config.solver == "auglag":
+        result = _optimize_auglag(
+            basis=basis,
+            y=y,
+            X=X,
+            censoring=censoring,
+            config=config,
+            dist=dist,
+            base_distribution=base_distribution,
+            weights=weights,
+            offset=offset,
+            n_params=n_params,
+            total_params=total_params,
+            nonneg_lower=nonneg_lower,
+            support_floor=support_floor,
+            rng=rng,
+            theta_init=theta_init,
+            scaling=scaling,
+            verification_fn=verification,
+        )
+    else:
+        result = _optimize_scipy(
+            basis=basis,
+            y=y,
+            X=X,
+            censoring=censoring,
+            config=config,
+            dist=dist,
+            base_distribution=base_distribution,
+            weights=weights,
+            offset=offset,
+            n_params=n_params,
+            total_params=total_params,
+            nonneg_lower=nonneg_lower,
+            support_floor=support_floor,
+            rng=rng,
+            theta_init=theta_init,
+            scaling=scaling,
+            verification_fn=verification,
+        )
+
+    result.random_seed = random_seed
+    result.verification = verification(result.theta)
+    result.converged = result.verification["verdict"] == "verified"
+    return result
 
 
 def _optimize_scipy(
@@ -1347,6 +1257,7 @@ def _optimize_scipy(
     rng: np.random.Generator,
     theta_init: NDArray[np.float64],
     scaling: NDArray[np.float64] | None = None,
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
 ) -> OptimizationResult:
     """SLSQP / trust-constr optimisation path for the shift basis.
 
@@ -1573,6 +1484,7 @@ def _optimize_scipy(
             constraints_used,
             config,
             jac,
+            lambda t: verification_fn(_full_theta(t)),
         )
 
     def _full_theta(x: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -1619,25 +1531,17 @@ def _optimize_scipy(
         _run,
         lambda r: bool(r.success),
         lambda r: true_nll(_full_theta(r.x)),
+        verification_fn=lambda r: verification_fn(_full_theta(r.x)),
         message_fn=lambda r: str(r.message),
     )
-
-    if best_scipy_result is None:
-        # No attempt left a usable θ (numerical linear-algebra failure or an
-        # infeasible end point) — return the initial point as fallback so the
-        # caller can surface a ConvergenceWarning rather than re-raising.
-        return _fallback_result(
-            theta_init,
-            n_restarts_used,
-            "All optimisation attempts raised LinAlgError or ended at an infeasible θ.",
-            lambda: true_nll(theta_init),
-        )
 
     return OptimizationResult(
         theta=_full_theta(best_scipy_result.x),
         log_likelihood=float(-best_nll),
         converged=bool(best_scipy_result.success),
-        raw_success=bool(best_scipy_result.success),
+        raw_success=bool(
+            getattr(best_scipy_result, "raw_success", best_scipy_result.success)
+        ),
         raw_status=getattr(
             best_scipy_result, "raw_status", getattr(best_scipy_result, "status", None)
         ),
@@ -1782,6 +1686,29 @@ def _optimize_interaction(
             kron, theta, dist, weights=obj_weights, offset=offset, scaling=scaling
         )
 
+    def original(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+        return _interaction_nll_and_grad(
+            kron,
+            t,
+            dist,
+            weights=weights,
+            offset=offset,
+            scaling=scaling,
+        )
+
+    def verification(t: NDArray[np.float64]) -> Verification:
+        return _verify_point(
+            t,
+            original,
+            cm,
+            theta_init,
+            obj_scale,
+            nonsmooth=dist.name == "laplace"
+            and not laplace_differentiable(
+                t, basis, y, X, weights, offset, scaling, {}
+            ),
+        )
+
     if config.solver == "auglag":
         result = _interaction_auglag(
             obj=obj,
@@ -1793,6 +1720,7 @@ def _optimize_interaction(
             perturb=perturb,
             obj_scale=obj_scale,
             nonneg_lower=nonneg_lower,
+            verification_fn=verification,
         )
 
     else:
@@ -1804,29 +1732,12 @@ def _optimize_interaction(
             config=config,
             perturb=perturb,
             nonneg_lower=nonneg_lower,
+            verification_fn=verification,
         )
 
-    def original(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
-        return _interaction_nll_and_grad(
-            kron,
-            t,
-            dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-        )
-
-    return _verify_fit(
-        result,
-        original,
-        cm,
-        theta_init,
-        obj_scale,
-        nonsmooth=dist.name == "laplace"
-        and not laplace_differentiable(
-            result.theta, basis, y, X, weights, offset, scaling, {}
-        ),
-    )
+    result.verification = verification(result.theta)
+    result.converged = result.verification["verdict"] == "verified"
+    return result
 
 
 def _interaction_auglag(
@@ -1840,6 +1751,7 @@ def _interaction_auglag(
     perturb: Callable[[NDArray[np.float64]], NDArray[np.float64]],
     obj_scale: float,
     nonneg_lower: bool = False,
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
 ) -> OptimizationResult:
     """PHR augmented-Lagrangian path for the interaction basis.
 
@@ -1864,24 +1776,14 @@ def _interaction_auglag(
         ),
         lambda r: bool(r.converged),
         lambda r: true_nll(r.theta),
+        verification_fn=lambda r: verification_fn(r.theta),
         label="optimizer.py (interaction)",
     )
-
-    if best_result is None:
-        return _fallback_result(
-            theta_init,
-            n_restarts_used,
-            "All interaction-model auglag attempts raised LinAlgError or "
-            "ended at an infeasible θ.",
-            lambda: true_nll(theta_init),
-        )
 
     # Newton-CG polish: only when all Kronecker-constraint multipliers are inactive
     ia_final_nll = best_nll
     if config.polish and np.all(best_result.mu_ineq < 1e-6):
-        theta_polished = _ncg_polish(
-            best_result.theta, obj, hess, 0, A_ineq=cm.A_ineq, b_ineq=cm.b_ineq
-        )
+        theta_polished = _ncg_polish(best_result.theta, obj, hess)
         if theta_polished is not None:
 
             def reevaluate(t: NDArray[np.float64], res: AugLagResult) -> AugLagResult:
@@ -1896,8 +1798,10 @@ def _interaction_auglag(
                     options=auglag_opts,
                 )
 
-            best_result = _accept_auglag_polish(best_result, theta_polished, reevaluate)
-            ia_final_nll = true_nll(theta_polished)
+            best_result = _accept_auglag_polish(
+                best_result, theta_polished, reevaluate, true_nll, verification_fn
+            )
+            ia_final_nll = true_nll(best_result.theta)
     ia_final_theta = best_result.theta
 
     ia_c_eq: NDArray[np.float64] | None = cm.C_eq if cm.C_eq.shape[0] > 0 else None
@@ -1928,6 +1832,7 @@ def _interaction_scipy(
     config: OptimizerConfig,
     perturb: Callable[[NDArray[np.float64]], NDArray[np.float64]],
     nonneg_lower: bool = False,
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
 ) -> OptimizationResult:
     """SLSQP / trust-constr path for the interaction basis.
 
@@ -1976,7 +1881,9 @@ def _interaction_scipy(
             constraints=constraints,
             options=options,
         )
-        return _scipy_polish(result, obj, true_nll, constraints, config, True)
+        return _scipy_polish(
+            result, obj, true_nll, constraints, config, True, verification_fn
+        )
 
     best_scipy_result, best_nll, n_restarts_used = _restart_loop(
         theta_init,
@@ -1985,23 +1892,17 @@ def _interaction_scipy(
         run,
         lambda r: bool(r.success),
         lambda r: true_nll(r.x),
+        verification_fn=lambda r: verification_fn(r.x),
         label="optimizer.py (interaction)",
     )
-
-    if best_scipy_result is None:
-        return _fallback_result(
-            theta_init,
-            n_restarts_used,
-            "All interaction-model scipy attempts raised LinAlgError or "
-            "ended at an infeasible θ.",
-            lambda: true_nll(theta_init),
-        )
 
     return OptimizationResult(
         theta=best_scipy_result.x,
         log_likelihood=float(-best_nll),
         converged=bool(best_scipy_result.success),
-        raw_success=bool(best_scipy_result.success),
+        raw_success=bool(
+            getattr(best_scipy_result, "raw_success", best_scipy_result.success)
+        ),
         raw_status=getattr(
             best_scipy_result, "raw_status", getattr(best_scipy_result, "status", None)
         ),
@@ -2015,80 +1916,33 @@ def _ncg_polish(
     theta: NDArray[np.float64],
     obj: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
     hess: Callable[[NDArray[np.float64]], NDArray[np.float64]],
-    n_params: int,
-    *,
-    A_ineq: NDArray[np.float64] | None = None,
-    b_ineq: NDArray[np.float64] | None = None,
-    nonlinear_ineq: NonlinearInequality | None = None,
 ) -> NDArray[np.float64] | None:
-    """Newton-CG polish: trust-ncg from auglag's θ-hat using the analytical Hessian.
+    """Propose a Newton-CG point; the caller ranks it against the original.
 
-    Parameters
-    ----------
-    theta:
-        Starting point (auglag's best θ).
-    obj:
-        NLL objective returning ``(nll, grad)``.
-    hess:
-        Hessian of the NLL, ``θ ↦ ∂²(-ℓ)/∂θ∂θ'``.  Any exception it raises
-        (e.g. :class:`~mltpy.likelihood.InfeasibleParameterError` at a trial
-        point outside the monotone cone) is absorbed into a stiff ``1e6·I``
-        so that trust-ncg shrinks its step.
-    n_params:
-        Number of Bernstein basis coefficients ``θ_b`` (shift path).  Ignored
-        when ``A_ineq`` is provided; the interaction path passes ``0``.
-    A_ineq:
-        Optional inequality constraint matrix.  When provided, feasibility is
-        checked via ``A_ineq @ theta_polished >= b_ineq`` instead of the
-        shift-model ``D @ theta_b >= 0`` check.
-    b_ineq:
-        Right-hand side paired with ``A_ineq``; zeros when ``None``.
-    nonlinear_ineq:
-        Optional nonlinear inequality block ``θ ↦ (g(θ), J(θ))``; the
-        polished θ is rejected when some ``g_i(θ) < −1e-8`` (the scaled
-        exponential support rows, issue #115).
-
-    Returns
-    -------
-    NDArray[np.float64] or None
-        Polished parameter vector, or ``None`` if polish failed or was rejected.
+    Failed trial Hessians use stiff curvature so trust-ncg shrinks its step.
+    Original NLL and canonical feasibility are checked by the shared candidate
+    ranking, never by the centered solver objective or unscaled residuals.
     """
-    nll_before, _ = obj(theta)
 
     def hess_fn(t: NDArray[np.float64]) -> NDArray[np.float64]:
         try:
             return hess(t)
-        except (InfeasibleParameterError, Exception):
+        except Exception:
             return np.eye(len(t), dtype=np.float64) * 1e6
 
     try:
         result = minimize(obj, theta, method="trust-ncg", jac=True, hess=hess_fn)
     except Exception:
         return None
-
-    theta_new = np.asarray(result.x, dtype=np.float64)
-    nll_new, _ = obj(theta_new)
-
-    if nll_new > nll_before + 1e-12:
-        return None
-
-    if A_ineq is not None:
-        rhs = b_ineq if b_ineq is not None else 0.0
-        if np.any(A_ineq @ theta_new - rhs < -1e-8):
-            return None
-    elif n_params >= 2 and np.any(np.diff(theta_new[:n_params]) < -1e-8):
-        return None
-
-    if nonlinear_ineq is not None and np.any(nonlinear_ineq(theta_new)[0] < -1e-8):
-        return None
-
-    return theta_new
+    return np.asarray(result.x, dtype=np.float64)
 
 
 def _accept_auglag_polish(
     result: AugLagResult,
     theta_polished: NDArray[np.float64],
     reevaluate: Callable[[NDArray[np.float64], AugLagResult], AugLagResult],
+    true_nll: Callable[[NDArray[np.float64]], float],
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
 ) -> AugLagResult:
     """Treat an accepted polish as a new candidate with its own diagnostics.
 
@@ -2097,6 +1951,15 @@ def _accept_auglag_polish(
     stays the auglag status; the verification gate judges the polished θ.
     """
     if np.array_equal(theta_polished, result.theta):
+        return result
+    try:
+        rank = _candidate_rank(
+            true_nll(theta_polished), verification_fn(theta_polished)
+        )
+        before = _candidate_rank(true_nll(result.theta), verification_fn(result.theta))
+    except (InfeasibleParameterError, FloatingPointError, LinAlgError):
+        return result
+    if rank[0] == 2 or rank > before:
         return result
     step = float(np.max(np.abs(theta_polished - result.theta)))
     out = reevaluate(theta_polished, result)
@@ -2292,6 +2155,7 @@ def _optimize_auglag(
     rng: np.random.Generator,
     theta_init: NDArray[np.float64],
     scaling: NDArray[np.float64] | None = None,
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
 ) -> OptimizationResult:
     """Augmented Lagrangian optimisation path (PHR).
 
@@ -2441,16 +2305,9 @@ def _optimize_auglag(
         run_auglag,
         lambda r: bool(r.converged),
         lambda r: true_nll(r.theta),
+        verification_fn=lambda r: verification_fn(r.theta),
         message_fn=lambda r: str(r.message),
     )
-
-    if best_auglag_result is None:
-        return _fallback_result(
-            theta_init,
-            n_restarts_used,
-            "All auglag attempts raised LinAlgError or ended at an infeasible θ.",
-            lambda: true_nll(theta_init),
-        )
 
     # Newton-CG polish: only for interior-MLE fits (no active inequalities, no
     # equality constraints — the unconstrained trust-ncg would violate lower/upper
@@ -2487,24 +2344,17 @@ def _optimize_auglag(
                 scaling=scaling,
             )
 
-        # Feasibility of the polished θ is checked against every inequality
-        # row with its right-hand side: monotonicity (b = 0) and, under the
-        # exponential link, the support rows (b = −offset, issue #160).
-        theta_polished = _ncg_polish(
-            best_auglag_result.theta,
-            obj,
-            shift_hess,
-            n_params,
-            A_ineq=cm.A_ineq,
-            b_ineq=cm.b_ineq,
-            nonlinear_ineq=support_nl,
-        )
+        theta_polished = _ncg_polish(best_auglag_result.theta, obj, shift_hess)
         if theta_polished is not None:
             best_auglag_result = _accept_auglag_polish(
-                best_auglag_result, theta_polished, reevaluate
+                best_auglag_result,
+                theta_polished,
+                reevaluate,
+                true_nll,
+                verification_fn,
             )
             mu_ineq = row_multipliers(best_auglag_result)
-            final_nll = true_nll(theta_polished)
+            final_nll = true_nll(best_auglag_result.theta)
     final_theta = best_auglag_result.theta
 
     # Reported inequality rows line up with ``mu_ineq`` (linear rows, then the

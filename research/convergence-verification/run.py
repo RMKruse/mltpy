@@ -155,7 +155,7 @@ def main():
     spec = next(r for r in manifest if r["name"] == "interactions_03_s0")
     case = A.build(spec)
     durations = []
-    actual = opt._verify_fit
+    actual = opt._verify_point
 
     def measured(*args, **kwargs):
         start = time.perf_counter()
@@ -164,6 +164,7 @@ def main():
         return result
 
     fits = []
+    gate_totals = []
     for repeat in range(6):
         model = ConditionalTransformationModel(
             case["basis"],
@@ -174,10 +175,12 @@ def main():
         kwargs = {
             k: case[k] for k in ("X", "weights", "offset") if case.get(k) is not None
         }
+        durations.clear()
         start = time.perf_counter()
-        with patch.object(opt, "_verify_fit", measured):
+        with patch.object(opt, "_verify_point", measured):
             model.fit(case["y"], **kwargs)
         fits.append(time.perf_counter() - start)
+        gate_totals.append(sum(durations))
     output["timing"] = dict(
         case=spec["name"],
         n=int(case["y"].n),
@@ -186,9 +189,9 @@ def main():
         seed=0,
         first_fit_s=fits[0],
         fit_s=fits[1:],
-        gate_s=durations[1:],
+        gate_s=gate_totals[1:],
         fit_median_s=float(np.median(fits[1:])),
-        gate_median_s=float(np.median(durations[1:])),
+        gate_median_s=float(np.median(gate_totals[1:])),
         verdict=model.result_.verification["verdict"],
     )
     OUT.write_text(json.dumps(output, indent=2) + "\n")

@@ -97,7 +97,7 @@ def interrupted_hessian(t):
 
 try:
     C.A.R.opt._ncg_polish(
-        np.ones(2), lambda t: (float(t @ t), 2 * t), interrupted_hessian, 2
+        np.ones(2), lambda t: (float(t @ t), 2 * t), interrupted_hessian
     )
 except C.Deadline:
     pass

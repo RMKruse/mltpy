@@ -606,7 +606,7 @@ class TestOptimizeReproducibility:
         assert cfg.random_state is None
 
     @pytest.mark.parametrize("interaction", [False, True])
-    def test_fallback_records_seed(self, monkeypatch, interaction):
+    def test_all_failed_attempts_raise(self, monkeypatch, interaction):
         def fail(*args, **kwargs):
             raise np.linalg.LinAlgError("forced solver failure")
 
@@ -616,14 +616,13 @@ class TestOptimizeReproducibility:
         if interaction:
             basis = InteractionBasis(basis, make_basis(order=1))
             X = simple_data()[:, None]
-        result = optimize(
-            basis,
-            simple_data(),
-            X,
-            config=OptimizerConfig(solver="slsqp", max_restarts=1),
-        )
-        assert not result.converged
-        assert isinstance(result.random_seed, int)
+        with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
+            optimize(
+                basis,
+                simple_data(),
+                X,
+                config=OptimizerConfig(solver="slsqp", max_restarts=1),
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -785,6 +784,14 @@ class TestRestartLoopVerifiesLikelihood:
         return lambda t: next(it)
 
     @staticmethod
+    def _verification(result):
+        return {
+            "verdict": "verified" if getattr(result, "ok", False) else "rejected",
+            "primal_violation": 0.0,
+            "reason": "synthetic certificate",
+        }
+
+    @staticmethod
     def _nll(result):
         if result.infeasible:
             raise InfeasibleParameterError("h' <= 0")
@@ -806,12 +813,13 @@ class TestRestartLoopVerifiesLikelihood:
             self._run([penalty, real]),
             lambda r: r.ok,
             self._nll,
+            verification_fn=self._verification,
         )
         assert best.name == "real"
         assert best_nll == 9.2e10
         assert n_restarts == 1
 
-    def test_selects_on_verified_value(self):
+    def test_selects_on_original_likelihood(self):
         a = SimpleNamespace(fun=1.0, true_nll=5.0, infeasible=False, name="a")
         b = SimpleNamespace(fun=2.0, true_nll=3.0, infeasible=False, name="b")
         best, best_nll, _ = _restart_loop(
@@ -821,29 +829,33 @@ class TestRestartLoopVerifiesLikelihood:
             self._run([a, b]),
             lambda r: False,
             self._nll,
+            verification_fn=self._verification,
         )
         assert best.name == "b"
         assert best_nll == 3.0
 
-    def test_all_infeasible_returns_none(self):
+    def test_all_infeasible_raises(self):
         bad = [
             SimpleNamespace(fun=1e10, true_nll=None, infeasible=True),
             SimpleNamespace(fun=1e10, true_nll=np.inf, infeasible=False),
         ]
-        best, best_nll, _ = _restart_loop(
-            np.zeros(2),
-            OptimizerConfig(max_restarts=1),
-            lambda t: t,
-            self._run(bad),
-            lambda r: True,
-            self._nll,
-        )
-        assert best is None
-        assert best_nll == np.inf
+        with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
+            _restart_loop(
+                np.zeros(2),
+                OptimizerConfig(max_restarts=1),
+                lambda t: t,
+                self._run(bad),
+                lambda r: True,
+                self._nll,
+                verification_fn=self._verification,
+            )
 
     def test_verbose_warns_on_discarded_attempt(self):
         bad = SimpleNamespace(fun=1e10, true_nll=None, infeasible=True)
-        with pytest.warns(RuntimeWarning, match="infeasible"):
+        with (
+            pytest.warns(RuntimeWarning, match="discarding"),
+            pytest.raises(RuntimeError, match="no finite, feasible candidate"),
+        ):
             _restart_loop(
                 np.zeros(2),
                 OptimizerConfig(max_restarts=0, verbose=True),
@@ -851,6 +863,7 @@ class TestRestartLoopVerifiesLikelihood:
                 self._run([bad]),
                 lambda r: True,
                 self._nll,
+                verification_fn=self._verification,
             )
 
 
@@ -859,15 +872,15 @@ class TestRestartLoopVerifiesLikelihood:
 # ---------------------------------------------------------------------------
 
 
-class TestOptimizeExceptionFallback:
+class TestOptimizeExceptionFailure:
     """SLSQP-specific failure handling: the SLSQP / trust-constr path calls
     ``scipy.optimize.minimize`` directly, so monkeypatching that import
     is the lever for forcing a ``LinAlgError``.  The auglag path goes through
     :func:`~mltpy._auglag.auglag_minimize`; equivalent failure-mode coverage
     for that path lives in ``tests/test_auglag.py``."""
 
-    def test_linalg_error_retries_and_falls_back(self, monkeypatch):
-        """Every scipy call raises LinAlgError → fallback returns initial theta."""
+    def test_linalg_error_retries_and_raises(self, monkeypatch):
+        """Exhausted numerical retries must not return the unoptimised start."""
         from numpy.linalg import LinAlgError
 
         def boom(*args, **kwargs):
@@ -877,13 +890,10 @@ class TestOptimizeExceptionFallback:
 
         cfg = OptimizerConfig(solver="slsqp", max_restarts=2)
         basis = make_basis(order=3)
-        result = optimize(basis, simple_data(), config=cfg)
-
-        assert not result.converged
-        assert result.n_iter == 0
-        assert "linalgerror" in result.solver_message.lower()
-        np.testing.assert_allclose(result.theta, np.linspace(0.0, 1.0, basis.order + 1))
-        assert np.isfinite(result.log_likelihood)
+        with pytest.raises(
+            RuntimeError, match="after 3 optimisation attempts.*singular matrix"
+        ):
+            optimize(basis, simple_data(), config=cfg)
 
     def test_unrelated_exception_propagates(self, monkeypatch):
         """A non-LinAlgError from minimize must bubble out — not be silenced."""
@@ -907,7 +917,10 @@ class TestOptimizeExceptionFallback:
         monkeypatch.setattr("mltpy.optimizer.minimize", boom)
 
         cfg = OptimizerConfig(solver="slsqp", max_restarts=0, verbose=True)
-        with pytest.warns(RuntimeWarning, match="hit"):
+        with (
+            pytest.warns(RuntimeWarning, match="hit"),
+            pytest.raises(RuntimeError, match="no finite, feasible candidate"),
+        ):
             optimize(make_basis(), simple_data(), config=cfg)
 
 
@@ -1007,14 +1020,17 @@ class TestPolishStep:
             basis,
             y,
             config=OptimizerConfig(
-                solver="auglag", auglag_options=self._LOOSE, polish=False
+                solver="auglag",
+                auglag_options=self._LOOSE,
+                polish=False,
+                max_restarts=0,
             ),
         )
         r_yes = optimize(
             basis,
             y,
             config=OptimizerConfig(
-                solver="auglag", auglag_options=self._LOOSE, polish=True
+                solver="auglag", auglag_options=self._LOOSE, polish=True, max_restarts=0
             ),
         )
         _, g_no = negative_log_likelihood(r_no.theta, basis, y, gradient=True)
@@ -1039,7 +1055,11 @@ class TestPolishStep:
             basis,
             y,
             config=OptimizerConfig(
-                solver="auglag", auglag_options=self._LOOSE, polish=True, random_state=0
+                solver="auglag",
+                auglag_options=self._LOOSE,
+                polish=True,
+                max_restarts=0,
+                random_state=0,
             ),
         )
         _, g_no = negative_log_likelihood(r_no.theta, basis, y, gradient=True)
@@ -1053,7 +1073,7 @@ class TestPolishStep:
             basis,
             y,
             config=OptimizerConfig(
-                solver="auglag", auglag_options=self._LOOSE, polish=True
+                solver="auglag", auglag_options=self._LOOSE, polish=True, max_restarts=0
             ),
         )
         n_params = basis.order + 1
@@ -1576,9 +1596,13 @@ class TestDiagnosticsAfterPolish:
             inner_options={"maxiter": 20, "gtol": 1e-2, "ftol": 1e-3},
         )
         unpolished = optimize(
-            basis, y, config=OptimizerConfig(auglag_options=loose, polish=False)
+            basis,
+            y,
+            config=OptimizerConfig(auglag_options=loose, polish=False, max_restarts=0),
         )
-        result = optimize(basis, y, config=OptimizerConfig(auglag_options=loose))
+        result = optimize(
+            basis, y, config=OptimizerConfig(auglag_options=loose, max_restarts=0)
+        )
         assert unpolished.kkt_residual is not None and result.kkt_residual is not None
         assert "Newton-CG polish moved θ" in result.solver_message
         assert unpolished.solver_message in result.solver_message
@@ -1586,10 +1610,10 @@ class TestDiagnosticsAfterPolish:
         assert result.kkt_residual < 1e-3 * unpolished.kkt_residual
         assert _f_scale_residual(result, basis, y) <= result.kkt_residual * (1 + 1e-9)
 
-    def test_interaction_polish_recomputes_kkt(
+    def test_interaction_polish_cannot_replace_verified_point(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A polish that moves θ off the optimum gets a large KKT value."""
+        """A polish that moves θ off the optimum cannot replace a verified fit."""
         import mltpy.optimizer as opt
 
         # Interior fit: every Kronecker multiplier is zero, so the polish runs.
@@ -1602,12 +1626,15 @@ class TestDiagnosticsAfterPolish:
         monkeypatch.setattr(opt, "_ncg_polish", lambda theta, *a, **kw: theta + 1e-3)
         result = optimize(basis, y, X, config=OptimizerConfig(random_state=0))
         assert result.kkt_residual is not None
-        assert "Newton-CG polish moved θ by 1.00e-03" in result.solver_message
-        assert result.kkt_residual > 1e-4
-        assert _f_scale_residual(result, basis, y, X) <= result.kkt_residual * (
-            1 + 1e-9
+        assert "Newton-CG polish" not in result.solver_message
+        assert result.kkt_residual < 1e-6
+        np.testing.assert_allclose(
+            _f_scale_residual(result, basis, y, X),
+            result.kkt_residual,
+            rtol=1e-9,
+            atol=1e-15,
         )
-        assert not result.converged
+        assert result.converged
 
     def test_increment_reevaluate_keeps_theta_and_certifies_kkt(self) -> None:
         """Scaled exponential route: diagnostics in increment coordinates."""

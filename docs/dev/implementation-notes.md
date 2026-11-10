@@ -27,14 +27,20 @@ distribution, then routes to one of three sibling helpers:
 - `_optimize_interaction`: dispatches further to `_interaction_auglag` /
   `_interaction_scipy`.
 
-All four solver paths share two helpers:
+All four solver paths share `_restart_loop`. Attempt 0 starts from `theta_init`,
+and retries go through `perturb_fn` up to `max_restarts`. A `LinAlgError` is caught
+and that attempt skipped. Every candidate is rescored using original NLL and
+the independent gate in full model coordinates, including restored pins.
+Candidates with nonfinite original NLL or a failed final feasibility check are
+excluded. `_candidate_rank` orders verified candidates first, then finite,
+feasible but unverified candidates, using original NLL within each class.
+Backend results and raw statuses are kept separately from verification.
 
-- `_restart_loop(theta_init, config, perturb_fn, run_fn, success_fn, *, label,
-  message_fn)` runs the perturb-and-project attempt loop. Attempt 0 starts from
-  `theta_init`, and restarts go through `perturb_fn`. A `LinAlgError` is caught
-  and that attempt skipped. The attempt with the best `.fun` is kept.
-- `_fallback_result(...)` builds the `converged=False` result when every attempt
-  raised `LinAlgError`.
+Only verified convergence ends retries early. Raw success, including an
+inconclusive rank or Laplace-kink certificate, consumes the remaining attempts.
+The budgets are unchanged. If none verifies, the best finite, feasible point is
+returned with `converged=False`; if none is usable, `RuntimeError` names the
+attempt count and last failure. There is no fallback fitted solution.
 
 The `random_state` plumbing and the `ConvergenceWarning` semantics are shared by
 all paths. With `random_state=None`, `optimize()` draws a fresh integer seed
@@ -77,15 +83,17 @@ With `polish=True`, a raw SciPy success gets one SLSQP refinement using the
 same `F` callbacks and the remaining per-attempt iteration budget. Resetting
 SLSQP's curvature avoids a measured false success after an early nearly flat
 Bernstein step; refining trust-constr removes the small-problem sparse-route
-parameter drift in the weight sweep. Constraint feasibility and finite original
-NLL are rechecked, and NLL must not increase. Rejected refinement iterations
-still count; accepted messages retain both stages. This is a hybrid solve, not
-a new convergence certificate. `polish=False` skips the refinement.
+parameter drift in the weight sweep. The polished point competes with its
+original using `_candidate_rank`, so a cheaper unverified point cannot displace
+a verified one, and a verified point can replace a cheaper unverified one.
+The polish's raw success does not determine eligibility. Rejected refinement
+iterations still count; accepted messages retain both stages and the original
+backend's status. `polish=False` skips the refinement.
 Dense SLSQP refinement is limited to at most 1000 constraint rows; larger
 systems retain the sparse backend's point and budget. The 100,000-row probe
 exposed a >90-second dense refinement, so large fits await sparse polishing.
 
-After the selected attempt and every polish, `_convergence.py` verifies the
+For every attempt and polish, `_convergence.py` verifies the
 actual returned point independently of backend status. It recomputes the
 original, unpenalised NLL and analytical gradient, using `gradient / W` for
 stationarity. Canonical linear/equality rows have fixed scales
@@ -108,8 +116,7 @@ checked before BVLS to avoid fitting thousands of dependent support multipliers.
 `raw_status` (the selected SciPy attempt's code before polish), and
 `solver_message` retain backend termination; `verification` stores the separate
 verdict, reason and raw/normalised residual evidence. A backend failure may
-verify, and a backend success may fail verification. A fallback without a usable
-backend result remains inconclusive. The production gate uses library
+verify, and a backend success may fail verification. The production gate uses library
 derivatives; the separately maintained, calibrated test oracle checks their
 mathematical validity. This is smooth first-order convergence, not full audit
 acceptance, second-order sufficiency or global optimality. Laplace movable
@@ -124,16 +131,17 @@ but certifies nothing: `sign(0)=0` can make it reject a true minimum
 (`|t| + 0.5t`) or accept through a chosen zero slope. A primal violation above
 `1e-8` is still `rejected`. Some Laplace fits that reported success before
 v0.6.0 now report unconverged.
-Restart ordering and profile-refit policy have their own remediation tickets;
-this gate does not change them.
+Profile-refit policy has its own remediation ticket.
 
 Raw auglag diagnostics describe the returned θ (#204). `_kkt_state` is the
 single evaluation used both by the outer loop and by `auglag_reevaluate`. It
 returns the KKT residual with the multipliers `(λ, μ, ρ)` in force, and the
 updated estimates `λ − ρh(θ)` and `max(0, μ − ρg(θ))` that the residual's
 stationarity term certifies. Those estimates are what the result reports. An
-accepted Newton-CG polish is re-evaluated with `_accept_auglag_polish`, as the
-next outer iteration would score it. On the scaled exponential route, this
+Newton-CG polish is proposed once after restart selection. `_accept_auglag_polish`
+compares it with the selected point using the same ranking and re-evaluates the
+accepted point's raw diagnostics as the next outer iteration would score it.
+On the scaled exponential route, this
 happens in increment coordinates through the closure that `_increment_auglag`
 returns. Inner `success=False` is counted, not fatal. An inner `LinAlgError`
 stops the run with its own message, and `_restart_loop` then sees an ordinary
@@ -151,7 +159,7 @@ reference is shared across restarts and polishing. Undefined trials return a
 fixed finite recovery signal and cannot set the reference. Standalone auglag
 also centers its inner objective, and the stall stationarity/gap tolerance is
 absolute (ADR 0006). Reported likelihoods and candidate scores remain uncentered.
-The solver-independent final convergence gate remains separate work.
+The independent gate evaluates the original, uncentered objective.
 
 On the shift path, trust-constr receives `likelihood.hessian` as its objective
 Hessian (#166), evaluated with the objective's weights, offset and scaling.

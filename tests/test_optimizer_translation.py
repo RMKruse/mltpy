@@ -196,6 +196,11 @@ def test_candidate_ordering_retains_original_objective_units(constant):
         lambda x: next(candidates),
         lambda r: r.success,
         lambda r: float(r.x[0] ** 2) + constant,
+        verification_fn=lambda r: {
+            "verdict": "rejected",
+            "primal_violation": 0.0,
+            "reason": "nonstationary",
+        },
     )
     assert best.x[0] == 1.0
     assert value - constant == 1.0

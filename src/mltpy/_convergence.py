@@ -82,8 +82,6 @@ def verify(
     """Check F-scale derivatives in canonical coordinates, without projection."""
     if not np.isfinite(theta).all() or not np.isfinite(value):
         return {"verdict": "rejected", "reason": "nonfinite parameters or original NLL"}
-    if gradient.shape != theta.shape or not np.isfinite(gradient).all():
-        return {"verdict": "inconclusive", "reason": "nonfinite or misaligned gradient"}
     try:
         s_lin = np.maximum.reduce(
             [np.ones(cm.b_ineq.size), np.abs(cm.b_ineq), np.abs(cm.A_ineq).sum(axis=1)]
@@ -121,6 +119,12 @@ def verify(
     }
     if primal > 1e-8:
         return {**rec, "verdict": "rejected", "reason": "primal violation > 1e-8"}
+    if gradient.shape != theta.shape or not np.isfinite(gradient).all():
+        return {
+            **rec,
+            "verdict": "inconclusive",
+            "reason": "nonfinite or misaligned gradient",
+        }
 
     per: dict[str, Verification] = {}
     try:

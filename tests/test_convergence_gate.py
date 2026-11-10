@@ -79,10 +79,12 @@ def test_nonfinite_evaluation_cannot_verify(value, gradient):
     cm = ConstraintMatrices(
         np.zeros((0, 1)), np.zeros(0), np.zeros((0, 1)), np.zeros(0)
     )
-    assert (
-        gate.verify(np.zeros(1), value, np.array(gradient), cm, np.zeros(1))["verdict"]
-        != "verified"
-    )
+    checked = gate.verify(np.zeros(1), value, np.array(gradient), cm, np.zeros(1))
+    assert checked["verdict"] != "verified"
+    if np.isfinite(value):
+        # A bad gradient cannot verify, but must not erase known feasibility.
+        assert checked["primal_violation"] == 0.0
+        assert opt._candidate_rank(value, checked) == (1, value)
 
 
 @pytest.mark.parametrize(
@@ -172,18 +174,17 @@ def test_undefined_original_likelihood_cannot_be_a_penalty_certificate():
     def undefined(t):
         raise InfeasibleParameterError("zero-probability positive-weight row")
 
-    opt._verify_fit(
-        result,
+    evidence = opt._verify_point(
+        result.theta,
         undefined,
         ConstraintMatrices(prob.A, prob.b, prob.C, prob.d),
         prob.anchor,
         1.0,
     )
-    assert not result.converged
-    assert result.verification["verdict"] == "rejected"
+    assert evidence["verdict"] == "rejected"
 
 
-def test_verification_uses_the_polished_returned_point(monkeypatch):
+def test_polish_cannot_replace_verified_point(monkeypatch):
     y = np.array([0.2, 0.4, 0.6, 0.8])
     optimum = np.array([-y.mean(), 1.0 - y.mean()]) / y.std()
     monkeypatch.setattr(
@@ -206,8 +207,8 @@ def test_verification_uses_the_polished_returned_point(monkeypatch):
     result = opt.optimize(
         BernsteinBasis(1, (0.0, 1.0)), y, config=opt.OptimizerConfig(max_restarts=0)
     )
-    assert result.raw_success and not result.converged
-    assert_allclose(result.theta, [0.0, 1.0], atol=0, rtol=0)
+    assert result.raw_success and result.converged
+    assert_allclose(result.theta, optimum, atol=0, rtol=0)
 
 
 def test_scipy_polish_keeps_original_backend_status(monkeypatch):
@@ -725,21 +726,16 @@ def test_historical_laplace_primal_violation_stays_rejected(
         monkeypatch.setattr(opt, "laplace_differentiable", lambda *a: False)
     message = "Inner solver stalled"
     _raw_success(monkeypatch, theta, message)
-    result = opt.optimize(
-        basis,
-        y,
-        X=X,
-        config=opt.OptimizerConfig(solver=solver, max_restarts=0, polish=False),
-        base_distribution="laplace",
-    )
-    assert result.raw_success
-    assert result.solver_message == message
-    assert not result.converged
-    assert result.verification["verdict"] == "rejected"
-    assert result.verification["reason"] == "primal violation > 1e-8"
-    assert result.verification["primal_violation"] == pytest.approx(
-        0.017955768703496577, rel=1e-9
-    )
+    with pytest.raises(
+        RuntimeError, match="no finite, feasible candidate.*primal violation"
+    ):
+        opt.optimize(
+            basis,
+            y,
+            X=X,
+            config=opt.OptimizerConfig(solver=solver, max_restarts=0, polish=False),
+            base_distribution="laplace",
+        )
 
 
 def test_laplace_kink_fit_warns_with_raw_reason(monkeypatch):

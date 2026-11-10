@@ -296,11 +296,18 @@ def test_polish_keeps_only_valid_improvements(case, monkeypatch):
         constraints,
         OptimizerConfig(solver="slsqp", max_iter=10),
         True,
+        lambda t: {
+            "verdict": "rejected",
+            "primal_violation": max(0.0, -t[0]),
+            "reason": "synthetic certificate",
+        },
     )
-    assert_allclose(result.x, [0.5 if case == "better" else 1.0])
+    assert_allclose(result.x, [0.5 if case in ("better", "failed") else 1.0])
     assert result.nit == (4 if case == "linalg" else 6)
     assert (
-        "polish" in result.message if case == "better" else result.message == "initial"
+        "polish" in result.message
+        if case in ("better", "failed")
+        else result.message == "initial"
     )
 
 
@@ -320,6 +327,8 @@ def test_polish_preserves_disabled_failed_and_budget_exits(case, monkeypatch):
         [{"type": "ineq", "fun": lambda t: np.ones(1001)}] if case == "large" else []
     )
     assert (
-        opt._scipy_polish(initial, unexpected, unexpected, constraints, config, True)
+        opt._scipy_polish(
+            initial, unexpected, unexpected, constraints, config, True, unexpected
+        )
         is initial
     )

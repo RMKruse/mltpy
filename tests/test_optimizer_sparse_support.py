@@ -146,15 +146,20 @@ def test_sparse_options_survive_undefined_start(
         )
 
     monkeypatch.setattr(opt, "minimize", inspect)
-    opt.optimize(
-        BernsteinBasis(1, (0.0, 1.0)),
-        np.array([0.2, 0.5, 0.8]),
-        X=np.array([[-1.0], [0.0], [1.0]]),
-        base_distribution="exponential",
-        config=opt.OptimizerConfig(
-            solver="trust-constr", fixed_params={1: 0.0}, max_restarts=0, polish=False
-        ),
-    )
+    # The injected endpoint violates support and is no longer returned as a fit.
+    with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
+        opt.optimize(
+            BernsteinBasis(1, (0.0, 1.0)),
+            np.array([0.2, 0.5, 0.8]),
+            X=np.array([[-1.0], [0.0], [1.0]]),
+            base_distribution="exponential",
+            config=opt.OptimizerConfig(
+                solver="trust-constr",
+                fixed_params={1: 0.0},
+                max_restarts=0,
+                polish=False,
+            ),
+        )
 
 
 @pytest.mark.parametrize("case", ["shift", "interaction", "reference"])

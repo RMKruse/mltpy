@@ -1,0 +1,283 @@
+"""Restart and polish selection uses verified convergence, feasibility, then NLL."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from numpy.testing import assert_array_equal
+from scipy.optimize import OptimizeResult
+
+import mltpy.optimizer as opt
+from mltpy._auglag import AugLagResult
+from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
+from mltpy.likelihood import negative_log_likelihood
+
+
+def evidence(verdict, primal=0.0):
+    return {"verdict": verdict, "primal_violation": primal, "reason": verdict}
+
+
+@pytest.mark.parametrize("raw_success", [False, True])
+@pytest.mark.parametrize("bad", ["unverified", "infeasible", "nonfinite", "sentinel"])
+def test_verified_beats_cheaper_attempt_and_raw_status_does_not_stop(bad, raw_success):
+    cheap = SimpleNamespace(
+        fun=-100.0,
+        nll=np.inf if bad in ("nonfinite", "sentinel") else -10.0,
+        success=True,
+        verification=evidence("rejected", 2e-8 if bad == "infeasible" else 0.0),
+    )
+    good = SimpleNamespace(
+        fun=999.0, nll=10.0, success=raw_success, verification=evidence("verified")
+    )
+    attempts = iter([cheap, good])
+    best, value, retries = opt._restart_loop(
+        np.zeros(1),
+        opt.OptimizerConfig(max_restarts=4),
+        lambda t: t,
+        lambda t: next(attempts),
+        lambda r: r.success,
+        lambda r: r.nll,
+        verification_fn=lambda r: r.verification,
+    )
+    assert best is good and value == 10.0 and retries == 1
+    assert best.success is raw_success
+
+
+def test_ranking_uses_lowest_original_nll_within_each_validity_class():
+    candidates = [
+        (1.0, evidence("verified")),
+        (2.0, evidence("verified")),
+        (-2.0, evidence("inconclusive")),
+        (-3.0, evidence("rejected")),
+        (-10.0, evidence("rejected", 2e-8)),
+        (-np.inf, evidence("verified")),
+        (np.nan, evidence("verified")),
+        (-20.0, evidence("inconclusive", np.nan)),
+    ]
+    assert min(candidates, key=lambda c: opt._candidate_rank(*c)) is candidates[0]
+    assert min(candidates[2:], key=lambda c: opt._candidate_rank(*c)) is candidates[3]
+
+
+@pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+@pytest.mark.parametrize("interaction", [False, True])
+@pytest.mark.parametrize("verified", [False, True])
+def test_all_routes_stop_only_on_verification(
+    solver, interaction, verified, monkeypatch
+):
+    y = np.array([0.2, 0.4, 0.6, 0.8])
+    basis, X = BernsteinBasis(1, (0.0, 1.0)), None
+    start = np.array([0.0, 1.0])
+    optimum = np.array([-y.mean(), 1 - y.mean()]) / y.std()
+    if interaction:
+        basis = InteractionBasis(basis, OneHotBasis(K=2))
+        X = np.repeat([0.0, 1.0], len(y))[:, None]
+        y = np.tile(y, 2)
+        start, optimum = np.repeat(start, 2), np.repeat(optimum, 2)
+    points = [start, optimum if verified else start + 0.1, start]
+    seen = []
+
+    def run(*args, **kwargs):
+        i = len(seen)
+        seen.append(i)
+        if solver == "auglag":
+            return AugLagResult(
+                points[i].copy(),
+                0.0,
+                1,
+                1,
+                i == 0,
+                0.0,
+                f"raw attempt {i}",
+                np.zeros(0),
+                np.zeros(len(start) // 2),
+                1.0,
+            )
+        return OptimizeResult(
+            x=points[i].copy(),
+            fun=0.0,
+            nit=1,
+            success=i == 0,
+            status=0 if i == 0 else 8,
+            message=f"raw attempt {i}",
+        )
+
+    monkeypatch.setattr(
+        opt, "auglag_minimize" if solver == "auglag" else "minimize", run
+    )
+    result = opt.optimize(
+        basis,
+        y,
+        X,
+        config=opt.OptimizerConfig(
+            solver=solver, polish=False, max_restarts=2, random_state=0
+        ),
+    )
+    assert result.converged is verified
+    assert len(seen) == (2 if verified else 3)
+    assert result.n_restarts == len(seen) - 1
+    if verified:
+        assert_array_equal(result.theta, optimum)
+        assert result.raw_success is False
+        assert result.solver_message == "raw attempt 1"
+        assert result.raw_status == (None if solver == "auglag" else 8)
+    else:
+        scores = [negative_log_likelihood(t, basis, y, X) for t in points]
+        assert result.log_likelihood == pytest.approx(-min(scores))
+        assert result.verification["primal_violation"] <= 1e-8
+
+
+@pytest.mark.parametrize("backend", ["scipy", "auglag"])
+@pytest.mark.parametrize(
+    "before,after,after_nll,primal,accept",
+    [
+        ("verified", "rejected", -1.0, 0.0, False),
+        ("rejected", "verified", 1.0, 0.0, True),
+        ("verified", "verified", -1.0, 0.0, True),
+        ("verified", "verified", 1.0, 0.0, False),
+        ("rejected", "rejected", -1.0, 2e-8, False),
+        ("rejected", "verified", np.inf, 0.0, False),
+    ],
+)
+def test_polish_competes_under_the_same_ranking(
+    backend, before, after, after_nll, primal, accept, monkeypatch
+):
+    theta, polished = np.array([0.0]), np.array([1.0])
+
+    def score(t):
+        return 0.0 if t[0] == 0 else after_nll
+
+    def check(t):
+        return evidence(before) if t[0] == 0 else evidence(after, primal)
+
+    if backend == "scipy":
+        initial = OptimizeResult(x=theta, nit=2, success=True, status=2, message="xtol")
+        monkeypatch.setattr(
+            opt,
+            "minimize",
+            lambda *a, **kw: OptimizeResult(
+                x=polished, nit=1, success=False, status=8, message="polish raw failure"
+            ),
+        )
+        result = opt._scipy_polish(
+            initial, score, score, [], opt.OptimizerConfig(max_iter=4), True, check
+        )
+        actual = result.x
+        assert result.nit == 3
+        if accept:
+            assert result.raw_status == 2 and result.raw_success
+            assert "polish raw failure" in result.message
+    else:
+        initial = AugLagResult(
+            theta, 0.0, 1, 2, False, 0.0, "raw failure", np.zeros(0), np.zeros(0), 1.0
+        )
+        result = opt._accept_auglag_polish(
+            initial, polished, lambda t, r: replace(r, theta=t), score, check
+        )
+        actual = result.theta
+        assert result.converged is False
+        assert "raw failure" in result.message
+    assert_array_equal(actual, polished if accept else theta)
+
+
+@pytest.fixture(params=["160_offset_+0.5", "160_offset_-0.5", "weights_global_1e+08"])
+def frozen_attempts(request):
+    name = request.param
+    solver = "auglag" if name.startswith("weights") else "slsqp"
+    root = Path(__file__).resolve().parents[1]
+    records = json.loads(
+        (root / "research/solver-correctness-audit/results.json").read_text()
+    )["records"]
+    record = next(
+        r
+        for r in records
+        if r["case"] == name
+        and r["solver"] == solver
+        and r["restarts"] == 3
+        and r["start"] == "package default"
+    )
+    rng = np.random.default_rng(0)
+    if solver == "slsqp":
+        X, y = rng.uniform(0, 1, (200, 1)), rng.uniform(0.05, 0.95, 200)
+        basis = BernsteinBasis(3, (0.0, 1.0))
+        kwargs = dict(
+            offset=np.full(200, float(name.split("_")[-1])),
+            base_distribution="exponential",
+        )
+    else:
+        X = rng.normal(size=(200, 2))
+        y = np.exp((X @ np.array([0.8, -0.5]) + rng.logistic(size=200)) / 3.0)
+        basis = BernsteinBasis(6, (0.0, float(y.max()) * 1.05))
+        kwargs = dict(weights=np.full(200, 1e8))
+    return record, basis, y, X, kwargs
+
+
+def test_recorded_audit_verdicts_keep_the_accepted_attempt(frozen_attempts):
+    record, basis, y, X, kwargs = frozen_attempts
+    attempts = iter(record["attempts"])
+    best, _, _ = opt._restart_loop(
+        np.zeros(len(record["theta"])),
+        opt.OptimizerConfig(max_restarts=len(record["attempts"]) - 1),
+        lambda t: t,
+        lambda t: next(attempts),
+        lambda r: r["success"],
+        lambda r: negative_log_likelihood(np.array(r["theta"]), basis, y, X, **kwargs),
+        verification_fn=lambda r: evidence(
+            "verified" if r["verdict"] == "accepted" else r["verdict"], r["primal_viol"]
+        ),
+    )
+    expected = {"160_offset_+0.5": 2, "160_offset_-0.5": 0, "weights_global_1e+08": 1}
+    assert best is record["attempts"][expected[record["case"]]]
+
+
+def test_frozen_audit_points_obey_current_gate(frozen_attempts, monkeypatch):
+    record, basis, y, X, kwargs = frozen_attempts
+    attempts = iter(record["attempts"])
+    solver = record["solver"]
+
+    def run(*args, **kw):
+        r = next(attempts)
+        theta = np.array(r["theta"])
+        if solver == "auglag":
+            return AugLagResult(
+                theta,
+                0.0,
+                1,
+                1,
+                r["success"],
+                0.0,
+                r["message"],
+                np.zeros(0),
+                np.zeros(basis.order),
+                1.0,
+            )
+        return OptimizeResult(
+            x=theta,
+            fun=0.0,
+            nit=1,
+            success=r["success"],
+            status=8,
+            message=r["message"],
+        )
+
+    monkeypatch.setattr(
+        opt, "auglag_minimize" if solver == "auglag" else "minimize", run
+    )
+    result = opt.optimize(
+        basis,
+        y,
+        X,
+        config=opt.OptimizerConfig(
+            solver=solver, max_restarts=len(record["attempts"]) - 1, polish=False
+        ),
+        **kwargs,
+    )
+    # The current rank/activity gate is stricter than the historical audit.
+    expected = {"160_offset_+0.5": 0, "160_offset_-0.5": 2, "weights_global_1e+08": 1}
+    assert_array_equal(
+        result.theta, record["attempts"][expected[record["case"]]]["theta"]
+    )
+    assert not result.converged
+    assert result.verification["primal_violation"] <= 1e-8
