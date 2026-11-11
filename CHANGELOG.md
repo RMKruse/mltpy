@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- New `OptimizerConfig.search_budget` (K, default 1): the number of exploration
+  starts a fit always runs, with no early stopping. Start 1 is the package
+  start. The others are seeded perturbations of every free entry of θ at radii
+  0.1, 0.1, 1 and 1 (repeating), projected onto the pins, monotonicity and
+  exponential support rows and checked against them. A start with no feasible
+  draw in 100 is reported as not run, never replaced. Candidates from all starts
+  are ranked verified first, then by original NLL. `max_restarts` failure
+  retries now run only when no exploration start is verified.
+  `OptimizationResult.search` (new public `SearchDiagnostics`) records the start
+  set, each start's outcome and NLL, the starts attempted and not run, the
+  verified candidates, the distinct verified objectives (1e-4 nats per unit
+  weight apart) and the exact gap to the runner-up; with `random_seed` it
+  replays the search bit-identically. K = 1 reproduces earlier fits bit for
+  bit, and profile refits always use K = 1. No default changes here; the
+  truncated-fit default is a separate change. (#208)
+
 - Profile-likelihood refits must pass the gate. `confint(type="profile")` uses
   a pinned refit only if its log-likelihood is finite and it is verified
   (`converged=True`), with the pin as an equality row, on every solver. Before,

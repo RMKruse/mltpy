@@ -31,7 +31,12 @@ from mltpy._auglag import (
     auglag_minimize,
     auglag_reevaluate,
 )
-from mltpy._convergence import Verification, laplace_differentiable, verify
+from mltpy._convergence import (
+    Verification,
+    laplace_differentiable,
+    primal_violation,
+    verify,
+)
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.constraints import (
     ConstraintMatrices,
@@ -99,10 +104,11 @@ class OptimizerConfig:
         SLSQP's ``ftol`` now applies to ``F``, rather than the historical
         ``n * F``; the same value can therefore stop at a less accurate point.
     max_restarts:
-        Number of *additional* attempts after the first one.  Analogous to
-        ``maxtry`` in R's ``mlt()``. Only verified first-order convergence
-        ends the loop early; raw success alone does not. On each restart the
-        starting point is perturbed and projected back to the feasible region.
+        Number of failure retries, analogous to ``maxtry`` in R's ``mlt()``.
+        They run only when no exploration start (see ``search_budget``) yields
+        a verified candidate. Only verified first-order convergence ends the
+        retries early; raw success alone does not. Each retry perturbs the
+        package start and projects it back to the feasible region.
     use_gradient:
         If ``True`` (default), the analytical gradient from
         :func:`~mltpy.likelihood.negative_log_likelihood` is passed to scipy.
@@ -110,8 +116,9 @@ class OptimizerConfig:
     verbose:
         If ``True``, print a warning on each failed attempt.
     random_state:
-        If an ``int``, seeds the RNG used to perturb restart starting points
-        so repeated fits with the same config and data are bit-identical.
+        If an ``int``, seeds the RNG that draws the exploration starts and
+        perturbs failure-retry starts, so repeated fits with the same config
+        and data are bit-identical.
         If a :class:`numpy.random.Generator`, it is used directly.
         If ``None`` (default), a fresh seed is drawn for each fit and recorded
         in :attr:`OptimizationResult.random_seed` for replay on the same platform.
@@ -166,6 +173,16 @@ class OptimizerConfig:
           decision and raises :class:`NotImplementedError`.
 
         Indices outside ``[0, total_params)`` raise :class:`ValueError`.
+    search_budget:
+        Number of exploration starts, ``K ≥ 1``, all of which always run;
+        there is no early stopping. Start 1 is the deterministic package
+        start. Starts ``k = 2, …, K`` are seeded perturbations at radii
+        ``0.1, 0.1, 1, 1`` (repeating), applied to every free entry of θ and
+        projected onto every constraint. A start that no draw can make
+        feasible within 100 draws is reported as not run; it is never replaced
+        and never a candidate. Verified candidates win, then the lowest
+        original NLL; :attr:`OptimizationResult.search` reports the search.
+        The default ``1`` reproduces the single-start fit exactly.
     """
 
     solver: Literal["auglag", "slsqp", "trust-constr"] = "auglag"
@@ -180,6 +197,232 @@ class OptimizerConfig:
     upper: float | None = None
     polish: bool = True
     fixed_params: dict[int, float] | None = None
+    search_budget: int = 1
+
+
+StartStatus = Literal["verified", "unverified", "unusable", "failed", "not run"]
+
+
+@dataclass(frozen=True, eq=False)
+class SearchDiagnostics:
+    """What the exploration starts of one fit found.
+
+    Parameters
+    ----------
+    budget:
+        Search budget ``K``: the number of exploration starts.
+    radii:
+        Perturbation radius of each start; ``0.0`` for the package start.
+    starts:
+        Each start in the full ``theta`` layout, ``None`` when it was not run.
+    statuses:
+        Each start's outcome: ``"verified"`` (passes the first-order gate),
+        ``"unverified"`` (finite original NLL and feasible, not verified),
+        ``"unusable"`` (nonfinite original NLL or infeasible), ``"failed"``
+        (the backend raised ``LinAlgError``) or ``"not run"`` (no feasible
+        draw).
+    objectives:
+        Each start's original negative log-likelihood, ``nan`` unless
+        ``"verified"`` or ``"unverified"``. For auglag these are the values
+        before the Newton-CG polish of the selected point.
+    starts_attempted:
+        Starts that ran, ``budget − starts_not_run``.
+    starts_not_run:
+        Starts without a feasible draw.
+    verified_candidates:
+        Starts whose result is verified.
+    distinct_verified_objectives:
+        Number of distinct verified objective values (see Notes).
+    runner_up_gap:
+        Second-lowest minus lowest verified original NLL, in the units of
+        :attr:`OptimizationResult.log_likelihood`; ``None`` with fewer than two
+        verified candidates. Divide by the total weight for the mean-weight
+        scale ``F``.
+
+    Notes
+    -----
+    Let ``v_(1) ≤ v_(2) ≤ …`` be the verified original NLLs and ``W`` the total
+    weight (``n`` without weights). The best-known solution is ``v_(1)``: the
+    lowest verified NLL of this finite search, not a global optimum.
+    ``runner_up_gap = v_(2) − v_(1)``, unrounded. Values are grouped in sorted
+    order, and ``v_(k)`` opens a new group when it exceeds the first value of
+    the current group by more than ``1e-4·W`` (``1e-4`` nats per unit weight
+    on ``F``). ``distinct_verified_objectives`` is the number of groups.
+    Same-basin differences at the ``1e-6`` stationarity gate stay well below
+    that threshold, so two groups indicate competing local minima or weakly
+    identified directions.
+
+    Failure retries (``max_restarts``) are recovery attempts, not exploration
+    starts, and are reported only by :attr:`OptimizationResult.n_restarts`.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from mltpy import OptimizerConfig
+    >>> from mltpy.basis import BernsteinBasis
+    >>> from mltpy.optimizer import optimize
+    >>> y = np.random.default_rng(0).uniform(0.05, 0.95, 50)
+    >>> config = OptimizerConfig(search_budget=5, random_state=1)
+    >>> result = optimize(BernsteinBasis(4, (0.0, 1.0)), y, config=config)
+    >>> result.search.radii
+    (0.0, 0.1, 0.1, 1.0, 1.0)
+    >>> result.search.starts_attempted, result.search.starts_not_run
+    (5, 0)
+    """
+
+    budget: int
+    radii: tuple[float, ...]
+    starts: tuple[NDArray[np.float64] | None, ...]
+    statuses: tuple[StartStatus, ...]
+    objectives: tuple[float, ...]
+    starts_attempted: int
+    starts_not_run: int
+    verified_candidates: int
+    distinct_verified_objectives: int
+    runner_up_gap: float | None
+
+
+# Exploration radii for starts 2, 3, …: the audit protocol's calibrated set
+# (#184 decision 3), repeated for budgets above five.
+_SEARCH_RADII = (0.1, 0.1, 1.0, 1.0)
+# Draws per exploration start before it is reported as not run (audit protocol).
+_MAX_START_DRAWS = 100
+# Normalised row violation a projected start may keep from rounding; far below
+# the gate's 1e-8 primal tolerance.
+_START_FEASIBILITY_TOL = 1e-12
+# Verified objectives closer than this, per unit weight, are one value.
+_DISTINCT_OBJECTIVE_TOL = 1e-4
+
+
+@dataclass
+class _Search:
+    """The exploration starts of one fit and what each one produced.
+
+    ``perturbed`` holds ``(radius, start)`` for starts ``2, …, K``, with
+    ``start=None`` for a start that was not run. ``_restart_loop`` fills
+    ``records`` with ``(radius, start, status, original NLL)`` per start,
+    the package start first.
+    """
+
+    perturbed: list[tuple[float, NDArray[np.float64] | None]] = field(
+        default_factory=list
+    )
+    weight_sum: float = 1.0
+    records: list[tuple[float, NDArray[np.float64] | None, StartStatus, float]] = field(
+        default_factory=list
+    )
+
+    def diagnostics(self) -> SearchDiagnostics:
+        """Summarise ``records``; see :class:`SearchDiagnostics`."""
+        radii = tuple(r[0] for r in self.records)
+        statuses = tuple(r[2] for r in self.records)
+        objectives = tuple(r[3] for r in self.records)
+        verified = sorted(v for v, s in zip(objectives, statuses) if s == "verified")
+        groups = 0
+        group_start = np.inf
+        for value in verified:
+            if groups == 0 or value - group_start > (
+                _DISTINCT_OBJECTIVE_TOL * self.weight_sum
+            ):
+                groups += 1
+                group_start = value
+        not_run = statuses.count("not run")
+        return SearchDiagnostics(
+            budget=len(self.records),
+            radii=radii,
+            starts=tuple(r[1] for r in self.records),
+            statuses=statuses,
+            objectives=objectives,
+            starts_attempted=len(self.records) - not_run,
+            starts_not_run=not_run,
+            verified_candidates=len(verified),
+            distinct_verified_objectives=groups,
+            runner_up_gap=verified[1] - verified[0] if len(verified) > 1 else None,
+        )
+
+
+def _search_radius(k: int) -> float:
+    """Radius of exploration start ``k + 1`` (``k ≥ 1``; start 1 is unperturbed)."""
+    return _SEARCH_RADII[(k - 1) % len(_SEARCH_RADII)]
+
+
+def _draw_starts(
+    center: NDArray[np.float64],
+    budget: int,
+    rng: np.random.Generator,
+    project: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+    feasible: Callable[[NDArray[np.float64]], bool],
+) -> list[tuple[float, NDArray[np.float64] | None]]:
+    """Draw exploration starts ``2, …, K`` around ``center``.
+
+    Start ``k + 1`` is ``project(center + r_k·z)`` with ``z ~ N(0, I)`` over
+    the whole vector, the first draw that ``feasible`` accepts, or ``None``
+    after :data:`_MAX_START_DRAWS` rejected draws. ``budget = 1`` draws
+    nothing, so the RNG reaches the failure retries untouched.
+    """
+    starts: list[tuple[float, NDArray[np.float64] | None]] = []
+    for k in range(1, budget):
+        radius = _search_radius(k)
+        found: NDArray[np.float64] | None = None
+        for _ in range(_MAX_START_DRAWS):
+            candidate = project(center + radius * rng.normal(size=center.size))
+            if feasible(candidate):
+                found = candidate
+                break
+        starts.append((radius, found))
+    return starts
+
+
+def _project_shift_start(
+    theta: NDArray[np.float64],
+    n_params: int,
+    pins: dict[int, float],
+    cm: ConstraintMatrices,
+) -> NDArray[np.float64]:
+    """Map a perturbed shift-path θ onto the pins, monotonicity and support.
+
+    Notes
+    -----
+    1. Every pin is set exactly.
+    2. ``θ_b`` is sorted and each entry ``i`` clipped to ``[L_i, U_i]``, where
+       ``L_i`` is the largest pin at or before ``i`` in ``θ_b`` and ``U_i`` the
+       smallest at or after it. The sorted values and both envelopes are
+       non-decreasing, and ``clip`` is monotone in each argument, so the result
+       satisfies ``D θ_b ≥ 0``. A pinned entry has ``L_i = U_i =`` its pin
+       because the validated pins are non-decreasing.
+    3. Without a pin in ``θ_b``, the whole of ``θ_b`` is raised by the
+       smallest ``δ ≥ 0`` that satisfies every support row. Adding ``δ`` to
+       all of ``θ_b`` leaves the monotonicity rows (row sums 0) unchanged and
+       raises a row ``r`` by ``δ·c_r``, where ``c_r`` is its coefficient sum
+       over ``θ_b``. That is exact for the support rows, which are linear in
+       ``θ_b``: ``θ_b[0] + x_i·β ≥ −offset_i``, ``θ_b[0] ≥ b`` and the scaled
+       ``θ_b[0]·exp(0.5·x_s,i·γ) + x_i·β ≥ −offset_i`` (``c_r = exp(…) > 0``).
+       So ``δ = max(0, max_{c_r > 0} −slack_r / c_r)``. With a pin in
+       ``θ_b`` no shift is applied, and the caller's feasibility check
+       decides.
+    """
+    t = theta.copy()
+    for index, value in pins.items():
+        t[index] = value
+    lower = np.full(n_params, -np.inf)
+    upper = np.full(n_params, np.inf)
+    b_pins = sorted((i, v) for i, v in pins.items() if i < n_params)
+    for index, value in b_pins:
+        lower[index:] = np.maximum(lower[index:], value)
+        upper[: index + 1] = np.minimum(upper[: index + 1], value)
+    t[:n_params] = np.clip(np.sort(t[:n_params]), lower, upper)
+    if b_pins:
+        return t
+    needs = [np.zeros(1)]
+    c_lin = cm.A_ineq[:, :n_params].sum(axis=1)
+    slack = cm.A_ineq @ t - cm.b_ineq
+    needs.append(-slack[c_lin > 0] / c_lin[c_lin > 0])
+    if cm.nonlinear_ineq is not None:
+        g, J = cm.nonlinear_ineq(t)
+        c_nl = J[:, :n_params].sum(axis=1)
+        needs.append(-g[c_nl > 0] / c_nl[c_nl > 0])
+    t[:n_params] += float(np.max(np.concatenate(needs)))
+    return t
 
 
 @dataclass
@@ -200,7 +443,8 @@ class OptimizationResult:
     n_iter:
         Number of iterations used by the final (best) scipy run.
     n_restarts:
-        Number of restarts that were needed (0 if first attempt succeeded).
+        Number of failure retries run after the exploration starts (0 when an
+        exploration start was verified).
     solver_message:
         The backend's message for the selected attempt.  When a polish
         replaced θ it names both stages.  An auglag message that does not
@@ -265,6 +509,11 @@ class OptimizationResult:
         reason, raw/normalised row residuals and, when regular, multipliers and
         residuals at all three activity thresholds. This checks the library
         likelihood; independent model calibration lives in the test suite.
+    search:
+        :class:`SearchDiagnostics` for the exploration starts: the start set,
+        each start's outcome and original NLL, and the gap between the
+        best-known solution and the runner-up. Together with ``random_seed``
+        it replays the search.
     """
 
     theta: NDArray[np.float64]
@@ -284,6 +533,7 @@ class OptimizationResult:
     raw_success: bool | None = None
     raw_status: int | None = None
     verification: Verification | None = field(default=None, repr=False)
+    search: SearchDiagnostics | None = field(default=None, repr=False)
 
 
 def _verify_point(
@@ -740,6 +990,28 @@ def _initial_theta(
     return cast(NDArray[np.float64], np.concatenate(parts))
 
 
+def _validate_search_budget(budget: object) -> None:
+    """Require an integer search budget ``K ≥ 1``.
+
+    Raises
+    ------
+    TypeError
+        If ``budget`` is not an integer (``bool`` included).
+    ValueError
+        If ``budget < 1``.
+    """
+    if isinstance(budget, bool) or not isinstance(budget, int | np.integer):
+        raise TypeError(
+            "OptimizerConfig.search_budget must be an integer number of "
+            f"exploration starts; got {type(budget).__name__} {budget!r}."
+        )
+    if budget < 1:
+        raise ValueError(
+            "OptimizerConfig.search_budget must be at least 1 (the package "
+            f"start); got {budget}."
+        )
+
+
 def _validate_parameter_pins(
     config: OptimizerConfig, n_params: int, total_params: int
 ) -> None:
@@ -907,40 +1179,55 @@ def _restart_loop(
     verification_fn: Callable[[Any], Verification],
     label: str = "optimizer.py",
     message_fn: Callable[[Any], str] | None = None,
+    search: _Search | None = None,
 ) -> tuple[Any, float, int]:
-    """Select verified, then finite feasible attempts, using original NLL.
+    """Run the exploration starts, then failure retries if none verifies.
 
-    Attempt 0 uses ``theta_init``; at most ``max_restarts`` retries perturb
-    that same start. Only verified convergence ends the loop early, regardless
-    of ``success_fn`` (the raw backend status, retained for diagnostics).
+    Every exploration start runs: ``theta_init`` first, then the feasible
+    starts in ``search.perturbed`` (a ``None`` start is recorded as not run).
+    No start ends exploration early. Only when no exploration start is
+    verified do at most ``max_restarts`` failure retries perturb ``theta_init``
+    with ``perturb_fn``; the first verified retry ends them. Candidates from
+    all runs are ranked by :func:`_candidate_rank`: verified, then finite and
+    feasible, each by original NLL; ties keep the earlier run. ``success_fn``
+    (the raw backend status) is retained for diagnostics only.
+
     ``nll_fn`` must evaluate the unpenalised likelihood; ``verification_fn``
     checks the full returned point against the common anchor and all rows.
     Numerical failures and unusable candidates are skipped. If none survives,
     raise rather than presenting an invalid fallback as a fitted solution.
 
-    Returns ``(best_result, original_nll, n_restarts_used)``. Backend result
-    objects and their raw statuses are left unchanged.
+    Returns ``(best_result, original_nll, n_restarts_used)``, where
+    ``n_restarts_used`` counts failure retries. Backend result objects and
+    their raw statuses are left unchanged. Per-start outcomes go to
+    ``search.records``. With no perturbed starts (``K = 1``) this is the
+    single-start loop: attempt 0, then retries until one verifies.
     """
+    if search is None:
+        search = _Search()
+    search.records.clear()
+    budget = 1 + len(search.perturbed)
     best_result: Any = None
     best_rank = (2, np.inf)
-    n_restarts_used = 0
     last_failure = "no finite, feasible candidate"
 
-    for attempt in range(config.max_restarts + 1):
-        n_restarts_used = attempt
-        theta_try = theta_init.copy() if attempt == 0 else perturb_fn(theta_init)
+    def attempt(
+        theta_try: NDArray[np.float64], name: str, of: str
+    ) -> tuple[StartStatus, float]:
+        nonlocal best_result, best_rank, last_failure
         try:
             result = run_fn(theta_try)
         except LinAlgError as exc:
             last_failure = repr(exc)
             if config.verbose:
                 warnings.warn(
-                    f"{label}: attempt {attempt + 1} hit {exc!r}; retrying",
+                    f"{label}: {name} hit {exc!r}; retrying",
                     RuntimeWarning,
-                    stacklevel=2,
+                    stacklevel=3,
                 )
-            continue
+            return "failed", np.nan
 
+        nll = np.nan
         try:
             nll = float(nll_fn(result))
             evidence = verification_fn(result)
@@ -952,30 +1239,58 @@ def _restart_loop(
         if rank[0] == 2:
             if config.verbose:
                 warnings.warn(
-                    f"{label}: attempt {attempt + 1} has nonfinite original NLL "
+                    f"{label}: {name} has nonfinite original NLL "
                     f"or failed final feasibility; discarding it ({last_failure})",
                     RuntimeWarning,
-                    stacklevel=2,
+                    stacklevel=3,
                 )
-            continue
+            return "unusable", np.nan
 
         if rank < best_rank:
             best_rank, best_result = rank, result
         if rank[0] == 0:
-            break
+            return "verified", nll
         if config.verbose and message_fn is not None:
             warnings.warn(
-                f"{label}: attempt {attempt + 1}/{config.max_restarts + 1} "
+                f"{label}: {name}/{of} "
                 f"did not converge — {message_fn(result)} "
                 f"(raw success={success_fn(result)}; {last_failure})",
                 RuntimeWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
+        return "unverified", nll
+
+    # With K = 1 the start and retries keep their historical names.
+    single = budget == 1
+    total = str(config.max_restarts + 1 if single else budget)
+    start = theta_init.copy()
+    status, nll = attempt(start, "attempt 1" if single else "start 1", total)
+    search.records.append((0.0, start, status, nll))
+    for k, (radius, perturbed) in enumerate(search.perturbed, start=2):
+        if perturbed is None:
+            search.records.append((radius, None, "not run", np.nan))
+            continue
+        status, nll = attempt(perturbed.copy(), f"start {k}", total)
+        search.records.append((radius, perturbed.copy(), status, nll))
+
+    n_restarts_used = 0
+    if best_rank[0] != 0:
+        retries_total = str(config.max_restarts + 1 if single else config.max_restarts)
+        for retry in range(1, config.max_restarts + 1):
+            n_restarts_used = retry
+            name = f"attempt {retry + 1}" if single else f"failure retry {retry}"
+            status, _ = attempt(perturb_fn(theta_init), name, retries_total)
+            if status == "verified":
+                break
 
     if best_result is None:
+        attempted = budget - sum(r[2] == "not run" for r in search.records)
+        not_run = budget - attempted
+        skipped = f" ({not_run} exploration starts not run)" if not_run else ""
         raise RuntimeError(
             f"{label}: no finite, feasible candidate after "
-            f"{n_restarts_used + 1} optimisation attempts. Last failure: {last_failure}"
+            f"{attempted + n_restarts_used} optimisation attempts{skipped}. "
+            f"Last failure: {last_failure}"
         )
     return best_result, float(best_rank[1]), n_restarts_used
 
@@ -1027,9 +1342,12 @@ def optimize(
 
     Raises
     ------
+    TypeError
+        If ``config.search_budget`` is not an integer.
     ValueError
-        If weights are invalid, or boundary and fixed-parameter pins are
-        nonfinite, out of range or inconsistent with each other or monotonicity.
+        If weights are invalid, ``config.search_budget < 1``, or boundary and
+        fixed-parameter pins are nonfinite, out of range or inconsistent with
+        each other or monotonicity.
     RuntimeError
         If no attempt has finite original likelihood and passes final feasibility.
     NotImplementedError
@@ -1099,6 +1417,7 @@ def _optimize(
     _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     if config is None:
         config = OptimizerConfig()
+    _validate_search_budget(config.search_budget)
     if config.random_state is None:
         config = replace(
             config, random_state=cast(int, np.random.SeedSequence().entropy)
@@ -1246,6 +1565,19 @@ def _optimize(
             ),
         )
 
+    center = theta_init.copy()
+    center[list(pins)] = list(pins.values())
+    search = _Search(
+        perturbed=_draw_starts(
+            center,
+            config.search_budget,
+            rng,
+            lambda t: _project_shift_start(t, n_params, pins, cm),
+            lambda t: primal_violation(t, cm, anchor) <= _START_FEASIBILITY_TOL,
+        ),
+        weight_sum=float(n if weights is None else weights.sum()),
+    )
+
     if config.solver == "auglag":
         result = _optimize_auglag(
             basis=basis,
@@ -1265,6 +1597,7 @@ def _optimize(
             theta_init=theta_init,
             scaling=scaling,
             verification_fn=verification,
+            search=search,
         )
     else:
         result = _optimize_scipy(
@@ -1285,11 +1618,13 @@ def _optimize(
             theta_init=theta_init,
             scaling=scaling,
             verification_fn=verification,
+            search=search,
         )
 
     result.random_seed = random_seed
     result.verification = verification(result.theta)
     result.converged = result.verification["verdict"] == "verified"
+    result.search = search.diagnostics()
     return result
 
 
@@ -1312,6 +1647,7 @@ def _optimize_scipy(
     theta_init: NDArray[np.float64],
     scaling: NDArray[np.float64] | None = None,
     verification_fn: Callable[[NDArray[np.float64]], Verification],
+    search: _Search | None = None,
 ) -> OptimizationResult:
     """SLSQP / trust-constr optimisation path for the shift basis.
 
@@ -1587,6 +1923,7 @@ def _optimize_scipy(
         lambda r: true_nll(_full_theta(r.x)),
         verification_fn=lambda r: verification_fn(_full_theta(r.x)),
         message_fn=lambda r: str(r.message),
+        search=search,
     )
 
     return OptimizationResult(
@@ -1750,6 +2087,23 @@ def _optimize_interaction(
             scaling=scaling,
         )
 
+    def project(t: NDArray[np.float64]) -> NDArray[np.float64]:
+        # Column-wise running maximum restores (D ⊗ I_q) vec(Θ) ≥ 0 and the
+        # support lift keeps it; γ (if any) is unconstrained.
+        Theta_try = np.maximum.accumulate(t[:pq].reshape(p, q), axis=0)
+        return np.concatenate([lift_to_support(Theta_try).ravel(), t[pq:]])
+
+    search = _Search(
+        perturbed=_draw_starts(
+            theta_init,
+            config.search_budget,
+            rng,
+            project,
+            lambda t: primal_violation(t, cm, theta_init) <= _START_FEASIBILITY_TOL,
+        ),
+        weight_sum=obj_scale,
+    )
+
     def verification(t: NDArray[np.float64]) -> Verification:
         return _verify_point(
             t,
@@ -1775,6 +2129,7 @@ def _optimize_interaction(
             obj_scale=obj_scale,
             nonneg_lower=nonneg_lower,
             verification_fn=verification,
+            search=search,
         )
 
     else:
@@ -1787,10 +2142,12 @@ def _optimize_interaction(
             perturb=perturb,
             nonneg_lower=nonneg_lower,
             verification_fn=verification,
+            search=search,
         )
 
     result.verification = verification(result.theta)
     result.converged = result.verification["verdict"] == "verified"
+    result.search = search.diagnostics()
     return result
 
 
@@ -1806,6 +2163,7 @@ def _interaction_auglag(
     obj_scale: float,
     nonneg_lower: bool = False,
     verification_fn: Callable[[NDArray[np.float64]], Verification],
+    search: _Search | None = None,
 ) -> OptimizationResult:
     """PHR augmented-Lagrangian path for the interaction basis.
 
@@ -1832,6 +2190,7 @@ def _interaction_auglag(
         lambda r: true_nll(r.theta),
         verification_fn=lambda r: verification_fn(r.theta),
         label="optimizer.py (interaction)",
+        search=search,
     )
 
     # Newton-CG polish: only when all Kronecker-constraint multipliers are inactive
@@ -1887,6 +2246,7 @@ def _interaction_scipy(
     perturb: Callable[[NDArray[np.float64]], NDArray[np.float64]],
     nonneg_lower: bool = False,
     verification_fn: Callable[[NDArray[np.float64]], Verification],
+    search: _Search | None = None,
 ) -> OptimizationResult:
     """SLSQP / trust-constr path for the interaction basis.
 
@@ -1948,6 +2308,7 @@ def _interaction_scipy(
         lambda r: true_nll(r.x),
         verification_fn=lambda r: verification_fn(r.x),
         label="optimizer.py (interaction)",
+        search=search,
     )
 
     return OptimizationResult(
@@ -2210,6 +2571,7 @@ def _optimize_auglag(
     theta_init: NDArray[np.float64],
     scaling: NDArray[np.float64] | None = None,
     verification_fn: Callable[[NDArray[np.float64]], Verification],
+    search: _Search | None = None,
 ) -> OptimizationResult:
     """Augmented Lagrangian optimisation path (PHR).
 
@@ -2361,6 +2723,7 @@ def _optimize_auglag(
         lambda r: true_nll(r.theta),
         verification_fn=lambda r: verification_fn(r.theta),
         message_fn=lambda r: str(r.message),
+        search=search,
     )
 
     # Newton-CG polish: only for interior-MLE fits (no active inequalities, no

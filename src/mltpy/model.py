@@ -2534,9 +2534,11 @@ class ConditionalTransformationModel:
             if self.optimizer_config is not None
             else OptimizerConfig()
         )
+        # Refits are local warm starts with no exploration (#184 decision 10).
         pinned_config = replace(
             base_config,
             fixed_params={int(j): float(v)},
+            search_budget=1,
         )
         censoring_arg = CensoringType.NONE if self.censoring is None else self.censoring
         start = self.theta_.copy()

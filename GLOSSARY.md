@@ -27,6 +27,19 @@ Resource compliance is one acceptance requirement, not numerical certification
 or completion of a remediation package.
 _Avoid_: Accepted solution, completed fix
 
+**Search budget**:
+The number K of exploration starts a fit always runs: the package start plus
+K − 1 seeded, feasible perturbations, with no early stopping. Distinct from
+failure retries (`max_restarts`), which run only when no exploration start
+yields a verified candidate.
+_Avoid_: Restarts, retries (for exploration starts)
+
+**Best-known solution**:
+The lowest original NLL among the verified candidates of one finite, recorded
+search. It is not a global optimum, and `converged=True` still means verified
+local first-order convergence.
+_Avoid_: Global optimum, global minimum
+
 **Inconclusive solution validity**:
 The available independent evidence cannot establish whether a fitted point meets
 the applicable validity requirements. It establishes neither acceptance nor a

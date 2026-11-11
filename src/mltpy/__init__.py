@@ -31,7 +31,7 @@ from mltpy.model import (
     WaldTestResult,
     anova,
 )
-from mltpy.optimizer import OptimizationResult, OptimizerConfig
+from mltpy.optimizer import OptimizationResult, OptimizerConfig, SearchDiagnostics
 from mltpy.tram import BoxCox, Colr, Coxph, Lehmann, Lm, Polr, Survreg
 from mltpy.variables import CensoredData, CensoringType, OrderedVariable
 
@@ -82,6 +82,7 @@ __all__ = [
     # Config
     "OptimizerConfig",
     "OptimizationResult",
+    "SearchDiagnostics",
     "AugLagOptions",
     "AugLagResult",
     "__version__",

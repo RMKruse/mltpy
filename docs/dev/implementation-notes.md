@@ -27,20 +27,40 @@ distribution, then routes to one of three sibling helpers:
 - `_optimize_interaction`: dispatches further to `_interaction_auglag` /
   `_interaction_scipy`.
 
-All four solver paths share `_restart_loop`. Attempt 0 starts from `theta_init`,
-and retries go through `perturb_fn` up to `max_restarts`. A `LinAlgError` is caught
-and that attempt skipped. Every candidate is rescored using original NLL and
+All four solver paths share `_restart_loop`. It first runs every exploration
+start of the search budget `OptimizerConfig.search_budget` (K, default 1):
+`theta_init`, then the starts in `_Search.perturbed`. No start ends exploration
+early. Only when none of them is verified do failure retries go through
+`perturb_fn` up to `max_restarts`. A `LinAlgError` is caught and that attempt
+skipped. Every candidate is rescored using original NLL and
 the independent gate in full model coordinates, including restored pins.
 Candidates with nonfinite original NLL or a failed final feasibility check are
 excluded. `_candidate_rank` orders verified candidates first, then finite,
 feasible but unverified candidates, using original NLL within each class.
 Backend results and raw statuses are kept separately from verification.
 
-Only verified convergence ends retries early. Raw success, including an
+Only verified convergence ends failure retries early. Raw success, including an
 inconclusive rank or Laplace-kink certificate, consumes the remaining attempts.
 The budgets are unchanged. If none verifies, the best finite, feasible point is
 returned with `converged=False`; if none is usable, `RuntimeError` names the
 attempt count and last failure. There is no fallback fitted solution.
+
+Exploration starts (#208, contract: decisions 3–8 of #184) are drawn before the
+solver path runs, in `_optimize` (shift) and `_optimize_interaction`, from the
+fit's RNG. Start `k + 1` is `center + r_k·z`, `z ~ N(0, I)` over all of θ, with
+`r_k` cycling through the audit radii `0.1, 0.1, 1, 1`. The shift projection
+(`_project_shift_start`) sets every pin, sorts θ_b and clips it between the
+θ_b pins, and, when θ_b has no pin, raises θ_b by the smallest shift that
+satisfies the exponential support rows. The interaction projection takes
+column-wise running maxima and lifts columns to the support floor. A start is
+accepted when the gate's normalised row violation (`primal_violation`) is at
+most 1e-12; after 100 rejected draws it is recorded as not run. K = 1 draws
+nothing, so failure retries consume the RNG exactly as before (the K = 1 fits
+are bit-identical to the single-start loop). The package start always runs, as
+before, without a feasibility check of its own. `_Search.records` holds each
+start's radius, point, status and original NLL; `OptimizationResult.search`
+summarises them as `SearchDiagnostics`. The five-start default for truncated
+fits, its warning and its fixed default seed are #209.
 
 The `random_state` plumbing and the `ConvergenceWarning` semantics are shared by
 all paths. With `random_state=None`, `optimize()` draws a fresh integer seed
@@ -248,7 +268,8 @@ and a profile log-likelihood sweep, is `docs/examples/06_profile_likelihood.ipyn
 
 Each refit starts from `theta_` with entry `j` set to `v` (the private
 `_optimize(theta_start=...)`; the verification anchor stays the default start)
-and runs no multistart beyond the configured failure retries. Endpoints are
+with `search_budget=1`, whatever the fit's budget, and runs no multistart
+beyond the configured failure retries. Endpoints are
 therefore local to the fitted basin (#207).
 
 A refit's likelihood is used only if it is finite and the refit is
