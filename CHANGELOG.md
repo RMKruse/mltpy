@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- Profile-likelihood refits must pass the gate. `confint(type="profile")` uses
+  a pinned refit only if its log-likelihood is finite and it is verified
+  (`converged=True`), with the pin as an equality row, on every solver. Before,
+  SLSQP and trust-constr refits were accepted unconditionally, because their
+  `kkt_residual` is `None`, and auglag only rejected KKT residuals above 0.1.
+  Missing or inconclusive certificates, including Laplace kinks, are inner-fit
+  failures: a `ConvergenceWarning` and a `nan` endpoint under `parm=None`, or
+  `RuntimeError` for an explicit `parm`. An auglag pin that is not honoured is
+  now such a failure, with `nan` instead of `±inf`, as on the SciPy solvers.
+  A verified refit that beats the fitted log-likelihood by more than 1e-4 nats
+  per unit of total weight raises `RuntimeError("... better solution found
+  ...")` for any `parm`. Refits now warm-start from `theta_` with the pinned
+  entry replaced (they used to start from the default start) and run no
+  multistart, so endpoints are local to the fitted basin. On the R-parity
+  fixtures every refit verifies on all three solvers, and the intervals move by
+  at most 8e-10. **Some profile intervals returned before now fail
+  explicitly.** The private `_PROFILE_INNER_KKT_THRESHOLD` and
+  `_PROFILE_INNER_PIN_TOL` are removed. (#207)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

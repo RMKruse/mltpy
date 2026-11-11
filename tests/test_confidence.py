@@ -574,14 +574,15 @@ def test_normal_hazard_band_retains_tail_sensitivity(tail):
 
 
 # ---------------------------------------------------------------------------
-# Profile-CI robustness (issue #89): boundary semantics, bracket diagnostics,
-# inner-fit failure handling.
+# Profile-CI robustness (issue #89): bracket diagnostics and inner-fit
+# failure handling.
 #
-# The MVP from #87 raises RuntimeError on any of three failure modes.  Issue
-# #89 hardens this so that ``parm=None`` calls survive the failure of any
-# single parameter (warn + NaN/±inf endpoint), while explicit ``parm=[j]``
-# calls still raise so the caller can debug the one parameter they asked
-# for.  Tests below force each failure mode through the public interface.
+# Issue #89 made ``parm=None`` calls survive the failure of any single
+# parameter (warn + ±inf for an unbracketable side, NaN for an inner-fit
+# failure), while explicit ``parm=[j]`` calls still raise so the caller can
+# debug the one parameter they asked for.  #207 removed #89's separate
+# "boundary" kind (±inf on pin drift): an unhonoured pin is a gate failure
+# like any other unverified refit, identically on every solver.
 # ---------------------------------------------------------------------------
 
 
@@ -707,18 +708,12 @@ def test_profile_ci_convergence_warning_names_parameter_index(
         )
 
 
-def test_profile_ci_boundary_failure_returns_signed_inf_under_parm_none(
+def test_profile_ci_inner_failure_under_parm_explicit_raises(
     small_mlt_for_profile, monkeypatch
 ):
-    """A boundary failure inside the pinned refit (the equality theta[j]=v
-    can't co-exist with active monotonicity rows) maps to ±inf with a
-    side-correct sign under parm=None — #89 acceptance criterion 1.
-
-    Manufactures the failure by patching ``_profile_loglik_at`` to raise
-    the private ``_ProfileInnerFailure`` for ``j == 0`` regardless of v
-    (so both lower and upper sides hit the boundary path).  Asserts both
-    endpoints saturate to ±inf with a warning naming the parameter and
-    the failure kind, while other rows are finite.
+    """An inner-fit failure under parm=[j] re-raises RuntimeError naming the
+    parameter — #89 acceptance criterion 1, strict side: an explicit caller
+    gets the hard failure to inspect.
     """
     from mltpy.model import _ProfileInnerFailure
 
@@ -727,191 +722,370 @@ def test_profile_ci_boundary_failure_returns_signed_inf_under_parm_none(
 
     def patched(j, v):
         if j == 0:
-            raise _ProfileInnerFailure(
-                j=j,
-                kind="boundary",
-                diagnostic=(
-                    f"inner fit could not honour theta_[{j}]={v}: post-fit "
-                    "monotonicity active set is degenerate"
-                ),
-            )
+            raise _ProfileInnerFailure(j=j, diagnostic="synthetic unverified refit")
         return real_loglik_at(j, v)
 
     monkeypatch.setattr(model, "_profile_loglik_at", patched)
 
+    with pytest.raises(RuntimeError, match=r"inner-fit failure for parameter 0"):
+        model.confint(level=0.95, type="profile", parm=[0])
+
+
+# ---------------------------------------------------------------------------
+# Profile refits pass the gate (issue #207, package P8 of the optimizer
+# remediation plan).
+#
+# Contract: §5 of #179 (every fixed-parameter refit passes the finite-
+# likelihood, feasibility and first-order gates with the pin in the checked
+# problem, on every solver; a missing or inconclusive certificate is a
+# failure) and decision 10 of #184 (warm starts, no multistart, endpoints are
+# local, "better solution found" when a verified refit beats the MLE).
+#
+# Refit results are manipulated by wrapping ``mltpy.model._optimize``: the
+# real refit runs, then a transform rewrites the fields under test.  Refits
+# are recognised by their ``theta_start`` keyword (only profile refits pass
+# one).  The 1e-4 nats-per-unit-weight tolerance was agreed on #207.
+# ---------------------------------------------------------------------------
+
+PROFILE_SOLVERS = ["auglag", "slsqp", "trust-constr"]
+KINK_REASON = (
+    "unverified: Laplace exact-row kink or unresolved roundoff; smooth gate "
+    "inapplicable and no nonsmooth first-order check is available"
+)
+
+
+def _boxcox_for_profile(solver):
+    """The ``small_mlt_for_profile`` data, fitted with ``solver``."""
+    from mltpy import OptimizerConfig
+
+    rng = np.random.default_rng(8917)
+    y = rng.lognormal(size=120)
+    return BoxCox(
+        order=4,
+        support=(float(y.min() - 0.05), float(y.max() + 0.05)),
+        optimizer_config=OptimizerConfig(solver=solver, random_state=0),
+    ).fit(y)
+
+
+def _patch_refits(monkeypatch, transform, *, only_j=None):
+    """Rewrite profile-refit results with ``transform(result, j, v)``.
+
+    Returns the list of ``(j, v, theta_start)`` seen, so tests can inspect
+    what the refits were asked to do.
+    """
+    import mltpy.model as pm
+
+    real = pm._optimize
+    seen = []
+
+    def wrapped(*args, **kwargs):
+        result = real(*args, **kwargs)
+        start = kwargs.get("theta_start")
+        if start is None:
+            return result
+        ((j, v),) = kwargs["config"].fixed_params.items()
+        seen.append((j, v, start.copy()))
+        if only_j is None or j == only_j:
+            return transform(result, j, v)
+        return result
+
+    monkeypatch.setattr(pm, "_optimize", wrapped)
+    return seen
+
+
+def _forbid_brentq(monkeypatch):
+    """Fail if any interval root search starts (it would use refit values)."""
+    import mltpy.model as pm
+
+    def no_brentq(*args, **kwargs):
+        raise AssertionError("interval construction started")
+
+    monkeypatch.setattr(pm, "brentq", no_brentq)
+
+
+def _with_certificate(kind):
+    """Transform giving a refit a failed, missing or nonfinite certificate."""
+
+    def transform(result, j, v):
+        if kind == "rejected":
+            result.verification = {
+                "verdict": "rejected",
+                "reason": "first-order gates fail at every activity threshold",
+            }
+            result.converged = False
+        elif kind == "inconclusive_kink":
+            result.verification = {"verdict": "inconclusive", "reason": KINK_REASON}
+            result.converged = False
+        elif kind == "unhonoured_pin":
+            # A pin the refit could not honour violates its equality row.
+            result.theta = result.theta.copy()
+            result.theta[j] = v + 1.0
+            result.verification = {
+                "verdict": "rejected",
+                "reason": "primal violation > 1e-8",
+            }
+            result.converged = False
+        elif kind == "missing":
+            result.verification = None
+            result.converged = False
+        elif kind == "missing_but_converged":
+            # A converged flag without a certificate is still not evidence.
+            result.verification = None
+        elif kind == "nonfinite_likelihood":
+            result.log_likelihood = -np.inf
+        else:
+            raise ValueError(kind)
+        return result
+
+    return transform
+
+
+CERTIFICATE_FAILURES = [
+    "rejected",
+    "inconclusive_kink",
+    "unhonoured_pin",
+    "missing",
+    "missing_but_converged",
+    "nonfinite_likelihood",
+]
+
+
+@pytest.mark.parametrize("kind", CERTIFICATE_FAILURES)
+@pytest.mark.parametrize("solver", PROFILE_SOLVERS)
+def test_profile_unverified_refit_raises_before_interval(solver, kind, monkeypatch):
+    """Every backend: a failed or missing refit certificate raises the
+    inner-fit failure before any interval is built (§5 of #179)."""
+    model = _boxcox_for_profile(solver)
+    _patch_refits(monkeypatch, _with_certificate(kind), only_j=0)
+    _forbid_brentq(monkeypatch)
+    with pytest.raises(RuntimeError, match=r"inner-fit failure for parameter 0"):
+        model.confint(level=0.95, type="profile", parm=[0])
+
+
+@pytest.mark.parametrize("solver", PROFILE_SOLVERS)
+def test_profile_unverified_refit_gives_nan_row_under_parm_none(solver, monkeypatch):
+    """Under parm=None an unverified refit warns and writes NaN — never an
+    endpoint, and never ±inf, on every solver (pin drift included)."""
+    model = _boxcox_for_profile(solver)
+    _patch_refits(monkeypatch, _with_certificate("unhonoured_pin"), only_j=0)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ConvergenceWarning)
         ci = model.confint(level=0.95, type="profile")
-
-    # Side-correct ±inf saturation.
-    assert ci[0, 0] == -np.inf
-    assert ci[0, 1] == np.inf
-    # Other rows intact.
-    assert np.all(np.isfinite(ci[1:, :]))
-    # Warnings name the parameter and the kind.
-    relevant = [w for w in caught if issubclass(w.category, ConvergenceWarning)]
-    assert len(relevant) >= 2  # one per side (more is OK if the search probed twice)
-    for w in relevant:
-        text = str(w.message)
-        assert "parameter 0" in text
-        assert "boundary" in text
+    assert np.isnan(ci[0]).all()
+    assert np.isfinite(ci[1:]).all()
+    texts = [str(w.message) for w in caught if w.category is ConvergenceWarning]
+    assert len(texts) == 2
+    for text in texts:
+        assert "inner-fit failure for parameter 0" in text
+        assert "unverified" in text
+        assert "primal violation" in text
 
 
-def test_profile_ci_boundary_failure_under_parm_explicit_raises(
-    small_mlt_for_profile, monkeypatch
+def test_profile_inner_failure_message_carries_verdict_and_solver_message(
+    monkeypatch,
 ):
-    """The same boundary failure under parm=[j] re-raises RuntimeError
-    naming the parameter and the kind — #89 acceptance criterion 1, strict
-    side: explicit caller gets the hard failure to inspect.
-    """
+    """The raised failure names the pin, the verdict, the reason and the
+    backend message, so an unverified refit can be diagnosed."""
+    model = _boxcox_for_profile("slsqp")
+    _patch_refits(monkeypatch, _with_certificate("inconclusive_kink"))
     from mltpy.model import _ProfileInnerFailure
 
-    model = small_mlt_for_profile
-    real_loglik_at = model._profile_loglik_at
-
-    def patched(j, v):
-        if j == 0:
-            raise _ProfileInnerFailure(
-                j=j,
-                kind="boundary",
-                diagnostic="inner fit hit monotonicity active set",
-            )
-        return real_loglik_at(j, v)
-
-    monkeypatch.setattr(model, "_profile_loglik_at", patched)
-
-    with pytest.raises(RuntimeError) as excinfo:
-        model.confint(level=0.95, type="profile", parm=[0])
-    msg = str(excinfo.value)
-    assert "parameter 0" in msg
-    assert "boundary" in msg
+    with pytest.raises(_ProfileInnerFailure) as excinfo:
+        model._profile_loglik_at(1, float(model.theta_[1]))
+    text = str(excinfo.value)
+    assert excinfo.value.j == 1
+    assert "verdict 'inconclusive'" in text
+    assert "Laplace exact-row kink" in text
+    assert "solver message:" in text
 
 
-def _make_inner_optimize_patcher(real_optimize, target_j, *, mode, real_theta):
-    """Wrap ``optimize`` so the inner refit for ``fixed_params={target_j: v}``
-    returns a fabricated :class:`OptimizationResult` simulating either a
-    pure convergence failure (``mode="convergence"`` — kkt_residual above
-    threshold, theta honours the pin) or a boundary failure (``mode="boundary"``
-    — theta drifts from the pin).  All other ``optimize`` calls pass through
-    to the real implementation.
-    """
-    from mltpy.optimizer import OptimizationResult
+@pytest.mark.parametrize("parm", [None, [1]])
+@pytest.mark.parametrize("solver", PROFILE_SOLVERS)
+def test_profile_better_solution_found_raises(solver, parm, monkeypatch):
+    """A verified refit beating the MLE beyond 1e-4 nats per unit weight
+    raises "better solution found" for any parm (decision 10 of #184): the
+    reference likelihood of every interval would be wrong."""
+    model = _boxcox_for_profile(solver)
+    ll_hat = float(model.result_.log_likelihood)
+    W = float(model.n_obs_)
 
-    def patched(*args, **kwargs):
-        cfg = kwargs.get("config")
-        fp = getattr(cfg, "fixed_params", None)
-        if fp is not None and target_j in fp:
-            v = float(fp[target_j])
-            theta = real_theta.copy()
-            if mode == "boundary":
-                # Equality theta[j] = v was not honoured — drift past tol.
-                theta[target_j] = v + 1.0
-                kkt = 1e-2  # below the convergence threshold (the drift is
-                # what triggers boundary classification, not the KKT)
-            else:  # convergence
-                theta[target_j] = v  # equality honoured
-                kkt = 1.0  # >> _PROFILE_INNER_KKT_THRESHOLD (0.1)
-            return OptimizationResult(
-                theta=theta,
-                log_likelihood=-1234.5,  # arbitrary; never compared
-                converged=False,
-                n_iter=10,
-                n_restarts=0,
-                solver_message="synthetic-failure",
-                n_outer_iter=5,
-                kkt_residual=kkt,
-            )
-        return real_optimize(*args, **kwargs)
+    def better(result, j, v):
+        assert result.converged
+        result.log_likelihood = ll_hat + 2e-4 * W
+        return result
 
-    return patched
+    # Every refit is "better", so the first one evaluated must raise: under
+    # parm=None that is parameter 0, and it is not turned into a NaN row.
+    _patch_refits(monkeypatch, better)
+    _forbid_brentq(monkeypatch)
+    first = 0 if parm is None else 1
+    with pytest.raises(
+        RuntimeError, match=rf"better solution found for parameter {first}"
+    ):
+        model.confint(level=0.95, type="profile", parm=parm)
 
 
-def test_profile_ci_convergence_failure_returns_nan_under_parm_none(
-    small_mlt_for_profile, monkeypatch
-):
-    """parm=None + inner-fit non-convergence (KKT residual >> 1e-3 with no
-    theta-pin drift) → warn + NaN endpoint — #89 acceptance criterion 4.
+@pytest.mark.parametrize(
+    ("excess", "raises"),
+    [(0.0, False), (0.5e-4, False), (0.99e-4, False), (1.01e-4, True), (1.0, True)],
+)
+def test_profile_better_solution_threshold(excess, raises, monkeypatch):
+    """Excesses up to 1e-4 nats per unit weight are same-basin noise and
+    are returned as computed; beyond it the refit raises."""
+    model = _boxcox_for_profile("auglag")
+    ll_hat = float(model.result_.log_likelihood)
+    target = ll_hat + excess * float(model.n_obs_)
 
-    Patches ``mltpy.model.optimize`` to fabricate a non-convergent inner
-    result whenever ``fixed_params={0: v}`` is requested.  Asserts the
-    public surface translates this into NaN row-0 endpoints with the
-    other rows still finite and a ConvergenceWarning naming the index
-    and the kind.
-    """
-    import mltpy.model as pm
+    def shifted(result, j, v):
+        result.log_likelihood = target
+        return result
 
-    model = small_mlt_for_profile
-    patcher = _make_inner_optimize_patcher(
-        pm.optimize, target_j=0, mode="convergence", real_theta=model.theta_
+    _patch_refits(monkeypatch, shifted)
+    v = float(model.theta_[1])
+    if raises:
+        with pytest.raises(RuntimeError, match="better solution found"):
+            model._profile_loglik_at(1, v)
+    else:
+        assert model._profile_loglik_at(1, v) == target
+
+
+def test_profile_better_solution_threshold_uses_total_weight(monkeypatch):
+    """The tolerance is per unit of *total weight*: tripling every weight
+    triples the allowed excess in nats (original likelihood units)."""
+    rng = np.random.default_rng(8917)
+    y = rng.lognormal(size=120)
+    model = BoxCox(order=4, support=(float(y.min() - 0.05), float(y.max() + 0.05))).fit(
+        y, weights=np.full(y.size, 3.0)
     )
-    monkeypatch.setattr(pm, "optimize", patcher)
+    ll_hat = float(model.result_.log_likelihood)
+    W = 3.0 * y.size
 
+    def shifted(excess):
+        def transform(result, j, v):
+            result.log_likelihood = ll_hat + excess
+            return result
+
+        return transform
+
+    _patch_refits(monkeypatch, shifted(0.9e-4 * W))
+    model._profile_loglik_at(1, float(model.theta_[1]))
+    _patch_refits(monkeypatch, shifted(1.1e-4 * W))
+    with pytest.raises(RuntimeError, match="better solution found"):
+        model._profile_loglik_at(1, float(model.theta_[1]))
+
+
+@pytest.mark.parametrize("solver", PROFILE_SOLVERS)
+def test_profile_verified_refit_with_raw_failure_gives_interval(solver, monkeypatch):
+    """Raw backend failure at a verified point does not disqualify the
+    refit: the interval equals the one built without the raw failure."""
+    model = _boxcox_for_profile(solver)
+    expected = model.confint(level=0.95, type="profile", parm=[0, 1])
+
+    def raw_failure(result, j, v):
+        assert result.converged
+        result.raw_success = False
+        result.raw_status = 9
+        result.solver_message = "synthetic raw backend failure"
+        return result
+
+    seen = _patch_refits(monkeypatch, raw_failure)
+    ci = model.confint(level=0.95, type="profile", parm=[0, 1])
+    assert seen
+    np.testing.assert_array_equal(ci, expected)
+
+
+@pytest.mark.parametrize("solver", PROFILE_SOLVERS)
+def test_profile_boundary_mle_gives_r_interval_on_every_solver(solver, monkeypatch):
+    """Valid boundary case: Coxph's MLE has Bs2=Bs3=Bs4 on the monotonicity
+    boundary, so pinned refits carry active inequality rows.  Every refit
+    passes the gate and the intervals match R on all three solvers."""
+    from mltpy import OptimizerConfig
+
+    ref = _load_profile_ci_reference("coxph")
+    a, b = ref["support"]
+    cd = CensoredData.right_censored(ref["y"], censored=ref["event"] == 0)
+    m = Coxph(
+        support=(float(a), float(b)),
+        order=4,
+        optimizer_config=OptimizerConfig(solver=solver, random_state=0),
+    ).fit(cd, X=ref["x"])
+    verdicts = []
+
+    def record(result, j, v):
+        verdicts.append(result.verification["verdict"])
+        return result
+
+    _patch_refits(monkeypatch, record)
+    ci = m.confint(level=0.95, type="profile")
+    assert verdicts and set(verdicts) == {"verified"}
+    np.testing.assert_allclose(ci, ref["ci_R"], rtol=1e-3, atol=1e-6)
+
+
+def test_profile_pinned_fit_gives_interval():
+    """Valid pinned case: a fit with ``lower`` pinning theta_[0] profiles a
+    free coefficient through refits that carry both pins.  On every solver
+    the endpoints solve 2(ℓ̂ − ℓ_p(v)) = χ²₁(0.95), and the solvers agree."""
+    from scipy.stats import chi2
+
+    from mltpy import OptimizerConfig
+
+    rng = np.random.default_rng(8917)
+    y = rng.lognormal(size=120)
+    crit = float(chi2.ppf(0.95, df=1))
+    intervals = []
+    for solver in PROFILE_SOLVERS:
+        model = BoxCox(
+            order=4,
+            support=(float(y.min() - 0.05), float(y.max() + 0.05)),
+            optimizer_config=OptimizerConfig(solver=solver, random_state=0, lower=-3.0),
+        ).fit(y)
+        assert model.result_.converged
+        ci = model.confint(level=0.95, type="profile", parm=[2])
+        assert ci[0, 0] < model.theta_[2] < ci[0, 1]
+        ll_hat = float(model.result_.log_likelihood)
+        for v in ci[0]:
+            lr = 2.0 * (ll_hat - model._profile_loglik_at(2, float(v)))
+            assert lr == pytest.approx(crit, abs=1e-4)
+        intervals.append(ci)
+    for ci in intervals[1:]:
+        np.testing.assert_allclose(ci, intervals[0], rtol=1e-6)
+
+
+@pytest.mark.parametrize("solver", PROFILE_SOLVERS)
+def test_profile_laplace_kink_refits_fail_before_interval(solver):
+    """Laplace on five exact points: L1-type minimisers put pinned refits on
+    an exact-row kink (or numerically beside one), which the gate cannot
+    certify.  No endpoint is built from them on any solver."""
+    from mltpy import OptimizerConfig
+
+    y = np.array([0.1, 0.3, 0.45, 0.7, 0.9])
+    model = MLT(
+        order=1,
+        support=(0.0, 1.0),
+        base_distribution="laplace",
+        optimizer_config=OptimizerConfig(solver=solver, random_state=0),
+    ).fit(y)
+    with pytest.raises(RuntimeError, match=r"inner-fit failure for parameter 1"):
+        model.confint(level=0.95, type="profile", parm=[1])
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ConvergenceWarning)
         ci = model.confint(level=0.95, type="profile")
-
-    assert np.isnan(ci[0, 0])
-    assert np.isnan(ci[0, 1])
-    assert np.all(np.isfinite(ci[1:, :]))
-
-    relevant = [w for w in caught if issubclass(w.category, ConvergenceWarning)]
-    assert len(relevant) >= 2
-    for w in relevant:
-        text = str(w.message)
-        assert "parameter 0" in text
-        assert "convergence" in text
-
-
-def test_profile_ci_inner_loglik_detects_boundary_vs_convergence(
-    small_mlt_for_profile, monkeypatch
-):
-    """Detection-logic unit test: ``_profile_loglik_at`` raises
-    ``_ProfileInnerFailure`` with the right ``kind`` based on whether the
-    pinned refit returned ``theta[j]`` drifted from ``v`` (boundary) or
-    just non-convergent KKT (convergence).
-    """
-    import mltpy.model as pm
-    from mltpy.model import _ProfileInnerFailure
-
-    model = small_mlt_for_profile
-
-    # Boundary signal: theta drift.
-    patcher_b = _make_inner_optimize_patcher(
-        pm.optimize, target_j=0, mode="boundary", real_theta=model.theta_
+    assert np.isnan(ci).all()
+    assert all(
+        "unverified" in str(w.message)
+        for w in caught
+        if w.category is ConvergenceWarning
     )
-    monkeypatch.setattr(pm, "optimize", patcher_b)
-    with pytest.raises(_ProfileInnerFailure) as exc_b:
-        model._profile_loglik_at(0, 0.0)
-    assert exc_b.value.kind == "boundary"
-    assert exc_b.value.j == 0
-
-    # Convergence signal: no drift, just high KKT.
-    patcher_c = _make_inner_optimize_patcher(
-        pm.optimize, target_j=0, mode="convergence", real_theta=model.theta_
-    )
-    monkeypatch.setattr(pm, "optimize", patcher_c)
-    with pytest.raises(_ProfileInnerFailure) as exc_c:
-        model._profile_loglik_at(0, 0.0)
-    assert exc_c.value.kind == "convergence"
-    assert exc_c.value.j == 0
 
 
-def test_profile_ci_convergence_failure_under_parm_explicit_raises(
-    small_mlt_for_profile, monkeypatch
-):
-    """parm=[j] singleton + inner-fit non-convergence → RuntimeError naming
-    the parameter and the kind — #89 acceptance criterion 4, strict side.
-    """
-    import mltpy.model as pm
-
-    model = small_mlt_for_profile
-    patcher = _make_inner_optimize_patcher(
-        pm.optimize, target_j=0, mode="convergence", real_theta=model.theta_
-    )
-    monkeypatch.setattr(pm, "optimize", patcher)
-
-    with pytest.raises(RuntimeError) as excinfo:
-        model.confint(level=0.95, type="profile", parm=[0])
-    msg = str(excinfo.value)
-    assert "parameter 0" in msg
-    assert "convergence" in msg
+def test_profile_refits_warm_start_from_mle_with_pin(monkeypatch):
+    """Refits start at theta_ with entry j replaced by the pin (decision 10
+    of #184) and run no multistart beyond the configured failure retries."""
+    model = _boxcox_for_profile("auglag")
+    seen = _patch_refits(monkeypatch, lambda result, j, v: result)
+    model.confint(level=0.95, type="profile", parm=[2])
+    assert seen
+    for j, v, start in seen:
+        expected = model.theta_.copy()
+        expected[j] = v
+        np.testing.assert_array_equal(start, expected)

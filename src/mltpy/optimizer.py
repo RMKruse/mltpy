@@ -1050,6 +1050,48 @@ def optimize(
     as an ``ineq`` dict and trust-constr as a ``NonlinearConstraint`` with
     the analytic Jacobian and Hessian (issue #116).
     """
+    return _optimize(
+        basis,
+        y,
+        X,
+        censoring,
+        config,
+        base_distribution,
+        weights,
+        offset,
+        scaling,
+    )
+
+
+def _optimize(
+    basis: BernsteinBasis | InteractionBasis,
+    y: NDArray[np.float64] | CensoredData,
+    X: NDArray[np.float64] | None = None,
+    censoring: CensoringType = CensoringType.NONE,
+    config: OptimizerConfig | None = None,
+    base_distribution: BaseDistribution = "normal",
+    weights: NDArray[np.float64] | None = None,
+    offset: NDArray[np.float64] | None = None,
+    scaling: NDArray[np.float64] | None = None,
+    *,
+    theta_start: NDArray[np.float64] | None = None,
+) -> OptimizationResult:
+    """:func:`optimize` with an optional first-attempt start (shift basis only).
+
+    ``theta_start`` replaces the default start of attempt 0, with
+    ``fixed_params`` entries overwritten by their pins; restarts perturb it.
+    The verification anchor stays the default start, so certificates do not
+    depend on where a fit started. Profile-likelihood refits use this to
+    warm-start from the MLE.
+
+    Raises
+    ------
+    ValueError
+        If ``theta_start`` does not have ``total_params`` finite entries.
+    NotImplementedError
+        If ``theta_start`` is given with an
+        :class:`~mltpy.basis.InteractionBasis`.
+    """
     # Fail fast for unsupported base distributions before entering scipy.
     dist = _get_dist(base_distribution)
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
@@ -1084,6 +1126,10 @@ def optimize(
             raise NotImplementedError(
                 "fixed_params= is not supported with InteractionBasis "
                 "(auglag shift-basis path only in this release)."
+            )
+        if theta_start is not None:
+            raise NotImplementedError(
+                "theta_start is not supported with InteractionBasis."
             )
         result = _optimize_interaction(
             basis=basis,
@@ -1132,6 +1178,14 @@ def optimize(
     )
 
     anchor = theta_init.copy()
+    if theta_start is not None:
+        start = np.asarray(theta_start, dtype=np.float64)
+        if start.shape != (total_params,) or not np.isfinite(start).all():
+            raise ValueError(
+                f"theta_start must hold {total_params} finite values; got "
+                f"shape {start.shape}."
+            )
+        theta_init = start.copy()
     cm = build_constraint_matrices(
         n_params,
         lower=None

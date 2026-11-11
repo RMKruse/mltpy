@@ -131,7 +131,7 @@ but certifies nothing: `sign(0)=0` can make it reject a true minimum
 (`|t| + 0.5t`) or accept through a chosen zero slope. A primal violation above
 `1e-8` is still `rejected`. Some Laplace fits that reported success before
 v0.6.0 now report unconverged.
-Profile-refit policy has its own remediation ticket.
+Profile refits at such a kink are inner-fit failures (see Confidence intervals).
 
 Raw auglag diagnostics describe the returned θ (#204). `_kkt_state` is the
 single evaluation used both by the outer loop and by `auglag_reevaluate`. It
@@ -246,17 +246,32 @@ widths can be 3–5× the truth, and the HC0 `sandwich_se()` inherits the same b
 bread. The worked comparison, covering the Coxph fixture, all three CI flavours
 and a profile log-likelihood sweep, is `docs/examples/06_profile_likelihood.ipynb`.
 
-The inner profile solve fails when:
+Each refit starts from `theta_` with entry `j` set to `v` (the private
+`_optimize(theta_start=...)`; the verification anchor stays the default start)
+and runs no multistart beyond the configured failure retries. Endpoints are
+therefore local to the fitted basin (#207).
 
-- the bracket does not bracket;
-- an equality constraint conflicts at the pinned value;
-- the KKT residual is at least `_PROFILE_INNER_KKT_THRESHOLD = 1e-1`.
+A refit's likelihood is used only if it is finite and the refit is
+`converged=True` with a `verified` certificate. The gate includes the pin as an
+equality row: auglag carries it as a row and SciPy eliminates it, so on every
+solver a pin the refit could not honour is a primal violation. A missing or
+inconclusive certificate (a Laplace kink, for example) is a failure. There is
+no separate KKT threshold or pin-drift tolerance.
 
-How a failure surfaces depends on `parm`:
+The profile fails when:
 
-- `parm is None`: it downgrades to a `ConvergenceWarning` and the interval
-  endpoint becomes `±inf` or `nan`.
-- `parm` is an explicit sequence: it is re-raised as a `RuntimeError`.
+- the bracket does not bracket (`parm is None`: `ConvergenceWarning` and a
+  `±inf` endpoint);
+- a refit is unverified, an "inner-fit failure" (`parm is None`:
+  `ConvergenceWarning` and a `nan` endpoint);
+- a verified refit's log-likelihood exceeds `ℓ̂` by more than
+  `_PROFILE_BETTER_TOL = 1e-4` nats per unit of total weight, "better solution
+  found". This raises `RuntimeError` for any `parm`, because every interval's
+  reference is wrong. The threshold is the agreed competing-minima gap; refits
+  pinned near `θ̂` on the R-parity fixtures exceed `ℓ̂` by at most about 2e-10
+  per observation.
+
+With an explicit `parm`, the first two failures are raised as `RuntimeError`.
 
 ## Scaling terms (ADR 0002, ADR 0003)
 

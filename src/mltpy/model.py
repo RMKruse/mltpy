@@ -55,7 +55,7 @@ from mltpy.likelihood import (
 from mltpy.likelihood import (
     score_matrix as _score_matrix,
 )
-from mltpy.optimizer import OptimizationResult, OptimizerConfig, optimize
+from mltpy.optimizer import OptimizationResult, OptimizerConfig, _optimize, optimize
 from mltpy.variables import CensoredData, CensoringType
 
 # ---------------------------------------------------------------------------
@@ -84,31 +84,22 @@ class _SupportAtomWarning(UserWarning):
 
 
 class _ProfileInnerFailure(Exception):
-    """Internal — signals that one inner refit inside profile-CI failed.
+    """Internal — signals that one inner refit inside profile-CI is unverified.
 
     Raised by :meth:`ConditionalTransformationModel._profile_loglik_at`
-    when the pinned refit either lands on a degenerate monotonicity
-    active set (``kind="boundary"`` — the equality ``theta_[j]=v`` could
-    not be honoured while preserving the inequality constraints, detected
-    via ``theta[j]`` drift from the pin) or fails to converge within
-    tolerance (``kind="convergence"`` — non-negligible KKT residual with
-    no theta drift).
+    when the pinned refit lacks a finite original likelihood or a
+    ``verified`` first-order certificate, with the pin as an equality row of
+    the checked problem (a pin the refit could not honour is a primal
+    violation there). Missing or inconclusive certificates count as failures.
 
     Caught in :meth:`_profile_root` and translated to the user-facing
     behaviour documented on :meth:`confint` (``ConvergenceWarning`` +
-    ``±inf`` / ``NaN`` endpoint under ``parm=None``, or ``RuntimeError``
-    under explicit ``parm=[j]``).  Never reaches end users.
+    ``NaN`` endpoint under ``parm=None``, or ``RuntimeError`` under explicit
+    ``parm=[j]``).  Never reaches end users.
     """
 
-    def __init__(
-        self,
-        *,
-        j: int,
-        kind: Literal["boundary", "convergence"],
-        diagnostic: str,
-    ) -> None:
+    def __init__(self, *, j: int, diagnostic: str) -> None:
         self.j = j
-        self.kind = kind
         self.diagnostic = diagnostic
         super().__init__(diagnostic)
 
@@ -2377,20 +2368,32 @@ class ConditionalTransformationModel:
           parameter costs roughly ten constrained refits, so always pass
           ``parm=`` to restrict the work on larger models.
 
-          Robustness (issue #89): three inner-fit failure modes can occur
-          per parameter — (i) the adaptive bracket fails to span a sign
-          change, (ii) the pinned refit lands on a degenerate monotonicity
-          active set so the equality ``theta[j] = v`` cannot be honoured
-          ("boundary"), or (iii) the pinned refit does not converge to
-          tolerance ("convergence", KKT residual ≥
-          ``_PROFILE_INNER_KKT_THRESHOLD``).  When ``parm is None`` (you
-          asked for every parameter) each failure emits a
-          :class:`ConvergenceWarning` naming the parameter and writes
-          ``±np.inf`` (bracket / boundary) or ``np.nan`` (convergence) to
-          that row, so one un-identified parameter does not abort the
-          whole call.  When ``parm`` is an explicit sequence (you asked
-          for those parameters specifically) the same failures re-raise
-          as :class:`RuntimeError` so you can debug the request.
+          Each refit starts from :attr:`theta_` with entry :math:`j` set to
+          :math:`v` and runs no multistart, so :math:`\\ell_p(v)` and the
+          interval endpoints are *local*: they describe the basin of the
+          fitted MLE, not a global profile.  A refit is used only if it has
+          a finite log-likelihood and passes the same feasibility and
+          first-order gate as a fit (``converged=True``), with the pin
+          :math:`\\theta_j = v` as an equality constraint, on every solver.
+          A missing or inconclusive certificate is a failure.
+
+          Two failure modes can occur per parameter: (i) the adaptive
+          bracket fails to span a sign change, or (ii) a pinned refit is
+          unverified (an "inner-fit failure", including a pin the refit
+          could not honour).  When ``parm is None`` (you asked for every
+          parameter) each failure emits a :class:`ConvergenceWarning`
+          naming the parameter and writes ``±np.inf`` (bracket) or
+          ``np.nan`` (inner fit) to that row, so one un-identified
+          parameter does not abort the whole call.  When ``parm`` is an
+          explicit sequence the same failures raise :class:`RuntimeError`
+          so you can debug the request.
+
+          A verified refit whose log-likelihood exceeds :math:`\\hat\\ell`
+          by more than :math:`10^{-4}` nats per unit of total weight means
+          the fit is not the maximum, so every interval would use the wrong
+          reference: this raises :class:`RuntimeError` ("better solution
+          found") for any ``parm``.  Smaller excesses are same-basin
+          numerical differences and are used as computed.
 
         Parameters
         ----------
@@ -2425,7 +2428,9 @@ class ConditionalTransformationModel:
             from the profile-CI bracket search / inner-fit failure when
             an explicit ``parm`` was provided (profile).  Under
             ``parm=None`` the same failures become
-            :class:`ConvergenceWarning` instead.
+            :class:`ConvergenceWarning` instead.  A profile refit that beats
+            the fitted log-likelihood beyond tolerance raises for any
+            ``parm`` ("better solution found").
 
         Examples
         --------
@@ -2472,21 +2477,12 @@ class ConditionalTransformationModel:
     _PROFILE_BRACKET_INIT: float = 3.0
     _PROFILE_BRACKET_MAX_DOUBLINGS: int = 24
     _PROFILE_BRENTQ_XTOL: float = 1e-6
-    # Detection thresholds for inner-fit failure inside profile-CI; see
-    # :meth:`_profile_loglik_at` and #89.  ``_PROFILE_INNER_KKT_THRESHOLD``
-    # is intentionally four orders of magnitude above auglag's nominal
-    # 1e-5 KKT target — CLAUDE.md notes that pinned refits on
-    # stacked-active-set fixtures (BoxCox + small N, Coxph with
-    # neighbouring Bernstein boundary, etc.) routinely emit
-    # ``converged=False`` with KKT ~ 1e-3 yet still produce a meaningful
-    # ``log_likelihood`` that R agrees with.  Only flag as a true
-    # convergence failure when the residual is *clearly* off (≥ 0.1).
-    # ``_PROFILE_INNER_PIN_TOL`` is the equality-violation tolerance — a
-    # post-fit ``|theta[j] - v| > 1e-6`` means the pin couldn't be
-    # honoured under the constraints, which is the unambiguous
-    # boundary-conflict signal.
-    _PROFILE_INNER_KKT_THRESHOLD: float = 1e-1
-    _PROFILE_INNER_PIN_TOL: float = 1e-6
+    # "Better solution found" threshold, in nats per unit of total weight
+    # (the mean-weight F scale).  This is the agreed competing-minima gap
+    # (decision 7 of #184): same-basin differences at the 1e-6 stationarity
+    # gate stay below about 5e-5, while refits pinned near theta_ on the R
+    # parity fixtures exceed the MLE by at most ~2e-10 per observation.
+    _PROFILE_BETTER_TOL: float = 1e-4
 
     def _profile_loglik_at(self, j: int, v: float) -> float:
         """Maximised log-likelihood with ``theta_[j]`` pinned to ``v``.
@@ -2494,10 +2490,9 @@ class ConditionalTransformationModel:
         Refits the model on the cached training data (``_y_train_`` etc.)
         using a fresh :class:`OptimizerConfig` that copies every field of
         ``self.optimizer_config`` and replaces ``fixed_params`` with
-        ``{j: v}``.  ``ConvergenceWarning`` from the inner fit is
-        suppressed — failed-to-converge inner fits show up as a larger
-        residual on the outer bracket search and are surfaced from
-        :meth:`_confint_profile` if they prevent a sign change.
+        ``{j: v}``, warm-started from :attr:`theta_` with entry ``j`` set
+        to ``v``.  The inner ``ConvergenceWarning`` is suppressed; the
+        refit's own gate decides instead.
 
         Parameters
         ----------
@@ -2512,13 +2507,23 @@ class ConditionalTransformationModel:
         float
             ``ℓ_p(v)`` — the maximised log-likelihood subject to
             ``theta_[j] = v`` and the model's existing monotonicity /
-            boundary / equality constraints.
+            boundary / equality constraints, in original weight units.
+
+        Raises
+        ------
+        _ProfileInnerFailure
+            If the refit has no finite log-likelihood or no ``verified``
+            certificate (missing and inconclusive certificates included).
+        RuntimeError
+            "Better solution found": the verified refit exceeds the fitted
+            log-likelihood by more than ``_PROFILE_BETTER_TOL`` per unit of
+            total weight.
         """
         # ``_y_train_`` is populated by ``fit()``; callers reach this helper
         # only via ``confint(type="profile")``, which has already passed
         # ``_check_is_fitted()``.  The guard is here purely to satisfy
         # type-narrowing on the cached attributes.
-        if self._y_train_ is None:
+        if self._y_train_ is None or self.theta_ is None or self.result_ is None:
             raise RuntimeError(
                 "Training data cache is unavailable; profile-CI requires "
                 "the model to have been fit on this instance."
@@ -2534,9 +2539,11 @@ class ConditionalTransformationModel:
             fixed_params={int(j): float(v)},
         )
         censoring_arg = CensoringType.NONE if self.censoring is None else self.censoring
+        start = self.theta_.copy()
+        start[int(j)] = float(v)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ConvergenceWarning)
-            result = optimize(
+            result = _optimize(
                 self.basis,
                 self._y_train_,
                 X=self._X_train_,
@@ -2546,45 +2553,47 @@ class ConditionalTransformationModel:
                 weights=self._weights_train_,
                 offset=self._offset_train_,
                 scaling=self.scaling,
+                theta_start=start,
             )
 
-        # Detect the two failure modes #89 distinguishes.  Theta drift past
-        # ``_PROFILE_INNER_PIN_TOL`` from the pin means the equality
-        # ``theta[j] = v`` could not be honoured under the active
-        # monotonicity constraints — flag as "boundary".  A high KKT
-        # residual with the pin still honoured means the inner auglag
-        # simply couldn't reach its tolerance budget — flag as
-        # "convergence".  A successful run with ``converged=True`` and a
-        # moderate KKT residual passes through unmodified.
-        pin_drift = float(abs(result.theta[int(j)] - float(v)))
-        kkt = result.kkt_residual
-        if pin_drift > self._PROFILE_INNER_PIN_TOL:
+        # §5 of #179: the refit counts only with a finite original likelihood
+        # and a verified certificate on the pinned problem.  ``converged`` and
+        # the verdict are both required, so a missing certificate fails.
+        ll = float(result.log_likelihood)
+        evidence = result.verification
+        verdict = None if evidence is None else evidence.get("verdict")
+        if not (np.isfinite(ll) and result.converged and verdict == "verified"):
+            reason = "missing" if evidence is None else evidence.get("reason")
             raise _ProfileInnerFailure(
                 j=int(j),
-                kind="boundary",
                 diagnostic=(
-                    f"pinned refit returned theta[{int(j)}]="
-                    f"{float(result.theta[int(j)]):.6g} but was pinned to "
-                    f"{float(v):.6g} (drift {pin_drift:.3g} > "
-                    f"{self._PROFILE_INNER_PIN_TOL:.0e}); the equality "
-                    "conflicts with the monotonicity active set"
+                    f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
+                    f"unverified (log-likelihood {ll:.6g}, verdict {verdict!r}: "
+                    f"{reason}); solver message: {result.solver_message!r}"
                 ),
             )
-        if (
-            not result.converged
-            and kkt is not None
-            and kkt > self._PROFILE_INNER_KKT_THRESHOLD
-        ):
-            raise _ProfileInnerFailure(
-                j=int(j),
-                kind="convergence",
-                diagnostic=(
-                    f"pinned refit did not converge (kkt_residual={kkt:.3g} "
-                    f"> {self._PROFILE_INNER_KKT_THRESHOLD:.0e}); solver "
-                    f"message: {result.solver_message!r}"
-                ),
+
+        # Decision 10 of #184: a verified refit beating the MLE beyond the
+        # competing-minima gap invalidates every interval's reference.
+        ll_hat = float(self.result_.log_likelihood)
+        total_weight = (
+            float(self.n_obs_ or 0)
+            if self._weights_train_ is None
+            else float(np.sum(self._weights_train_))
+        )
+        excess = ll - ll_hat
+        if excess > self._PROFILE_BETTER_TOL * total_weight:
+            raise RuntimeError(
+                f"Profile-CI better solution found for parameter {int(j)}: the "
+                f"verified refit with theta[{int(j)}]={float(v):.6g} has "
+                f"log-likelihood {ll:.10g}, exceeding the fitted "
+                f"{ll_hat:.10g} by {excess:.3g} nats (tolerance "
+                f"{self._PROFILE_BETTER_TOL:g} per unit weight = "
+                f"{self._PROFILE_BETTER_TOL * total_weight:.3g}). theta_ is "
+                "not the maximum likelihood estimate; refit from a different "
+                "start before computing profile intervals."
             )
-        return float(result.log_likelihood)
+        return ll
 
     def _confint_profile(
         self,
@@ -2725,24 +2734,17 @@ class ConditionalTransformationModel:
         """Translate a :class:`_ProfileInnerFailure` into the user-facing
         return value (or ``RuntimeError``) for the current side.
 
-        The mapping per #89:
-
-        =====================  ===========================  =====================
-        ``kind``               ``strict=False`` (parm=None)  ``strict=True``
-        =====================  ===========================  =====================
-        ``"boundary"``         warn + ``±np.inf`` (signed)   ``RuntimeError``
-        ``"convergence"``      warn + ``np.nan``             ``RuntimeError``
-        =====================  ===========================  =====================
+        ``strict=True`` (explicit ``parm``) raises ``RuntimeError``;
+        ``strict=False`` (``parm=None``) warns and returns ``NaN``.  No
+        endpoint is built from an unverified refit on any solver.
         """
         msg = (
-            f"Profile-CI {exc.kind} failure for parameter {exc.j} on the "
+            f"Profile-CI inner-fit failure for parameter {exc.j} on the "
             f"{side} side: {exc.diagnostic}"
         )
         if strict:
             raise RuntimeError(msg) from exc
         warnings.warn(msg, ConvergenceWarning, stacklevel=3)
-        if exc.kind == "boundary":
-            return -np.inf if side == "lower" else np.inf
         return float("nan")
 
     def confband(

@@ -18,6 +18,7 @@ from mltpy.optimizer import (
     OptimizerConfig,
     _initial_theta,
     _make_objective,
+    _optimize,
     _perturb_and_project,
     _project_to_feasible,
     _restart_loop,
@@ -161,6 +162,63 @@ class TestOptimizeInputValidation:
         )
         np.testing.assert_allclose(result.theta[4:], [1.0, -1.0], atol=1e-7)
         assert np.isfinite(result.log_likelihood)
+
+
+# ---------------------------------------------------------------------------
+# Private warm start (issue #207): profile refits start from the MLE
+# ---------------------------------------------------------------------------
+
+
+class TestThetaStart:
+    @pytest.mark.parametrize(
+        "start",
+        [np.zeros(3), np.zeros(5), np.array([0.0, 0.1, np.nan, 0.3])],
+        ids=["short", "long", "nan"],
+    )
+    def test_invalid_start_raises(self, start):
+        with pytest.raises(ValueError, match="theta_start must hold 4 finite"):
+            _optimize(make_basis(), simple_data(), theta_start=start)
+
+    def test_interaction_start_not_supported(self):
+        basis = InteractionBasis(make_basis(1), BernsteinBasis(1, (0.0, 1.0)))
+        X = np.random.default_rng(0).uniform(size=(20, 1))
+        with pytest.raises(NotImplementedError, match="theta_start"):
+            _optimize(basis, simple_data(20), X=X, theta_start=np.zeros(4))
+
+    @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+    def test_start_is_attempt_zero_with_pins_applied(self, solver, monkeypatch):
+        """Attempt 0 runs from the given start, with pinned entries set to
+        their pins, and the certificate is unchanged by where it started."""
+        import mltpy.optimizer as opt
+
+        y = simple_data()
+        basis = make_basis()
+        config = OptimizerConfig(solver=solver, random_state=0, fixed_params={1: 0.2})
+        cold = _optimize(basis, y, config=config)
+        starts = []
+        real_restart_loop = opt._restart_loop
+
+        def spy(theta_init, *args, **kwargs):
+            starts.append(theta_init.copy())
+            return real_restart_loop(theta_init, *args, **kwargs)
+
+        monkeypatch.setattr(opt, "_restart_loop", spy)
+        warm_start = cold.theta.copy()
+        warm_start[1] = -5.0  # overwritten by the pin
+        warm = _optimize(basis, y, config=config, theta_start=warm_start)
+        expected = cold.theta.copy()
+        expected[1] = 0.2  # exact; the cold auglag fit holds it to ~1e-10
+        np.testing.assert_array_equal(starts[0], expected)
+        assert warm.converged
+        assert warm.theta[1] == pytest.approx(0.2, abs=1e-8)
+        np.testing.assert_allclose(warm.theta, cold.theta, atol=1e-6)
+
+    def test_public_optimize_equals_private_without_start(self):
+        y = simple_data()
+        config = OptimizerConfig(random_state=0)
+        public = optimize(make_basis(), y, config=config)
+        private = _optimize(make_basis(), y, config=config)
+        np.testing.assert_array_equal(public.theta, private.theta)
 
 
 # ---------------------------------------------------------------------------
