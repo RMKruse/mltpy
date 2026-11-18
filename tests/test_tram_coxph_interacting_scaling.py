@@ -212,7 +212,7 @@ def auglag_nopolish_fits(mev_ref: dict[str, np.ndarray]) -> dict[str, Coxph]:
 
 class TestAuglagFirstAttempt:
     """Issue #134: the default auglag solver must reach the MLE on its own —
-    without the Newton-CG polish and without a perturbed restart.
+    without the polish and without a perturbed restart.
 
     The interaction objective used to return ``(inf, 0)`` on infeasible trial
     steps, which stalled L-BFGS-B's line search at NLL ≈ 2248 (‖∇‖∞ ≈ 366) and

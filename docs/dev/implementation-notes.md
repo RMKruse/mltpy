@@ -88,7 +88,7 @@ fires; the interaction paths omit it.
 `OptimizerConfig.max_iter` and `.tol` apply only to SLSQP / trust-constr; auglag
 has its own outer and inner budgets in `AugLagOptions`.
 
-Every fit backend and Newton-CG polish minimises `F = NLL / W`, with
+Every fit backend and auglag's active-set polish minimises `F = NLL / W`, with
 `W = sum(weights)` (or `n` without weights). Objective values, gradients,
 Hessians use unit-sum weights, including
 interaction fits, scaled fits and pinned refits. Absolute stopping thresholds
@@ -167,12 +167,19 @@ single evaluation used both by the outer loop and by `auglag_reevaluate`. It
 returns the KKT residual with the multipliers `(λ, μ, ρ)` in force, and the
 updated estimates `λ − ρh(θ)` and `max(0, μ − ρg(θ))` that the residual's
 stationarity term certifies. Those estimates are what the result reports. An
-Newton-CG polish is proposed once after restart selection. `_accept_auglag_polish`
-compares it with the selected point using the same ranking and re-evaluates the
-accepted point's raw diagnostics as the next outer iteration would score it.
-On the scaled exponential route, this
-happens in increment coordinates through the closure that `_increment_auglag`
-returns. Inner `success=False` is counted, not fatal. An inner `LinAlgError`
+The active-set polish (`mltpy._polish`, ADR 0008) runs once after restart
+selection, on the θ-coordinate problem: every row of the fit's
+`ConstraintMatrices`, including the nonlinear scaled support block and the rows
+the increment solve carries as bounds. Its objective is `F` itself, which
+raises `InfeasibleParameterError` outside the domain; it never sees the
+solver's recovery penalty. The Hessian is `_hessian_from_dist` (shift) or the
+finite-difference interaction Hessian, both on `F`. Only a converged polish is
+offered. `_accept_auglag_polish` compares it with the selected point using the
+same ranking, allowing its NLL to exceed auglag's by `W·(price + 1e-12)`. It
+then re-evaluates the accepted point's raw diagnostics as the next outer
+iteration would, with the polish's multipliers in force. On the scaled
+exponential route, this happens in increment coordinates through the closure
+that `_increment_auglag` returns. Inner `success=False` is counted, not fatal. An inner `LinAlgError`
 stops the run with its own message, and `_restart_loop` then sees an ordinary
 unconverged attempt. Interaction trust-constr has no exact Hessian yet, so it
 takes no `initial_barrier_parameter`. The shift path sets it only alongside the

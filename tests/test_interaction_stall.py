@@ -13,8 +13,9 @@ point as ``converged=True`` with no ``ConvergenceWarning``:
 * n = 2000: KKT residual ≈ 230.
 
 Restarts never ran because attempt 0 had "converged".  At the true MLE some
-monotonicity multipliers are non-zero, so the Newton-CG polish does not run
-and the fit is auglag's own.
+monotonicity multipliers are non-zero, so the interior-only Newton-CG polish
+of that time did not run; since #177 the active-set polish (ADR 0008) refines
+such fits on their active rows.
 
 The data are NumPy draws (seed 20261031) written by
 ``reference/write_interaction_stall_data.py``; the R ``mlt`` fit on the same

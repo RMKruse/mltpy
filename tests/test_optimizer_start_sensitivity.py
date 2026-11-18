@@ -8,17 +8,13 @@ A perturbed start replaces attempt 0 of the fit's restart loop with the
 path's own perturb-and-project step applied ``k`` times to the default start
 (:func:`_perturbed_starts`).  The perturbation is drawn from the fit's own
 ``random_state`` generator, so every case is deterministic.  Restarts,
-tolerances, the Newton-CG polish and result selection are unchanged.
+tolerances, the active-set polish and result selection are unchanged.
 
-Cases marked ``xfail(strict=True)`` match R only from some starts today
-(measured in ``research/auglag-start-sensitivity/``):
-
-- **Active-set fits** stop at auglag's KKT floor, and the polish skips every
-  fit with an active or equality row.
-- **Interior fits** are polished by trust-ncg at scipy's default
-  ``gtol=1e-4``, which leaves θ ~1e-6 relative off the optimum.
-
-#177 removes the marks; a strict xfail that starts passing fails the run.
+Before the active-set polish (#177, ADR 0008) two cases matched R only from
+some starts (measured in ``research/auglag-start-sensitivity/``): the
+β-pinned fit stopped at auglag's KKT floor because the polish skipped every
+fit with an active or equality row, and the interior one-hot BoxCox fit was
+polished by trust-ncg at scipy's default ``gtol=1e-4``.
 """
 
 from __future__ import annotations
@@ -180,27 +176,18 @@ def _boxcox_interacting_scaling() -> tuple[Fit, NDArray[np.float64]]:
     return fit, np.concatenate([ref["theta_onehot"], ref["gamma"]])
 
 
-_ACTIVE = "active-set fit: the polish skips fits with active or equality rows"
-_INTERIOR = "interior fit: the trust-ncg polish stops at scipy's gtol=1e-4"
-
-_CASES: dict[str, tuple[Callable[[], tuple[Fit, NDArray[np.float64]]], str | None]] = {
-    "auglag_json_lm": (lambda: _auglag_json("lm_n50_seed42"), None),
-    "scaling_shift_free": (lambda: _scaling_shift(pin_beta=False), None),
-    "auglag_json_exponential": (
-        lambda: _auglag_json("exponential_n50_seed43"),
-        None,
-    ),
-    "exponential_offset": (_exponential_offset, None),
-    "scaling_shift_beta_pinned": (lambda: _scaling_shift(pin_beta=True), _ACTIVE),
-    "boxcox_interacting_scaling": (_boxcox_interacting_scaling, _INTERIOR),
+_CASES: dict[str, Callable[[], tuple[Fit, NDArray[np.float64]]]] = {
+    "auglag_json_lm": lambda: _auglag_json("lm_n50_seed42"),
+    "scaling_shift_free": lambda: _scaling_shift(pin_beta=False),
+    "auglag_json_exponential": lambda: _auglag_json("exponential_n50_seed43"),
+    "exponential_offset": _exponential_offset,
+    "scaling_shift_beta_pinned": lambda: _scaling_shift(pin_beta=True),
+    "boxcox_interacting_scaling": _boxcox_interacting_scaling,
 }
 
 
 @pytest.fixture(params=sorted(_CASES))
 def case(request: pytest.FixtureRequest) -> Iterator[str]:
-    _, reason = _CASES[request.param]
-    if reason is not None:
-        request.applymarker(pytest.mark.xfail(reason=reason, strict=True))
     yield request.param
 
 
@@ -208,8 +195,7 @@ def test_theta_matches_r_from_every_start(
     case: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """θ matches R at rtol=1e-6, atol=1e-10 from the default and ten perturbed starts."""
-    build, _ = _CASES[case]
-    fit, theta_r = build()
+    fit, theta_r = _CASES[case]()
     worst, ratios = _worst_ratio(fit, theta_r, monkeypatch)
     failing = {k: round(r, 2) for k, r in ratios.items() if r > 1.0}
     assert worst <= 1.0, f"{case}: |Δθ|/(atol + rtol|θ_R|) > 1 at starts {failing}"

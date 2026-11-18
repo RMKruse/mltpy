@@ -1021,7 +1021,10 @@ With the default restarts:
   floor ≈ 1.5·10⁻⁵ either way. From the old start it happened to land
   2·10⁻⁷ from R's `θ`; from the new one it lands 9·10⁻⁶ away, with logLik
   1.4·10⁻⁷ short. That test now holds logLik at `rtol = 1e-6` and `θ` at
-  `rtol = 5e-5`.
+  `rtol = 5e-5`. *(#177: the active-set polish of
+  [ADR 0008](0008-auglag-active-set-polish.md) runs on this fit, so `θ`
+  matches R at `rtol = 1e-6` from every start and the test is back at that
+  tolerance.)*
 - **#160's `offset = −25` case:** auglag no longer needs a restart, and
   SLSQP needs one instead of two.
 

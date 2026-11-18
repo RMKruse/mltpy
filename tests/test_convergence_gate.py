@@ -16,6 +16,7 @@ from test_solver_checker import quadratic
 import mltpy._convergence as gate
 import mltpy.optimizer as opt
 from mltpy._auglag import AugLagResult
+from mltpy._polish import PolishResult
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.constraints import ConstraintMatrices
 from mltpy.likelihood import negative_log_likelihood
@@ -203,7 +204,22 @@ def test_polish_cannot_replace_verified_point(monkeypatch):
             1.0,
         ),
     )
-    monkeypatch.setattr(opt, "_ncg_polish", lambda *a, **kw: np.array([0.0, 1.0]))
+    monkeypatch.setattr(
+        opt,
+        "active_set_polish",
+        lambda *a, **kw: PolishResult(
+            theta=np.array([0.0, 1.0]),
+            converged=True,
+            reason="stub",
+            n_iter=1,
+            working=np.zeros(0, dtype=np.intp),
+            multipliers_ineq=np.zeros(0),
+            multipliers_eq=np.zeros(0),
+            n_added=0,
+            n_released=0,
+            price=0.0,
+        ),
+    )
     result = opt.optimize(
         BernsteinBasis(1, (0.0, 1.0)), y, config=opt.OptimizerConfig(max_restarts=0)
     )

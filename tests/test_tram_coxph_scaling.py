@@ -99,19 +99,39 @@ def fitted_coxph(coxph_scaling_ref: dict) -> Coxph:
     return model
 
 
-def test_default_coxph_seed_zero_is_unverified(coxph_scaling_ref: dict) -> None:
-    """Retain the default solver's reproducible active-set precision limit."""
+def test_default_coxph_seed_zero_is_verified_after_polish(
+    coxph_scaling_ref: dict, fitted_coxph: Coxph
+) -> None:
+    """auglag stalls on its active set; the active-set polish completes it.
+
+    Raw auglag stops at stationarity 2.4e-2 (``polish=False``, rejected).
+    From that point the polish (ADR 0008) reaches the verified optimum that
+    SLSQP and trust-constr find; until #177 the default fit stayed unverified.
+    """
     ref = coxph_scaling_ref
-    model = Coxph(
-        support=ref["support"],
-        order=ref["p"] - 1,
-        scaling=ref["x_s"],
-        optimizer_config=OptimizerConfig(random_state=0),
+    data = CensoredData.right_censored(ref["y"], ~ref["event"])
+    fits = {}
+    for polish in (False, True):
+        model = Coxph(
+            support=ref["support"],
+            order=ref["p"] - 1,
+            scaling=ref["x_s"],
+            optimizer_config=OptimizerConfig(random_state=0, polish=polish),
+        )
+        model.fit(data, X=ref["x_d"])
+        fits[polish] = model.result_
+    raw, polished = fits[False], fits[True]
+    assert not raw.converged
+    assert raw.verification["verdict"] == "rejected"
+    assert "stalled" in raw.solver_message
+    assert polished.converged and polished.raw_success is False
+    assert "stalled" in polished.solver_message
+    assert "active-set polish" in polished.solver_message
+    reference = fitted_coxph.result_
+    np.testing.assert_allclose(
+        polished.log_likelihood, reference.log_likelihood, rtol=1e-10
     )
-    model.fit(CensoredData.right_censored(ref["y"], ~ref["event"]), X=ref["x_d"])
-    assert not model.result_.converged
-    assert model.result_.verification["verdict"] == "rejected"
-    assert "stalled" in model.result_.solver_message
+    np.testing.assert_allclose(polished.theta, reference.theta, rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.parametrize("constant", [0.0, 1e6, -1e6])

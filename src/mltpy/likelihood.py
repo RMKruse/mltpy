@@ -3709,7 +3709,37 @@ def hessian(
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
     _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
+    return _hessian_from_dist(
+        theta,
+        basis,
+        y,
+        X,
+        censoring,
+        dist,
+        weights=weights,
+        offset=offset,
+        scaling=scaling,
+    )
 
+
+def _hessian_from_dist(
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis | InteractionBasis,
+    y: NDArray[np.float64] | CensoredData,
+    X: NDArray[np.float64] | None,
+    censoring: CensoringType,
+    dist: DistOps,
+    *,
+    weights: NDArray[np.float64] | None = None,
+    offset: NDArray[np.float64] | None = None,
+    scaling: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """:func:`hessian` with a resolved ``dist`` and already validated inputs.
+
+    The optimiser calls it inside a fit, where the inputs were validated and
+    the distribution resolved once (as for
+    :func:`_negative_log_likelihood_from_dist`).
+    """
     if isinstance(basis, InteractionBasis):
         if X is None:
             raise ValueError("InteractionBasis requires X for hessian computation.")

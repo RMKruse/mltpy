@@ -52,6 +52,7 @@ observations. The methodology is described in Hothorn, Kneib & Bühlmann
    adr/0005-exponential-scaling-constraint
    adr/0006-objective-translation-invariance
    adr/0007-truncated-search-default
+   adr/0008-auglag-active-set-polish
 
 .. toctree::
    :maxdepth: 1

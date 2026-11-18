@@ -1147,36 +1147,145 @@ class TestPolishStep:
         assert r_yes.log_likelihood >= r_no.log_likelihood
         assert r_yes.n_iter <= OptimizerConfig().max_iter
 
-    def test_polish_skipped_when_constraints_active(self):
-        """Coxph has active monotonicity constraints — polish must be skipped."""
-        import warnings
+    def test_polish_runs_when_constraints_active(self):
+        """Coxph has active monotonicity rows; the active-set polish runs there.
 
+        Until #177 the polish skipped every fit with an active row and this
+        test asserted an unchanged θ.  Now the polish refines such fits on
+        their active rows (ADR 0008): the result stays verified and its
+        stationarity does not get worse.
+        """
         from mltpy.tram import Coxph
 
         rng = np.random.default_rng(0)
         t = rng.exponential(1.0, 100)
 
+        fits = {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            m_no = Coxph(
-                order=5,
-                support=(0.0, 10.0),
-                optimizer_config=OptimizerConfig(
-                    solver="auglag", polish=False, random_state=7
-                ),
-            )
-            m_no.fit(t)
-            m_yes = Coxph(
-                order=5,
-                support=(0.0, 10.0),
-                optimizer_config=OptimizerConfig(
-                    solver="auglag", polish=True, random_state=7
-                ),
-            )
-            m_yes.fit(t)
+            for polish in (False, True):
+                model = Coxph(
+                    order=5,
+                    support=(0.0, 10.0),
+                    optimizer_config=OptimizerConfig(
+                        solver="auglag", polish=polish, random_state=7
+                    ),
+                )
+                model.fit(t)
+                fits[polish] = model.result_
 
-        # When constraints are active the polish condition fails → same theta
-        np.testing.assert_array_equal(m_no.theta_, m_yes.theta_)
+        def stationarity(result: OptimizationResult) -> float:
+            assert result.verification is not None
+            per = result.verification["per_threshold"]
+            return max(row["stationarity"] for row in per.values())
+
+        assert fits[True].converged and fits[False].converged
+        assert stationarity(fits[True]) <= stationarity(fits[False])
+        assert np.min(np.diff(fits[True].theta[:6])) >= 0.0
+        assert "active-set polish" in fits[True].solver_message
+
+
+def _audit_family_cases() -> dict[str, dict]:
+    """The five #174 finding-6 designs (``research/solver-correctness-audit``).
+
+    auglag returned them as raw ✓ with normalised monotonicity or support
+    violations of 1.1e-8 to 3.9e-8, above the gate's 1e-8 primal tolerance.
+    """
+    rng = np.random.default_rng(0)
+    n = 200
+    X = rng.normal(size=(n, 2))
+    y = np.exp((X @ np.array([0.8, -0.5]) + rng.logistic(size=n)) / 3.0)
+    support = (0.0, float(y.max()) * 1.05)
+    cens_t = rng.exponential(scale=float(np.quantile(y, 0.8)), size=n)
+    obs, censored = np.minimum(y, cens_t), y > cens_t
+    right = CensoredData.right_censored(obs, censored)
+    weights = np.random.default_rng(1).gamma(2.0, 0.5, n)
+    weights[::10] = 0.0
+    exact = dict(y=y, X=X)
+    cens = dict(y=right, X=X, censoring=CensoringType.RIGHT)
+    return {
+        "logistic_exact": dict(exact, base_distribution="logistic"),
+        "exponential_exact": dict(exact, base_distribution="exponential"),
+        "normal_right": dict(cens, base_distribution="normal"),
+        "min_extreme_value_right": dict(cens, base_distribution="min_extreme_value"),
+        "weights_zero_rows": dict(exact, base_distribution="normal", weights=weights),
+        "_support": dict(support=support),
+    }
+
+
+class TestActiveSetPolish:
+    """The auglag polish on active and equality rows (#177, ADR 0008)."""
+
+    def test_fixed_params_pin_holds_exactly(self):
+        cfg = OptimizerConfig(solver="auglag", fixed_params={1: 0.3}, random_state=0)
+        result = optimize(make_basis(order=3), simple_data(n=60), config=cfg)
+        assert result.theta[1] == 0.3
+        assert result.converged
+        assert "active-set polish" in result.solver_message
+
+    def test_lower_upper_pins_hold_exactly(self):
+        cfg = OptimizerConfig(solver="auglag", lower=-2.0, upper=2.5, random_state=0)
+        result = optimize(make_basis(order=6), simple_data(n=200), config=cfg)
+        assert result.theta[0] == -2.0
+        assert result.theta[-1] == 2.5
+        assert result.converged
+
+    def test_interior_fit_is_newton_stationary(self):
+        """An interior fit leaves the polish at round-off stationarity on F."""
+        rng = np.random.default_rng(42)
+        y = np.clip(rng.logistic(0.0, 1.0, 300), -5.0, 5.0)
+        basis = BernsteinBasis(order=6, support=(-5.0, 5.0))
+        result = optimize(basis, y, config=OptimizerConfig(random_state=0))
+        _, grad = negative_log_likelihood(result.theta, basis, y, gradient=True)
+        assert np.max(np.abs(grad)) / y.size <= 1e-12
+        assert result.converged
+
+    @pytest.mark.parametrize("restarts", [0, 3])
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "logistic_exact",
+            "exponential_exact",
+            "normal_right",
+            "min_extreme_value_right",
+            "weights_zero_rows",
+        ],
+    )
+    def test_audit_feasibility_fits_pass_the_gate(self, case, restarts):
+        """The ten #174 finding-6 fits pass the 1e-8 primal gate.
+
+        The exponential fit has 204 active rows of rank 7: the gate cannot
+        certify a rank-deficient active set, so it stays inconclusive.
+        """
+        cases = _audit_family_cases()
+        support = cases.pop("_support")["support"]
+        result = optimize(
+            BernsteinBasis(6, support),
+            config=OptimizerConfig(max_restarts=restarts, random_state=0),
+            **cases[case],
+        )
+        assert result.verification is not None
+        assert result.verification["primal_violation"] <= 1e-8
+        if case == "exponential_exact":
+            assert result.verification["verdict"] == "inconclusive"
+            assert "rank" in result.verification["reason"]
+        else:
+            assert result.converged
+
+    @pytest.mark.parametrize("exc", [np.linalg.LinAlgError, InfeasibleParameterError])
+    def test_polish_failure_keeps_the_auglag_point(self, exc, monkeypatch):
+        import mltpy.optimizer as opt
+
+        def fail(*args, **kwargs):
+            raise exc("polish failed")
+
+        basis, y = make_basis(order=3), simple_data(n=60)
+        cfg = OptimizerConfig(solver="auglag", fixed_params={1: 0.3}, random_state=0)
+        expected = optimize(basis, y, config=replace(cfg, polish=False))
+        monkeypatch.setattr(opt, "active_set_polish", fail)
+        result = optimize(basis, y, config=cfg)
+        np.testing.assert_array_equal(result.theta, expected.theta)
+        assert result.solver_message == expected.solver_message
 
 
 # ---------------------------------------------------------------------------
@@ -1586,16 +1695,17 @@ class TestInteractionDesignReuse:
 
         basis, y, X, _ = self._setup(scaled=False)
         polish_calls: list[int] = []
-        original_polish = optimizer_module._ncg_polish
+        original_polish = optimizer_module.active_set_polish
 
         def counting_polish(*args, **kwargs):  # type: ignore[no-untyped-def]
             polish_calls.append(1)
-            return original_polish(*args, **kwargs)
+            result = original_polish(*args, **kwargs)
+            assert result.n_iter >= 1  # the Hessian was evaluated
+            return result
 
-        monkeypatch.setattr(optimizer_module, "_ncg_polish", counting_polish)
+        monkeypatch.setattr(optimizer_module, "active_set_polish", counting_polish)
         built = self._spy_builds(monkeypatch)
         optimize(basis, y, X=X, config=OptimizerConfig(random_state=0))
-        # Precondition: this data has no active monotonicity rows, so polish runs.
         assert polish_calls == [1]
         assert len(built) == 1
 
@@ -1641,7 +1751,7 @@ class TestDiagnosticsAfterPolish:
     """A polished θ is a new candidate with its own KKT value and message."""
 
     def test_shift_polish_recomputes_kkt(self) -> None:
-        """One loose outer step leaves ‖∇F‖ ≈ 1e-2; trust-ncg then polishes.
+        """One loose outer step leaves ‖∇F‖ ≈ 1e-2; the active-set polish follows.
 
         The pre-polish KKT residual must not be reported for the polished θ.
         """
@@ -1662,29 +1772,49 @@ class TestDiagnosticsAfterPolish:
             basis, y, config=OptimizerConfig(auglag_options=loose, max_restarts=0)
         )
         assert unpolished.kkt_residual is not None and result.kkt_residual is not None
-        assert "Newton-CG polish moved θ" in result.solver_message
+        assert "active-set polish" in result.solver_message
+        assert "moved θ" in result.solver_message
         assert unpolished.solver_message in result.solver_message
-        # Before: KKT residual ≈ 1e-2; after the polish: ≈ 6e-6.
+        # Before: KKT residual ≈ 1e-2; after the Newton polish: round-off.
         assert result.kkt_residual < 1e-3 * unpolished.kkt_residual
-        assert _f_scale_residual(result, basis, y) <= result.kkt_residual * (1 + 1e-9)
+        # The test sums ∇NLL/n in another order than the library's unit-sum
+        # weights: at round-off the two residuals differ by a few ulps of 1.
+        assert _f_scale_residual(result, basis, y) <= (
+            result.kkt_residual * (1 + 1e-9) + 1e-15
+        )
 
     def test_interaction_polish_cannot_replace_verified_point(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A polish that moves θ off the optimum cannot replace a verified fit."""
         import mltpy.optimizer as opt
+        from mltpy._polish import PolishResult
 
-        # Interior fit: every Kronecker multiplier is zero, so the polish runs.
         rng = np.random.default_rng(2)
         x = rng.uniform(0.0, 1.0, 400)
         y = np.clip(rng.normal(0.0, 1.0, 400) + x, -4.0, 5.0)
         X = x[:, None]
         basis = InteractionBasis(make_basis(3, (-4.0, 5.0)), make_basis(1))
+
         # Shift every column up by 1e-3: monotone and feasible, not stationary.
-        monkeypatch.setattr(opt, "_ncg_polish", lambda theta, *a, **kw: theta + 1e-3)
+        def shifted(problem, theta):  # type: ignore[no-untyped-def]
+            return PolishResult(
+                theta=theta + 1e-3,
+                converged=True,
+                reason="stub",
+                n_iter=1,
+                working=np.zeros(0, dtype=np.intp),
+                multipliers_ineq=np.zeros(0),
+                multipliers_eq=np.zeros(0),
+                n_added=0,
+                n_released=0,
+                price=0.0,
+            )
+
+        monkeypatch.setattr(opt, "active_set_polish", shifted)
         result = optimize(basis, y, X, config=OptimizerConfig(random_state=0))
         assert result.kkt_residual is not None
-        assert "Newton-CG polish" not in result.solver_message
+        assert "polish" not in result.solver_message
         assert result.kkt_residual < 1e-6
         np.testing.assert_allclose(
             _f_scale_residual(result, basis, y, X),
@@ -1732,15 +1862,20 @@ class TestDiagnosticsAfterPolish:
             raise np.linalg.LinAlgError("injected singular matrix")
 
         monkeypatch.setattr("mltpy._auglag.minimize", broken)
-        result = optimize(
-            make_basis(),
-            simple_data(),
-            config=OptimizerConfig(max_restarts=0, random_state=0),
+        config = OptimizerConfig(max_restarts=0, random_state=0)
+        raw = optimize(
+            make_basis(), simple_data(), config=replace(config, polish=False)
         )
-        assert not result.converged and result.raw_success is False
-        assert "raised LinAlgError at outer iteration 1" in result.solver_message
-        assert "injected singular matrix" in result.solver_message
-        assert "Maximum outer iterations" not in result.solver_message
+        assert not raw.converged and raw.raw_success is False
+        # The active-set polish (ADR 0008) is a new candidate: from auglag's
+        # unmoved start it reaches a point the gate verifies, while the raw
+        # status and the inner failure stay on the result.
+        polished = optimize(make_basis(), simple_data(), config=config)
+        assert polished.converged and polished.raw_success is False
+        for result in (raw, polished):
+            assert "raised LinAlgError at outer iteration 1" in result.solver_message
+            assert "injected singular matrix" in result.solver_message
+            assert "Maximum outer iterations" not in result.solver_message
 
 
 def test_interaction_barrier_bias_case_is_reported_truthfully() -> None:

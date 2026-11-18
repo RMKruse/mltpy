@@ -83,6 +83,7 @@ basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
 constraints.py  monotonicity / boundary / scaled-support constraints
 likelihood.py   (negative_)log_likelihood + gradients, _get_dist
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
+_polish.py      active-set Newton polish of auglag fits (ADR 0008)
 optimizer.py    OptimizerConfig, optimize()
 model.py        ConditionalTransformationModel, MLT
 tram.py         BoxCox, Coxph, Lehmann, Colr, Lm, Survreg, Polr
@@ -118,6 +119,10 @@ __init__.py     sole public surface
 - **auglag** (the default solver): a stall above the absolute projected
   stationarity/gap tolerance is nonconvergence (ADR 0006). Fitted-value parity
   alone does not establish convergence.
+- **auglag polish:** every auglag fit is polished by null-space Newton on its
+  active set (ADR 0008). It stops on a negligible Newton step, never on a
+  gradient tolerance. Only a converged polish proposes a candidate, which
+  then competes under the restart ranking.
 - **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is
@@ -129,9 +134,9 @@ __init__.py     sole public surface
 
 ## Where the detail lives
 
-- `docs/adr/0001`–`0007`: interaction basis, scaling, scaling × interaction,
+- `docs/adr/0001`–`0008`: interaction basis, scaling, scaling × interaction,
   auglag stall, exponential support rule, objective translation invariance,
-  truncated search default.
+  truncated search default, auglag active-set polish.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API and the exponential per-path map.
 - `docs/examples/01`–`07`: worked notebooks.

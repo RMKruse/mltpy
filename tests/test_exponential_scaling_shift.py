@@ -1106,21 +1106,21 @@ class TestComposition:
     ) -> None:
         """Pinning β at R's value is an equality row next to the block.
 
-        The fit stops at auglag's KKT floor (residual ≈ 1.5e-5, ADR 0004) on
-        the flat ``θ_b[1:]`` direction, and with two active support rows the
-        Newton-CG polish does not run.  logLik is held to CLAUDE.md's
-        tolerance (measured 1.4e-7 short); θ lands ≈ 9e-6 relative off R's.
-        Stopping closer depended on the start: the flattened pre-#165 start
-        happened to stop 2e-7 away.
+        auglag alone stops at its KKT floor on the flat ``θ_b[1:]`` direction,
+        ≈ 9e-6 relative off R's θ, at a point that depends on the start
+        (#165, #177).  The active-set polish (ADR 0008) runs Newton on the
+        pin and the two active nonlinear support rows, so θ meets CLAUDE.md's
+        R tolerance and the pin holds exactly.
         """
         beta = float(ref["theta"][_BETA])
         model = _model(ref, fixed_params={_BETA: beta})
         model.fit(ref["y"], X=ref["x_d"], offset=ref["offset"])
-        assert model.theta_[_BETA] == pytest.approx(beta, abs=1e-8)
+        assert model.theta_[_BETA] == beta
         np.testing.assert_allclose(
             model.result_.log_likelihood, ref["ll"][0], rtol=1e-6, atol=1e-10
         )
-        np.testing.assert_allclose(model.theta_, ref["theta"], rtol=5e-5, atol=1e-10)
+        np.testing.assert_allclose(model.theta_, ref["theta"], rtol=1e-6, atol=1e-10)
+        assert model.result_.converged
         assert model.result_.constraint_C_eq is not None
 
     def test_fixed_gamma_zero_equals_unscaled_fit(

@@ -443,7 +443,10 @@ def test_budget_one_records_a_single_start(solver, data):
     assert diag.budget == 1 and diag.radii == (0.0,)
     assert diag.statuses == ("verified",) and diag.starts_not_run == 0
     assert diag.runner_up_gap is None and diag.distinct_verified_objectives == 1
-    assert diag.objectives[0] == pytest.approx(-result.log_likelihood, rel=1e-12)
+    # Objectives precede the polish of the selected point (SearchDiagnostics);
+    # auglag's active-set polish moves the NLL at its KKT-floor level.
+    raw = fit(kwargs, solver=solver, random_state=0, polish=False)
+    assert diag.objectives[0] == pytest.approx(-raw.log_likelihood, rel=1e-12)
 
 
 def test_budget_one_draws_nothing_before_failure_retries(data):

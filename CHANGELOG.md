@@ -8,6 +8,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **auglag fits are polished on their active set** (ADR 0008). The old polish
+  ran trust-ncg only on interior fits and stopped at SciPy's `gtol = 1e-4`.
+  Every auglag fit is now polished by null-space Newton on its active rows: the
+  equality rows (`lower` / `upper`, `fixed_params`, profile pins) and the
+  inequality rows within `1e-6` of their boundary. Nonlinear scaled support
+  rows contribute curvature to the Lagrangian Hessian. The polish stops when
+  its next Newton step is negligible, never on a gradient tolerance, and
+  releases or adds rows on their multiplier signs and a ratio test. Only a
+  converged polish is offered. It competes under the restart ranking: within a
+  verification class its NLL may exceed auglag's by the first-order cost of
+  putting auglag's active rows exactly on their boundaries, plus `1e-12` nats
+  per unit weight. Accepted points report diagnostics with the polish's
+  multipliers in force. `polish=False` disables it; SLSQP and trust-constr are
+  unchanged.
+  - **R parity no longer depends on the start.** Every start-sensitivity case
+    matches R from all 11 starts (worst ratio 0.035, previously up to 2.2).
+    The β-pinned exponential shift/scale fit is back at `rtol = 1e-6` on θ.
+  - **Pins hold exactly**, instead of to auglag's feasibility tolerance.
+  - **Intentional status and value changes.** θ can move by up to about 1e-5
+    along flat directions; the log-likelihood changes by no more than the
+    feasibility price. Fits auglag left unverified can become verified: the
+    default scaled Coxph fit goes from stationarity 2.4e-2 (rejected) to
+    7e-17, matching SLSQP and trust-constr. An auglag run whose inner solver
+    failed can be verified after the polish; `raw_success` and the message
+    keep the failure. Search diagnostics still record each start's
+    pre-polish objective.
+  - **What stays unverified.** On the truncated witness, auglag's only usable
+    start lies in a valley with reduced curvature 8e-12, where a gradient
+    test would pass. The polish never settles there and offers nothing, so
+    the fit stays unverified. A working set whose rows cannot all be tight is
+    left unpolished.
+  - **Cost.** Over the suite's 2,387 auglag fits the polish costs 2.3 s in
+    total (median 0.6 ms). An exponential fit with 10,000 working support rows
+    costs 9 ms.
+  - The analytical shift Hessian inside a fit no longer re-resolves the base
+    distribution (`_hessian_from_dist`). (#177)
+
 - **Truncated fits now run a five-start search by default** (ADR 0007). This
   is an intentional default change with no deprecation period: a deprecation
   period would keep returning silently worse distributions. The truncation
