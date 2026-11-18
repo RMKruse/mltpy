@@ -120,8 +120,11 @@ class OptimizerConfig:
         perturbs failure-retry starts, so repeated fits with the same config
         and data are bit-identical.
         If a :class:`numpy.random.Generator`, it is used directly.
-        If ``None`` (default), a fresh seed is drawn for each fit and recorded
-        in :attr:`OptimizationResult.random_seed` for replay on the same platform.
+        If ``None``, a fresh seed is drawn for each fit and recorded in
+        :attr:`OptimizationResult.random_seed` for replay on the same platform.
+        If ``"auto"`` (default), truncated fits (see ``search_budget``) use
+        the fixed seed ``0``, so they are reproducible by default; every
+        other fit draws a fresh seed, as with ``None``.
     auglag_options:
         :class:`~mltpy._auglag.AugLagOptions` controlling the PHR outer loop.
         Only consulted when ``solver="auglag"``; ignored otherwise.  ``None``
@@ -178,11 +181,28 @@ class OptimizerConfig:
         there is no early stopping. Start 1 is the deterministic package
         start. Starts ``k = 2, …, K`` are seeded perturbations at radii
         ``0.1, 0.1, 1, 1`` (repeating), applied to every free entry of θ and
-        projected onto every constraint. A start that no draw can make
-        feasible within 100 draws is reported as not run; it is never replaced
-        and never a candidate. Verified candidates win, then the lowest
-        original NLL; :attr:`OptimizationResult.search` reports the search.
-        The default ``1`` reproduces the single-start fit exactly.
+        projected onto every constraint. They draw from a child stream
+        spawned from the seed, so failure retries are those of ``K = 1``. A
+        start that no draw can make feasible within 100 draws is reported as
+        not run; it is never replaced and never a candidate. Verified
+        candidates win, then the lowest original NLL;
+        :attr:`OptimizationResult.search` reports the search.
+        ``1`` reproduces the single-start fit exactly. ``"auto"`` (default)
+        is ``5`` for truncated fits and ``1`` otherwise. A fit is truncated
+        when some row with positive weight has a finite truncation bound.
+
+    Notes
+    -----
+    **Truncated fits search by default** (ADR 0007). The truncation
+    normaliser ``−log(F(h(b)) − F(h(a)))`` breaks the convexity that
+    log-concave shift likelihoods otherwise have, and truncated fits have
+    certified competing local minima. Their default is therefore a best-of-5
+    search with a fixed seed. It is about five times as costly as one start,
+    and it may return a different, better verified θ than earlier releases.
+    No finite search proves a global optimum. When the verified candidates
+    hold two or more distinct objective values, ``fit()`` emits
+    :class:`~mltpy.model.CompetingSolutionsWarning`. Set
+    ``search_budget=1`` for the single-start fit.
     """
 
     solver: Literal["auglag", "slsqp", "trust-constr"] = "auglag"
@@ -191,13 +211,13 @@ class OptimizerConfig:
     max_restarts: int = 3
     use_gradient: bool = True
     verbose: bool = False
-    random_state: int | np.random.Generator | None = None
+    random_state: int | np.random.Generator | Literal["auto"] | None = "auto"
     auglag_options: AugLagOptions | None = None
     lower: float | None = None
     upper: float | None = None
     polish: bool = True
     fixed_params: dict[int, float] | None = None
-    search_budget: int = 1
+    search_budget: int | Literal["auto"] = "auto"
 
 
 StartStatus = Literal["verified", "unverified", "unusable", "failed", "not run"]
@@ -292,6 +312,11 @@ _MAX_START_DRAWS = 100
 _START_FEASIBILITY_TOL = 1e-12
 # Verified objectives closer than this, per unit weight, are one value.
 _DISTINCT_OBJECTIVE_TOL = 1e-4
+# Default search budget of a truncated fit (#184 decision 3, ADR 0007).
+_TRUNCATED_SEARCH_BUDGET = 5
+# Seed of a truncated fit under ``random_state="auto"`` (#184 decision 8). Fixed
+# before any evidence was consulted; it is not tuned to a witness (ADR 0007).
+_DEFAULT_SEARCH_SEED = 0
 
 
 @dataclass
@@ -344,6 +369,18 @@ class _Search:
 def _search_radius(k: int) -> float:
     """Radius of exploration start ``k + 1`` (``k ≥ 1``; start 1 is unperturbed)."""
     return _SEARCH_RADII[(k - 1) % len(_SEARCH_RADII)]
+
+
+def _exploration_rng(rng: np.random.Generator, budget: int) -> np.random.Generator:
+    """The generator that draws exploration starts ``2, …, K``.
+
+    For ``K > 1`` it is a child spawned from ``rng``. Spawning leaves the
+    stream of ``rng`` untouched, so the failure retries draw exactly the
+    perturbations they draw at ``K = 1``: a search never loses a retry that
+    the single-start fit would make (#209). ``K = 1`` spawns nothing.
+    ``Generator.spawn`` needs NumPy ≥ 1.25, which Python ≥ 3.12 implies.
+    """
+    return rng.spawn(1)[0] if budget > 1 else rng
 
 
 def _draw_starts(
@@ -991,25 +1028,120 @@ def _initial_theta(
 
 
 def _validate_search_budget(budget: object) -> None:
-    """Require an integer search budget ``K ≥ 1``.
+    """Require ``"auto"`` or an integer search budget ``K ≥ 1``.
 
     Raises
     ------
     TypeError
-        If ``budget`` is not an integer (``bool`` included).
+        If ``budget`` is neither ``"auto"`` nor an integer (``bool`` included).
     ValueError
         If ``budget < 1``.
     """
+    if isinstance(budget, str) and budget == "auto":
+        return
     if isinstance(budget, bool) or not isinstance(budget, int | np.integer):
         raise TypeError(
             "OptimizerConfig.search_budget must be an integer number of "
-            f"exploration starts; got {type(budget).__name__} {budget!r}."
+            f'exploration starts or "auto"; got {type(budget).__name__} '
+            f"{budget!r}."
         )
     if budget < 1:
         raise ValueError(
             "OptimizerConfig.search_budget must be at least 1 (the package "
             f"start); got {budget}."
         )
+
+
+def _validate_random_state(random_state: object) -> None:
+    """Reject strings other than ``"auto"`` for ``random_state``.
+
+    Raises
+    ------
+    TypeError
+        If ``random_state`` is a string other than ``"auto"``.
+    """
+    if isinstance(random_state, str) and random_state != "auto":
+        raise TypeError(
+            "OptimizerConfig.random_state must be an int, a numpy Generator, "
+            f'None or "auto"; got str {random_state!r}.'
+        )
+
+
+def _is_truncated_fit(
+    y: NDArray[np.float64] | CensoredData, weights: NDArray[np.float64] | None
+) -> bool:
+    """Whether some positive-weight row of ``y`` has a finite truncation bound.
+
+    Only such rows add the normaliser ``−log(F(h(b)) − F(h(a)))`` to the
+    objective; infinite bounds and zero-weight rows contribute nothing, so
+    without one the fit keeps the convexity of the untruncated likelihood.
+    """
+    if not isinstance(y, CensoredData):
+        return False
+    finite = np.zeros(y.n, dtype=bool)
+    for bound in (y.trunc_lower, y.trunc_upper):
+        if bound is not None:
+            finite |= np.isfinite(bound)
+    if weights is not None:
+        finite &= weights > 0
+    return bool(finite.any())
+
+
+def _resolve_search(
+    config: OptimizerConfig, truncated: bool
+) -> tuple[OptimizerConfig, int | None]:
+    """Replace ``"auto"`` and ``None`` in ``config``; return it and the seed.
+
+    ``search_budget="auto"`` becomes ``5`` for a truncated fit and ``1``
+    otherwise. ``random_state="auto"`` becomes :data:`_DEFAULT_SEARCH_SEED`
+    for a truncated fit and ``None`` otherwise; ``None`` then becomes a
+    freshly drawn seed. The returned seed is ``None`` only for a Generator.
+    """
+    budget = config.search_budget
+    if isinstance(budget, str):
+        budget = _TRUNCATED_SEARCH_BUDGET if truncated else 1
+    seed = config.random_state
+    if isinstance(seed, str):
+        seed = _DEFAULT_SEARCH_SEED if truncated else None
+    if seed is None:
+        seed = cast(int, np.random.SeedSequence().entropy)
+    config = replace(config, search_budget=int(budget), random_state=seed)
+    return config, None if isinstance(seed, np.random.Generator) else seed
+
+
+def _resolved_budget(config: OptimizerConfig) -> int:
+    """The search budget of a config that :func:`_resolve_search` resolved.
+
+    Raises
+    ------
+    RuntimeError
+        If ``search_budget`` is still ``"auto"`` (an internal ordering error).
+    """
+    if isinstance(config.search_budget, str):
+        raise RuntimeError(
+            'search_budget="auto" reached the search unresolved; expected an '
+            "integer from _resolve_search."
+        )
+    return int(config.search_budget)
+
+
+def _search_rng(config: OptimizerConfig) -> np.random.Generator:
+    """The search RNG of a config that :func:`_resolve_search` resolved.
+
+    Raises
+    ------
+    RuntimeError
+        If ``random_state`` is still ``"auto"`` (an internal ordering error).
+    """
+    state = config.random_state
+    if isinstance(state, np.random.Generator):
+        return state
+    if isinstance(state, str):
+        raise RuntimeError(
+            'random_state="auto" reached the search unresolved; expected a '
+            "seed from _resolve_search."
+        )
+    return np.random.default_rng(state)
 
 
 def _validate_parameter_pins(
@@ -1343,7 +1475,8 @@ def optimize(
     Raises
     ------
     TypeError
-        If ``config.search_budget`` is not an integer.
+        If ``config.search_budget`` is neither an integer nor ``"auto"``, or
+        ``config.random_state`` is a string other than ``"auto"``.
     ValueError
         If weights are invalid, ``config.search_budget < 1``, or boundary and
         fixed-parameter pins are nonfinite, out of range or inconsistent with
@@ -1418,15 +1551,9 @@ def _optimize(
     if config is None:
         config = OptimizerConfig()
     _validate_search_budget(config.search_budget)
-    if config.random_state is None:
-        config = replace(
-            config, random_state=cast(int, np.random.SeedSequence().entropy)
-        )
-    random_seed = (
-        None
-        if isinstance(config.random_state, np.random.Generator)
-        else config.random_state
-    )
+    _validate_random_state(config.random_state)
+    # ADR 0007: a truncated fit searches K = 5 starts with a fixed seed.
+    config, random_seed = _resolve_search(config, _is_truncated_fit(y, weights))
 
     if isinstance(basis, InteractionBasis):
         if scaling is not None and base_distribution == "exponential":
@@ -1477,10 +1604,7 @@ def _optimize(
     _validate_parameter_pins(config, n_params, total_params)
     nonneg_lower = base_distribution == "exponential"
 
-    if isinstance(config.random_state, np.random.Generator):
-        rng = config.random_state
-    else:
-        rng = np.random.default_rng(config.random_state)
+    rng = _search_rng(config)
 
     # Exponential support rows read θ_b[0] + x_i·β ≥ −offset_i (issue #160).
     # At the default β = 0 they all hold once θ_b[0] ≥ c = max(0,
@@ -1570,8 +1694,8 @@ def _optimize(
     search = _Search(
         perturbed=_draw_starts(
             center,
-            config.search_budget,
-            rng,
+            _resolved_budget(config),
+            _exploration_rng(rng, _resolved_budget(config)),
             lambda t: _project_shift_start(t, n_params, pins, cm),
             lambda t: primal_violation(t, cm, anchor) <= _START_FEASIBILITY_TOL,
         ),
@@ -2016,10 +2140,7 @@ def _optimize_interaction(
     Theta_init = lift_to_support(np.outer(np.linspace(0.0, 1.0, p), np.ones(q)))
     theta_init = np.concatenate([Theta_init.ravel(), np.zeros(q_s, dtype=np.float64)])
 
-    if isinstance(config.random_state, np.random.Generator):
-        rng = config.random_state
-    else:
-        rng = np.random.default_rng(config.random_state)
+    rng = _search_rng(config)
 
     # The dense Kronecker designs a(y)⊗b(x) and a'(y)⊗b(x) do not depend on θ:
     # build them once and share them across every objective, gradient,
@@ -2096,8 +2217,8 @@ def _optimize_interaction(
     search = _Search(
         perturbed=_draw_starts(
             theta_init,
-            config.search_budget,
-            rng,
+            _resolved_budget(config),
+            _exploration_rng(rng, _resolved_budget(config)),
             project,
             lambda t: primal_violation(t, cm, theta_init) <= _START_FEASIBILITY_TOL,
         ),

@@ -28,8 +28,14 @@ distribution, then routes to one of three sibling helpers:
   `_interaction_scipy`.
 
 All four solver paths share `_restart_loop`. It first runs every exploration
-start of the search budget `OptimizerConfig.search_budget` (K, default 1):
-`theta_init`, then the starts in `_Search.perturbed`. No start ends exploration
+start of the search budget `OptimizerConfig.search_budget` (K):
+`theta_init`, then the starts in `_Search.perturbed`. `_optimize` resolves
+the `"auto"` defaults first (`_resolve_search`, ADR 0007): a truncated fit
+(`_is_truncated_fit`: a positive-weight row with a finite truncation bound)
+gets K = 5 and seed `_DEFAULT_SEARCH_SEED = 0`; every other fit gets K = 1
+and a fresh recorded seed. Solver paths read the resolved values only through
+`_resolved_budget` and `_search_rng`. `fit()` raises
+`CompetingSolutionsWarning` when `distinct_verified_objectives ≥ 2`. No start ends exploration
 early. Only when none of them is verified do failure retries go through
 `perturb_fn` up to `max_restarts`. A `LinAlgError` is caught and that attempt
 skipped. Every candidate is rescored using original NLL and
@@ -46,8 +52,11 @@ returned with `converged=False`; if none is usable, `RuntimeError` names the
 attempt count and last failure. There is no fallback fitted solution.
 
 Exploration starts (#208, contract: decisions 3–8 of #184) are drawn before the
-solver path runs, in `_optimize` (shift) and `_optimize_interaction`, from the
-fit's RNG. Start `k + 1` is `center + r_k·z`, `z ~ N(0, I)` over all of θ, with
+solver path runs, in `_optimize` (shift) and `_optimize_interaction`, from a
+child generator spawned from the fit's RNG (`_exploration_rng`, #209). Spawning
+leaves the fit's own stream untouched, so the failure retries after K starts
+draw exactly the K = 1 retries; with a shared stream, starts shifted the
+retries, and one corpus fit lost the retry that verified it. Start `k + 1` is `center + r_k·z`, `z ~ N(0, I)` over all of θ, with
 `r_k` cycling through the audit radii `0.1, 0.1, 1, 1`. The shift projection
 (`_project_shift_start`) sets every pin, sorts θ_b and clips it between the
 θ_b pins, and, when θ_b has no pin, raises θ_b by the smallest shift that
@@ -60,7 +69,7 @@ are bit-identical to the single-start loop). The package start always runs, as
 before, without a feasibility check of its own. `_Search.records` holds each
 start's radius, point, status and original NLL; `OptimizationResult.search`
 summarises them as `SearchDiagnostics`. The five-start default for truncated
-fits, its warning and its fixed default seed are #209.
+fits, its warning and its fixed default seed are #209 (ADR 0007).
 
 The `random_state` plumbing and the `ConvergenceWarning` semantics are shared by
 all paths. With `random_state=None`, `optimize()` draws a fresh integer seed

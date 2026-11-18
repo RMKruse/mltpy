@@ -661,7 +661,7 @@ class TestOptimizeReproducibility:
         first = optimize(make_basis(), simple_data(), config=cfg)
         second = optimize(make_basis(), simple_data(), config=cfg)
         assert first.random_seed != second.random_seed
-        assert cfg.random_state is None
+        assert cfg.random_state == "auto"  # untruncated "auto" draws (#209)
 
     @pytest.mark.parametrize("interaction", [False, True])
     def test_all_failed_attempts_raise(self, monkeypatch, interaction):

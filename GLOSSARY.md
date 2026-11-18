@@ -40,6 +40,19 @@ search. It is not a global optimum, and `converged=True` still means verified
 local first-order convergence.
 _Avoid_: Global optimum, global minimum
 
+**Truncated fit**:
+A fit in which some row with positive weight has a finite truncation bound, so
+the objective carries the non-convex normaliser `−log(F(h(b)) − F(h(a)))`. Its
+search budget defaults to 5 with a fixed seed; every other fit defaults to 1.
+_Avoid_: Censored fit
+
+**Competing solutions**:
+One search's verified candidates hold two or more distinct objective values,
+more than 1e-4 nats per unit weight apart. They are competing local minima or
+weakly identified directions, and the evidence does not say which. A repeated
+best basin does not hide a worse one: the test is not the runner-up gap.
+_Avoid_: Multiple optima (claims more than is known)
+
 **Inconclusive solution validity**:
 The available independent evidence cannot establish whether a fitted point meets
 the applicable validity requirements. It establishes neither acceptance nor a

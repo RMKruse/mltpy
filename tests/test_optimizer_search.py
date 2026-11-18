@@ -9,11 +9,12 @@ from numpy.linalg import LinAlgError
 from numpy.testing import assert_array_equal
 
 import mltpy.optimizer as opt
-from mltpy import MLT, SearchDiagnostics
+from mltpy import MLT, CompetingSolutionsWarning, ConvergenceWarning, SearchDiagnostics
 from mltpy._convergence import primal_violation
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.constraints import build_constraint_matrices
 from mltpy.optimizer import OptimizerConfig, optimize
+from mltpy.variables import CensoredData, CensoringType
 
 SOLVERS = ["auglag", "slsqp", "trust-constr"]
 
@@ -148,8 +149,10 @@ def starts(k):
 # ---------------------------------------------------------------------------
 
 
-def test_default_budget_is_one():
-    assert OptimizerConfig().search_budget == 1
+def test_default_budget_and_seed_are_auto():
+    """K and the seed resolve per fit from truncation (#209)."""
+    config = OptimizerConfig()
+    assert config.search_budget == "auto" and config.random_state == "auto"
 
 
 @pytest.mark.parametrize("budget", [2.0, True, "5", None])
@@ -460,6 +463,44 @@ def test_budget_one_draws_nothing_before_failure_retries(data):
     assert seen and seen[0] == fresh
 
 
+@pytest.mark.parametrize("name", ["plain", "interaction"])
+def test_failure_retries_do_not_depend_on_the_budget(name, data):
+    """Starts draw from a spawned stream; retries keep the seed's own (#209).
+
+    The failure retries after K = 5 unverified starts are the K = 1 retries,
+    so a search never loses a retry that the single-start fit would make.
+    """
+    kwargs, extra = design(name, data)
+    real = opt._restart_loop
+    retries = {}
+    for budget in (1, 5):
+        seen = []
+
+        def spy(theta_init, config, perturb_fn, *args, seen=seen, **kw):
+            def recorded(theta):
+                out = perturb_fn(theta)
+                seen.append(out.copy())
+                return out
+
+            return real(theta_init, config, recorded, *args, **kw)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(opt, "_restart_loop", spy)
+            fit(
+                kwargs,
+                solver="slsqp",
+                max_iter=2,
+                max_restarts=2,
+                search_budget=budget,
+                random_state=9,
+                **extra,
+            )
+        retries[budget] = seen
+    assert len(retries[1]) == len(retries[5]) == 2
+    for a, b in zip(retries[1], retries[5], strict=True):
+        assert_array_equal(a, b)
+
+
 # ---------------------------------------------------------------------------
 # Reproducibility
 # ---------------------------------------------------------------------------
@@ -526,3 +567,274 @@ def test_profile_refits_run_a_single_start(data):
         model.confint(type="profile", parm=[4])
     assert calls and all(c.search_budget == 1 for c in calls)
     assert all(c.fixed_params is not None for c in calls)
+
+
+# ---------------------------------------------------------------------------
+# Truncated default (#209)
+# ---------------------------------------------------------------------------
+
+# Lower verified F = NLL / n of the witness (#180, basins.json).
+WITNESS_F = -0.335036629398
+# Upper verified basin SLSQP reaches from the package start alone.
+WITNESS_SHALLOW_F = -0.302663677622
+
+
+def truncated(y, lower=0.01, upper=0.99):
+    n = len(y)
+    return CensoredData(
+        exact=y.copy(),
+        lower=y.copy(),
+        upper=y.copy(),
+        trunc_lower=None if lower is None else np.full(n, lower),
+        trunc_upper=None if upper is None else np.full(n, upper),
+    )
+
+
+@pytest.fixture(scope="module")
+def witness():
+    """``features_27_s1`` of the mandatory solver corpus, rebuilt from its seed.
+
+    Covariate-free, two-sided truncation at ``[0.01, 0.99]``, offset 0.3,
+    normal link, Bernstein order 4. It has two certified regular local minima
+    (``research/solver-mandatory-corpus/basins.json``).
+    """
+    rng = np.random.default_rng(1)
+    n = 100
+    X = rng.normal(size=(n, 2)) * 0.5
+    latent = 1 / (1 + np.exp(-(X[:, 0] + rng.logistic(size=n)) / 2))
+    return SimpleNamespace(y=truncated(0.05 + 0.9 * latent), offset=np.full(n, 0.3))
+
+
+def fit_witness(witness, solver, **config):
+    model = MLT(
+        order=4,
+        support=(0.0, 1.0),
+        optimizer_config=OptimizerConfig(solver=solver, **config),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model.fit(witness.y, offset=witness.offset)
+    competing = [w for w in caught if w.category is CompetingSolutionsWarning]
+    return model.result_, -model.result_.log_likelihood / 100, competing
+
+
+def truncated_kwargs(data, lower=0.01, upper=0.99):
+    basis = BernsteinBasis(order=4, support=(0.0, 1.0))
+    return dict(basis=basis, y=truncated(data.y, lower, upper))
+
+
+@pytest.mark.parametrize(("lower", "upper"), [(0.01, 0.99), (0.01, None), (None, 0.99)])
+def test_truncated_fit_defaults_to_five_starts(lower, upper, data):
+    result = fit(truncated_kwargs(data, lower, upper))
+    assert result.search.budget == 5
+    assert result.search.radii == (0.0, 0.1, 0.1, 1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    "name", ["plain", "covariates_pins", "exponential_offset", "interaction"]
+)
+def test_untruncated_fit_defaults_to_one_start(name, data):
+    kwargs, extra = design(name, data)
+    assert fit(kwargs, **extra).search.budget == 1
+
+
+def test_censored_untruncated_fit_defaults_to_one_start(data):
+    b = BernsteinBasis(order=4, support=(0.0, 1.0))
+    y = CensoredData.right_censored(data.y, data.y > 0.8)
+    result = fit(dict(basis=b, y=y, censoring=CensoringType.RIGHT))
+    assert result.search.budget == 1
+
+
+@pytest.mark.parametrize("where", ["infinite", "zero_weight"])
+def test_truncation_without_a_normaliser_is_not_covered(where, data):
+    """Infinite bounds, or finite bounds only on zero-weight rows, keep F convex."""
+    b = BernsteinBasis(order=4, support=(0.0, 1.0))
+    n = len(data.y)
+    weights = None
+    if where == "infinite":
+        y = truncated(data.y, -np.inf, np.inf)
+    else:
+        lower = np.full(n, -np.inf)
+        lower[0] = 0.01
+        y = CensoredData(
+            exact=data.y.copy(),
+            lower=data.y.copy(),
+            upper=data.y.copy(),
+            trunc_lower=lower,
+        )
+        weights = np.ones(n)
+        weights[0] = 0.0
+    result = fit(dict(basis=b, y=y, weights=weights))
+    assert result.search.budget == 1
+
+
+@pytest.mark.parametrize("budget", [1, 3])
+def test_explicit_budget_overrides_the_truncated_default(budget, data):
+    result = fit(truncated_kwargs(data), search_budget=budget)
+    assert result.search.budget == budget
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_truncated_default_seed_is_fixed_and_replays(solver, data):
+    kwargs = truncated_kwargs(data)
+    first = fit(kwargs, solver=solver)
+    second = fit(kwargs, solver=solver)
+    assert first.random_seed == opt._DEFAULT_SEARCH_SEED
+    assert_array_equal(first.theta, second.theta)
+    for a, b in zip(first.search.starts, second.search.starts, strict=True):
+        assert_array_equal(a, b)
+    explicit = fit(kwargs, solver=solver, random_state=opt._DEFAULT_SEARCH_SEED)
+    assert_array_equal(first.theta, explicit.theta)
+
+
+def test_explicit_none_seed_draws_and_records_on_a_truncated_fit(data):
+    kwargs = truncated_kwargs(data)
+    first = fit(kwargs, solver="slsqp", random_state=None)
+    second = fit(kwargs, solver="slsqp", random_state=None)
+    assert isinstance(first.random_seed, int)
+    assert first.random_seed != second.random_seed
+    replay = fit(kwargs, solver="slsqp", random_state=first.random_seed)
+    assert_array_equal(first.theta, replay.theta)
+    for a, b in zip(first.search.starts, replay.search.starts, strict=True):
+        assert_array_equal(a, b)
+
+
+def test_untruncated_auto_seed_is_drawn_and_recorded(data):
+    kwargs, _ = design("plain", data)
+    seeds = {fit(kwargs).random_seed for _ in range(3)}
+    assert all(isinstance(s, int) for s in seeds) and len(seeds) == 3
+
+
+@pytest.mark.parametrize("seed", ["fixed", "", "AUTO"])
+def test_unknown_random_state_string_raises_type_error(seed, data):
+    kwargs, _ = design("plain", data)
+    with pytest.raises(TypeError, match="random_state must be"):
+        fit(kwargs, random_state=seed)
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+@pytest.mark.parametrize("name", ["plain", "covariates_pins", "interaction"])
+def test_untruncated_default_is_the_single_start_fit(solver, name, data):
+    """Convex fits keep one start: the result equals an explicit K = 1 fit."""
+    kwargs, extra = design(name, data)
+    default = fit(kwargs, solver=solver, **extra)
+    single = fit(kwargs, solver=solver, search_budget=1, random_state=0, **extra)
+    assert default.search.budget == 1 and default.n_restarts == 0
+    assert_array_equal(default.theta, single.theta)
+    assert default.n_iter == single.n_iter
+
+
+def test_witness_trust_constr_default_reaches_the_lower_basin_and_warns(witness):
+    result, F, competing = fit_witness(witness, "trust-constr")
+    assert result.converged and result.search.budget == 5
+    assert F == pytest.approx(WITNESS_F, abs=1e-8)
+    assert result.search.distinct_verified_objectives >= 2
+    assert len(competing) == 1
+    message = str(competing[0].message)
+    assert "competing local minima or weakly identified directions" in message
+
+
+def test_witness_slsqp_default_is_no_worse_than_one_start(witness):
+    """SLSQP misses the lower basin around the package start (ADR 0007)."""
+    single, F1, _ = fit_witness(witness, "slsqp", search_budget=1)
+    result, F, competing = fit_witness(witness, "slsqp")
+    assert single.converged and result.converged
+    assert F1 == pytest.approx(WITNESS_SHALLOW_F, abs=1e-8)
+    assert F <= F1 + 1e-12
+    diag = result.search
+    assert diag.budget == 5 and diag.verified_candidates >= 2
+    verified = [o for o, s in zip(diag.objectives, diag.statuses) if s == "verified"]
+    assert -result.log_likelihood == pytest.approx(min(verified), rel=1e-12)
+    assert len(competing) == (1 if diag.distinct_verified_objectives >= 2 else 0)
+
+
+def test_witness_auglag_default_never_reports_a_false_pass(witness):
+    """auglag fails on the witness through likelihood-domain defects (#182).
+
+    The contract reports such failures separately and never counts them as a
+    pass: the default either verifies a point no worse than the shallow basin
+    or returns ``converged=False`` with a ``ConvergenceWarning``.
+    """
+    with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
+        fit_witness(witness, "auglag", search_budget=1)
+    model = MLT(
+        order=4,
+        support=(0.0, 1.0),
+        optimizer_config=OptimizerConfig(solver="auglag"),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model.fit(witness.y, offset=witness.offset)
+    result = model.result_
+    if result.converged:
+        assert -result.log_likelihood / 100 <= WITNESS_SHALLOW_F + 1e-8
+    else:
+        assert any(w.category is ConvergenceWarning for w in caught)
+
+
+def test_no_competing_warning_with_one_verified_objective(data):
+    model = MLT(
+        order=3,
+        support=(0.0, 1.0),
+        optimizer_config=OptimizerConfig(search_budget=5, random_state=0),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", CompetingSolutionsWarning)
+        model.fit(data.y, X=data.X[:, :1])
+    assert model.result_.search.distinct_verified_objectives == 1
+
+
+@pytest.mark.parametrize(
+    ("objectives", "warns"),
+    [
+        ((-10.0, -10.0, -9.0), True),  # repeated best basin; runner-up gap 0
+        ((-10.0, -10.0 + 5e-5, np.nan), False),  # one basin within 1e-4
+    ],
+)
+def test_competing_warning_follows_distinct_objectives(objectives, warns, data):
+    real = opt.optimize
+
+    def patched(*args, **kwargs):
+        result = real(*args, **kwargs)
+        records = [
+            (0.0, None, "verified" if np.isfinite(o) else "unusable", o)
+            for o in objectives
+        ]
+        result.search = opt._Search(weight_sum=1.0, records=records).diagnostics()
+        return result
+
+    model = MLT(order=3, support=(0.0, 1.0))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("mltpy.model.optimize", patched)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            model.fit(data.y)
+    competing = [w for w in caught if w.category is CompetingSolutionsWarning]
+    assert len(competing) == (1 if warns else 0)
+    if warns:
+        # Gap 1 nat over the fit's total weight n = 40.
+        assert "lies 0.025 nats per unit weight above" in str(competing[0].message)
+
+
+R_TRUNC = ["ll_trunc_y", "ll_trunc_event", "ll_trunc_lower", "ll_trunc_ll"]
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_r_left_truncated_fixture_default_matches_or_beats_r(solver):
+    """Parity rule (#184 decision 9): match R or a strictly lower verified NLL."""
+    import pathlib
+
+    ref = pathlib.Path(__file__).parent.parent / "reference"
+    y, event, lower, ll_r = (np.loadtxt(ref / f"{name}.txt") for name in R_TRUNC)
+    cd = CensoredData.left_truncated(y, lower, censored=event == 0)
+    model = MLT(
+        order=4,
+        support=(0.0, 1.0),
+        censoring=CensoringType.RIGHT,
+        optimizer_config=OptimizerConfig(solver=solver),
+    ).fit(cd)
+    result = model.result_
+    assert result.converged and result.search.budget == 5
+    ll = result.log_likelihood
+    matches = np.isclose(ll, float(ll_r), rtol=1e-6, atol=1e-10)
+    assert matches or ll > float(ll_r), (ll, float(ll_r))

@@ -25,6 +25,7 @@ from mltpy.likelihood import (
 from mltpy.model import (
     MLT,
     AnovaResult,
+    CompetingSolutionsWarning,
     ConditionalTransformationModel,
     ConvergenceWarning,
     NotFittedError,
@@ -62,6 +63,7 @@ __all__ = [
     # Exceptions / warnings
     "NotFittedError",
     "ConvergenceWarning",
+    "CompetingSolutionsWarning",
     "InfeasibleParameterError",
     # Data types
     "CensoredData",

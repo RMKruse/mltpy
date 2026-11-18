@@ -8,7 +8,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
-- New `OptimizerConfig.search_budget` (K, default 1): the number of exploration
+- **Truncated fits now run a five-start search by default** (ADR 0007). This
+  is an intentional default change with no deprecation period: a deprecation
+  period would keep returning silently worse distributions. The truncation
+  normaliser breaks the convexity of log-concave shift likelihoods, and
+  truncated fits have certified competing local minima, which the single
+  start missed because its raw success suppressed every retry.
+  `OptimizerConfig.search_budget` and `OptimizerConfig.random_state` now
+  default to `"auto"`. A fit in which some positive-weight row has a finite
+  truncation bound runs K = 5 starts with the fixed seed 0. Every other fit
+  runs K = 1 and draws a fresh seed, as before, with unchanged results and
+  cost. An explicit integer K or seed, or `random_state=None` (a fresh,
+  recorded seed), overrides the defaults; other strings raise `TypeError`.
+  Existing truncated fits may return a different, better verified θ, take
+  about five times as long, and warn. The new public
+  `CompetingSolutionsWarning` is emitted by `fit()` when the search finds two
+  or more distinct verified objective values (more than 1e-4 nats per unit
+  weight apart). It describes them as "competing local minima or weakly
+  identified directions", without claiming which. Exploration starts now draw
+  from a child stream spawned from the seed, so the failure retries after K
+  starts are exactly the K = 1 retries (K = 1 fits are unchanged; explicit-seed
+  starts for K > 1 differ from the #208 draws). On the R left-truncated,
+  right-censored reference fit every solver matches R's log-likelihood or
+  exceeds it. Around the package start SLSQP still misses the lower basin of
+  the audit witness (11 of 100 seeds reach it); this is a recorded limitation,
+  not a tuned seed. On the 62 truncated corpus cases with competing
+  objectives, misses fall from 19 to 10 (SLSQP), 15 to 9 (trust-constr) and
+  35 to 28 (auglag); no case regresses to a worse verified objective or newly
+  raises. Peak memory is unchanged and time grows 1.7–8.3×. (#209)
+
+- New `OptimizerConfig.search_budget` (K): the number of exploration
   starts a fit always runs, with no early stopping. Start 1 is the package
   start. The others are seeded perturbations of every free entry of θ at radii
   0.1, 0.1, 1 and 1 (repeating), projected onto the pins, monotonicity and
@@ -21,8 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   verified candidates, the distinct verified objectives (1e-4 nats per unit
   weight apart) and the exact gap to the runner-up; with `random_seed` it
   replays the search bit-identically. K = 1 reproduces earlier fits bit for
-  bit, and profile refits always use K = 1. No default changes here; the
-  truncated-fit default is a separate change. (#208)
+  bit, and profile refits always use K = 1. Its default is set by the
+  truncated-fit entry above. (#208)
 
 - Profile-likelihood refits must pass the gate. `confint(type="profile")` uses
   a pinned refit only if its log-likelihood is finite and it is verified

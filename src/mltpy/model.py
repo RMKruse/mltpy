@@ -55,7 +55,13 @@ from mltpy.likelihood import (
 from mltpy.likelihood import (
     score_matrix as _score_matrix,
 )
-from mltpy.optimizer import OptimizationResult, OptimizerConfig, _optimize, optimize
+from mltpy.optimizer import (
+    _DISTINCT_OBJECTIVE_TOL,
+    OptimizationResult,
+    OptimizerConfig,
+    _optimize,
+    optimize,
+)
 from mltpy.variables import CensoredData, CensoringType
 
 # ---------------------------------------------------------------------------
@@ -69,6 +75,26 @@ class NotFittedError(ValueError):
 
 class ConvergenceWarning(UserWarning):
     """Raised when the optimiser fails to converge within the allowed restarts."""
+
+
+class CompetingSolutionsWarning(UserWarning):
+    """Raised when a search finds two or more distinct verified objective values.
+
+    :meth:`ConditionalTransformationModel.fit` emits it when
+    :attr:`~mltpy.optimizer.SearchDiagnostics.distinct_verified_objectives`
+    is at least 2: some verified candidate lies more than ``1e-4`` nats per
+    unit weight above the best-known solution. The candidates are competing
+    local minima **or** weakly identified directions; the warning does not
+    claim which. The fit is still verified and returns the best-known
+    solution, the lowest NLL of this finite search, which is not certified
+    as a global optimum (ADR 0007).
+
+    Examples
+    --------
+    >>> import warnings
+    >>> from mltpy import CompetingSolutionsWarning
+    >>> warnings.simplefilter("error", CompetingSolutionsWarning)
+    """
 
 
 class _SupportAtomWarning(UserWarning):
@@ -161,6 +187,39 @@ _HP_REQUIRING_WHAT = frozenset({"density", "logdensity", "hazard", "loghazard"})
 
 # Maximum number of row indices listed in the exponential-support warning.
 _MAX_WARN_ROWS = 10
+
+
+def _warn_competing_solutions(result: OptimizationResult, weight_sum: float) -> None:
+    """Emit :class:`CompetingSolutionsWarning` for two or more verified basins.
+
+    The trigger is ``distinct_verified_objectives ≥ 2``, which holds exactly
+    when some verified NLL exceeds the best by more than ``1e-4·W``. It is not
+    the runner-up gap ``v₍₂₎ − v₍₁₎``, which is ``0`` whenever two starts reach
+    the best basin (#209). The message reports the gap from the best-known
+    solution to the nearest distinct verified objective, per unit weight ``W``.
+    """
+    search = result.search
+    if search is None or search.distinct_verified_objectives < 2:
+        return
+    verified = sorted(
+        value
+        for value, status in zip(search.objectives, search.statuses, strict=True)
+        if status == "verified"
+    )
+    best = verified[0]
+    gap = min(
+        v - best for v in verified if v - best > _DISTINCT_OBJECTIVE_TOL * weight_sum
+    )
+    warnings.warn(
+        f"The search found {search.distinct_verified_objectives} distinct verified "
+        f"objective values in {search.verified_candidates} verified candidates; "
+        f"the nearest lies {gap / weight_sum:.3g} nats per unit weight above the "
+        "best-known solution. They are competing local minima or weakly "
+        "identified directions. The fit returns the best-known solution, which "
+        "is not certified as the global optimum; see result_.search.",
+        CompetingSolutionsWarning,
+        stacklevel=3,
+    )
 
 
 def _shift_h_at_lower_end(
@@ -884,6 +943,9 @@ class ConditionalTransformationModel:
                 ConvergenceWarning,
                 stacklevel=2,
             )
+        _warn_competing_solutions(
+            result, float(n if weights_clean is None else np.sum(weights_clean))
+        )
 
         self.theta_ = result.theta
         self.result_ = result

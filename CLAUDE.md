@@ -122,11 +122,16 @@ __init__.py     sole public surface
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is
   experimental.
+- **Truncated fits** (a positive-weight row with a finite truncation bound)
+  default to a K = 5 search with seed 0; all other fits default to K = 1
+  (ADR 0007). Exploration starts use a spawned stream, so failure retries
+  never depend on K.
 
 ## Where the detail lives
 
-- `docs/adr/0001`–`0006`: interaction basis, scaling, scaling × interaction,
-  auglag stall, exponential support rule, objective translation invariance.
+- `docs/adr/0001`–`0007`: interaction basis, scaling, scaling × interaction,
+  auglag stall, exponential support rule, objective translation invariance,
+  truncated search default.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API and the exponential per-path map.
 - `docs/examples/01`–`07`: worked notebooks.
