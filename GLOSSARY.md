@@ -34,6 +34,19 @@ failure retries (`max_restarts`), which run only when no exploration start
 yields a verified candidate.
 _Avoid_: Restarts, retries (for exploration starts)
 
+**Failure retry**:
+A perturbed rerun from the package start, run only when no exploration start
+yields a verified candidate. The first verified retry ends them; raw solver
+success does not. Their number is `max_restarts`.
+_Avoid_: Exploration start, restart (for exploration starts)
+
+**Usable candidate**:
+A point returned by an optimisation attempt whose original NLL is finite and
+which passes the final feasibility check. Only usable candidates can be
+selected; a finite trial penalty never makes a point usable. When a fit has no
+usable candidate it fails explicitly rather than returning a fallback.
+_Avoid_: Valid fallback
+
 **Best-known solution**:
 The lowest original NLL among the verified candidates of one finite, recorded
 search. It is not a global optimum, and `converged=True` still means verified
