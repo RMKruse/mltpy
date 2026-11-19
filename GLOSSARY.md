@@ -47,6 +47,12 @@ selected; a finite trial penalty never makes a point usable. When a fit has no
 usable candidate it fails explicitly rather than returning a fallback.
 _Avoid_: Valid fallback
 
+**Unverified fit**:
+A returned fit without verified first-order convergence: its final certificate
+is rejected or inconclusive, but it is a usable candidate. A fit with no usable
+candidate raises instead of returning one.
+_Avoid_: Failed fit
+
 **Best-known solution**:
 The lowest original NLL among the verified candidates of one finite, recorded
 search. It is not a global optimum, and `converged=True` still means verified
