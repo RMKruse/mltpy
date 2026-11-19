@@ -65,3 +65,11 @@ The available independent evidence cannot establish whether a fitted point meets
 the applicable validity requirements. It establishes neither acceptance nor a
 demonstrated mathematical failure.
 _Avoid_: Accepted, rejected
+
+**Convex KKT certificate**:
+Evidence that a fit of a problem proven convex, with affine constraints, meets
+the first-order optimality conditions with nonnegative multipliers over every
+original row at every activity threshold. Convexity, not active-row rank,
+justifies it: dependent active rows and non-unique multipliers do not void it.
+It can establish an accepted solution, not verified first-order convergence.
+_Avoid_: Rank-aware certificate
