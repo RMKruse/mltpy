@@ -75,7 +75,8 @@ best accepted value, attempt 0 had succeeded.
   raises or returns an unverified point for most seeds (28 of 100 raise). These
   failures come from likelihood-domain defects
   ([#182](https://github.com/RMKruse/mltpy/issues/182)) and are reported, never
-  counted as a pass.
+  counted as a pass. *(Superseded on the cause: the failures come from the
+  package start, not the likelihood domain. See the #224 amendment.)*
 - **No global claim.** The best-known solution is the lowest verified NLL of a
   finite search. `converged=True` still means verified local first-order
   convergence.
@@ -129,5 +130,36 @@ candidate.
 
 auglag's raises and unverified points on these designs are the
 likelihood-domain failures noted above; the search does not cure them.
+*(Superseded on the cause; see the #224 amendment.)*
 
 Scripts and raw results: `research/truncated-search-default/`.
+
+## Amendment (2026-11-20, [#224](https://github.com/RMKruse/mltpy/issues/224)) — auglag's failures come from the package start
+
+The decision above is unchanged, and so is the default solver: truncated fits
+keep auglag, with no switch to trust-constr and no solver fallback. What
+changes is the recorded cause of auglag's failures.
+
+- **Not the likelihood domain.** On the witness, every auglag attempt stops at
+  its cap of 50 outer iterations, 4–7e-6 infeasible. The restart loop discards
+  it as unusable, so no polish runs, and the fit raises. R's own cap
+  (`itmax = 1000`) cures none of the six raising corpus cases at K = 5.
+- **The package start.** The package start ignores the responses. R's
+  `alabama::auglag` fails from it too: it reports convergence at F = −0.2579, a
+  nearly flat h. R `mlt` reaches the lower basin, −0.335037, because it starts
+  from `.mlt_start`, a constrained least-squares fit to the empirical
+  distribution. From that start, auglag, trust-constr and SLSQP each verify the
+  lower basin in a single attempt. SLSQP's witness limitation above is therefore
+  also a property of the package start.
+- **Corpus.** These counts come from a throwaway port of R's start for exact
+  responses. On the 62 cases at K = 5, R's start takes misses from 27 to 2 for
+  auglag, from 22 to 2 for SLSQP and from 22 to 12 for trust-constr; auglag's
+  raises fall from 5 to 0. R's start is not better everywhere: on
+  `features_29_s0` every solver settles 0.0147 worse from it than from the
+  package start.
+
+The tables above remain the `0dcab8d` record. After the active-set polish
+(ADR 0008, `faa6edf`), auglag's corpus misses fall from 28 to 20, and the
+witness is unchanged. Evidence: `research/truncated-search-default/` (section
+"#224"). Whether the package start becomes R's start is open:
+[Should the package start be R's data-driven .mlt_start?](https://github.com/RMKruse/mltpy/issues/234)

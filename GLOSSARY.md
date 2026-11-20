@@ -53,6 +53,14 @@ is rejected or inconclusive, but it is a usable candidate. A fit with no usable
 candidate raises instead of returning one.
 _Avoid_: Failed fit
 
+**Package start**:
+The start of a fit's first attempt when the caller supplies none: increasing
+basis coefficients and zero shift and scale coefficients, chosen without looking
+at the responses. Exploration starts and failure retries perturb it, and
+verification is anchored at it. R `mlt` starts instead from a least-squares fit
+to the empirical distribution of the responses (`.mlt_start`).
+_Avoid_: Default start, initial values
+
 **Best-known solution**:
 The lowest original NLL among the verified candidates of one finite, recorded
 search. It is not a global optimum, and `converged=True` still means verified
