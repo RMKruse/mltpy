@@ -92,3 +92,12 @@ original row at every activity threshold. Convexity, not active-row rank,
 justifies it: dependent active rows and non-unique multipliers do not void it.
 It can establish an accepted solution, not verified first-order convergence.
 _Avoid_: Rank-aware certificate
+
+**Fixed coefficient**:
+A coefficient whose value the user sets before fitting, through `lower`, `upper`
+or `fixed_params`. It is not estimated: it has no sampling variance, adds no
+degree of freedom and gets no confidence interval. It is distinct from a
+coefficient held on its boundary by an active monotonicity row, which is still
+estimated, and from the value a profile refit pins, which is the profile's own
+hypothesis.
+_Avoid_: Bound, constrained coefficient

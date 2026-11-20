@@ -134,10 +134,10 @@ __init__.py     sole public surface
 
 ## Where the detail lives
 
-- `docs/adr/0001`–`0009`: interaction basis, scaling, scaling × interaction,
+- `docs/adr/0001`–`0010`: interaction basis, scaling, scaling × interaction,
   auglag stall, exponential support rule, objective translation invariance,
   truncated search default, auglag active-set polish, convex KKT certificate
-  for test-side acceptance.
+  for test-side acceptance, fixed-coefficient inference.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API and the exponential per-path map.
 - `docs/examples/01`–`07`: worked notebooks.
