@@ -153,6 +153,7 @@ def problem(path, weights):
         np.array(list(pins.values())),
         anchor,
         nl=support if path == "exponential" else None,
+        definition=d,
     )
     return basis, y, kwargs, pins, prob, F
 
@@ -160,7 +161,7 @@ def problem(path, weights):
 @pytest.mark.parametrize("solver", SOLVERS)
 @pytest.mark.parametrize("path", PATHS)
 def test_weight_sweep(solver, path):
-    """Same minimiser (2e-5 absolute) and independent verdict over 16 decades."""
+    """Same minimiser (2e-5 absolute) and independent verdicts over 16 decades."""
     weights = np.linspace(0.5, 1.5, 40)
     weights[0] = 0.0
     config = OptimizerConfig(solver=solver, random_state=0, tol=1e-12)
@@ -170,16 +171,18 @@ def test_weight_sweep(solver, path):
         result = opt.optimize(
             basis, y, config=replace(config, fixed_params=pins), **kwargs
         )
-        checked = S.check(prob, result.theta)
+        out = S.accept(prob, result.theta)
+        checked, convex = out["strict"], out["convex"]
         if baseline is None:
-            baseline = result, checked
-        unit, unit_checked = baseline
+            baseline = result, checked, convex
+        unit, unit_checked, unit_convex = baseline
         assert_allclose(result.theta, unit.theta, rtol=0, atol=2e-5)
         assert_allclose(
             result.log_likelihood / scale, unit.log_likelihood, rtol=1e-9, atol=1e-8
         )
         assert result.converged == unit.converged
         assert checked["verdict"] == unit_checked["verdict"], checked
+        assert convex["verdict"] == unit_convex["verdict"], convex
 
 
 @pytest.mark.parametrize("solver", SOLVERS)

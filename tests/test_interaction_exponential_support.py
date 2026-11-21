@@ -289,12 +289,17 @@ class TestFitRespectsSupport:
             np.zeros((0, 12)),
             np.zeros(0),
             np.outer(np.linspace(0, 1, 4), np.ones(3)).ravel(),
+            definition=design,
         )
-        checked = S.check(problem, auglag_fit.theta_)
+        out = S.accept(problem, auglag_fit.theta_)
+        checked = out["strict"]
         # Centering improves the residuals; dependent rows still prevent a
-        # certificate. The production final gate remains separate work (#203).
+        # strict certificate. The production final gate remains separate work (#203).
         assert checked["verdict"] == "inconclusive", checked
         assert all(row["pass"] for row in checked["per_threshold"].values())
+        # The design is convex (ADR 0009), so the dependent rows do not matter.
+        assert out["convex"]["verdict"] == "certified", out["convex"]
+        assert out["accepted"]
 
     def test_solvers_agree(self) -> None:
         x, y = _repro_data()

@@ -408,11 +408,18 @@ def test_real_paths_match_independent_gate(solver, path):
         config=opt.OptimizerConfig(solver=solver, fixed_params=pins, random_state=0),
         **kwargs,
     )
-    expected = S.check(prob, result.theta)
+    out = S.accept(prob, result.theta)
+    expected, convex = out["strict"], out["convex"]
     assert result.converged == (expected["verdict"] == "accepted"), (
         result.verification,
         expected,
     )
+    # ADR 0009: only unscaled exponential exact/right paths are convex; strict
+    # acceptance of an in-class point implies the certificate.
+    in_class = path in ("exponential_shift", "exponential_interaction")
+    assert (convex["verdict"] != "out of class") == in_class, convex
+    if in_class and expected["verdict"] == "accepted":
+        assert convex["verdict"] == "certified", convex
 
 
 # Frozen returned points from the start-contract investigation, not rerun solver

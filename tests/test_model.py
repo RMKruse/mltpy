@@ -1667,9 +1667,12 @@ def test_integration_r_reference_new_distributions(name, stem, theta_rtol, theta
             np.zeros((0, order + 1)),
             np.zeros(0),
             np.linspace(0.0, 1.0, order + 1),
+            definition=design,
         )
-        checked = S.check(problem, model.theta_)
+        out = S.accept(problem, model.theta_)
+        checked = out["strict"]
         assert checked["verdict"] == "accepted", checked
+        assert out["convex"]["verdict"] == "certified", out["convex"]  # ADR 0009
 
 
 # ---------------------------------------------------------------------------

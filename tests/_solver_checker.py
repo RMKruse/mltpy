@@ -9,6 +9,13 @@ calibrated independent value/gradient oracle (see _likelihood_oracle).
 Acceptance certifies smooth first-order gates only, not full audit acceptance
 or a local/global minimum. Rank-deficient, activity-sensitive and nonsmooth
 certificates remain inconclusive. No mltpy or research imports are needed.
+
+Beside this strict ``check`` sits the convex KKT certificate of ADR 0009
+(``certify_convex``). It applies the same gates minus only the rank veto, and
+only when the problem definition proves the objective convex with affine rows;
+anything else is ``out of class``, whatever its residuals. ``accept`` records
+both verdicts: a point is accepted when the strict verdict is ``accepted`` or
+the certificate's is ``certified``. Neither verdict bounds the objective gap.
 """
 
 from __future__ import annotations
@@ -17,6 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import _likelihood_oracle as O
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import lsq_linear
@@ -37,6 +45,45 @@ GATES = {
     "complementarity": 1e-6,
 }
 SLACK_THRESHOLDS = (1e-8, 1e-7, 1e-6)
+# An observation whose h lies within the primal-feasibility tolerance of 0 is on
+# the exponential h = 0 kink (the same band as ADR 0011, Decision 1).
+KINK_BAND = GATES["primal"]
+
+
+@dataclass(frozen=True)
+class Quadratic:
+    """Definition of an analytic objective with constant Hessian ``H``.
+
+    States closed-form calibration problems that the likelihood oracle does
+    not cover; ``H = 0`` is a linear objective. The caller's oracle must
+    evaluate an objective of this form. It is convex exactly when ``H`` is
+    symmetric positive semidefinite.
+    """
+
+    H: Arr
+
+
+# The independent definition of the problem the oracle evaluates. The convex
+# certificate reads its class from it, never from library state, and trusts the
+# caller to attach the definition its oracle was built from.
+type Definition = O.Design | O.InteractionDesign | O.OrdinalDesign | Quadratic
+
+
+def _n_coefficients(definition: Definition) -> int:
+    if isinstance(definition, Quadratic):
+        H = definition.H
+        if H.ndim != 2 or H.shape[0] != H.shape[1]:
+            raise ValueError(
+                f"Quadratic definition needs a square H, received shape {H.shape}"
+            )
+        return int(H.shape[0])
+    if isinstance(definition, O.Design):
+        return definition.n_theta
+    if isinstance(definition, O.InteractionDesign):
+        qs = 0 if definition.Xs is None else definition.Xs.shape[1]
+        return definition.pq + qs
+    qd = 0 if definition.X is None else definition.X.shape[1]
+    return definition.K - 1 + qd
 
 
 @dataclass
@@ -53,6 +100,7 @@ class Problem:
     anchor: Arr
     nl: Nonlinear | None = None
     nonsmooth: bool = False
+    definition: Definition | None = None
     s_lin: Arr = field(init=False)
     s_eq: Arr = field(init=False)
     s_nl: Arr = field(init=False)
@@ -71,6 +119,12 @@ class Problem:
                 raise ValueError("Constraint rows must match rhs and anchor dimensions")
             if not (np.isfinite(matrix).all() and np.isfinite(rhs).all()):
                 raise ValueError("Constraint rows and rhs must be finite")
+        if self.definition is not None:
+            k = _n_coefficients(self.definition)
+            if k != self.anchor.size:
+                raise ValueError(
+                    f"definition has {k} coefficients, anchor has {self.anchor.size}"
+                )
         self.s_lin = np.maximum.reduce(
             [np.ones(self.b.size), np.abs(self.b), np.abs(self.A).sum(axis=1)]
         )
@@ -238,3 +292,154 @@ def check(prob: Problem, theta: Arr) -> Record:
             ["first-order gates fail at every activity threshold"],
         )
     return {**rec, "verdict": verdict, "reasons": reasons}
+
+
+# ---------------------------------------------------------------------------
+# Convex KKT certificate (ADR 0009)
+# ---------------------------------------------------------------------------
+
+
+def _weights(d: O.Design | O.InteractionDesign) -> Arr:
+    n = d.n if isinstance(d, O.Design) else len(d.a)
+    return np.ones(n) if d.weights is None else np.asarray(d.weights, np.float64)
+
+
+def _structural_class(prob: Problem) -> list[str]:
+    """Reasons the problem lies outside the convex class; empty when inside.
+
+    The class is ADR 0009's: an exponential, unscaled, untruncated shift or
+    interaction likelihood whose positive-weight rows are exact or
+    right-censored, or an analytic quadratic with a positive semidefinite
+    Hessian, under affine rows only (monotonicity, support, bounds, pins).
+    """
+    reasons = []
+    if prob.nl is not None:
+        reasons.append("nonlinear constraint rows")
+    if prob.nonsmooth:
+        reasons.append("objective declared nonsmooth")
+    d = prob.definition
+    if d is None:
+        return [*reasons, "no problem definition"]
+    if isinstance(d, Quadratic):
+        H = d.H
+        # Exact symmetry and no negative computed eigenvalue: no tolerance.
+        if not (
+            np.isfinite(H).all()
+            and np.array_equal(H, H.T)
+            and np.linalg.eigvalsh(H).min() >= 0
+        ):
+            reasons.append("quadratic Hessian is not symmetric positive semidefinite")
+        return reasons
+    if isinstance(d, O.OrdinalDesign):
+        return [*reasons, "ordinal likelihood"]
+    if d.link != "exponential":
+        reasons.append(f"base distribution {d.link!r}, not exponential")
+    if d.Xs is not None and d.Xs.shape[1]:
+        reasons.append("scaled")
+    w = _weights(d)
+    if not (np.isfinite(w).all() and np.all(w >= 0)):
+        reasons.append("weights are not finite and nonnegative")
+    if isinstance(d, O.Design):
+        positive = w > 0
+        # The oracle's own row classification (row_loglik).
+        exact = np.isfinite(d.exact)
+        right = ~exact & np.isfinite(d.lower) & ~np.isfinite(d.upper)
+        other = int(np.sum(positive & ~exact & ~right))
+        if other:
+            reasons.append(
+                f"{other} positive-weight rows are neither exact nor right-censored"
+            )
+        tl = np.full(d.n, -np.inf) if d.tl is None else d.tl
+        tu = np.full(d.n, np.inf) if d.tu is None else d.tu
+        truncated = int(np.sum(positive & (np.isfinite(tl) | np.isfinite(tu))))
+        if truncated:
+            reasons.append(f"{truncated} positive-weight rows are truncated")
+    return reasons
+
+
+def _observation_h(d: O.Design | O.InteractionDesign, theta: Arr) -> Arr:
+    """Unscaled h at every positive-weight observation, as the oracle evaluates it.
+
+    Exact rows at the observation, right-censored rows at their lower endpoint
+    (clipped to the support, as ``_likelihood_oracle._h_at`` does).
+    """
+    if isinstance(d, O.InteractionDesign):
+        Th = theta[: d.pq].reshape(d.a.shape[1], d.bx.shape[1])
+        h = np.einsum("ij,jk,ik->i", d.a, Th, d.bx)
+    else:
+        y = np.where(np.isfinite(d.exact), d.exact, np.clip(d.lower, *d.support))
+        B, _ = O.bernstein(y, d.order, d.support)
+        h = B @ theta[: d.p]
+        if d.X is not None:
+            h = h + d.X @ theta[d.p : d.p + d.X.shape[1]]
+    if d.offset is not None:
+        h = h + d.offset
+    return np.asarray(h[_weights(d) > 0], dtype=np.float64)
+
+
+def _convex_verdict(prob: Problem, theta: Arr, strict: Record) -> Record:
+    """The certificate's verdict, given the strict record at the same point."""
+    reasons = _structural_class(prob)
+    if reasons:
+        return {"verdict": "out of class", "reasons": reasons}
+    rec: Record = {}
+    d = prob.definition
+    if isinstance(d, O.Design | O.InteractionDesign) and np.isfinite(theta).all():
+        h = _observation_h(d, theta)
+        rec["min_observation_h"] = float(np.min(h))
+        # A NaN h is not strictly inside the support either.
+        on_kink = int(np.sum(~(h > KINK_BAND)))
+        if on_kink:
+            return {
+                **rec,
+                "verdict": "out of class",
+                "reasons": [
+                    f"{on_kink} positive-weight observations have h <= {KINK_BAND:g}: "
+                    "on the h = 0 kink or outside the support"
+                ],
+            }
+    # The strict gates, minus only its rank veto: oracle agreement and primal
+    # feasibility must pass before any threshold is evaluated.
+    per = strict.get("per_threshold", {})
+    rec["residual_pass"] = {tau: bool(row["pass"]) for tau, row in per.items()}
+    if len(per) < len(SLACK_THRESHOLDS):
+        return {**rec, "verdict": "not certified", "reasons": list(strict["reasons"])}
+    failed = [tau for tau, ok in rec["residual_pass"].items() if not ok]
+    if failed:
+        return {
+            **rec,
+            "verdict": "not certified",
+            "reasons": [f"first-order gates fail at tau = {', '.join(failed)}"],
+        }
+    return {**rec, "verdict": "certified", "reasons": []}
+
+
+def certify_convex(prob: Problem, theta: Arr) -> Record:
+    """Convex KKT certificate: ``certified``, ``not certified`` or ``out of class``.
+
+    For a convex objective under affine rows, KKT conditions with nonnegative
+    multipliers over every original row prove a global minimum, with no
+    constraint qualification, row independence or multiplier uniqueness
+    (Boyd & Vandenberghe §5.5.3; ADR 0009). ``certified`` needs every gate of
+    ``check`` at every activity threshold; ranks and singular values stay
+    diagnostics in the strict record. Floating-point residuals do not bound
+    the objective gap, and no such bound is claimed.
+    """
+    theta = np.asarray(theta, dtype=np.float64)
+    reasons = _structural_class(prob)
+    if reasons:
+        return {"verdict": "out of class", "reasons": reasons}
+    return _convex_verdict(prob, theta, check(prob, theta))
+
+
+def accept(prob: Problem, theta: Arr) -> Record:
+    """Both verdicts at one point, and whether together they accept it.
+
+    A point is accepted when the strict verdict is ``accepted`` or the convex
+    KKT certificate's is ``certified``.
+    """
+    theta = np.asarray(theta, dtype=np.float64)
+    strict = check(prob, theta)
+    convex = _convex_verdict(prob, theta, strict)
+    accepted = strict["verdict"] == "accepted" or convex["verdict"] == "certified"
+    return {"accepted": accepted, "strict": strict, "convex": convex}

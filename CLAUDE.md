@@ -140,7 +140,8 @@ __init__.py     sole public surface
   for test-side acceptance, fixed-coefficient inference, MFCQ certificate for
   test-side acceptance.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
-  profile-CI details, the scaling API and the exponential per-path map.
+  profile-CI details, the scaling API, the exponential per-path map and
+  test-side acceptance (strict verdict and convex KKT certificate).
 - `docs/examples/01`–`07`: worked notebooks.
 - Verify numerical claims against the code and the independent likelihood oracle.
 

@@ -229,6 +229,7 @@ def test_dense_sparse_equivalence_passes_independent_gates(
         np.zeros((0, len(anchor))),
         np.zeros(0),
         anchor,
+        definition=oracle,
     )
     config = opt.OptimizerConfig(
         solver="trust-constr", tol=1e-13, max_restarts=0, random_state=210
@@ -250,8 +251,10 @@ def test_dense_sparse_equivalence_passes_independent_gates(
         basis, y, X=X, offset=offset, base_distribution="exponential", config=config
     )
     for result in (dense, sparse):
-        checked = S.check(problem, result.theta)
+        out = S.accept(problem, result.theta)
+        checked = out["strict"]
         assert checked["verdict"] == "accepted", checked
+        assert out["convex"]["verdict"] == "certified", out["convex"]  # ADR 0009
         if case == "reference":
             assert_allclose(
                 result.log_likelihood,

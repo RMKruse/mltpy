@@ -480,3 +480,69 @@ The #162 R fixtures remain valid: the affected censored terms are flat in those
 tails, while exact terms stay central. Simulation uniform clipping, finite
 quantile brackets, exponential support conventions and Laplace kink conventions
 are unchanged. Unsupported truncation combinations are separate remediation.
+
+## Test-side acceptance (ADR 0009)
+
+The test suite judges a returned point with the independent checker in
+`tests/_solver_checker.py`, against the oracle in `tests/_likelihood_oracle.py`.
+Neither imports `mltpy`, and neither reads solver status. A point is an
+*accepted solution* when at least one verdict below establishes it. `accept(prob,
+theta)` returns every verdict, the strict record with all of its per-threshold
+evidence, and the combined `accepted` flag.
+
+- **Strict** (`check`): `accepted`, `rejected` or `inconclusive`. Oracle
+  agreement (same-parameter F ≤ 1e-9, gradient atol 1e-7 / rtol 1e-6), primal
+  ≤ 1e-8 over every row, then BVLS multipliers at τ = 1e-8, 1e-7 and 1e-6 with
+  dual ≤ 1e-8, stationarity ≤ 1e-6 and complementarity sum ≤ 1e-6. Dependent
+  or rank-sensitive active rows, mixed threshold results and declared kinks are
+  `inconclusive`.
+- **Convex KKT certificate** (`certify_convex`): `certified`, `not certified`
+  or `out of class`. It takes the strict record's gates minus only the rank
+  veto: `certified` needs oracle agreement, primal feasibility and a residual
+  pass at all three thresholds. It reads that record rather than refitting, so
+  the two cannot drift apart. Ranks and singular values stay diagnostics.
+
+Class membership comes from `Problem.definition`, never from library state.
+The definition is the oracle's `Design` or `InteractionDesign`, or a
+`Quadratic(H)` for closed-form calibration problems. In class means:
+
+- an exponential base, no scaling columns and nonnegative weights;
+- every positive-weight row exact or right-censored, with no finite truncation
+  bound;
+- affine rows only (`nl is None`) and no declared nonsmoothness;
+- for `Quadratic`, an exactly symmetric `H` with no negative computed
+  eigenvalue.
+
+A point is out of class when any positive-weight observation's h (exact rows at
+the observation, right-censored rows at the lower endpoint, offset included) is
+at or below 1e-8. That is the h = 0 kink within the checker's primal tolerance,
+or outside the support, and the same band as ADR 0011. A missing or ordinal
+definition is out of class. `Problem` rejects a definition whose coefficient
+count differs from the anchor's.
+
+Limitations:
+
+- No objective-gap bound is established (ADR 0009, Decision 4).
+- The certificate trusts the caller to attach the definition its oracle
+  evaluates.
+- Interval or left censoring, truncation, scaling and other bases stay out of
+  class until each has its own convexity proof.
+
+Library reporting is unchanged: `_convergence.verify`, `converged`, warnings,
+restart ranking and profile refits do not see the certificate (#227).
+
+Calibration lives in `tests/test_solver_checker.py`:
+
+- the report's adversaries: duplicate rows at the optimum are certified, the
+  same rank defect off the optimum is not, and a nonlinear singleton is out of
+  class;
+- a closed-form exponential optimum with eight active support rows of rank 2,
+  and perturbed feasible points;
+- scaled, interval, truncated and kink designs whose residuals all pass;
+- the 36 frozen `106cb8c` points, none certified;
+- the 57 returned points of the nonzero-offset exponential interval designs,
+  all out of class.
+
+Wherever the strict checker accepts an in-class fixture, the certificate
+certifies it. Replaying the 36 frozen sparse-support cells on current code gives
+22 certified, 11 not certified and 3 raising (`research/convex-kkt-certificate/`).
