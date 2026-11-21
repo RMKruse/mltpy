@@ -141,3 +141,11 @@ SciPy 1.18.1.
 Not converged in the suite: 4 Laplace-kink profile refits (line search),
 1 inconsistent interaction working set, and the truncated witness (iteration
 cap).
+
+## Amendment (2026-11-21, [#237](https://github.com/RMKruse/mltpy/issues/237))
+
+[ADR 0012](0012-trust-constr-barrier-polish.md) extends this polish to
+trust-constr fits with observation-wise exponential support rows. There it
+replaces the SLSQP refinement and runs inside each attempt. Decision 2's "SLSQP
+and trust-constr keep their SLSQP refinement" no longer covers those fits.
+The method, the candidate rule and its allowance are unchanged.

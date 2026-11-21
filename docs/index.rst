@@ -56,6 +56,7 @@ observations. The methodology is described in Hothorn, Kneib & Bühlmann
    adr/0009-convex-kkt-certificate
    adr/0010-fixed-coefficient-inference
    adr/0011-mfcq-certificate
+   adr/0012-trust-constr-barrier-polish
 
 .. toctree::
    :maxdepth: 1

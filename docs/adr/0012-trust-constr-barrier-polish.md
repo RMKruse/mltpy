@@ -1,0 +1,115 @@
+# ADR 0012 — trust-constr initial barrier and active-set polish
+
+**Date:** 2026-11-21
+
+**Status:** Accepted
+
+**Contract:** the resolution of [Should trust-constr get the active-set polish and an initial barrier independent of tol?](https://github.com/RMKruse/mltpy/issues/237), on the evidence of `research/trust-constr-support-polish/`
+
+**Implementation:** [trust-constr barrier and active-set polish on support-row fits](https://github.com/RMKruse/mltpy/issues/238)
+
+## Context
+
+[Sparse constraint Jacobians for trust-constr fits with exponential support rows](https://github.com/RMKruse/mltpy/issues/210)
+needs trust-constr to return accepted points on the 36 frozen n = 10,000
+exponential support-row cells. At `69b5901` it does so on 22. The other 14 have
+two causes.
+
+- **Barrier.** The exact-Hessian shift path set
+  `initial_barrier_parameter = config.tol` (#166). SciPy's global `gtol` test
+  measures the Lagrangian gradient with the barrier multipliers μ/sᵢ, not
+  complementarity, so exact curvature can meet `gtol` at a barrier-biased
+  point. The small barrier guarded against that. When `tol` was 1e-8, so was
+  the barrier. The mean-weight acceptance fixes (`a7ef698`, #201) lowered `tol`
+  to 1e-12, and the barrier followed unnoticed. SciPy starts every slack at
+  `max(−1.5·c(x₀), 1)` rather than at the row's value, and its interior point
+  keeps the slacks positive, not x feasible. With a negligible barrier nothing
+  centres the slacks. From a strictly feasible start (smallest slack 0.25),
+  trust-constr ends with status 4: θ₀ exceeds θ₁ by 0.053, outside the region
+  where F is defined. With no restarts, `optimize` raises (3 cells).
+- **No refinement.** Interaction trust-constr runs on BFGS with SciPy's
+  default barrier (#204). It stops on `xtol` with support rows just off their
+  boundary, with stationarity at τ = 1e-8 from 1.0e-5 to 0.33 (11 cells).
+  trust-constr's SLSQP refinement is dense and is skipped above 1000 rows, and
+  ADR 0008's active-set polish runs on auglag only.
+
+No initial barrier certifies all 21 shift cells: small barriers lose
+feasibility, and from 1e-2 up trust-constr stops on `gtol` at biased points.
+An exact Hessian on interaction trust-constr, the rule planned for P3 (#118),
+makes all 15 interaction cells raise at every barrier from 1e-12 to 0.1: the
+Newton iterates leave the support.
+
+## Decision
+
+1. **Initial barrier.** Every trust-constr attempt that uses the exact
+   objective Hessian starts with `initial_barrier_parameter = 1e-6` on F's
+   scale, whatever `tol`. BFGS attempts keep SciPy's default: exponential
+   interval censoring, interaction, and a start where the NLL is undefined.
+   The value is empirical. It is the smallest tested barrier at which no
+   frozen start loses feasibility. With the polish, 1e-6, 1e-4 and 1e-2 all
+   certify the 21 shift cells, and 1e-6 is the most accurate of them.
+2. **Polish scope.** trust-constr fits with observation-wise exponential
+   support rows get ADR 0008's active-set polish. That covers shift linear
+   rows, scaled nonlinear rows and interaction rows: the routes that use CSR
+   Jacobians (#210). There the polish replaces the SLSQP refinement. Every
+   other trust-constr fit keeps the SLSQP refinement.
+3. **Placement and trigger.** The polish runs inside each attempt, before the
+   restart stop test, on every attempt whose returned point is a usable
+   candidate, whatever its raw status. Only a converged polish proposes a
+   candidate. It competes under the restart ranking with ADR 0008's allowance
+   `W·(price + 1e-12)` (Decision 3 there).
+4. **Interaction Hessian.** On designs with exponential support rows,
+   interaction trust-constr keeps BFGS, also after P3. The analytic Hessian
+   serves the polish and `vcov()`. For interaction fits without support rows,
+   P3 decides from its own measurement.
+
+## Consequences
+
+- `tol` no longer moves trust-constr's initial barrier. An exact-Hessian fit
+  can stop at a slightly different point. On support-row fits the polish
+  then moves θ, by at most 1.4e-6 on the interaction cells.
+- ADR 0008 Decision 2 is amended: the SLSQP refinement stays only on
+  trust-constr fits without exponential support rows.
+- The [#185 resource contract](https://github.com/RMKruse/mltpy/issues/185#issuecomment-6616292601)
+  no longer holds for the initial barrier ("every other trust-constr fit keeps
+  today's options"). Routing and constraint representation are unchanged.
+- An attempt that ends infeasible is still not a usable candidate, and the
+  polish cannot evaluate F there. The barrier, not the polish, prevents that
+  outcome.
+- The interaction polish uses the finite-difference Hessian until P3.
+- **Limitations.**
+  - The evidence covers the 36 frozen cells and the suite. The polish was
+    not measured on trust-constr fits without support rows, and widening it
+    is a separate question.
+  - The barrier value has no derivation behind it. A design whose feasible
+    starts still lose feasibility at 1e-6 would need a new measurement.
+  - R has no trust-constr path, so there is no R reference for either
+    rule.
+
+## Evidence
+
+`research/trust-constr-support-polish/` at base `69b5901`, using Python
+3.13.13, NumPy 2.5.4 and SciPy 1.18.1. "Polish" applies `active_set_polish` to
+the returned point. Counts are of `accept` in `tests/_solver_checker.py`
+(accepted / not accepted / raising).
+
+| Shift initial barrier | trust-constr alone | then polish |
+|---|---|---|
+| 1e-12 (today's `tol`) | 18 / 0 / 3 | 18 / 0 / 3 |
+| 1e-10 | 18 / 0 / 3 | 18 / 0 / 3 |
+| 1e-8 | 18 / 3 / 0 | 20 / 1 / 0 |
+| 1e-6 | 20 / 1 / 0 | 21 / 0 / 0 |
+| 1e-4 | 20 / 1 / 0 | 21 / 0 / 0 |
+| 1e-2 | 15 / 6 / 0 | 21 / 0 / 0 |
+| 1e-1 (SciPy default) | 3 / 18 / 0 | 20 / 1 / 0 |
+
+| Interaction | Result |
+|---|---|
+| BFGS, default barrier | 4 / 11 / 0 |
+| BFGS, default barrier, then polish | 15 / 0 / 0; 2–6 iterations, \|Δθ\| ≤ 1.4e-6, F lower every time |
+| Exact Hessian, barrier 1e-12, 1e-8, 1e-4 or 1e-1 | 0 / 0 / 15, all status 4 |
+
+Full suite at `69b5901` with only the initial barrier fixed at 1e-6, no
+polish: 5,747 passed, 36 skipped, and 16 failed. The failures are exactly the
+`test_constraint_routing` cases that assert `barrier = tol`. At 1e-4 one
+search-budget test fails as well.
