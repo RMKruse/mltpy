@@ -83,3 +83,12 @@ rows is convex. The rank veto had also hidden real failures: the frozen
   interval-censored, so they are out of class; their acceptance is decided by
   #225.
 - The validation criteria are in the implementation ticket.
+
+## Amendment (2026-11-21, [#225](https://github.com/RMKruse/mltpy/issues/225))
+
+[ADR 0011](0011-mfcq-certificate.md) adds a third verdict, the *MFCQ
+certificate*. A point is now accepted when the strict verdict is `accepted`,
+this certificate's is `certified`, or the MFCQ certificate's is `certified`.
+This certificate's class, gates and verdicts are unchanged. The
+nonzero-offset exponential interval designs stay out of its class, and their
+acceptance goes through the MFCQ certificate.

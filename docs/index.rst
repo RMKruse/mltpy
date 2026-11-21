@@ -55,6 +55,7 @@ observations. The methodology is described in Hothorn, Kneib & Bühlmann
    adr/0008-auglag-active-set-polish
    adr/0009-convex-kkt-certificate
    adr/0010-fixed-coefficient-inference
+   adr/0011-mfcq-certificate
 
 .. toctree::
    :maxdepth: 1

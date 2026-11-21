@@ -101,6 +101,17 @@ justifies it: dependent active rows and non-unique multipliers do not void it.
 It can establish an accepted solution, not verified first-order convergence.
 _Avoid_: Rank-aware certificate
 
+**MFCQ certificate**:
+Evidence that a fit of a problem smooth on its feasible set meets the
+first-order optimality conditions, with nonnegative multipliers over every
+original row at every activity threshold, where the active rows satisfy the
+Mangasarian–Fromovitz constraint qualification with a calibrated margin. The
+constraint qualification, not active-row rank, justifies it: dependent active
+rows and non-unique multipliers do not void it. Like strict acceptance it is
+first-order evidence, not a claim of local or global optimality. It can
+establish an accepted solution, not verified first-order convergence.
+_Avoid_: Rank-aware certificate, relaxed checker
+
 **Fixed coefficient**:
 A coefficient whose value the user sets before fitting, through `lower`, `upper`
 or `fixed_params`. It is not estimated: it has no sampling variance, adds no
