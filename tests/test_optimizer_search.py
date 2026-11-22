@@ -13,6 +13,7 @@ from mltpy import MLT, CompetingSolutionsWarning, ConvergenceWarning, SearchDiag
 from mltpy._convergence import primal_violation
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.constraints import build_constraint_matrices
+from mltpy.likelihood import negative_log_likelihood
 from mltpy.optimizer import OptimizerConfig, optimize
 from mltpy.variables import CensoredData, CensoringType
 
@@ -443,10 +444,43 @@ def test_budget_one_records_a_single_start(solver, data):
     assert diag.budget == 1 and diag.radii == (0.0,)
     assert diag.statuses == ("verified",) and diag.starts_not_run == 0
     assert diag.runner_up_gap is None and diag.distinct_verified_objectives == 1
-    # Objectives precede the polish of the selected point (SearchDiagnostics);
-    # auglag's active-set polish moves the NLL at its KKT-floor level.
-    raw = fit(kwargs, solver=solver, random_state=0, polish=False)
-    assert diag.objectives[0] == pytest.approx(-raw.log_likelihood, rel=1e-12)
+    # The record holds the start's candidate, after any polish (#228).
+    assert diag.objectives[0] == -result.log_likelihood
+
+
+def test_auglag_search_records_judge_each_polished_candidate(data):
+    """#228: every auglag start is polished before it is recorded and ranked.
+
+    Each record's objective is the original NLL of that start's candidate,
+    which the active-set polish moved off auglag's raw point, and the
+    returned fit is the lowest of them.
+    """
+    kwargs, _ = design("covariates_pins", data)
+    pins = dict(fixed_params={2: 0.1, 6: -0.2})
+    produced = []
+    real = opt._restart_loop
+
+    def spy(theta_init, config, perturb_fn, run_fn, *args, **kw):
+        def run(theta):
+            out = run_fn(theta)
+            produced.append(out)
+            return out
+
+        return real(theta_init, config, perturb_fn, run, *args, **kw)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(opt, "_restart_loop", spy)
+        result = fit(kwargs, search_budget=5, random_state=3, **pins)
+    diag = result.search
+    assert diag.statuses == ("verified",) * 5 and len(produced) == 5
+    assert all("active-set polish" in r.message for r in produced)
+    for candidate, value in zip(produced, diag.objectives, strict=True):
+        theta = candidate.theta
+        assert theta[2] == 0.1 and theta[6] == -0.2  # polished pins are exact
+        nll = negative_log_likelihood(theta, kwargs["basis"], kwargs["y"], kwargs["X"])
+        assert value == pytest.approx(nll, rel=1e-14)
+    assert -result.log_likelihood == min(diag.objectives)
+    assert diag.distinct_verified_objectives == 1
 
 
 def test_budget_one_draws_nothing_before_failure_retries(data):
@@ -752,14 +786,23 @@ def test_witness_slsqp_default_is_no_worse_than_one_start(witness):
 
 
 def test_witness_auglag_default_never_reports_a_false_pass(witness):
-    """auglag fails on the witness through likelihood-domain defects (#182).
+    """auglag's raw attempts on the witness end infeasible (ADR 0007, #224).
 
-    The contract reports such failures separately and never counts them as a
-    pass: the default either verifies a point no worse than the shallow basin
-    or returns ``converged=False`` with a ``ConvergenceWarning``.
+    The contract never counts such a failure as a pass: the default either
+    verifies a point no worse than the shallow basin or returns
+    ``converged=False`` with a ``ConvergenceWarning``.
+
+    With K = 1, attempt 1's raw point violates monotonicity rows by 6.4e-6,
+    so it is unusable. Since #228 its polish is a candidate: it restores the
+    violated rows, settles and verifies the shallow basin, so no failure retry
+    runs. Before #228 the polish ran only on a selected usable point, all four
+    attempts were unusable and the fit raised.
     """
-    with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
-        fit_witness(witness, "auglag", search_budget=1)
+    single, F1, _ = fit_witness(witness, "auglag", search_budget=1)
+    assert single.converged and single.n_restarts == 0
+    assert single.raw_success is False
+    assert "active-set polish" in single.solver_message
+    assert F1 == pytest.approx(WITNESS_SHALLOW_F, abs=1e-8)
     model = MLT(
         order=4,
         support=(0.0, 1.0),

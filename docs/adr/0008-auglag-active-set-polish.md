@@ -149,3 +149,54 @@ trust-constr fits with observation-wise exponential support rows. There it
 replaces the SLSQP refinement and runs inside each attempt. Decision 2's "SLSQP
 and trust-constr keep their SLSQP refinement" no longer covers those fits.
 The method, the candidate rule and its allowance are unchanged.
+
+## Amendment (2026-11-22, [#228](https://github.com/RMKruse/mltpy/issues/228))
+
+Decided in question 4 of [Which test ends the restart loop, and what happens
+when no attempt is usable?](https://github.com/RMKruse/mltpy/issues/217).
+
+- **Per-attempt scope.** The polish runs inside every auglag attempt, as the
+  SLSQP refinement already did, on every route Decision 2 lists. It no longer
+  runs once after restart selection. Each attempt's candidate is its raw
+  point or its accepted polish, under Decision 3 unchanged. The failure-retry
+  stop test, the restart ranking, `CompetingSolutionsWarning` and the search
+  records judge that candidate. An attempt that only its polish verifies
+  therefore ends the failure retries. `raw_success`, `raw_status` and the
+  message keep reporting the selected attempt's raw auglag status, and an
+  accepted polish's message names both stages.
+- **Search records hold the post-polish objective.** This replaces the
+  consequence "Search diagnostics keep recording the pre-polish objective of
+  each start".
+- **Unusable raw points.** Polishing every attempt reaches raw points the
+  gate cannot score, because their original NLL raises. Such a point ranks
+  as unusable, as `_restart_loop` ranks it, so a usable converged polish
+  replaces it under Decision 3. Before, `_accept_auglag_polish` kept the raw
+  point in this case, which was unreachable while only the selected, usable
+  point was polished. A nonfinite raw θ is not polished.
+
+Budgets, gate thresholds, the polish method and the ranking are unchanged.
+Evidence in `research/auglag-per-attempt-polish/`, `de56abe` against the
+change:
+
+- **Scaled Coxph default fit.** Verified at attempt 1 with no failure retry,
+  where all three retries ran before. θ and the log-likelihood are unchanged
+  (θ to 2e-15; −184.19616713373057).
+- **Suite.** 2,636 auglag fits: 380 more polishes (2,767), costing 0.7 s in
+  total, and 236 failure retries instead of 259. Of the 2,577 fits that do
+  not vary from run to run, none gets a worse gate class or newly raises.
+  Two improve, both on the ADR 0007 witness: at K = 1 it no longer raises,
+  and at the K = 5 default it no longer returns unverified. Both now verify
+  the shallow basin, F = −0.3026636776, the point SLSQP verifies from the
+  package start. The other 60 changed selected points move by at most 2.3e-9.
+- **ADR 0007 cost designs** (K = 5). The witness design and
+  `truncated_shift_100` (which raised before) now verify without retries and
+  run 24–33% faster. Designs whose candidates all stay unverified run 8–21%
+  slower, because each of their 8 attempts is polished. The verified
+  n = 10,000 designs run 2–5% slower. The n = 10,000 exponential shift fit
+  pays 0.04 s more polish. No case gets a worse verdict.
+- **R parity** holds at unchanged tolerances: all six start-sensitivity cases
+  from all 11 starts, the β-pinned test at `rtol=1e-6`, and exact pins.
+
+The truncated witness of the Consequences section, whose usable start lies in
+a nearly flat valley, still offers no polish from that start. At the K = 5
+default, other starts now verify the shallow basin.

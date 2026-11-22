@@ -119,10 +119,12 @@ __init__.py     sole public surface
 - **auglag** (the default solver): a stall above the absolute projected
   stationarity/gap tolerance is nonconvergence (ADR 0006). Fitted-value parity
   alone does not establish convergence.
-- **auglag polish:** every auglag fit is polished by null-space Newton on its
-  active set (ADR 0008). It stops on a negligible Newton step, never on a
-  gradient tolerance. Only a converged polish proposes a candidate, which
-  then competes under the restart ranking.
+- **auglag polish:** every auglag attempt is polished, inside the attempt, by
+  null-space Newton on its active set (ADR 0008). It stops on a negligible
+  Newton step, never on a gradient tolerance. Only a converged polish proposes
+  a candidate, which competes with the attempt's raw point under the restart
+  ranking. That candidate is what the failure-retry stop test, the ranking and
+  the search records judge; nothing is polished after selection.
 - **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is

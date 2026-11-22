@@ -166,24 +166,34 @@ Raw auglag diagnostics describe the returned θ (#204). `_kkt_state` is the
 single evaluation used both by the outer loop and by `auglag_reevaluate`. It
 returns the KKT residual with the multipliers `(λ, μ, ρ)` in force, and the
 updated estimates `λ − ρh(θ)` and `max(0, μ − ρg(θ))` that the residual's
-stationarity term certifies. Those estimates are what the result reports. An
-The active-set polish (`mltpy._polish`, ADR 0008) runs once after restart
-selection, on the θ-coordinate problem: every row of the fit's
+stationarity term certifies. Those estimates are what the result reports.
+Inner `success=False` is counted, not fatal. An inner `LinAlgError` stops the
+run with its own message, and `_restart_loop` then sees an ordinary
+unconverged attempt. Interaction trust-constr has no exact Hessian yet, so it
+takes no `initial_barrier_parameter`. The shift path sets it only alongside the
+exact Hessian; on BFGS it left the audit's exponential offset case infeasible.
+
+The active-set polish (`mltpy._polish`, ADR 0008) runs inside every auglag
+attempt (#228), in the run function that `_restart_loop` calls (`run_attempt`
+on the shift path, `run` in `_interaction_auglag`), on every route: shift,
+interaction, the increment-coordinate scaled-support path, pinned fits and
+profile refits. It works on the θ-coordinate problem: every row of the fit's
 `ConstraintMatrices`, including the nonlinear scaled support block and the rows
 the increment solve carries as bounds. Its objective is `F` itself, which
 raises `InfeasibleParameterError` outside the domain; it never sees the
 solver's recovery penalty. The Hessian is `_hessian_from_dist` (shift) or the
 finite-difference interaction Hessian, both on `F`. Only a converged polish is
-offered. `_accept_auglag_polish` compares it with the selected point using the
-same ranking, allowing its NLL to exceed auglag's by `W·(price + 1e-12)`. It
-then re-evaluates the accepted point's raw diagnostics as the next outer
-iteration would, with the polish's multipliers in force. On the scaled
-exponential route, this happens in increment coordinates through the closure
-that `_increment_auglag` returns. Inner `success=False` is counted, not fatal. An inner `LinAlgError`
-stops the run with its own message, and `_restart_loop` then sees an ordinary
-unconverged attempt. Interaction trust-constr has no exact Hessian yet, so it
-takes no `initial_barrier_parameter`. The shift path sets it only alongside the
-exact Hessian; on BFGS it left the audit's exponential offset case infeasible.
+offered. `_accept_auglag_polish` compares it with the attempt's raw point using
+the restart ranking, allowing its NLL to exceed auglag's by `W·(price + 1e-12)`
+within a class. A raw point that cannot be scored ranks as unusable, so a usable
+polish replaces it; a nonfinite raw θ is not polished. The accepted point's raw
+diagnostics are then re-evaluated as the next outer iteration would, with the
+polish's multipliers in force. On the scaled exponential route, this happens in
+increment coordinates through the closure that `_increment_auglag` returns. The
+attempt's candidate, raw or polished, is what the failure-retry stop test, the
+ranking, `_Search.records` and so `CompetingSolutionsWarning` judge; nothing is
+polished after selection. `raw_success` and the message keep the selected
+attempt's raw auglag status, and an accepted polish's message names both stages.
 
 Candidate scoring, reported log-likelihood, observed information, row scores
 and profile likelihood ratios retain the original weights. Auglag multipliers

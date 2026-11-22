@@ -19,15 +19,34 @@ Sign conventions:
 from __future__ import annotations
 
 import pathlib
+import warnings
 
 import numpy as np
 import pytest
 
+from mltpy import CompetingSolutionsWarning
 from mltpy.optimizer import OptimizerConfig
 from mltpy.tram import Coxph
 from mltpy.variables import CensoredData
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
+
+# The default auglag fit (``random_state=0``) at ``de56abe``, before the polish
+# moved into each attempt (#228): three failure retries, then the active-set
+# polish of attempt 3. Frozen to show that #228 keeps the fitted point.
+THETA_BEFORE_228 = np.array(
+    [
+        -2.3704481028393087,
+        1.2951185498334044,
+        1.2951185498334044,
+        1.2951185498334044,
+        1.2951185498334044,
+        1.797168671659466,
+        0.3554045313055865,
+        -0.19095259669865422,
+    ]
+)
+LOGLIK_BEFORE_228 = -184.19616713373057
 
 
 _FIT_FILES = [
@@ -127,11 +146,50 @@ def test_default_coxph_seed_zero_is_verified_after_polish(
     assert polished.converged and polished.raw_success is False
     assert "stalled" in polished.solver_message
     assert "active-set polish" in polished.solver_message
+    # The polish runs inside each attempt (#228), so attempt 1 is verified
+    # and no failure retry runs. Before #228 all 3 retries ran, and the
+    # polish of attempt 3 returned the same point (THETA_BEFORE_228).
+    assert polished.n_restarts == 0
+    np.testing.assert_allclose(polished.theta, THETA_BEFORE_228, rtol=1e-6, atol=1e-10)
+    np.testing.assert_allclose(
+        polished.log_likelihood, LOGLIK_BEFORE_228, rtol=1e-12, atol=0.0
+    )
     reference = fitted_coxph.result_
     np.testing.assert_allclose(
         polished.log_likelihood, reference.log_likelihood, rtol=1e-10
     )
     np.testing.assert_allclose(polished.theta, reference.theta, rtol=1e-4, atol=1e-5)
+
+
+def test_default_coxph_search_records_polished_candidates(
+    coxph_scaling_ref: dict,
+) -> None:
+    """With K = 5 every start is judged after its polish (#228).
+
+    Raw auglag stalls at stationarity 2.4e-2 from the package start; its
+    polish verifies it. All five starts reach one verified objective, which
+    the search records hold, so no CompetingSolutionsWarning is raised.
+    """
+    ref = coxph_scaling_ref
+    data = CensoredData.right_censored(ref["y"], ~ref["event"])
+    model = Coxph(
+        support=ref["support"],
+        order=ref["p"] - 1,
+        scaling=ref["x_s"],
+        optimizer_config=OptimizerConfig(search_budget=5, random_state=0),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", CompetingSolutionsWarning)
+        model.fit(data, X=ref["x_d"])
+    result = model.result_
+    search = result.search
+    assert result.converged and result.n_restarts == 0
+    assert search.statuses == ("verified",) * 5
+    assert search.distinct_verified_objectives == 1
+    assert -result.log_likelihood == min(search.objectives)
+    np.testing.assert_allclose(
+        search.objectives, -LOGLIK_BEFORE_228, rtol=1e-9, atol=0.0
+    )
 
 
 @pytest.mark.parametrize("constant", [0.0, 1e6, -1e6])

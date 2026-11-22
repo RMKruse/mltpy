@@ -149,8 +149,8 @@ class OptimizerConfig:
     upper:
         If not ``None``, fixes ``θ[n_params−1] = upper`` analogously.
     polish:
-        If ``True`` (default), polish every auglag fit after restart
-        selection by Newton's method on its active set (ADR 0008): the
+        If ``True`` (default), polish every auglag attempt, inside the
+        attempt, by Newton's method on its active set (ADR 0008): the
         equality rows (``lower`` / ``upper``, ``fixed_params``) and the
         inequality rows within ``1e-6`` of their boundary are held exactly,
         and Newton runs in their null space with the Lagrangian Hessian. It
@@ -159,7 +159,10 @@ class OptimizerConfig:
         auglag's point under the restart ranking: a better verification
         class wins; within a class its original NLL may exceed auglag's by
         the first-order cost of moving auglag's active rows exactly onto
-        their boundaries. For SLSQP and
+        their boundaries. The attempt's candidate, its raw point or its
+        accepted polish, is what the failure-retry stop test, the restart
+        ranking and :attr:`OptimizationResult.search` judge, so an attempt
+        that only the polish verifies ends the failure retries. For SLSQP and
         trust-constr, refine a raw success with a fresh SLSQP solve within
         the attempt's remaining ``max_iter`` budget. Accept only a finite,
         feasible result with non-increasing original NLL. Iterations include
@@ -255,8 +258,10 @@ class SearchDiagnostics:
         draw).
     objectives:
         Each start's original negative log-likelihood, ``nan`` unless
-        ``"verified"`` or ``"unverified"``. For auglag these are the values
-        before the active-set polish of the selected point.
+        ``"verified"`` or ``"unverified"``. Each describes the start's
+        candidate, the point the restart ranking judged: for auglag its raw
+        point or its accepted active-set polish (ADR 0008), for SLSQP and
+        trust-constr the point after any refinement.
     starts_attempted:
         Starts that ran, ``budget − starts_not_run``.
     starts_not_run:
@@ -2310,17 +2315,31 @@ def _interaction_auglag(
     """PHR augmented-Lagrangian path for the interaction basis.
 
     ``polish_fun`` (``F`` and ``∇F``, raising outside the domain) and ``hess``
-    (``∇²F``) define the active-set polish (ADR 0008). ``obj``, ``true_nll``,
-    ``polish_fun`` and ``hess`` all evaluate on the same fit-scoped designs
-    built in :func:`_optimize_interaction`.
+    (``∇²F``) define the active-set polish (ADR 0008), which runs inside each
+    attempt (#228). ``obj``, ``true_nll``, ``polish_fun`` and ``hess`` all
+    evaluate on the same fit-scoped designs built in
+    :func:`_optimize_interaction`.
     """
     auglag_opts = _fit_auglag_options(config, rho_init=1.0 if nonneg_lower else 0.1)
 
-    best_result, best_nll, n_restarts_used = _restart_loop(
-        theta_init,
-        config,
-        perturb,
-        lambda t: auglag_minimize(
+    def reevaluate(t: NDArray[np.float64], res: AugLagResult) -> AugLagResult:
+        return auglag_reevaluate(
+            obj,
+            t,
+            res,
+            A_ineq=cm.A_ineq,
+            b_ineq=cm.b_ineq,
+            C_eq=cm.C_eq,
+            d_eq=cm.d_eq,
+            options=auglag_opts,
+        )
+
+    problem = PolishProblem(
+        fun=polish_fun, hess=hess, A=cm.A_ineq, b=cm.b_ineq, C=cm.C_eq, d=cm.d_eq
+    )
+
+    def run(t: NDArray[np.float64]) -> AugLagResult:
+        result = auglag_minimize(
             obj,
             t,
             A_ineq=cm.A_ineq,
@@ -2328,47 +2347,24 @@ def _interaction_auglag(
             C_eq=cm.C_eq,
             d_eq=cm.d_eq,
             options=auglag_opts,
-        ),
+        )
+        if not config.polish:
+            return result
+        return _polish_auglag(
+            result, problem, reevaluate, true_nll, verification_fn, obj_scale
+        )
+
+    best_result, ia_final_nll, n_restarts_used = _restart_loop(
+        theta_init,
+        config,
+        perturb,
+        run,
         lambda r: bool(r.converged),
         lambda r: true_nll(r.theta),
         verification_fn=lambda r: verification_fn(r.theta),
         label="optimizer.py (interaction)",
         search=search,
     )
-
-    ia_final_nll = best_nll
-    if config.polish:
-
-        def reevaluate(t: NDArray[np.float64], res: AugLagResult) -> AugLagResult:
-            return auglag_reevaluate(
-                obj,
-                t,
-                res,
-                A_ineq=cm.A_ineq,
-                b_ineq=cm.b_ineq,
-                C_eq=cm.C_eq,
-                d_eq=cm.d_eq,
-                options=auglag_opts,
-            )
-
-        polished = _polish_auglag(
-            best_result,
-            PolishProblem(
-                fun=polish_fun,
-                hess=hess,
-                A=cm.A_ineq,
-                b=cm.b_ineq,
-                C=cm.C_eq,
-                d=cm.d_eq,
-            ),
-            reevaluate,
-            true_nll,
-            verification_fn,
-            obj_scale,
-        )
-        if polished is not best_result:
-            best_result = polished
-            ia_final_nll = true_nll(best_result.theta)
     ia_final_theta = best_result.theta
 
     ia_c_eq: NDArray[np.float64] | None = cm.C_eq if cm.C_eq.shape[0] > 0 else None
@@ -2489,7 +2485,11 @@ def _polish_auglag(
     verification_fn: Callable[[NDArray[np.float64]], Verification],
     weight_sum: float,
 ) -> AugLagResult:
-    """Polish auglag's selected point on its active set (ADR 0008).
+    """Polish one auglag attempt's point on its active set (ADR 0008).
+
+    Every attempt is polished before the restart loop judges it (#228), so
+    the stop test, the ranking and the search records all see the attempt's
+    candidate: its raw point or its accepted polish.
 
     Only a polish whose Newton iteration converged proposes a candidate: its
     last full Newton step was negligible and its multiplier signs hold. An
@@ -2500,8 +2500,11 @@ def _polish_auglag(
     auglag's working rows exactly onto their boundaries, plus round-off of
     ``_POLISH_NLL_TOL`` per unit weight. Both terms are differences, so the
     allowance does not depend on an objective constant (ADR 0006). If the
-    polish fails numerically, auglag's point is kept unchanged.
+    polish fails numerically, auglag's point is kept unchanged. A nonfinite
+    raw θ is unusable and gives the polish no start, so it is kept as is.
     """
+    if not np.all(np.isfinite(result.theta)):
+        return result
     try:
         polished = active_set_polish(problem, result.theta)
     except (InfeasibleParameterError, LinAlgError):
@@ -2558,16 +2561,24 @@ def _accept_auglag_polish(
     higher. The KKT residual and multiplier estimates are recomputed at the
     polished θ (``reevaluate``), and the message records both stages.  The raw
     status stays the auglag status; the verification gate judges the polished θ.
+
+    A raw θ that cannot be scored is unusable, as :func:`_restart_loop` ranks
+    it, so a usable polished θ replaces it. Since #228 every attempt is
+    polished, so such a raw θ can reach this comparison.
     """
     if np.array_equal(theta_polished, result.theta):
         return result
+    scoring_errors = (InfeasibleParameterError, FloatingPointError, LinAlgError)
     try:
         rank = _candidate_rank(
             true_nll(theta_polished), verification_fn(theta_polished)
         )
-        before = _candidate_rank(true_nll(result.theta), verification_fn(result.theta))
-    except (InfeasibleParameterError, FloatingPointError, LinAlgError):
+    except scoring_errors:
         return result
+    try:
+        before = _candidate_rank(true_nll(result.theta), verification_fn(result.theta))
+    except scoring_errors:
+        before = (2, np.inf)
     if rank[0] == 2 or rank[0] > before[0]:
         return result
     if rank[0] == before[0] and rank[1] > before[1] + nll_allowance:
@@ -2904,7 +2915,64 @@ def _optimize_auglag(
             intercept_lower=intercept_lower,
         )
 
-    best_auglag_result, best_nll, n_restarts_used = _restart_loop(
+    # Active-set polish (ADR 0008) on the θ-coordinate problem: every row,
+    # including the boxed ones of the increment solve, is a row of ``cm``. The
+    # polish objective is F itself: it raises outside the likelihood's domain
+    # instead of returning the solver's penalty.
+    def polish_fun(
+        t: NDArray[np.float64],
+    ) -> tuple[float, NDArray[np.float64]]:
+        value, grad = cast(
+            tuple[float, NDArray[np.float64]],
+            _negative_log_likelihood_from_dist(
+                t,
+                basis,
+                y,
+                X,
+                censoring,
+                gradient=True,
+                dist=dist,
+                weights=obj_weights,
+                offset=offset,
+                scaling=scaling,
+            ),
+        )
+        return float(value), np.asarray(grad, dtype=np.float64)
+
+    def shift_hess(t: NDArray[np.float64]) -> NDArray[np.float64]:
+        return _hessian_from_dist(
+            t,
+            basis,
+            y,
+            X,
+            censoring,
+            dist,
+            weights=obj_weights,
+            offset=offset,
+            scaling=scaling,
+        )
+
+    problem = PolishProblem(
+        fun=polish_fun,
+        hess=shift_hess,
+        A=cm.A_ineq,
+        b=cm.b_ineq,
+        C=cm.C_eq,
+        d=cm.d_eq,
+        nonlinear=support_nl,
+    )
+
+    def run_attempt(t: NDArray[np.float64]) -> AugLagResult:
+        # Each attempt's candidate is its raw point or its accepted polish
+        # (#228), so the stop test and the ranking judge what would be returned.
+        result = run_auglag(t)
+        if not config.polish:
+            return result
+        return _polish_auglag(
+            result, problem, reevaluate, true_nll, verification_fn, obj_scale
+        )
+
+    best_auglag_result, final_nll, n_restarts_used = _restart_loop(
         theta_init,
         config,
         lambda t: _perturb_and_project(
@@ -2914,7 +2982,7 @@ def _optimize_auglag(
             nonneg_lower=nonneg_lower,
             support_floor=support_floor,
         ),
-        run_auglag,
+        run_attempt,
         lambda r: bool(r.converged),
         lambda r: true_nll(r.theta),
         verification_fn=lambda r: verification_fn(r.theta),
@@ -2937,64 +3005,6 @@ def _optimize_auglag(
             mu[support_row] += res.nu_lower[0]
         return mu
 
-    final_nll = best_nll
-    if config.polish:
-        # Active-set polish (ADR 0008) on the θ-coordinate problem: every
-        # row, including the boxed ones of the increment solve, is a row of
-        # ``cm``. The polish objective is F itself: it raises outside the
-        # likelihood's domain instead of returning the solver's penalty.
-        def polish_fun(
-            t: NDArray[np.float64],
-        ) -> tuple[float, NDArray[np.float64]]:
-            value, grad = cast(
-                tuple[float, NDArray[np.float64]],
-                _negative_log_likelihood_from_dist(
-                    t,
-                    basis,
-                    y,
-                    X,
-                    censoring,
-                    gradient=True,
-                    dist=dist,
-                    weights=obj_weights,
-                    offset=offset,
-                    scaling=scaling,
-                ),
-            )
-            return float(value), np.asarray(grad, dtype=np.float64)
-
-        def shift_hess(t: NDArray[np.float64]) -> NDArray[np.float64]:
-            return _hessian_from_dist(
-                t,
-                basis,
-                y,
-                X,
-                censoring,
-                dist,
-                weights=obj_weights,
-                offset=offset,
-                scaling=scaling,
-            )
-
-        polished = _polish_auglag(
-            best_auglag_result,
-            PolishProblem(
-                fun=polish_fun,
-                hess=shift_hess,
-                A=cm.A_ineq,
-                b=cm.b_ineq,
-                C=cm.C_eq,
-                d=cm.d_eq,
-                nonlinear=support_nl,
-            ),
-            reevaluate,
-            true_nll,
-            verification_fn,
-            obj_scale,
-        )
-        if polished is not best_auglag_result:
-            best_auglag_result = polished
-            final_nll = true_nll(best_auglag_result.theta)
     mu_ineq = row_multipliers(best_auglag_result)
     final_theta = best_auglag_result.theta
 

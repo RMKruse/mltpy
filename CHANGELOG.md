@@ -32,8 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     default scaled Coxph fit goes from stationarity 2.4e-2 (rejected) to
     7e-17, matching SLSQP and trust-constr. An auglag run whose inner solver
     failed can be verified after the polish; `raw_success` and the message
-    keep the failure. Search diagnostics still record each start's
-    pre-polish objective.
+    keep the failure.
   - **What stays unverified.** On the truncated witness, auglag's only usable
     start lies in a valley with reduced curvature 8e-12, where a gradient
     test would pass. The polish never settles there and offers nothing, so
@@ -44,6 +43,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     costs 9 ms.
   - The analytical shift Hessian inside a fit no longer re-resolves the base
     distribution (`_hessian_from_dist`). (#177)
+
+- **auglag polishes each attempt before the restart stop test** (ADR 0008,
+  amended). The active-set polish ran once, after restart selection, so the
+  restart loop judged auglag's raw points: an attempt that only the polish
+  would verify counted as unverified and ran every failure retry. It now runs
+  inside each attempt, as the SLSQP refinement does, on every auglag route.
+  Each attempt's candidate is its raw point or its accepted polish. The stop
+  test, the restart ranking, `CompetingSolutionsWarning` and
+  `OptimizationResult.search` judge that candidate, so the search records
+  now hold post-polish objectives. `raw_success` and the message still
+  report the selected attempt's raw auglag status. A raw point whose
+  likelihood cannot be evaluated ranks as unusable, so a usable polish
+  replaces it.
+  - **Fewer retries, same points.** The default scaled Coxph fit is verified
+    at attempt 1 instead of after all three retries, at an unchanged θ and
+    log-likelihood. Across the suite, failure retries fall from 259 to 236.
+    No fit gets a worse gate class or newly raises. Changed selected points
+    move by at most 2.3e-9, apart from the ADR 0007 witness.
+  - **Intentional status changes.** On the truncated witness, auglag at
+    K = 1 no longer raises "no finite, feasible candidate", and the K = 5
+    default no longer returns an unverified point with |θ| ≈ 309. Both verify
+    the shallow basin that SLSQP verifies from the package start. A
+    truncated shift design that raised now verifies SLSQP's point.
+  - **Cost.** Every attempt is polished: 380 more polishes over the suite
+    (0.7 s). Fits that verify without retries run up to 33% faster. Fits
+    whose attempts all stay unverified still run every retry and now polish
+    each, up to 21% slower on the ADR 0007 cost designs. (#228)
 
 - **Truncated fits now run a five-start search by default** (ADR 0007). This
   is an intentional default change with no deprecation period: a deprecation

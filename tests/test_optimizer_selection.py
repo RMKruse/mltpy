@@ -7,11 +7,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from numpy.testing import assert_array_equal
+from numpy.testing import assert_allclose, assert_array_equal
 from scipy.optimize import OptimizeResult
 
 import mltpy.optimizer as opt
 from mltpy._auglag import AugLagResult
+from mltpy._polish import PolishResult
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.likelihood import negative_log_likelihood
 
@@ -180,6 +181,152 @@ def test_polish_competes_under_the_same_ranking(
         assert result.converged is False
         assert "raw failure" in result.message
     assert_array_equal(actual, polished if accept else theta)
+
+
+def _two_point_design(interaction):
+    """A convex interior design, its optimum and an auglag stub factory.
+
+    ``h(y) = θ0 + (θ1 − θ0)·y`` on four points: the normal MLE standardises
+    ``y``, so the optimum is known in closed form and no row is active.
+    """
+    y = np.array([0.2, 0.4, 0.6, 0.8])
+    basis, X = BernsteinBasis(1, (0.0, 1.0)), None
+    optimum = np.array([-y.mean(), 1 - y.mean()]) / y.std()
+    if interaction:
+        basis = InteractionBasis(basis, OneHotBasis(K=2))
+        X = np.repeat([0.0, 1.0], len(y))[:, None]
+        y = np.tile(y, 2)
+        optimum = np.repeat(optimum, 2)
+    return basis, y, X, optimum
+
+
+def _auglag_stub(points, seen):
+    """``auglag_minimize`` returning ``points[i]`` raw, unconverged, per call."""
+
+    def run(*args, **kwargs):
+        i = len(seen)
+        seen.append(i)
+        theta = points[min(i, len(points) - 1)]
+        return AugLagResult(
+            theta.copy(),
+            0.0,
+            1,
+            1,
+            False,
+            0.0,
+            f"raw attempt {i}",
+            np.zeros(0),
+            np.zeros(len(theta) // 2),
+            1.0,
+        )
+
+    return run
+
+
+def _polish_stub(theta):
+    """A converged active-set polish that proposes ``theta``."""
+    return PolishResult(
+        theta=np.asarray(theta, dtype=np.float64).copy(),
+        converged=True,
+        reason="stub",
+        n_iter=1,
+        working=np.zeros(0, dtype=np.intp),
+        multipliers_ineq=np.zeros(0),
+        multipliers_eq=np.zeros(0),
+        n_added=0,
+        n_released=0,
+        price=0.0,
+    )
+
+
+@pytest.mark.parametrize("interaction", [False, True])
+@pytest.mark.parametrize("polish", [True, False])
+def test_attempt_verified_by_its_polish_ends_failure_retries(
+    interaction, polish, monkeypatch
+):
+    """#228: the stop test judges each auglag attempt's polished candidate.
+
+    Every raw point is 1e-3 off the optimum and fails stationarity. With the
+    polish, attempt 1's candidate is verified, so no failure retry runs; the
+    raw status and the raw message stay those of that attempt.
+    """
+    basis, y, X, optimum = _two_point_design(interaction)
+    raw = optimum + 1e-3 * np.resize([1.0, -2.0], optimum.size)
+    seen = []
+    monkeypatch.setattr(opt, "auglag_minimize", _auglag_stub([raw], seen))
+    result = opt.optimize(
+        basis,
+        y,
+        X,
+        config=opt.OptimizerConfig(polish=polish, max_restarts=2, random_state=0),
+    )
+    assert result.raw_success is False
+    assert result.search.statuses == (("verified",) if polish else ("unverified",))
+    if polish:
+        assert len(seen) == 1 and result.n_restarts == 0
+        assert result.converged
+        assert_allclose(result.theta, optimum, rtol=1e-10, atol=1e-12)
+        assert result.solver_message.startswith("auglag: raw attempt 0; ")
+        assert "active-set polish" in result.solver_message
+        assert result.search.objectives[0] == -result.log_likelihood
+    else:
+        assert len(seen) == 3 and result.n_restarts == 2
+        assert not result.converged
+        assert_array_equal(result.theta, raw)
+
+
+@pytest.mark.parametrize("interaction", [False, True])
+def test_polish_that_loses_leaves_the_raw_candidate(interaction, monkeypatch):
+    """A converged polish with a higher NLL in the same class is not offered."""
+    basis, y, X, optimum = _two_point_design(interaction)
+    step = 1e-3 * np.resize([1.0, -2.0], optimum.size)
+    raw, worse = optimum + step, optimum + 10 * step
+    seen = []
+    monkeypatch.setattr(opt, "auglag_minimize", _auglag_stub([raw], seen))
+    monkeypatch.setattr(opt, "active_set_polish", lambda *a, **k: _polish_stub(worse))
+    result = opt.optimize(
+        basis, y, X, config=opt.OptimizerConfig(max_restarts=1, random_state=0)
+    )
+    # The raw candidate stays unverified, so the failure retry still runs.
+    assert len(seen) == 2 and result.n_restarts == 1
+    assert_array_equal(result.theta, raw)
+    assert result.solver_message in ("raw attempt 0", "raw attempt 1")
+    nll = negative_log_likelihood(raw, basis, y, X)
+    assert result.search.objectives == (pytest.approx(nll, rel=1e-14),)
+
+
+@pytest.mark.parametrize("interaction", [False, True])
+def test_polish_of_an_unusable_raw_point_is_a_candidate(interaction, monkeypatch):
+    """A raw point whose NLL is undefined (h' < 0) ranks as unusable.
+
+    Its converged polish is in a better class, so it is the attempt's
+    candidate under ADR 0008's ranking; before #228 an unusable raw point was
+    never polished.
+    """
+    basis, y, X, optimum = _two_point_design(interaction)
+    decreasing = np.repeat([1.0, 0.0], optimum.size // 2)
+    seen = []
+    monkeypatch.setattr(opt, "auglag_minimize", _auglag_stub([decreasing], seen))
+    monkeypatch.setattr(opt, "active_set_polish", lambda *a, **k: _polish_stub(optimum))
+    result = opt.optimize(
+        basis, y, X, config=opt.OptimizerConfig(max_restarts=2, random_state=0)
+    )
+    assert len(seen) == 1 and result.converged
+    assert_array_equal(result.theta, optimum)
+    assert result.raw_success is False
+
+
+def test_unusable_raw_point_is_not_polished_into_an_unusable_one(monkeypatch):
+    basis, y, X, optimum = _two_point_design(False)
+    decreasing = np.array([1.0, 0.0])
+    seen = []
+    monkeypatch.setattr(opt, "auglag_minimize", _auglag_stub([decreasing], seen))
+    monkeypatch.setattr(
+        opt, "active_set_polish", lambda *a, **k: _polish_stub([0.5, 0.0])
+    )
+    with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
+        opt.optimize(basis, y, X, config=opt.OptimizerConfig(max_restarts=1))
+    assert len(seen) == 2
 
 
 @pytest.fixture(params=["160_offset_+0.5", "160_offset_-0.5", "weights_global_1e+08"])

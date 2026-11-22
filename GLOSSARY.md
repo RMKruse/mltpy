@@ -81,10 +81,12 @@ best basin does not hide a worse one: the test is not the runner-up gap.
 _Avoid_: Multiple optima (claims more than is known)
 
 **Active-set polish**:
-The refinement of a fit's returned point by Newton's method on the rows active
-at it (ADR 0008). It offers a new candidate only when the Newton step has
-become negligible and the multiplier signs hold; the restart ranking, not the
-polish, decides whether that candidate replaces the solver's point.
+The refinement of an optimisation attempt's point by Newton's method on the
+rows active at it (ADR 0008). It runs inside the attempt, so the restart loop
+judges the attempt's candidate: the solver's point or its accepted polish. It
+offers a new candidate only when the Newton step has become negligible and the
+multiplier signs hold; the restart ranking, not the polish, decides whether
+that candidate replaces the solver's point.
 _Avoid_: Newton-CG polish (the earlier, interior-only trust-ncg step)
 
 **Inconclusive solution validity**:
