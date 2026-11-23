@@ -57,6 +57,7 @@ observations. The methodology is described in Hothorn, Kneib & Bühlmann
    adr/0010-fixed-coefficient-inference
    adr/0011-mfcq-certificate
    adr/0012-trust-constr-barrier-polish
+   adr/0013-truncated-data-driven-start
 
 .. toctree::
    :maxdepth: 1

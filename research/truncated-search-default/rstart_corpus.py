@@ -9,6 +9,10 @@ Each case runs via ``_optimize(theta_start=r_start(case))`` at K = 1
 (``random_state=0``, as the "before" runs) and at the package default (K = 5).
 The verification anchor stays the package start. Each point is checked by the
 corpus's independent oracle.
+
+The K = 1 mode passes ``search_budget=1`` explicitly (#234). The #224 run
+omitted it, and ``search_budget="auto"`` resolves to 5 on a truncated fit, so
+its ``k1`` records equal its ``k5`` records (``results/rstart.json``).
 """
 
 import json
@@ -55,7 +59,7 @@ for name in names:
     start = r_start(case)
     for solver in solvers:
         for mode, cfg in (
-            ("k1", OptimizerConfig(solver=solver, random_state=0)),
+            ("k1", OptimizerConfig(solver=solver, random_state=0, search_budget=1)),
             ("k5", OptimizerConfig(solver=solver)),
         ):
             rec = dict(

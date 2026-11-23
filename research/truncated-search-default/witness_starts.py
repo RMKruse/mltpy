@@ -9,7 +9,8 @@ Usage (from the repo root, single-threaded BLAS):
 2. Refits with R mlt's outer cap (``mltoptim()`` passes ``itmax = 1000``).
 3. Fits each solver once (no restarts) from the package start and from R's
    data-driven start (``mlt_start.r_start``).
-Writes ``results/witness_starts.json``.
+Writes ``results/witness_starts.json``, or the path given as the only argument
+(#234: ``results/234/witness_starts.json``).
 """
 
 import json
@@ -105,4 +106,5 @@ for label, start in starts.items():
         out[f"{label}_{solver}"] = fit(cfg, None if start is None else np.array(start))
 
 print(json.dumps({k: v for k, v in out.items() if k != "r_start_theta"}, indent=1))
-(HERE / "results" / "witness_starts.json").write_text(json.dumps(out, indent=1))
+dest = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "results" / "witness_starts.json"
+dest.write_text(json.dumps(out, indent=1))

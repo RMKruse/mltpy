@@ -8,6 +8,10 @@ Usage (single-threaded BLAS):
 "before" ran on an unmodified snapshot of ``3a600e5`` with
 ``OptimizerConfig(solver, random_state=0)`` (K = 1); "after" runs the #209
 defaults. Each returned point is checked by the corpus's independent oracle.
+
+"before" passes ``search_budget=1`` explicitly (#234). Since ``0dcab8d`` the
+default ``search_budget="auto"`` resolves to 5 on a truncated fit even with an
+explicit seed, so without it "before" silently ran K = 5.
 """
 
 import json
@@ -47,7 +51,7 @@ for name in names:
     kw = {k: case[k] for k in KEYS if case.get(k) is not None}
     W = float(case["y"].n if case.get("weights") is None else case["weights"].sum())
     cfg = (
-        OptimizerConfig(solver=solver, random_state=0)
+        OptimizerConfig(solver=solver, random_state=0, search_budget=1)
         if mode == "before"
         else OptimizerConfig(solver=solver)
     )

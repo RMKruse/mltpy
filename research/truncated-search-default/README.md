@@ -83,8 +83,13 @@ used R 4.6.1, mlt 1.8.4 and alabama 2025.1.0.
   | trust-constr | 22 → 12 | 53 → 51 | 54 → 54 | 6 → 5 | 22 → 16 |
 
   At K = 1, auglag's misses fall from 38 to 2 and its raises from 12 to 0. That
-  K = 1 baseline is the `3a600e5` "before" run, made before the polish. R's
-  start is not better everywhere:
+  K = 1 baseline is the `3a600e5` "before" run, made before the polish.
+  *(Corrected in #234: the R-start "K = 1" runs were K = 5, because
+  `search_budget="auto"` resolves to 5 on a truncated fit even with an explicit
+  seed; all 186 `k1` records in `rstart.json` equal their `k5` records. The
+  port's weighted ECDF also missed R's normaliser, so the 14 weighted cases did
+  not start from R's start. See the "#234" section for the re-measurement.)*
+  R's start is not better everywhere:
   - on `features_29_s0`, every solver settles at −0.3102 from it, while
     auglag and trust-constr reach −0.3249 from the package start;
   - at K = 5, auglag newly misses `joint_shift_01_s2`, and trust-constr newly
@@ -96,3 +101,72 @@ used R 4.6.1, mlt 1.8.4 and alabama 2025.1.0.
   cases (`features_09_s0`, `joint_shift_06_s0` to `s2`, `joint_shift_11_s0`
   and `s1`). auglag fits four of them, so a trust-constr default would add
   raises. From R's start, trust-constr is the weakest of the three solvers.
+
+## #234: the package start of truncated fits (2026-11-23)
+
+Evidence for
+[Should the package start be R's data-driven .mlt_start?](https://github.com/RMKruse/mltpy/issues/234)
+and [ADR 0013](../../docs/adr/0013-truncated-data-driven-start.md). Every run
+is on `f337eb0` (auglag polishes each attempt, ADR 0008), with R 4.6.1 and
+mlt 1.8.4. Results are in `results/234/`.
+
+| Script | Question | Results |
+|---|---|---|
+| `corpus.py before <solver> <out>` | The 62 cases from the linear (package) start at K = 1 | `linear_k1_*.json` |
+| `corpus.py after <solver> <out>` | The same at the default K = 5 | `linear_k5_*.json` |
+| `rstart_corpus.py <solver> <out>` | The same from the data-driven start (corrected ECDF), K = 1 and K = 5 | `datadriven_*.json` |
+| `compare_234.py` | Misses, acceptance, raises and time per start and K | `comparison.json` |
+| `witness_starts.py results/234/witness_starts.json` | The witness from both starts | `witness_starts.json` |
+| `untruncated_corpus.py <solver> <out>` | Do untruncated fits care about the start? | `untruncated_*.json` |
+| `parity_designs.py`, `Rscript r_start_parity.R`, `start_parity.py` | Does the port's solve reproduce R's `.mlt_start`? | `parity_designs.csv`, `parity_r_starts.json` |
+
+Two errors in the #224 evidence are corrected here:
+
+- **K = 1 was K = 5.** Since `0dcab8d`, `search_budget="auto"` resolves to 5
+  on a truncated fit even with an explicit seed. `OptimizerConfig(solver,
+  random_state=0)` therefore ran K = 5. Both scripts now pass `search_budget=1`.
+- **The weighted ECDF.** R's `.wecdf` divides by the sum of the per-value weight
+  sums, so the largest response gets exactly 1 and its infinite base quantile
+  drops the row. The port divided by `w.sum()`, which numpy sums in another
+  order. That gave 1 − 3e-16, a huge finite quantile that dominated the least
+  squares on the 14 weighted cases. With the fix, the port's solve (BVLS in
+  increments) matches R's quadprog start to ≤ 1.5e-11 on four designs. They
+  cover weights with a zero weight, offsets, ties, covariates and four links.
+
+Findings:
+
+- **Corpus.** A miss is a point that is not independently accepted, or more
+  than 0.01 above the best accepted F over every recorded run.
+
+  | Solver | Linear K = 1 | Data-driven K = 1 | Linear K = 5 | Data-driven K = 5 |
+  |---|---|---|---|---|
+  | auglag: misses / raises / time (s) | 34 / 4 / 32 | 1 / 0 / 19 | 26 / 0 / 95 | 1 / 0 / 60 |
+  | SLSQP | 32 / 0 / 4 | 1 / 0 / 2 | 22 / 0 / 7 | 3 / 0 / 4 |
+  | trust-constr | 28 / 6 / 12 | 12 / 7 / 7 | 22 / 6 / 26 | 12 / 5 / 17 |
+
+  From the data-driven start, auglag accepts all 62 cases. Its one miss,
+  `features_29_s0`, is the case where every solver settles 0.0147 worse from
+  the data-driven start. The linear start alone reaches the better basin there
+  for auglag and trust-constr.
+- **K = 5 around the data-driven start adds nothing measurable.** SLSQP's two
+  extra K = 5 misses (`joint_shift_06_s1`, `s2`) are the same F, which the
+  oracle grades inconclusive instead of accepted. For trust-constr, K = 5 turns
+  the two `features_09` raises into accepted, unverified points.
+- **Both starts in one set.** Picking per case the better of the data-driven
+  and linear K = 1 runs leaves 0 misses for auglag, 1 for SLSQP and 10 for
+  trust-constr. This is a simulation, not a measured search.
+- **trust-constr.** Its 7 raises from the data-driven start are all exponential
+  designs with covariates (100 or 1,000 support rows). Six also raise from the
+  linear start. Two misses (`joint_shift_01_s1`, `joint_shift_09_s1`) are lower
+  F than from the linear start, but graded inconclusive. These failures belong
+  to the trust-constr support-row work (ADR 0012), not to the start.
+- **Support rows.** On all 17 exponential cases, the lift onto the support rows
+  leaves exactly one support row active.
+- **Witness.** From the linear start, auglag and SLSQP verify the shallow basin
+  −0.302664 and trust-constr the lower one, −0.335037. From the data-driven
+  start, all three solvers verify −0.335037 in one attempt (auglag in 18 outer
+  iterations).
+- **Untruncated fits.** Only 9 untruncated corpus cases are exact, unscaled and
+  not interaction fits. The others are 98 interaction, 63 scaled and 51
+  censored. On all 9, both starts give the same F within 3e-13 on every solver,
+  as convexity predicts.

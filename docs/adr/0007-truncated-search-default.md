@@ -163,3 +163,34 @@ The tables above remain the `0dcab8d` record. After the active-set polish
 witness is unchanged. Evidence: `research/truncated-search-default/` (section
 "#224"). Whether the package start becomes R's start is open:
 [Should the package start be R's data-driven .mlt_start?](https://github.com/RMKruse/mltpy/issues/234)
+
+## Amendment (2026-11-23, [#234](https://github.com/RMKruse/mltpy/issues/234)) — the data-driven start and a re-centred set
+
+[ADR 0013](0013-truncated-data-driven-start.md) makes R's data-driven start the
+package start of truncated fits whose positive-weight responses are all exact.
+For those fits, decision 3's start set becomes:
+
+- the data-driven start;
+- the linear start (the package start above);
+- perturbations of the data-driven start, taking the radius cycle from its
+  beginning (0.1, 0.1, 1 at K = 5).
+
+Failure retries perturb the data-driven start. K = 5, the seed, the warning,
+the scope rule and profile refits are unchanged. So is every other fit,
+including censored truncated fits.
+
+- **SLSQP limitation retired.** From the data-driven start, SLSQP verifies the
+  witness's lower basin in one attempt. Once ADR 0013 is implemented, SLSQP
+  takes the full witness criterion.
+- **Two corrections to the #224 evidence.**
+  - Its R-start "K = 1" runs were K = 5: `search_budget="auto"` resolves to 5
+    on a truncated fit even with an explicit seed.
+  - Its port divided the weighted ECDF by `w.sum()` instead of R's sum of
+    per-value sums. On the 14 weighted cases the largest response then got
+    1 − 3e-16 instead of exactly 1, and its huge finite quantile dominated the
+    least squares.
+
+  The amendment table above stands only as the #224 record. The #234
+  re-measurement on `f337eb0` gives, at K = 5 from the corrected data-driven
+  start, misses 26 → 1 for auglag, 22 → 3 for SLSQP and 22 → 12 for
+  trust-constr, with auglag raising on none of the 62 cases.

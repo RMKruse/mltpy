@@ -28,8 +28,9 @@ or completion of a remediation package.
 _Avoid_: Accepted solution, completed fix
 
 **Search budget**:
-The number K of exploration starts a fit always runs: the package start plus
-K − 1 seeded, feasible perturbations, with no early stopping. Distinct from
+The number K of exploration starts a fit always runs, with no early stopping:
+the package start; then, when the package start is the data-driven start, the
+linear start; then seeded, feasible perturbations of the package start. Distinct from
 failure retries (`max_restarts`), which run only when no exploration start
 yields a verified candidate.
 _Avoid_: Restarts, retries (for exploration starts)
@@ -54,12 +55,27 @@ candidate raises instead of returning one.
 _Avoid_: Failed fit
 
 **Package start**:
-The start of a fit's first attempt when the caller supplies none: increasing
-basis coefficients and zero shift and scale coefficients, chosen without looking
-at the responses. Exploration starts and failure retries perturb it, and
-verification is anchored at it. R `mlt` starts instead from a least-squares fit
-to the empirical distribution of the responses (`.mlt_start`).
+The start of a fit's first attempt when the caller supplies none. It is the
+data-driven start for a truncated fit whose positive-weight responses are all
+exact, and the linear start for every other fit. Exploration starts and failure
+retries perturb it.
 _Avoid_: Default start, initial values
+
+**Data-driven start**:
+R `mlt`'s start (`.mlt_start`): a constrained least-squares fit of the model
+matrix to the base-distribution quantiles of the responses' weighted empirical
+CDF, minus the offset. Pins are then set and the start is projected onto every
+constraint, exponential support rows included; when that projection is not
+feasible, the linear start is used instead. R starts every fit from it; mltpy
+starts only truncated fits with exact responses from it.
+_Avoid_: R start, ECDF start
+
+**Linear start**:
+Increasing, equally spaced basis coefficients with zero shift and scale
+coefficients, chosen without looking at the responses and lifted onto pins and
+support rows; h is linear in the rescaled response there. Verification is
+anchored at it.
+_Avoid_: Fixed start (a fixed coefficient is something else), default start
 
 **Best-known solution**:
 The lowest original NLL among the verified candidates of one finite, recorded

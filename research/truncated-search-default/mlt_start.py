@@ -36,10 +36,40 @@ PPF = {
 
 
 def wecdf(y, w):
-    """mlt:::.wecdf evaluated at y: cumulative weight share at each value."""
+    """mlt:::.wecdf evaluated at y: cumulative weight share at each value.
+
+    R divides by ``sum(wmatch)``, the sum of the per-value weight sums, so the
+    largest value gets exactly 1 and its infinite base quantile drops the row.
+    Dividing by ``w.sum()`` (a different summation order) left 1 − 3e-16 on
+    weighted data: a huge finite quantile that dominated the least squares
+    (corrected for #234; the #224 runs used the old normaliser).
+    """
     vals, inv = np.unique(y, return_inverse=True)
-    cw = np.cumsum(np.bincount(inv, weights=w, minlength=len(vals))) / w.sum()
-    return cw[inv]
+    cs = np.cumsum(np.bincount(inv, weights=w, minlength=len(vals)))
+    return (cs / cs[-1])[inv]
+
+
+def solve_start(M, p, yv, w, off, link):
+    """The pre-lift least squares of ``.mlt_start`` (R's QP), as BVLS in increments.
+
+    With ``theta_b = cumsum(delta)`` the monotone rows ``D theta_b >= sqrt(eps)``
+    become the bounds ``delta_k >= sqrt(eps)`` (k >= 1), and the ridge
+    ``1e-8 ||theta||^2`` becomes ``1e-8 ||T delta||^2``: an exact bijection, so
+    the bounded least squares has R's QP solution (#234: <= 1.5e-11 on four
+    weighted, offset, tied and covariate designs).
+    """
+    k = M.shape[1]
+    Z = PPF[link](np.minimum(1.0, wecdf(yv, w))) - off
+    keep = np.isfinite(Z)
+    Ms, Zs = (M * np.sqrt(w)[:, None])[keep], (Z * np.sqrt(w))[keep]
+    T = np.eye(k)
+    T[:p, :p] = np.tril(np.ones((p, p)))
+    A = np.vstack([Ms @ T, np.sqrt(1e-8) * T])
+    b = np.r_[Zs, np.zeros(k)]
+    lb = np.full(k, -np.inf)
+    lb[1:p] = np.sqrt(np.finfo(float).eps)
+    delta = lsq_linear(A, b, bounds=(lb, np.full(k, np.inf)), method="bvls", tol=1e-14).x
+    return T @ delta
 
 
 def r_start(case):
@@ -54,18 +84,7 @@ def r_start(case):
     B = case["basis"].evaluate(yv)
     p = B.shape[1]
     M = B if X is None else np.hstack([B, np.asarray(X, float)])
-    k = M.shape[1]
-    Z = PPF[case["base_distribution"]](np.minimum(1.0, wecdf(yv, w))) - off
-    keep = np.isfinite(Z)
-    Ms, Zs = (M * np.sqrt(w)[:, None])[keep], (Z * np.sqrt(w))[keep]
-    T = np.eye(k)
-    T[:p, :p] = np.tril(np.ones((p, p)))
-    A = np.vstack([Ms @ T, np.sqrt(1e-8) * T])
-    b = np.r_[Zs, np.zeros(k)]
-    lb = np.full(k, -np.inf)
-    lb[1:p] = np.sqrt(np.finfo(float).eps)
-    delta = lsq_linear(A, b, bounds=(lb, np.full(k, np.inf)), method="bvls", tol=1e-14).x
-    theta = T @ delta
+    theta = solve_start(M, p, yv, w, off, case["base_distribution"])
     if case["base_distribution"] == "exponential":
         cm = build_constraint_matrices(
             p,
