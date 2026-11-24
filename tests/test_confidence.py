@@ -1089,3 +1089,192 @@ def test_profile_refits_warm_start_from_mle_with_pin(monkeypatch):
         expected = model.theta_.copy()
         expected[j] = v
         np.testing.assert_array_equal(start, expected)
+
+
+# ---------------------------------------------------------------------------
+# Profile refits with no usable candidate are inner-fit failures (issue #230).
+#
+# Since #217, ``_optimize`` raises RuntimeError("... no finite, feasible
+# candidate ...") when no attempt is usable.  A RuntimeError from the
+# optimiser is a convergence failure, so such a refit is an inner-fit failure
+# for (j, v) under the #207 contract.  ValueError, TypeError and
+# NotImplementedError (unsupported configurations) are not converted.
+#
+# ``_no_usable_candidate`` forces the failure through the real restart loop:
+# during the targeted refits every candidate ranks as unusable, so the
+# optimiser raises its own error on every solver.
+# ---------------------------------------------------------------------------
+
+NO_CANDIDATE = "no finite, feasible candidate"
+
+
+def _no_usable_candidate(monkeypatch, model, *, j, side):
+    """Make the refits of ``theta_[j]`` on ``side`` find no usable candidate."""
+    import mltpy.model as pm
+    import mltpy.optimizer as po
+
+    real_optimize = pm._optimize
+    real_rank = po._candidate_rank
+    theta_hat = float(model.theta_[j])
+    forced = False
+
+    def rank(nll, evidence):
+        return (2, np.inf) if forced else real_rank(nll, evidence)
+
+    def wrapped(*args, **kwargs):
+        nonlocal forced
+        start = kwargs.get("theta_start")
+        if start is not None:
+            ((jj, v),) = kwargs["config"].fixed_params.items()
+            on_side = v < theta_hat if side == "lower" else v > theta_hat
+            if jj == j and on_side:
+                forced = True
+                try:
+                    return real_optimize(*args, **kwargs)
+                finally:
+                    forced = False
+        return real_optimize(*args, **kwargs)
+
+    monkeypatch.setattr(po, "_candidate_rank", rank)
+    monkeypatch.setattr(pm, "_optimize", wrapped)
+
+
+@pytest.mark.parametrize("side", ["lower", "upper"])
+@pytest.mark.parametrize("solver", PROFILE_SOLVERS)
+def test_profile_no_usable_candidate_gives_nan_side_under_parm_none(
+    solver, side, monkeypatch
+):
+    """Under parm=None a refit with no usable candidate writes NaN on that
+    side only and warns naming the parameter and side, on every solver."""
+    model = _boxcox_for_profile(solver)
+    _no_usable_candidate(monkeypatch, model, j=0, side=side)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ConvergenceWarning)
+        ci = model.confint(level=0.95, type="profile")
+    failed = 0 if side == "lower" else 1
+    assert np.isnan(ci[0, failed])
+    assert np.isfinite(ci[0, 1 - failed])
+    assert np.isfinite(ci[1:]).all()
+    texts = [str(w.message) for w in caught if w.category is ConvergenceWarning]
+    assert len(texts) == 1
+    assert f"inner-fit failure for parameter 0 on the {side} side" in texts[0]
+    assert NO_CANDIDATE in texts[0]
+
+
+@pytest.mark.parametrize("side", ["lower", "upper"])
+@pytest.mark.parametrize("solver", PROFILE_SOLVERS)
+def test_profile_no_usable_candidate_raises_under_explicit_parm(
+    solver, side, monkeypatch
+):
+    """An explicit parm raises RuntimeError naming the parameter and side,
+    with the optimiser's own error as ``__cause__``."""
+    model = _boxcox_for_profile(solver)
+    _no_usable_candidate(monkeypatch, model, j=1, side=side)
+    with pytest.raises(
+        RuntimeError, match=rf"inner-fit failure for parameter 1 on the {side} side"
+    ) as excinfo:
+        model.confint(level=0.95, type="profile", parm=[1])
+    assert NO_CANDIDATE in str(excinfo.value)
+    cause = excinfo.value.__cause__
+    assert type(cause) is RuntimeError
+    assert NO_CANDIDATE in str(cause)
+
+
+def test_profile_loglik_at_chains_optimiser_runtime_error(monkeypatch):
+    """The inner failure is for (j, v), chained from the optimiser's error,
+    and its diagnostic carries the pin and the original message."""
+    from mltpy.model import _ProfileInnerFailure
+
+    model = _boxcox_for_profile("slsqp")
+    v = float(model.theta_[1]) - 1.0
+    _no_usable_candidate(monkeypatch, model, j=1, side="lower")
+    with pytest.raises(_ProfileInnerFailure) as excinfo:
+        model._profile_loglik_at(1, v)
+    assert excinfo.value.j == 1
+    original = excinfo.value.__cause__
+    assert type(original) is RuntimeError
+    assert NO_CANDIDATE in str(original)
+    assert str(original) in excinfo.value.diagnostic
+    assert f"theta[1]={v:.6g}" in excinfo.value.diagnostic
+
+
+@pytest.mark.parametrize("parm", [None, [0]])
+@pytest.mark.parametrize("exc_type", [ValueError, TypeError])
+def test_profile_refit_value_and_type_errors_propagate(exc_type, parm, monkeypatch):
+    """Bad input from a refit (a pin conflict, a wrong type) is not an
+    inner-fit failure: it propagates unchanged for any parm."""
+    import mltpy.model as pm
+
+    model = _boxcox_for_profile("auglag")
+    error = exc_type("fixed_params conflicts with lower; got 0: 1.0")
+
+    def raising(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(pm, "_optimize", raising)
+    with pytest.raises(exc_type) as excinfo:
+        model.confint(level=0.95, type="profile", parm=parm)
+    assert excinfo.value is error
+
+
+@pytest.mark.parametrize("parm", [None, [0]])
+def test_profile_interaction_model_still_raises_not_implemented(parm):
+    """NotImplementedError subclasses RuntimeError but means an unsupported
+    configuration, not a convergence failure: profile intervals on an
+    interaction model raise it for any parm instead of writing NaN rows."""
+    from mltpy import ConditionalTransformationModel, OptimizerConfig
+    from mltpy.basis import BernsteinBasis, InteractionBasis
+
+    rng = np.random.default_rng(146)
+    model = ConditionalTransformationModel(
+        basis=InteractionBasis(
+            BernsteinBasis(order=2, support=(0.1, 5.0)),
+            BernsteinBasis(order=1, support=(0.0, 1.0)),
+        ),
+        optimizer_config=OptimizerConfig(random_state=0),
+    ).fit(rng.uniform(0.2, 4.9, 100), rng.uniform(size=(100, 1)))
+    assert model.result_.converged
+    with pytest.raises(NotImplementedError, match="not supported with Interaction"):
+        model.confint(level=0.95, type="profile", parm=parm)
+
+
+@pytest.fixture(scope="module")
+def laplace_no_candidate_witness():
+    """The #230 witness: a verified trust-constr Laplace fit whose refits of
+    theta_[2] find no usable candidate (found at ``e28cd2b``)."""
+    from mltpy import OptimizerConfig
+
+    y = np.random.default_rng(3).uniform(0.05, 0.95, size=30)
+    return MLT(
+        order=4,
+        support=(0.0, 1.0),
+        base_distribution="laplace",
+        optimizer_config=OptimizerConfig(solver="trust-constr", random_state=0),
+    ).fit(y)
+
+
+def test_profile_witness_explicit_parm_raises_inner_fit_failure(
+    laplace_no_candidate_witness,
+):
+    model = laplace_no_candidate_witness
+    assert model.result_.converged
+    with pytest.raises(
+        RuntimeError, match=r"inner-fit failure for parameter 2 on the"
+    ) as excinfo:
+        model.confint(level=0.95, type="profile", parm=[2])
+    assert NO_CANDIDATE in str(excinfo.value.__cause__)
+
+
+def test_profile_witness_parm_none_warns_instead_of_raising(
+    laplace_no_candidate_witness,
+):
+    model = laplace_no_candidate_witness
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ConvergenceWarning)
+        ci = model.confint(level=0.95, type="profile")
+    assert ci.shape == (model.theta_.size, 2)
+    texts = [str(w.message) for w in caught if w.category is ConvergenceWarning]
+    assert any(
+        "inner-fit failure for parameter 2" in t and NO_CANDIDATE in t for t in texts
+    )
+    assert np.isnan(ci[2]).any()

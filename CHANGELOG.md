@@ -149,6 +149,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   log-likelihood is at most the basin's maximum, so they can only be wider.
   (#229)
 
+- A profile refit with no usable candidate is an inner-fit failure. Since
+  #217 the optimiser raises `RuntimeError("... no finite, feasible candidate
+  ...")` when no attempt is usable, and that error escaped
+  `confint(type="profile")`: under `parm=None` the whole call aborted instead
+  of warning and writing `nan`, and an explicit `parm` raised without naming
+  the parameter or side. Any `RuntimeError` from a refit's optimiser is now an
+  inner-fit failure: a `ConvergenceWarning` and a `nan` endpoint on that side
+  under `parm=None`, or a `RuntimeError` naming the parameter and side, with
+  the optimiser's error as `__cause__`, for an explicit `parm`. "Better
+  solution found" still raises for any `parm`, and `ValueError`, `TypeError`
+  and `NotImplementedError` (profile intervals on an `InteractionBasis`)
+  propagate unchanged. (#230)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

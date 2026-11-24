@@ -309,8 +309,14 @@ The profile fails when:
 
 - the bracket does not bracket (`parm is None`: `ConvergenceWarning` and a
   `±inf` endpoint);
-- a refit is unverified, an "inner-fit failure" (`parm is None`:
-  `ConvergenceWarning` and a `nan` endpoint);
+- a refit is unverified or has no usable candidate, an "inner-fit failure"
+  (`parm is None`: `ConvergenceWarning` and a `nan` endpoint). With no usable
+  candidate, `_optimize` raises `RuntimeError("… no finite, feasible candidate
+  …")` (#217). `_profile_loglik_at` turns any `RuntimeError` from the
+  optimiser into the inner-fit failure for `(j, v)`, chained from it, with its
+  message in the diagnostic (#230). `ValueError`, `TypeError` (pin conflicts,
+  bad input) and `NotImplementedError` (pins on an `InteractionBasis`)
+  propagate unchanged;
 - a verified refit's log-likelihood exceeds `ℓ̂` by more than
   `_PROFILE_BETTER_TOL = 1e-4` nats per unit of total weight, "better solution
   found". This raises `RuntimeError` for any `parm`, because every interval's
@@ -318,7 +324,9 @@ The profile fails when:
   pinned near `θ̂` on the R-parity fixtures exceed `ℓ̂` by at most about 2e-10
   per observation.
 
-With an explicit `parm`, the first two failures are raised as `RuntimeError`.
+With an explicit `parm`, the first two failures are raised as `RuntimeError`
+naming the parameter and side; a refit with no usable candidate has the
+optimiser's error as `__cause__`.
 
 **Unverified fits (#229).** Inference proceeds on an unverified fit
 (`result_.converged` is `False`), as in R: `confint.default`, `vcov.mlt` and

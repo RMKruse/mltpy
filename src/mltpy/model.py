@@ -117,6 +117,8 @@ class _ProfileInnerFailure(Exception):
     ``verified`` first-order certificate, with the pin as an equality row of
     the checked problem (a pin the refit could not honour is a primal
     violation there). Missing or inconclusive certificates count as failures.
+    So does a refit whose optimiser raises :class:`RuntimeError` because no
+    attempt is usable; the failure is then chained from that error.
 
     Caught in :meth:`_profile_root` and translated to the user-facing
     behaviour documented on :meth:`confint` (``ConvergenceWarning`` +
@@ -2549,14 +2551,18 @@ class ConditionalTransformationModel:
 
           Two failure modes can occur per parameter: (i) the adaptive
           bracket fails to span a sign change, or (ii) a pinned refit is
-          unverified (an "inner-fit failure", including a pin the refit
-          could not honour).  When ``parm is None`` (you asked for every
+          unverified or has no usable candidate (an "inner-fit failure",
+          including a pin the refit could not honour and a refit whose
+          optimiser raises :class:`RuntimeError` because no attempt is
+          finite and feasible).  When ``parm is None`` (you asked for every
           parameter) each failure emits a :class:`ConvergenceWarning`
           naming the parameter and writes ``±np.inf`` (bracket) or
           ``np.nan`` (inner fit) to that row, so one un-identified
           parameter does not abort the whole call.  When ``parm`` is an
           explicit sequence the same failures raise :class:`RuntimeError`
-          so you can debug the request.
+          naming the parameter and side, so you can debug the request; a
+          refit with no usable candidate is chained from the optimiser's
+          error (``__cause__``).
 
           A verified refit whose log-likelihood exceeds :math:`\\hat\\ell`
           by more than :math:`10^{-4}` nats per unit of total weight means
@@ -2617,6 +2623,9 @@ class ConditionalTransformationModel:
             :class:`ConvergenceWarning` instead.  A profile refit that beats
             the fitted log-likelihood beyond tolerance raises for any
             ``parm`` ("better solution found").
+        NotImplementedError
+            For ``type="profile"`` on an :class:`~mltpy.basis.InteractionBasis`
+            model, whose refits cannot pin a coefficient, for any ``parm``.
 
         Warns
         -----
@@ -2711,7 +2720,10 @@ class ConditionalTransformationModel:
         ------
         _ProfileInnerFailure
             If the refit has no finite log-likelihood or no ``verified``
-            certificate (missing and inconclusive certificates included).
+            certificate (missing and inconclusive certificates included), or
+            if the optimiser raises :class:`RuntimeError` (no usable
+            candidate, #230), chained from that error.  ``ValueError``,
+            ``TypeError`` and ``NotImplementedError`` propagate unchanged.
         RuntimeError
             "Better solution found": the verified refit exceeds the fitted
             log-likelihood by more than ``_PROFILE_BETTER_TOL`` per unit of
@@ -2743,18 +2755,34 @@ class ConditionalTransformationModel:
         start[int(j)] = float(v)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ConvergenceWarning)
-            result = _optimize(
-                self.basis,
-                self._y_train_,
-                X=self._X_train_,
-                censoring=censoring_arg,
-                config=pinned_config,
-                base_distribution=self.base_distribution,
-                weights=self._weights_train_,
-                offset=self._offset_train_,
-                scaling=self.scaling,
-                theta_start=start,
-            )
+            try:
+                result = _optimize(
+                    self.basis,
+                    self._y_train_,
+                    X=self._X_train_,
+                    censoring=censoring_arg,
+                    config=pinned_config,
+                    base_distribution=self.base_distribution,
+                    weights=self._weights_train_,
+                    offset=self._offset_train_,
+                    scaling=self.scaling,
+                    theta_start=start,
+                )
+            except NotImplementedError:
+                # A RuntimeError subclass, but it marks an unsupported
+                # configuration (e.g. pins on an InteractionBasis), not a
+                # convergence failure.
+                raise
+            except RuntimeError as exc:
+                # #230: a RuntimeError from the optimiser is a convergence
+                # failure, chiefly "no finite, feasible candidate" (#217).
+                raise _ProfileInnerFailure(
+                    j=int(j),
+                    diagnostic=(
+                        f"pinned refit at theta[{int(j)}]={float(v):.6g} "
+                        f"failed in the optimiser: {exc}"
+                    ),
+                ) from exc
 
         # §5 of #179: the refit counts only with a finite original likelihood
         # and a verified certificate on the pinned problem.  ``converged`` and
@@ -2934,16 +2962,18 @@ class ConditionalTransformationModel:
         """Translate a :class:`_ProfileInnerFailure` into the user-facing
         return value (or ``RuntimeError``) for the current side.
 
-        ``strict=True`` (explicit ``parm``) raises ``RuntimeError``;
-        ``strict=False`` (``parm=None``) warns and returns ``NaN``.  No
-        endpoint is built from an unverified refit on any solver.
+        ``strict=True`` (explicit ``parm``) raises ``RuntimeError``, chained
+        from the optimiser's own error when the refit raised one and from
+        ``exc`` otherwise; ``strict=False`` (``parm=None``) warns and returns
+        ``NaN``.  No endpoint is built from an unverified refit on any solver.
         """
         msg = (
             f"Profile-CI inner-fit failure for parameter {exc.j} on the "
             f"{side} side: {exc.diagnostic}"
         )
         if strict:
-            raise RuntimeError(msg) from exc
+            cause = exc if exc.__cause__ is None else exc.__cause__
+            raise RuntimeError(msg) from cause
         warnings.warn(msg, ConvergenceWarning, stacklevel=3)
         return float("nan")
 
