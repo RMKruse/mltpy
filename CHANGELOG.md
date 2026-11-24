@@ -135,6 +135,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   explicitly.** The private `_PROFILE_INNER_KKT_THRESHOLD` and
   `_PROFILE_INNER_PIN_TOL` are removed. (#207)
 
+- Inference on an unverified fit warns, and values are unchanged. Each public
+  call of `confint` (Wald and profile), `vcov`, `standard_errors`,
+  `sandwich_vcov`, `sandwich_se`, `wald_test` and `confband` on a fit with
+  `converged=False` emits one `ConvergenceWarning` naming the verdict and
+  reason of its final certificate. Calls between these methods, and the tram
+  and `Polr` `summary()`, stay silent. Nothing is refused: as in R, whose
+  `confint`, `vcov` and `profile` never read `convergence`, the fit is used as
+  computed, and returned values are bit-identical to before. The
+  non-positive-definite `RuntimeError` of `standard_errors()`, which Wald and
+  profile intervals reach first, also names the verdict on an unverified fit.
+  Profile intervals on an unverified fit are conservative: their reference
+  log-likelihood is at most the basin's maximum, so they can only be wider.
+  (#229)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

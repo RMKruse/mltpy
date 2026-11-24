@@ -184,7 +184,7 @@ class _TramModel(MLT):
             return None
 
         try:
-            se = self.standard_errors()
+            se = self._standard_errors("active")
         except RuntimeError:
             return "  [Standard errors not available: Hessian matrix is singular.]"
 
@@ -1752,7 +1752,7 @@ class Polr(ConditionalTransformationModel):
         beta = self.theta_[K - 1 :]
         if beta.size:
             try:
-                se = self.standard_errors()
+                se = self._standard_errors("active")
                 names = self.feature_names_in_ or [
                     f"X{j + 1}" for j in range(beta.size)
                 ]

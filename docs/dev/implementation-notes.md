@@ -320,6 +320,29 @@ The profile fails when:
 
 With an explicit `parm`, the first two failures are raised as `RuntimeError`.
 
+**Unverified fits (#229).** Inference proceeds on an unverified fit
+(`result_.converged` is `False`), as in R: `confint.default`, `vcov.mlt` and
+`profile.tram` never read `convergence`. Each public call of `confint` (both
+types), `vcov`, `standard_errors`, `sandwich_vcov`, `sandwich_se`, `wald_test`
+and `confband` emits one `ConvergenceWarning` naming the verdict and reason
+from `result_.verification`. Nothing is refused and values are unchanged. The
+entry points delegate to private implementations (`_vcov`, `_standard_errors`,
+`_sandwich_vcov`), so calls between them, and the tram and `Polr` `summary()`,
+stay silent. The non-positive-definite `RuntimeError` of `standard_errors()`,
+which Wald and profile intervals reach first, also names the verdict.
+
+The reference and the refits are treated asymmetrically. θ̂ is feasible, so
+ℓ̂ ≤ ℓ\*, the maximum of the basin the verified refits reach. Then
+2(ℓ̂ − ℓ_p(v)) ≤ 2(ℓ\* − ℓ_p(v)) for every v, and with a unimodal profile the
+reported interval contains the interval at ℓ\*: conservative, never narrower.
+An unverified *refit* has the opposite effect (ℓ_p too low, the interval too
+narrow), which is why refits stay gated. brentq evaluates the anchor v = θ̂_j
+on each side, so a gap off coordinate j above the better-solution tolerance
+raises "better solution found". A gap along j widens the interval, and raises
+too if the root search evaluates a refit near θ\*_j that beats ℓ̂ by more than
+the tolerance. Wald-type outputs are centred on θ̂ and use H(θ̂), so they have
+no such property.
+
 ## Scaling terms (ADR 0002, ADR 0003)
 
 `BoxCox`, `Coxph`, `Colr`, `Lm` and `Survreg` accept `scaling=`, a pre-built

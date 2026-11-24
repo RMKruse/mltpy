@@ -778,6 +778,48 @@ class ConditionalTransformationModel:
         if not self.is_fitted_:
             raise NotFittedError("Model has not been fitted yet. Call fit(y) first.")
 
+    def _unverified_detail(self) -> str | None:
+        """Verdict and reason of an unverified fit, or ``None`` if verified.
+
+        A fit is unverified when ``result_.converged`` is ``False``: its final
+        certificate is ``rejected`` or ``inconclusive`` (or missing), yet
+        :meth:`fit` returned it as a usable candidate.
+        """
+        if self.result_ is None or self.result_.converged:
+            return None
+        evidence = self.result_.verification
+        if evidence is None:
+            return "verdict None: missing"
+        return f"verdict {evidence.get('verdict')!r}: {evidence.get('reason')}"
+
+    def _warn_if_unverified(self, method: str) -> None:
+        """Emit one :class:`ConvergenceWarning` if :attr:`theta_` is unverified.
+
+        Each public inference entry point calls this once, before computing;
+        they delegate to private implementations, so a call nested inside
+        another entry point stays silent. ``method="profile"`` selects the
+        profile-interval text: its reference likelihood can only widen the
+        intervals.
+        """
+        detail = self._unverified_detail()
+        if detail is None:
+            return
+        if method == "profile":
+            consequence = (
+                "Profile intervals use its log-likelihood as the reference and "
+                "may be wider than at a verified maximum."
+            )
+        else:
+            consequence = (
+                f"`{method}` treats it as the maximum likelihood estimate, which "
+                "is not established."
+            )
+        warnings.warn(
+            f"theta_ is an unverified fit ({detail}). {consequence}",
+            ConvergenceWarning,
+            stacklevel=3,
+        )
+
     def _validate_input(
         self,
         y: NDArray[np.float64] | CensoredData,
@@ -1912,7 +1954,20 @@ class ConditionalTransformationModel:
         RuntimeError
             If the Hessian is singular and ``regularize=None``, or if
             ``hessian_`` is unexpectedly missing after fitting.
+
+        Warns
+        -----
+        ConvergenceWarning
+            Once per call on an unverified fit (``result_.converged`` is
+            ``False``), naming the verdict and reason of its final
+            certificate. The returned matrix is unchanged.
         """
+        self._check_is_fitted()
+        self._warn_if_unverified("vcov")
+        return self._vcov(regularize)
+
+    def _vcov(self, regularize: str | None) -> NDArray[np.float64]:
+        """:meth:`vcov` without the unverified-fit warning, for internal callers."""
         self._check_is_fitted()
         if self.hessian_ is None:
             raise RuntimeError(
@@ -2217,16 +2272,39 @@ class ConditionalTransformationModel:
             If called before :meth:`fit`.
         RuntimeError
             Propagated from :meth:`vcov` if the Hessian is singular and
-            ``regularize=None``.
+            ``regularize=None``, or if ``vcov()`` has negative diagonal
+            entries (the Hessian is not positive definite). On an unverified
+            fit the latter message names the verdict and reason of its final
+            certificate.
+
+        Warns
+        -----
+        ConvergenceWarning
+            Once per call on an unverified fit (``result_.converged`` is
+            ``False``), naming the verdict and reason of its final
+            certificate. The returned values are unchanged.
         """
-        diag = np.diag(self.vcov(regularize=regularize))
+        self._check_is_fitted()
+        self._warn_if_unverified("standard_errors")
+        return self._standard_errors(regularize)
+
+    def _standard_errors(self, regularize: str | None) -> NDArray[np.float64]:
+        """:meth:`standard_errors` without the unverified-fit warning."""
+        diag = np.diag(self._vcov(regularize))
         if np.any(diag < 0):
-            raise RuntimeError(
+            msg = (
                 "vcov() contains negative diagonal entries — the Hessian "
                 "matrix is not positive definite.  The model may not be "
                 "identified or the optimisation may have stalled at a "
                 "saddle point."
             )
+            detail = self._unverified_detail()
+            if detail is not None:
+                msg += (
+                    f"  theta_ is an unverified fit ({detail}), so it need not "
+                    "be a maximum."
+                )
+            raise RuntimeError(msg)
         return cast(NDArray[np.float64], np.sqrt(diag))
 
     def sandwich_vcov(self, regularize: str | None = "active") -> NDArray[np.float64]:
@@ -2266,9 +2344,22 @@ class ConditionalTransformationModel:
             If *regularize* is not ``'active'`` or ``None``.
         RuntimeError
             If the Hessian is singular and ``regularize=None``.
+
+        Warns
+        -----
+        ConvergenceWarning
+            Once per call on an unverified fit (``result_.converged`` is
+            ``False``), naming the verdict and reason of its final
+            certificate. The returned matrix is unchanged.
         """
         self._check_is_fitted()
-        bread = self.vcov(regularize=regularize)
+        self._warn_if_unverified("sandwich_vcov")
+        return self._sandwich_vcov(regularize)
+
+    def _sandwich_vcov(self, regularize: str | None) -> NDArray[np.float64]:
+        """:meth:`sandwich_vcov` without the unverified-fit warning."""
+        self._check_is_fitted()
+        bread = self._vcov(regularize)
         ef = self.estfun()
         meat = ef.T @ ef
         return bread @ meat @ bread
@@ -2296,8 +2387,17 @@ class ConditionalTransformationModel:
         RuntimeError
             Propagated from :meth:`sandwich_vcov` on singular Hessians, or if
             the sandwich variance matrix has negative diagonal entries.
+
+        Warns
+        -----
+        ConvergenceWarning
+            Once per call on an unverified fit (``result_.converged`` is
+            ``False``), naming the verdict and reason of its final
+            certificate. The returned values are unchanged.
         """
-        diag = np.diag(self.sandwich_vcov(regularize=regularize))
+        self._check_is_fitted()
+        self._warn_if_unverified("sandwich_se")
+        diag = np.diag(self._sandwich_vcov(regularize))
         if np.any(diag < 0):
             raise RuntimeError(
                 "sandwich_vcov() contains negative diagonal entries — the "
@@ -2361,6 +2461,13 @@ class ConditionalTransformationModel:
         RuntimeError
             If ``R V R^T`` is singular (the restriction is degenerate or
             collinear).
+
+        Warns
+        -----
+        ConvergenceWarning
+            Once per call on an unverified fit (``result_.converged`` is
+            ``False``), naming the verdict and reason of its final
+            certificate. The returned result is unchanged.
         """
         self._check_is_fitted()
         if self.theta_ is None:
@@ -2379,10 +2486,11 @@ class ConditionalTransformationModel:
             r_vec = np.asarray(r, dtype=np.float64).ravel()
             if r_vec.size != k:
                 raise ValueError(f"r has {r_vec.size} elements but R has {k} rows.")
+        self._warn_if_unverified("wald_test")
         if vcov == "information":
-            V = self.vcov(regularize=regularize)
+            V = self._vcov(regularize)
         else:
-            V = self.sandwich_vcov(regularize=regularize)
+            V = self._sandwich_vcov(regularize)
         diff = R @ self.theta_ - r_vec
         RVR = R @ V @ R.T
         try:
@@ -2457,6 +2565,22 @@ class ConditionalTransformationModel:
           found") for any ``parm``.  Smaller excesses are same-basin
           numerical differences and are used as computed.
 
+          The reference :math:`\\hat\\ell` and the refits are treated
+          asymmetrically.  On an unverified fit (``result_.converged`` is
+          ``False``) the interval still uses :math:`\\hat\\ell`: since
+          :attr:`theta_` is feasible, :math:`\\hat\\ell \\le \\ell^*`, the
+          maximum of the basin the verified refits reach, so
+          :math:`2(\\hat\\ell - \\ell_p(v)) \\le 2(\\ell^* - \\ell_p(v))` for
+          every :math:`v` and, for a unimodal profile, the interval contains
+          the one at :math:`\\ell^*`: conservative, never narrower.  An
+          unverified *refit* would have the opposite effect (:math:`\\ell_p`
+          too low, the interval too narrow), so refits must pass the gate.
+          A gap :math:`\\ell^* - \\hat\\ell` off coordinate :math:`j` above
+          the better-solution tolerance is caught by the refit at
+          :math:`v = \\hat\\theta_j` and raises.  Wald intervals are centred
+          on :attr:`theta_` and use its Hessian, so they have no such
+          property.
+
         Parameters
         ----------
         level:
@@ -2494,6 +2618,16 @@ class ConditionalTransformationModel:
             the fitted log-likelihood beyond tolerance raises for any
             ``parm`` ("better solution found").
 
+        Warns
+        -----
+        ConvergenceWarning
+            Once per call on an unverified fit (``result_.converged`` is
+            ``False``), naming the verdict and reason of its final
+            certificate; for ``type="profile"`` it notes that the intervals
+            may be wider than at a verified maximum.  Nothing is refused
+            and the returned intervals are unchanged.  Under ``parm=None``,
+            profile bracket and inner-fit failures warn separately.
+
         Examples
         --------
         >>> model = MLT(order=4, support=(0, 1)).fit(y)
@@ -2524,9 +2658,11 @@ class ConditionalTransformationModel:
                 )
 
         if type == "profile":
+            self._warn_if_unverified("profile")
             return self._confint_profile(level=level, idx=idx, strict=parm is not None)
 
-        se = self.standard_errors()
+        self._warn_if_unverified("confint")
+        se = self._standard_errors("active")
         z = float(norm.ppf(0.5 * (1.0 + level)))
         est = self.theta_[idx]
         half = z * se[idx]
@@ -2695,7 +2831,7 @@ class ConditionalTransformationModel:
                 "Model parameters are unexpectedly missing after fitting."
             )
 
-        se = self.standard_errors()
+        se = self._standard_errors("active")
         theta_hat = self.theta_
         ll_hat = float(self.result_.log_likelihood)
         crit = float(chi2.ppf(level, df=1))
@@ -2901,6 +3037,13 @@ class ConditionalTransformationModel:
             (``h'(y) ≤ 0``), which would make the ``density``/``hazard``
             linear predictor ill-defined.
 
+        Warns
+        -----
+        ConvergenceWarning
+            Once per call on an unverified fit (``result_.converged`` is
+            ``False``), naming the verdict and reason of its final
+            certificate. The returned band is unchanged.
+
         Notes
         -----
         Working on the transformation scale before back-transforming keeps
@@ -2999,7 +3142,8 @@ class ConditionalTransformationModel:
         offset_arr: NDArray[np.float64] | None = (
             _validate_offset(offset, m) if offset is not None else None
         )
-        V = self.vcov()
+        self._warn_if_unverified("confband")
+        V = self._vcov("active")
 
         B = self.basis.evaluate(y_arr)  # (m, p)
         D = self.basis.derivative(y_arr, order=1)  # (m, p)
