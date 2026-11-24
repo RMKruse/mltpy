@@ -1548,9 +1548,12 @@ def _optimize(
 
     ``theta_start`` replaces the default start of attempt 0, with
     ``fixed_params`` entries overwritten by their pins; restarts perturb it.
-    The verification anchor stays the default start, so certificates do not
-    depend on where a fit started. Profile-likelihood refits use this to
-    warm-start from the MLE.
+    A start that violates a constraint row once pinned is replaced by its
+    pin-aware projection (:func:`_project_shift_start`, as for exploration
+    starts); a feasible one is used unchanged (#242). The verification
+    anchor stays the default start, so certificates do not depend on where a
+    fit started. Profile-likelihood refits use this to warm-start from the
+    MLE.
 
     Raises
     ------
@@ -1693,6 +1696,25 @@ def _optimize(
     if config.upper is not None:
         pins[n_params - 1] = config.upper
 
+    def feasible_start(t: NDArray[np.float64]) -> NDArray[np.float64]:
+        """``t`` if it satisfies every row once pinned, else its projection.
+
+        #242: a start whose pins break a row, such as a profile refit's warm
+        start with θ_j pinned past a neighbour, can leave the likelihood's
+        domain; trust-constr then drops its exact Hessian for SciPy's BFGS.
+        Such a start goes through the projection exploration starts use. A
+        feasible start is returned unchanged.
+        """
+        pinned = t.copy()
+        if pins:
+            pinned[list(pins)] = list(pins.values())
+        if primal_violation(pinned, cm, anchor) <= _START_FEASIBILITY_TOL:
+            return t
+        return _project_shift_start(t, n_params, pins, cm)
+
+    if theta_start is not None:
+        theta_init = feasible_start(theta_init)
+
     def verification(t: NDArray[np.float64]) -> Verification:
         return _verify_point(
             t,
@@ -1760,6 +1782,7 @@ def _optimize(
             scaling=scaling,
             verification_fn=verification,
             search=search,
+            retry_start=feasible_start,
         )
 
     result.random_seed = random_seed
@@ -1789,6 +1812,7 @@ def _optimize_scipy(
     scaling: NDArray[np.float64] | None = None,
     verification_fn: Callable[[NDArray[np.float64]], Verification],
     search: _Search | None = None,
+    retry_start: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None,
 ) -> OptimizationResult:
     """SLSQP / trust-constr optimisation path for the shift basis.
 
@@ -1796,7 +1820,8 @@ def _optimize_scipy(
     builds the linear constraints, applies the issue-#86 ``fixed_params``
     reduction (pinned indices eliminated from the free subvector), and drives
     the shared :func:`_restart_loop`.  The inner solver is scipy's ``minimize``
-    with ``method=config.solver``.
+    with ``method=config.solver``.  ``retry_start`` maps a failure-retry
+    start whose re-applied pins break a row onto a feasible one (#242).
     """
     # This path only ever runs for the two scipy solvers; narrow the type so
     # the overloaded ``build_constraints`` matches (auglag is dispatched away
@@ -1984,6 +2009,9 @@ def _optimize_scipy(
             # theta_try aligned with the constraint slicing (lb/ub were shifted
             # by ``A[:, fixed_idx] @ fixed_vals``).
             theta_try_full[fixed_idx] = fixed_vals
+            if retry_start is not None:
+                # #242: the re-applied pins can break D θ_b ≥ 0 again.
+                theta_try_full = retry_start(theta_try_full)
         return theta_try_full
 
     def _run(theta_try_full: NDArray[np.float64]) -> Any:

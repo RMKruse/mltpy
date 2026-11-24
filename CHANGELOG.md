@@ -180,6 +180,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   coefficient, set by the ridge as in R). **Fits whose Hessian R refuses
   change**; every other fit is bit-identical. (#241)
 
+- Profile refits start feasible. A refit warm-starts from `theta_` with the
+  pinned entry replaced; when the pin broke monotonicity that start was
+  outside the likelihood's domain, so trust-constr dropped its exact Hessian
+  for SciPy's BFGS, which on Laplace data warned `delta_grad == 0.0` on every
+  step that left the gradient unchanged (1,742 warnings in one
+  `confint(type="profile")` call). Such a start, and a SciPy failure-retry
+  start of a pinned fit that its pins make infeasible, now goes through the
+  pin-aware projection exploration starts already use. Feasible starts are
+  unchanged. Trust-constr BFGS fallbacks in profile refits fall from 6–10 per
+  call to 0 on smooth fixtures, and the Laplace call emits no warning.
+  Profile intervals on the R-parity fixtures move by at most 3.5e-12
+  (relative) on all three solvers. (#242)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

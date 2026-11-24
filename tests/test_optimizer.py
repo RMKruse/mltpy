@@ -213,6 +213,103 @@ class TestThetaStart:
         assert warm.theta[1] == pytest.approx(0.2, abs=1e-8)
         np.testing.assert_allclose(warm.theta, cold.theta, atol=1e-6)
 
+    @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+    def test_infeasible_pinned_start_is_projected(self, solver, monkeypatch):
+        """#242: a start that breaks monotonicity once pinned is replaced by
+        the pin-aware projection exploration starts use: pins exact, θ_b
+        sorted and clipped to the pin envelope."""
+        import mltpy.optimizer as opt
+
+        y = simple_data()
+        basis = make_basis()
+        cold = _optimize(
+            basis, y, config=OptimizerConfig(solver=solver, random_state=0)
+        )
+        pin = float(cold.theta[1]) - 1.0  # below θ_0: breaks D θ_b ≥ 0
+        config = OptimizerConfig(solver=solver, random_state=0, fixed_params={2: pin})
+        starts = []
+        real_restart_loop = opt._restart_loop
+
+        def spy(theta_init, *args, **kwargs):
+            starts.append(theta_init.copy())
+            return real_restart_loop(theta_init, *args, **kwargs)
+
+        monkeypatch.setattr(opt, "_restart_loop", spy)
+        _optimize(basis, y, config=config, theta_start=cold.theta.copy())
+        lower = np.array([-np.inf, -np.inf, pin, pin])
+        upper = np.array([pin, pin, pin, np.inf])
+        pinned = cold.theta.copy()
+        pinned[2] = pin
+        expected = np.clip(np.sort(pinned), lower, upper)
+        np.testing.assert_array_equal(starts[0], expected)
+        assert starts[0][2] == pin
+        assert np.all(np.diff(starts[0]) >= 0.0)
+
+    @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
+    def test_pinned_retry_starts_are_feasible(self, solver, monkeypatch):
+        """#242: SciPy failure retries re-apply the pins after projecting onto
+        the monotone cone; a retry start that the pins make infeasible is
+        projected again, so every retry starts feasible."""
+        import mltpy.optimizer as opt
+
+        retry_starts = []
+        real_restart_loop = opt._restart_loop
+
+        def spy(theta_init, config, perturb_fn, *args, **kwargs):
+            def recording(t):
+                out = perturb_fn(t)
+                retry_starts.append(out.copy())
+                return out
+
+            return real_restart_loop(theta_init, config, recording, *args, **kwargs)
+
+        monkeypatch.setattr(opt, "_restart_loop", spy)
+        # Every attempt ranks unusable, so all failure retries run.
+        monkeypatch.setattr(opt, "_candidate_rank", lambda nll, evidence: (2, np.inf))
+        config = OptimizerConfig(solver=solver, random_state=0, fixed_params={1: 5.0})
+        with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
+            _optimize(make_basis(), simple_data(), config=config)
+        assert len(retry_starts) == config.max_restarts
+        for start in retry_starts:
+            assert start[1] == 5.0
+            assert np.all(np.diff(start) >= 0.0)
+
+    def test_laplace_refit_at_infeasible_pin_keeps_exact_hessian(self, monkeypatch):
+        """#242: trust-constr drops its exact Hessian for SciPy's BFGS when the
+        start's likelihood is undefined; on Laplace's piecewise-linear
+        likelihood BFGS then warns ``delta_grad == 0.0``. Projected starts
+        are feasible, so refits keep the exact Hessian and never warn."""
+        import mltpy.optimizer as opt
+        from mltpy import MLT
+        from mltpy.model import _ProfileInnerFailure
+
+        y = np.random.default_rng(3).uniform(0.05, 0.95, size=30)
+        model = MLT(
+            order=4,
+            support=(0.0, 1.0),
+            base_distribution="laplace",
+            optimizer_config=OptimizerConfig(solver="trust-constr", random_state=0),
+        ).fit(y)
+        hessians = []
+        real_minimize = opt.minimize
+
+        def spy(*args, **kwargs):
+            if kwargs.get("method") == "trust-constr":
+                hessians.append(kwargs.get("hess"))
+            return real_minimize(*args, **kwargs)
+
+        monkeypatch.setattr(opt, "minimize", spy)
+        theta = model.theta_
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="delta_grad == 0.0")
+            for j, v in ((2, theta[2] + 10.8), (3, theta[3] - 10.8)):
+                try:
+                    model._profile_loglik_at(j, float(v))
+                except _ProfileInnerFailure:
+                    pass  # unverified refits are fine; the warning is not
+        assert hessians
+        assert all(h is not None for h in hessians)
+
     def test_public_optimize_equals_private_without_start(self):
         y = simple_data()
         config = OptimizerConfig(random_state=0)

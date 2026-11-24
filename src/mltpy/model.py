@@ -2665,11 +2665,13 @@ class ConditionalTransformationModel:
           ``parm=`` to restrict the work on larger models.
 
           Each refit starts from :attr:`theta_` with entry :math:`j` set to
-          :math:`v` and runs no multistart, so :math:`\\ell_p(v)` and the
-          interval endpoints are *local*: they describe the basin of the
-          fitted MLE, not a global profile.  A refit is used only if it has
-          a finite log-likelihood and passes the same feasibility and
-          first-order gate as a fit (``converged=True``), with the pin
+          :math:`v` (projected onto the monotone, pinned parameter space when
+          the pin breaks a constraint row) and runs no multistart, so
+          :math:`\\ell_p(v)` and the interval endpoints are *local*: they
+          describe the basin of the fitted MLE, not a global profile.  A
+          refit is used only if it has a finite log-likelihood and passes
+          the same feasibility and first-order gate as a fit
+          (``converged=True``), with the pin
           :math:`\\theta_j = v` as an equality constraint, on every solver.
           A missing or inconclusive certificate is a failure.
 

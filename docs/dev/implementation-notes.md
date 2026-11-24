@@ -316,6 +316,18 @@ with `search_budget=1`, whatever the fit's budget, and runs no multistart
 beyond the configured failure retries. Endpoints are
 therefore local to the fitted basin (#207).
 
+When the pin breaks a constraint row (θ_j pinned past a neighbour), that start
+is replaced by `_project_shift_start`, the projection exploration starts use:
+pins exact, θ_b sorted and clipped to the pin envelope. A start that satisfies
+every row once pinned is used unchanged. SciPy failure retries of pinned fits
+re-apply the pins after projecting onto the monotone cone and get the same
+treatment. Before, such a start was outside the likelihood's domain, so
+trust-constr dropped its exact Hessian for SciPy's BFGS (`_run`), and on Laplace
+data BFGS warned `delta_grad == 0.0` on every step that left the gradient
+unchanged (#242). BFGS remains the recovery only where a projected start still
+has an undefined likelihood, for example when every coefficient collapses onto
+the pin.
+
 A refit's likelihood is used only if it is finite and the refit is
 `converged=True` with a `verified` certificate. The gate includes the pin as an
 equality row: auglag carries it as a row and SciPy eliminates it, so on every
