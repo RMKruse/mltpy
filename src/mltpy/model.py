@@ -26,6 +26,7 @@ from typing import Literal, cast
 import numpy as np
 from numpy.typing import NDArray
 from scipy.interpolate import CubicSpline
+from scipy.linalg import lapack
 from scipy.optimize import brentq
 from scipy.special import comb, log_ndtr
 from scipy.stats import chi2, norm
@@ -63,6 +64,88 @@ from mltpy.optimizer import (
     optimize,
 )
 from mltpy.variables import CensoredData, CensoringType
+
+# ---------------------------------------------------------------------------
+# Singular Hessians (ADR 0014): R's solve() test and vcov.mlt's ridge
+# ---------------------------------------------------------------------------
+
+# R's solve() refuses a matrix whose reciprocal condition number is below
+# ``tol = .Machine$double.eps``.
+_MACHINE_EPS: float = float(np.finfo(np.float64).eps)
+# R mlt::vcov.mlt inverts H + (step − 1)·lam·I for step = 1, 2, 3.
+_VCOV_RIDGE_LAMBDA: float = 1e-6
+_VCOV_RIDGE_STEPS: int = 3
+
+
+def _solve_rcond(A: NDArray[np.float64]) -> float:
+    """Reciprocal condition number that R's ``solve()`` tests.
+
+    R's ``La_solve`` factors ``A`` with LAPACK ``dgesv`` and estimates the
+    1-norm reciprocal condition number with ``dgecon`` from the LU factors
+    and ``‖A‖₁``; it refuses ``A`` ("computationally singular") when that
+    is below ``.Machine$double.eps``.  This applies the same LAPACK
+    routines (``dgetrf``, ``dgecon``).
+
+    Parameters
+    ----------
+    A:
+        Square matrix.
+
+    Returns
+    -------
+    float
+        The estimate in ``[0, 1]``; ``0.0`` for an exactly singular or
+        nonfinite matrix, and ``1.0`` for an empty one.
+    """
+    A = np.asarray(A, dtype=np.float64)
+    if A.size == 0:
+        return 1.0
+    if not np.all(np.isfinite(A)):
+        return 0.0
+    lu, _piv, info = lapack.dgetrf(A)
+    if info > 0:  # an exactly zero pivot: R's "exactly singular"
+        return 0.0
+    rcond, _info = lapack.dgecon(lu, float(np.linalg.norm(A, 1)), norm="1")
+    return float(rcond)
+
+
+def _vcov_mlt_ridge(H: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Steps 2 and 3 of R ``mlt::vcov.mlt`` for a Hessian ``solve()`` refuses.
+
+    R inverts ``H + (step − 1)·1e-6·I`` for ``step = 2, 3`` and warns
+    "Hessian is not invertible, an approximation is used"; when both are
+    refused it stops with "Hessian is not invertible".
+
+    Raises
+    ------
+    RuntimeError
+        If ``solve()`` would refuse both ridged matrices.
+    """
+    n = H.shape[0]
+    rcond = _solve_rcond(H)
+    for step in range(2, _VCOV_RIDGE_STEPS + 1):
+        lam = (step - 1) * _VCOV_RIDGE_LAMBDA
+        H_ridge = H + lam * np.eye(n)
+        if _solve_rcond(H_ridge) >= _MACHINE_EPS:
+            warnings.warn(
+                "Hessian is not invertible, an approximation is used: its "
+                f"reciprocal condition number {rcond:.3g} is below machine "
+                f"epsilon {_MACHINE_EPS:.3g}, so vcov() returns "
+                f"inv(H + {lam:g}·I) as R mlt::vcov.mlt does. Variances "
+                "along the singular direction are set by this ridge, not by "
+                "the data.",
+                UserWarning,
+                stacklevel=4,
+            )
+            return cast(NDArray[np.float64], np.linalg.inv(H_ridge))
+    raise RuntimeError(
+        "Hessian is not invertible: R's solve() test refuses H (reciprocal "
+        f"condition number {rcond:.3g}) and H + λ·I for "
+        f"λ = {_VCOV_RIDGE_LAMBDA:g} and {2 * _VCOV_RIDGE_LAMBDA:g}, the "
+        "fallback of R mlt::vcov.mlt. Expected a Hessian that is invertible "
+        "after a small ridge."
+    )
+
 
 # ---------------------------------------------------------------------------
 # Exceptions and warnings
@@ -1911,19 +1994,21 @@ class ConditionalTransformationModel:
         regularize : {'active', 'auglag', None}, default 'active'
             Regularization strategy for near-singular Hessians.
 
-            * ``'active'`` — if direct inversion fails, recover a finite
-              covariance via the *active-set-constrained* form: the top-left
-              block of the inverse of the bordered KKT matrix ``[[H, A_aᵀ],
-              [A_a, 0]]``, where ``A_a`` is the sub-matrix of rows of
-              ``_A_ineq_`` whose KKT multiplier exceeds
+            * ``'active'`` — if ``H`` is singular (see Notes), recover a
+              finite covariance via the *active-set-constrained* form: the
+              top-left block of the inverse of the bordered KKT matrix
+              ``[[H, A_aᵀ], [A_a, 0]]``, where ``A_a`` is the sub-matrix of
+              rows of ``_A_ineq_`` whose KKT multiplier exceeds
               :attr:`_ACTIVE_CONSTRAINT_TOL` (see
               :meth:`_constrained_vcov_active`).  When auglag data are not
-              available (SLSQP / trust-constr fits) the pseudoinverse is used
-              as a fallback.  This is the default because the Hessian can be
-              singular at constrained MLEs, and on well-conditioned fits it
-              reduces to bare ``H⁻¹`` (R ``mlt::vcov.mlt`` behaves the same
-              way in the cases where mltpy's bare ``inv(H)`` already matches R
-              — see ``tests/test_confidence.py``).
+              available (SLSQP / trust-constr fits), no row binds, or the
+              bordered matrix is singular too, R ``mlt::vcov.mlt``'s ridge
+              fallback is used (see Notes).  This is the default because the
+              Hessian can be singular at constrained MLEs, and on
+              well-conditioned fits it reduces to bare ``H⁻¹`` (R
+              ``mlt::vcov.mlt`` behaves the same way in the cases where
+              mltpy's bare ``inv(H)`` already matches R — see
+              ``tests/test_confidence.py``).
             * ``'auglag'`` — *always* return the active-set-constrained
               covariance when active monotonicity rows exist, rather than
               waiting for bare inversion to fail.  This is the ρ→∞ limit of
@@ -1935,12 +2020,13 @@ class ConditionalTransformationModel:
               ``rtol≈1e-4``).  Unlike the earlier penalty implementation it
               does not depend on the optimiser's final penalty ``ρ`` (which
               the augmented-Lagrangian now freezes once feasible).  Falls back
-              to bare ``H`` when no constraint binds or auglag data are
-              unavailable.  Opt-in because it inflates standard errors along
-              tied rows and consequently widens ``confint`` / ``confband``
-              outputs in cases where mltpy's bare ``inv(H)`` already matches R.
-            * ``None`` — raise ``RuntimeError`` on singular Hessian (original
-              behaviour; useful when you need a diagnostic failure).
+              to bare ``H``, then R's ridge, when no constraint binds, auglag
+              data are unavailable or the bordered matrix is singular.
+              Opt-in because it inflates standard errors along tied rows and
+              consequently widens ``confint`` / ``confband`` outputs in cases
+              where mltpy's bare ``inv(H)`` already matches R.
+            * ``None`` — raise ``RuntimeError`` on a singular Hessian (useful
+              when you need a diagnostic failure).
 
         Returns
         -------
@@ -1954,8 +2040,9 @@ class ConditionalTransformationModel:
         NotFittedError
             If called before :meth:`fit`.
         RuntimeError
-            If the Hessian is singular and ``regularize=None``, or if
-            ``hessian_`` is unexpectedly missing after fitting.
+            If the Hessian is singular and ``regularize=None``; if R's ridge
+            fallback is singular at both steps ("Hessian is not invertible");
+            or if ``hessian_`` is unexpectedly missing after fitting.
 
         Warns
         -----
@@ -1963,6 +2050,30 @@ class ConditionalTransformationModel:
             Once per call on an unverified fit (``result_.converged`` is
             ``False``), naming the verdict and reason of its final
             certificate. The returned matrix is unchanged.
+        UserWarning
+            "Hessian is not invertible, an approximation is used" when R's
+            ridge fallback is returned.
+
+        Notes
+        -----
+        A matrix is *singular* when R's ``solve()`` would refuse it: its
+        LAPACK reciprocal condition number in the 1-norm (``dgetrf`` +
+        ``dgecon``) is below machine epsilon (ADR 0014).  ``np.linalg.inv``
+        alone misses such matrices: on Laplace or unconditional exponential
+        exact data the log-density has no curvature, so the Hessian is
+        singular along the shift of every Bernstein coefficient, yet ``inv``
+        returns a meaningless inverse.
+
+        R's ridge fallback is that of ``mlt::vcov.mlt`` 1.8.4:
+
+        .. math::
+            V = (H + \\lambda I)^{-1}, \\qquad
+            \\lambda = 10^{-6}, \\text{ else } 2\\cdot 10^{-6},
+
+        the first ``λ`` for which ``H + λI`` is not singular.  Variances along
+        the singular direction are then set by ``λ``, not by the data (about
+        ``1/(p·λ)`` per coefficient for a flat direction ``1/√p``), exactly as
+        in R.
         """
         self._check_is_fitted()
         self._warn_if_unverified("vcov")
@@ -1981,39 +2092,44 @@ class ConditionalTransformationModel:
                 f"regularize must be 'active', 'auglag', or None, got {regularize!r}"
             )
 
+        H = self.hessian_
         # 'auglag': pre-augment unconditionally when active constraints exist.
         # The other two modes go through bare inv first.
         if regularize == "auglag":
-            V_constrained = self._constrained_vcov_active(self.hessian_)
+            V_constrained = self._constrained_vcov_active(H)
             if V_constrained is not None:
                 return V_constrained
-            # No binding constraint / no auglag artefacts: bare inverse, with a
-            # graceful pseudoinverse rather than raising — 'auglag' is the
-            # opt-in regularising mode and shouldn't fail loudly.
-            try:
-                return cast(NDArray[np.float64], np.linalg.inv(self.hessian_))
-            except np.linalg.LinAlgError:
-                return cast(NDArray[np.float64], np.linalg.pinv(self.hessian_))
+            # No binding constraint, no auglag artefacts, or a singular
+            # bordered matrix: R mlt::vcov.mlt (ADR 0014).
+            if _solve_rcond(H) >= _MACHINE_EPS:
+                return cast(NDArray[np.float64], np.linalg.inv(H))
+            return _vcov_mlt_ridge(H)
 
-        try:
-            return cast(NDArray[np.float64], np.linalg.inv(self.hessian_))
-        except np.linalg.LinAlgError as exc:
-            if regularize != "active":
-                raise RuntimeError(
-                    "vcov() could not be computed: the Hessian matrix is singular "
-                    "or ill-conditioned.  Possible causes: active monotonicity "
-                    "constraint at the MLE, basis order too high relative to "
-                    "sample size, or collinear covariates.  "
-                    "Pass regularize='active' (penalty fallback) or 'auglag' "
-                    "(unconditional augmentation) to recover a finite vcov."
-                ) from exc
+        # ADR 0014: "singular" is R's solve() test, not an exactly zero pivot;
+        # np.linalg.inv returns a meaningless inverse for, e.g., the Laplace
+        # exact-data Hessian (reciprocal condition number ~1e-17).
+        rcond = _solve_rcond(H)
+        if rcond >= _MACHINE_EPS:
+            return cast(NDArray[np.float64], np.linalg.inv(H))
+        if regularize is None:
+            raise RuntimeError(
+                "vcov() could not be computed: the Hessian matrix is singular "
+                f"(reciprocal condition number {rcond:.3g} below machine "
+                f"epsilon {_MACHINE_EPS:.3g}, the test of R's solve()).  "
+                "Possible causes: active monotonicity constraint at the MLE, "
+                "basis order too high relative to sample size, collinear "
+                "covariates, or a base distribution without curvature on exact "
+                "data (Laplace).  Pass regularize='active' (active-set, then "
+                "R's ridge fallback) or 'auglag' (unconditional augmentation) "
+                "to recover a finite vcov."
+            )
 
-        # regularize='active' fallback: bare inv(H) failed, so recover a finite
-        # covariance via the active-set-constrained (bordered KKT) form.
-        V_constrained = self._constrained_vcov_active(self.hessian_)
+        # regularize='active' fallback: recover a finite covariance via the
+        # active-set-constrained (bordered KKT) form, else R's ridge.
+        V_constrained = self._constrained_vcov_active(H)
         if V_constrained is not None:
             return V_constrained
-        return cast(NDArray[np.float64], np.linalg.pinv(self.hessian_))
+        return _vcov_mlt_ridge(H)
 
     def _constrained_vcov_active(
         self, H: NDArray[np.float64]
@@ -2038,9 +2154,10 @@ class ConditionalTransformationModel:
         augmented-Lagrangian freezes ρ once feasible.
 
         Returns ``None`` when the auglag active-set metadata is unavailable
-        (SLSQP / trust-constr fits) or no constraint binds, so the caller can
-        fall back to bare ``H⁻¹``.  Uses ``numpy.linalg.pinv`` if the bordered
-        matrix is itself singular (e.g. an injected rank-deficient ``H``).
+        (SLSQP / trust-constr fits), no constraint binds, or R's ``solve()``
+        test refuses the bordered matrix (a singular direction of ``H`` that
+        the active rows do not remove, as on Laplace exact data), so the
+        caller can fall back to bare ``H⁻¹`` or R's ridge (ADR 0014).
         """
         if (
             self._A_ineq_ is None
@@ -2064,11 +2181,18 @@ class ConditionalTransformationModel:
         K[:n, :n] = H
         K[:n, n:] = A_active.T
         K[n:, :n] = A_active
-        try:
-            K_inv = np.linalg.inv(K)
-        except np.linalg.LinAlgError:
-            K_inv = np.linalg.pinv(K)
-        V: NDArray[np.float64] = K_inv[:n, :n]
+        # ADR 0014: a K that R's solve() test refuses leaves a singular
+        # direction the active rows do not remove; the caller then uses R's
+        # ridge.  The test runs on the congruent D·K·D = [[H/s, A_aᵀ], [A_a, 0]]
+        # with D = diag(s^(-1/2)·I_n, s^(1/2)·I_m), s = ‖H‖₁: it is singular
+        # exactly when K is, and the weight scale of H cancels (#201).
+        s = float(np.linalg.norm(H, 1))
+        K_test = K.copy()
+        if s > 0.0:
+            K_test[:n, :n] = H / s
+        if _solve_rcond(K_test) < _MACHINE_EPS:
+            return None
+        V: NDArray[np.float64] = np.linalg.inv(K)[:n, :n]
         return V
 
     def estfun(self) -> NDArray[np.float64]:

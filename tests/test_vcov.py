@@ -1046,3 +1046,146 @@ class TestWaldTestRegularize:
         m = self._make_singular_constrained_model()
         with pytest.raises(RuntimeError, match="singular"):
             m.wald_test(self.R, regularize=None)
+
+
+# ---------------------------------------------------------------------------
+# Singular Hessians follow R's vcov.mlt (ADR 0014)
+#
+# On exact data the Laplace log-density has no curvature, so the Hessian is
+# singular along the shift of every Bernstein coefficient. R's solve()
+# refuses a matrix whose LAPACK reciprocal condition number (1-norm) is below
+# machine epsilon, and vcov.mlt then returns solve(H + 1e-6·I), else
+# solve(H + 2e-6·I), with a warning. References: the "Singular Hessian"
+# section of reference/generate_reference.R (R 4.6.1, mlt 1.8.4).
+# ---------------------------------------------------------------------------
+
+R_RIDGE_WARNING = "Hessian is not invertible, an approximation is used"
+
+
+def _load_laplace_reference() -> dict[str, np.ndarray]:
+    def load(name: str) -> np.ndarray:
+        path = REF_DIR / f"vcov_laplace_{name}.txt"
+        if not path.exists():
+            pytest.skip(f"{path.name} missing; run reference/generate_reference.R")
+        return np.loadtxt(path, dtype=np.float64)
+
+    return {
+        name: load(name)
+        for name in ("y", "theta", "hessian", "rcond", "vcov", "step3_vcov")
+    }
+
+
+@pytest.fixture(scope="module")
+def laplace_ref() -> dict[str, np.ndarray]:
+    return _load_laplace_reference()
+
+
+def _laplace_fit(y: np.ndarray, solver: str) -> MLT:
+    from mltpy import OptimizerConfig
+
+    return MLT(
+        order=4,
+        support=(0.0, 1.0),
+        base_distribution="laplace",
+        optimizer_config=OptimizerConfig(solver=solver, random_state=0),
+    ).fit(y)
+
+
+def _with_hessian(model: MLT, H: np.ndarray) -> MLT:
+    """A shallow copy of ``model`` whose Hessian is ``H``."""
+    m = copy.copy(model)
+    m.hessian_ = np.asarray(H, dtype=np.float64)
+    return m
+
+
+class TestSingularHessianFollowsR:
+    def test_laplace_hessian_matches_R(self, laplace_ref):
+        """The premise: mltpy's Laplace Hessian at R's θ equals R's."""
+        H = hessian(
+            laplace_ref["theta"],
+            BernsteinBasis(order=4, support=(0.0, 1.0)),
+            laplace_ref["y"],
+            base_distribution="laplace",
+        )
+        np.testing.assert_allclose(H, laplace_ref["hessian"], rtol=1e-6, atol=1e-10)
+
+    def test_singularity_test_agrees_with_R(self, laplace_ref):
+        """R's solve() refuses the Laplace Hessian; so does mltpy's test,
+        although np.linalg.inv returns without error."""
+        from mltpy.model import _MACHINE_EPS, _solve_rcond
+
+        H = laplace_ref["hessian"]
+        assert float(laplace_ref["rcond"]) < _MACHINE_EPS
+        assert _solve_rcond(H) < _MACHINE_EPS
+        np.linalg.inv(H)  # does not raise: the old trigger missed this
+
+    def test_singularity_test_accepts_regular_hessian(self):
+        from mltpy.model import _MACHINE_EPS, _solve_rcond
+
+        H = np.array([[2.0, 0.5], [0.5, 1.0]])
+        assert _solve_rcond(H) > _MACHINE_EPS
+        assert _solve_rcond(np.zeros((2, 2))) == 0.0
+
+    @pytest.mark.parametrize("regularize", ["active", "auglag"])
+    def test_ridge_on_R_hessian_matches_R(self, laplace_ref, regularize):
+        model = _with_hessian(
+            _laplace_fit(laplace_ref["y"], "slsqp"), laplace_ref["hessian"]
+        )
+        with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
+            V = model.vcov(regularize=regularize)
+        np.testing.assert_allclose(V, laplace_ref["vcov"], rtol=1e-6, atol=1e-10)
+
+    @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+    def test_fitted_laplace_vcov_matches_R(self, laplace_ref, solver):
+        """Every solver: the fitted model's vcov() is R's vcov(fit), with R's
+        warning. On auglag the bordered active-set matrix is singular too:
+        the monotonicity rows are differences, orthogonal to the flat
+        direction."""
+        model = _laplace_fit(laplace_ref["y"], solver)
+        assert model.result_.converged
+        with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
+            V = model.vcov()
+        np.testing.assert_allclose(V, laplace_ref["vcov"], rtol=1e-6, atol=1e-10)
+        with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
+            se = model.standard_errors()
+        np.testing.assert_allclose(
+            se, np.sqrt(np.diag(laplace_ref["vcov"])), rtol=1e-6, atol=1e-10
+        )
+
+    def test_ridge_step_three_matches_R(self, laplace_ref):
+        """H + 1e-6·I is still singular, H + 2e-6·I is not: R's third step."""
+        model = _with_hessian(
+            _laplace_fit(laplace_ref["y"], "slsqp"), np.diag([1.0, -1e-6, 0.0])
+        )
+        with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
+            V = model.vcov()
+        np.testing.assert_allclose(V, laplace_ref["step3_vcov"], rtol=1e-6, atol=1e-10)
+
+    @pytest.mark.parametrize("regularize", ["active", "auglag"])
+    def test_ridge_failure_raises(self, laplace_ref, regularize):
+        """Singular at every step, as R's ``stop("Hessian is not invertible")``."""
+        model = _with_hessian(
+            _laplace_fit(laplace_ref["y"], "slsqp"), np.diag([1e20, 0.0])
+        )
+        with pytest.raises(RuntimeError, match="not invertible"):
+            model.vcov(regularize=regularize)
+
+    def test_none_raises_on_computationally_singular_hessian(self, laplace_ref):
+        """regularize=None applies R's test too, instead of returning the
+        inverse of a computationally singular matrix."""
+        model = _laplace_fit(laplace_ref["y"], "trust-constr")
+        with pytest.raises(RuntimeError, match="singular.*reciprocal condition"):
+            model.vcov(regularize=None)
+
+    def test_regular_hessian_is_bare_inverse_without_warning(self):
+        """A Hessian R's solve() accepts is inverted exactly as before."""
+        import warnings
+
+        rng = np.random.default_rng(42)
+        y = rng.normal(size=200)
+        model = MLT(order=5, support=(float(y.min() - 0.1), float(y.max() + 0.1)))
+        model.fit(y)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            V = model.vcov()
+        np.testing.assert_array_equal(V, np.linalg.inv(model.hessian_))

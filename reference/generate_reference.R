@@ -3628,3 +3628,72 @@ suppressPackageStartupMessages(library(tram))
 
 .write_interaction_stall(1000L)
 .write_interaction_stall(2000L)
+
+# ---------------------------------------------------------------------------
+# Singular Hessian: vcov.mlt's ridge fallback (Laplace exact data)
+#
+# On exact data the Laplace log-density log(0.5) - |h| has no curvature, so
+# the Hessian is -sum a'(y_i) a'(y_i)^T / h'(y_i)^2 only. Shifting every
+# Bernstein coefficient by c moves h by c and leaves h' unchanged, so the
+# Hessian is singular along that direction. solve() refuses it (reciprocal
+# condition number below .Machine$double.eps) and vcov.mlt returns
+# solve(H + 1e-6 I) with the warning "Hessian is not invertible, an
+# approximation is used". n is even, so the MLE lies on a flat stretch of
+# the likelihood rather than on a kink.
+#
+# .vcov_mlt_ladder() is a verbatim copy of the body of mlt 1.8.4's vcov.mlt
+# applied to a matrix; it is checked against vcov(fit) before use. The
+# injected matrices stop at ridge step 2, at step 3, or fail at every step.
+# ---------------------------------------------------------------------------
+
+.vcov_mlt_ladder <- function(H) {
+  step <- 0
+  lam <- 1e-06
+  while ((step <- step + 1) <= 3) {
+    ret <- try(solve(H + (step - 1) * lam * diag(nrow(H))), silent = TRUE)
+    if (!inherits(ret, "try-error"))
+      break
+  }
+  if (inherits(ret, "try-error"))
+    return(list(step = NA_integer_, vcov = NULL))
+  if (isTRUE(any(diag(ret) < 0)))
+    return(list(step = NA_integer_, vcov = NULL))
+  list(step = step, vcov = ret)
+}
+
+set.seed(20261124)
+y_lap <- runif(30L, 0.05, 0.95)
+b_lap <- Bernstein_basis(numeric_var("y", support = c(0, 1)), order = 4,
+                         ui = "increasing")
+fit_lap <- mlt(ctm(b_lap, todistr = "Laplace"), data = data.frame(y = y_lap))
+stopifnot(fit_lap$convergence == 0)
+H_lap <- Hessian(fit_lap)
+rcond_lap <- rcond(H_lap)
+V_lap <- withCallingHandlers(
+  vcov(fit_lap),
+  warning = function(w) {
+    stopifnot(conditionMessage(w) ==
+                "Hessian is not invertible, an approximation is used")
+    invokeRestart("muffleWarning")
+  }
+)
+ladder_lap <- .vcov_mlt_ladder(H_lap)
+stopifnot(rcond_lap < .Machine$double.eps, ladder_lap$step == 2L,
+          isTRUE(all.equal(ladder_lap$vcov, V_lap, tolerance = 0)))
+
+H_step3 <- diag(c(1, -1e-6, 0))
+ladder_step3 <- .vcov_mlt_ladder(H_step3)
+stopifnot(ladder_step3$step == 3L)
+H_fail <- diag(c(1e20, 0))
+stopifnot(is.na(.vcov_mlt_ladder(H_fail)$step))
+
+.lap_path <- function(name) file.path(out_dir, paste0("vcov_laplace_", name, ".txt"))
+writeLines(format(y_lap, digits = 17), con = .lap_path("y"))
+writeLines(format(coef(fit_lap), digits = 17), con = .lap_path("theta"))
+write.table(H_lap, .lap_path("hessian"), row.names = FALSE, col.names = FALSE)
+writeLines(format(rcond_lap, digits = 17), con = .lap_path("rcond"))
+write.table(V_lap, .lap_path("vcov"), row.names = FALSE, col.names = FALSE)
+write.table(ladder_step3$vcov, .lap_path("step3_vcov"),
+            row.names = FALSE, col.names = FALSE)
+cat(sprintf("vcov_laplace ref: rcond=%.3g, vcov diag %s\n", rcond_lap,
+            paste(format(diag(V_lap), digits = 8), collapse = " ")))

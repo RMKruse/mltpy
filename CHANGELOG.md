@@ -162,6 +162,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `NotImplementedError` (profile intervals on an `InteractionBasis`)
   propagate unchanged. (#230)
 
+- Singular Hessians follow R's `vcov.mlt` (ADR 0014). `vcov()` called a
+  Hessian singular only when `np.linalg.inv` raised. On Laplace or
+  unconditional exponential exact data the log-density has no curvature, so
+  the Hessian is singular along the shift of every Bernstein coefficient, and
+  `inv` returned a meaningless inverse: on a Laplace fit every coefficient got
+  the same SE of 5.9e7–7.4e7, or negative variances on SLSQP, and profile
+  brackets started at ±1.76e8. A matrix is now singular when R's `solve()`
+  would refuse it (LAPACK 1-norm reciprocal condition number below machine
+  epsilon), for `H` and for the bordered active-set matrix. When neither can
+  be inverted, `vcov()` returns R's ridge `inv(H + 1e-6·I)`, else
+  `inv(H + 2e-6·I)`, with the warning "Hessian is not invertible, an
+  approximation is used", and raises when both are singular. This replaces
+  the pseudoinverse, which reported too-small variances along the flat
+  direction. `regularize=None` raises on R's test. On the Laplace reference
+  fit `vcov()` equals R's `vcov(fit)` on all three solvers (SE ≈ 447 for every
+  coefficient, set by the ridge as in R). **Fits whose Hessian R refuses
+  change**; every other fit is bit-identical. (#241)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

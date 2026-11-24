@@ -58,6 +58,7 @@ observations. The methodology is described in Hothorn, Kneib & Bühlmann
    adr/0011-mfcq-certificate
    adr/0012-trust-constr-barrier-polish
    adr/0013-truncated-data-driven-start
+   adr/0014-singular-hessian-r-ridge
 
 .. toctree::
    :maxdepth: 1

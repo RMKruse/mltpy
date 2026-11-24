@@ -292,6 +292,24 @@ widths can be 3–5× the truth, and the HC0 `sandwich_se()` inherits the same b
 bread. The worked comparison, covering the Coxph fixture, all three CI flavours
 and a profile log-likelihood sweep, is `docs/examples/06_profile_likelihood.ipynb`.
 
+**Singular Hessians (ADR 0014, #241).** `vcov()` calls a matrix singular when
+R's `solve()` would refuse it: its LAPACK reciprocal condition number (1-norm,
+`dgetrf` + `dgecon`, `_solve_rcond`) is below machine epsilon. `np.linalg.inv`
+alone misses this. On Laplace or unconditional exponential exact data the
+log-density has no curvature, so `H` is singular along the shift `1` of every
+Bernstein coefficient; the monotonicity rows are differences, so active rows
+never remove that direction. Under `regularize="active"` a singular `H` gets the
+bordered active-set form if R's test accepts the bordered matrix, tested as the
+congruent `[[H/‖H‖₁, A_aᵀ], [A_a, 0]]` so the verdict does not depend on the
+weight scale (#201), else R
+`vcov.mlt`'s ridge: `inv(H + 1e-6·I)`, else `inv(H + 2e-6·I)`, with a
+`UserWarning` that starts with R's "Hessian is not invertible, an approximation
+is used", and `RuntimeError` when both are singular. `"auglag"` tries the
+active-set form first, then bare `H`, then the ridge; `None` raises. The ridge
+sets the variance along the flat direction, about `1/(p·λ)` per coefficient
+(SE 447 for p = 5), as in R. The pseudoinverse is no longer used. Profile
+brackets on such fits are seeded from the ridge SE.
+
 Each refit starts from `theta_` with entry `j` set to `v` (the private
 `_optimize(theta_start=...)`; the verification anchor stays the default start)
 with `search_budget=1`, whatever the fit's budget, and runs no multistart

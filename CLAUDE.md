@@ -133,15 +133,20 @@ __init__.py     sole public surface
   default to a K = 5 search with seed 0; all other fits default to K = 1
   (ADR 0007). Exploration starts use a spawned stream, so failure retries
   never depend on K.
+- **Covariance:** a matrix is singular when R's `solve()` refuses it (LAPACK
+  1-norm reciprocal condition number below machine epsilon), not only when
+  `np.linalg.inv` raises. A singular Hessian gets the active-set form if that
+  is not singular, else R `vcov.mlt`'s ridge `H + 1e-6·I`, then `2e-6·I`,
+  with R's warning; never a pseudoinverse (ADR 0014).
 
 ## Where the detail lives
 
-- `docs/adr/0001`–`0013`: interaction basis, scaling, scaling × interaction,
+- `docs/adr/0001`–`0014`: interaction basis, scaling, scaling × interaction,
   auglag stall, exponential support rule, objective translation invariance,
   truncated search default, auglag active-set polish, convex KKT certificate
   for test-side acceptance, fixed-coefficient inference, MFCQ certificate for
   test-side acceptance, trust-constr initial barrier and active-set polish,
-  data-driven start for truncated fits.
+  data-driven start for truncated fits, singular Hessians and R's ridge.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API, the exponential per-path map and
   test-side acceptance (strict verdict and convex KKT certificate).

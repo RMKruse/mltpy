@@ -1,0 +1,89 @@
+# ADR 0014 — Singular Hessians follow R's vcov.mlt
+
+**Date:** 2026-11-24
+
+**Status:** Accepted
+
+**Contract:** decided with RMKruse on 2026-11-24, recorded on [Singular Hessians follow R's vcov.mlt: solve() test and ridge fallback](https://github.com/RMKruse/mltpy/issues/241)
+
+**Implementation:** [Singular Hessians follow R's vcov.mlt: solve() test and ridge fallback](https://github.com/RMKruse/mltpy/issues/241)
+
+## Context
+
+On exact data the Laplace log-density `log(0.5) − |h|` has no curvature, so
+the Hessian of the negative log-likelihood is `Σ a'(y_i) a'(y_i)ᵀ / h'(y_i)²`
+only. The Bernstein basis is a partition of unity, so shifting every
+coefficient by `c` moves `h` by `c` and leaves `h'` unchanged: the Hessian is
+singular along `1`. The exponential log-density `−h` is linear too. The
+monotonicity rows are differences (`D·1 = 0`), so active rows never remove
+this direction.
+
+`vcov()` treated a Hessian as singular only when `np.linalg.inv` raised. On the
+Laplace witness of #230 (n = 30, order 4, at `4f7c81f`) the reciprocal
+condition number is 1.7e-17; `inv` returned without error, and every
+coefficient got the same SE: 7.4e7 (auglag), 5.9e7 (trust-constr). SLSQP got
+negative variances. The bordered active-set form gave 2²⁶ for every
+coefficient, and the pseudoinverse fallback gave 0.85–1.8, which treats the
+flat direction as having zero variance. Profile intervals seeded their
+brackets from these SEs, at ±1.76e8.
+
+R `mlt` 1.8.4 detects the singularity. `solve()` refuses a matrix whose LAPACK
+reciprocal condition number (1-norm, `dgecon`) is below `.Machine$double.eps`.
+`vcov.mlt` then returns `solve(H + 1e-6·I)`, else `solve(H + 2e-6·I)`, warns
+"Hessian is not invertible, an approximation is used", and stops with
+"Hessian is not invertible" when both are refused or a diagonal entry is
+negative. On the witness it reports SE ≈ 447 for every coefficient.
+
+## Decision
+
+1. **Singularity is R's test.** Wherever `vcov()` inverts, at `H` and at the
+   bordered active-set matrix `K = [[H, A_aᵀ], [A_a, 0]]`, a matrix counts as
+   singular when its reciprocal condition number from LAPACK `dgetrf` +
+   `dgecon` (1-norm) is below machine epsilon, as in R's `solve()`. R never
+   forms `K`, so for `K` the test runs on the congruent
+   `D·K·D = [[H/s, A_aᵀ], [A_a, 0]]` with `s = ‖H‖₁` and
+   `D = diag(s^(-1/2)·I, s^(1/2)·I)`: singular exactly when `K` is, and
+   independent of the weight scale, which `vcov()` must not depend on (#201).
+   A matrix the test accepts is inverted exactly as before.
+2. **The last resort is R's ridge.** When `H` is singular and the active-set
+   form is unavailable or singular too, `vcov()` returns `inv(H + 1e-6·I)`,
+   else `inv(H + 2e-6·I)`, with a `UserWarning` that starts with R's text, and
+   raises `RuntimeError` when both are singular. This replaces the
+   pseudoinverse in `regularize="active"` and `"auglag"`.
+3. **`regularize=None` raises on R's test**, not only on an exactly singular
+   matrix.
+4. **Unchanged.** The active-set form stays ahead of the ridge in `"active"`
+   (after bare `H`) and `"auglag"` (before bare `H`) when R's test accepts the
+   bordered matrix. A negative diagonal is still reported by
+   `standard_errors()`, not by `vcov()`.
+
+## Considered options
+
+- **Refuse.** Raise, naming the flat direction, instead of returning numbers.
+  Honest, but it diverges from R, and every Wald quantity and profile bracket
+  on Laplace and unconditional exponential exact-data fits would fail.
+- **Score-based standard errors (OPG/BHHH)** when `H` is singular. They are
+  data-driven (3.4–3.9 on the witness), but this is a new estimator, a
+  divergence from R, and a policy for when it applies.
+- **Keep the pseudoinverse.** Rejected: it silently understates the variance
+  along the flat direction.
+
+## Consequences
+
+- **The ridge sets the variance along the flat direction**, not the data: SE ≈
+  `1/√(p·λ)` per coefficient (447 for p = 5, 500 for p = 4). The warning says
+  so. These values match R.
+- **Fits whose Hessian R's `solve()` refuses change**: Laplace and
+  unconditional exponential exact-data fits, and any matrix with a condition
+  number above about 4.5e15. Before, they returned a meaningless inverse, the
+  pseudoinverse or the active-set form of a singular matrix. Every other fit
+  is bit-identical.
+- **Profile intervals on such fits** seed their brackets from the ridge SE.
+  The Laplace refits are then mostly inner-fit failures, as before: since
+  #205 a refit on a Laplace kink is unverified.
+- **Exact diagonal matrices with a condition number above 4.5e15** are
+  singular to R's test although they invert exactly; R refuses them too.
+- **Open:** on unconditional exponential auglag fits the active support row
+  removes the flat direction, and the pinned θ₀'s variance comes out as
+  rounding noise either side of zero, so `standard_errors()` can raise
+  "negative diagonal entries". This predates the ADR.

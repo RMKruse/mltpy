@@ -565,7 +565,12 @@ def test_normal_hazard_band_retains_tail_sensitivity(tail):
     model = MLT(order=1, support=(0.0, 1.0)).fit(y, X=X)
     model.theta_ = np.array([0.0, 1.0, 0.0])
     # Isolate shift uncertainty: d log(hazard)/d beta ~ 1/h, Var(beta)=h².
-    model.hessian_ = np.diag([1e20, 1e20, 1 / tail**2])
+    # The covariance is injected directly: as a Hessian, diag(1e20, 1e20,
+    # 1/tail²) is computationally singular for R's solve() even after
+    # vcov.mlt's ridge (ADR 0014), and this test is about the band's tail
+    # arithmetic, not about inverting H.
+    cov = np.diag([1e-20, 1e-20, tail**2])
+    model._vcov = lambda regularize: cov  # type: ignore[method-assign]
     band = model.confband(
         np.array([0.5]), X=np.array([1.0]), what="hazard", offset=np.array([tail - 0.5])
     )
@@ -1051,6 +1056,7 @@ def test_profile_pinned_fit_gives_interval():
         np.testing.assert_allclose(ci, intervals[0], rtol=1e-6)
 
 
+@pytest.mark.filterwarnings("ignore:Hessian is not invertible:UserWarning")
 @pytest.mark.parametrize("solver", PROFILE_SOLVERS)
 def test_profile_laplace_kink_refits_fail_before_interval(solver):
     """Laplace on five exact points: L1-type minimisers put pinned refits on
@@ -1238,43 +1244,56 @@ def test_profile_interaction_model_still_raises_not_implemented(parm):
         model.confint(level=0.95, type="profile", parm=parm)
 
 
-@pytest.fixture(scope="module")
-def laplace_no_candidate_witness():
-    """The #230 witness: a verified trust-constr Laplace fit whose refits of
-    theta_[2] find no usable candidate (found at ``e28cd2b``)."""
+@pytest.fixture(scope="module", params=["slsqp", "trust-constr"])
+def support_floor_witness(request):
+    """A natural #230 witness: an unconditional exponential fit whose θ̂₀ sits
+    on the support floor θ₀ ≥ 0.  Every lower-side pin of θ₀ is below the
+    floor, so no feasible point exists and the refit has no usable
+    candidate, for any positive bracket step.
+
+    The original Laplace witness (found at ``e28cd2b``) no longer reaches
+    this path: with R's ridge covariance (ADR 0014) its refits are rejected
+    by the gate instead.
+    """
     from mltpy import OptimizerConfig
 
-    y = np.random.default_rng(3).uniform(0.05, 0.95, size=30)
-    return MLT(
-        order=4,
-        support=(0.0, 1.0),
-        base_distribution="laplace",
-        optimizer_config=OptimizerConfig(solver="trust-constr", random_state=0),
-    ).fit(y)
+    y = np.random.default_rng(0).exponential(size=40)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return MLT(
+            order=3,
+            support=(0.0, float(y.max() + 0.1)),
+            base_distribution="exponential",
+            optimizer_config=OptimizerConfig(solver=request.param, random_state=0),
+        ).fit(y)
 
 
+@pytest.mark.filterwarnings("ignore:Hessian is not invertible:UserWarning")
 def test_profile_witness_explicit_parm_raises_inner_fit_failure(
-    laplace_no_candidate_witness,
+    support_floor_witness,
 ):
-    model = laplace_no_candidate_witness
+    model = support_floor_witness
     assert model.result_.converged
+    assert abs(model.theta_[0]) < 1e-8
     with pytest.raises(
-        RuntimeError, match=r"inner-fit failure for parameter 2 on the"
+        RuntimeError, match=r"inner-fit failure for parameter 0 on the lower side"
     ) as excinfo:
-        model.confint(level=0.95, type="profile", parm=[2])
+        model.confint(level=0.95, type="profile", parm=[0])
     assert NO_CANDIDATE in str(excinfo.value.__cause__)
 
 
+@pytest.mark.filterwarnings("ignore:Hessian is not invertible:UserWarning")
 def test_profile_witness_parm_none_warns_instead_of_raising(
-    laplace_no_candidate_witness,
+    support_floor_witness,
 ):
-    model = laplace_no_candidate_witness
+    model = support_floor_witness
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", ConvergenceWarning)
         ci = model.confint(level=0.95, type="profile")
     assert ci.shape == (model.theta_.size, 2)
     texts = [str(w.message) for w in caught if w.category is ConvergenceWarning]
     assert any(
-        "inner-fit failure for parameter 2" in t and NO_CANDIDATE in t for t in texts
+        "inner-fit failure for parameter 0 on the lower side" in t and NO_CANDIDATE in t
+        for t in texts
     )
-    assert np.isnan(ci[2]).any()
+    assert np.isnan(ci[0, 0])
