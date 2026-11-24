@@ -193,6 +193,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Profile intervals on the R-parity fixtures move by at most 3.5e-12
   (relative) on all three solvers. (#242)
 
+- Fixed coefficients are not estimated (ADR 0010). A coefficient set through
+  `OptimizerConfig.lower`, `upper` or `fixed_params` was treated as estimated
+  by inference: `vcov()` inverted the full Hessian, giving the fixed
+  coefficient an SE and inflating the free SEs (0.484 against R's 0.383 on
+  the witness), the Wald interval surrounded a known value, a profile on it
+  raised the pin-conflict `ValueError` (aborting `parm=None`), and AIC/BIC
+  counted it. **Pinned fits change:**
+  - `vcov()` conditions on the fixed coefficients in every `regularize` mode,
+    `V = P (Pᵀ H P)⁻¹ Pᵀ` with `P` selecting the free coordinates. Fixed rows
+    and columns are exactly zero and the shape stays aligned with `theta_`;
+    the free block equals R `mlt`'s `vcov()` with `fixed =`. R's `solve()`
+    test and ridge act on the free block, and an active row on fixed
+    coefficients only no longer enters the bordered form.
+    `standard_errors()` is 0 on a fixed row, and `sandwich_vcov()`,
+    `confband()`, Wald intervals and `wald_test()` use the conditional `V`.
+  - `confint()` returns `[nan, nan]` on a fixed row for Wald and profile
+    alike, with an explicit `parm` and with `parm=None`, with no refit and no
+    warning (R gives `NA NA`).
+  - `wald_test()` raises `ValueError` naming the row and coefficients when a
+    restriction row's non-zeros all fall on fixed coefficients.
+  - `n_free_params_`, `aic()`, `bic()` and `anova()` count only free
+    coefficients, as R's `logLik` df (witness AIC 484.647, was 486.647); a
+    model nested by pinning a coefficient now has one degree of freedom
+    fewer, so `anova()` can compare it with the full model.
+
+  Intentional differences from R: a fixed coefficient's SE is 0 where R has no
+  entry, and `vcov()` keeps the full shape. Fits without fixed coefficients
+  are bit-identical (a 168-output replay of 21 fits); the tram classes set no
+  pins of their own. The
+  `fixed_params` docstring no longer claims that `vcov()` reads the stored
+  equality rows. (#231)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

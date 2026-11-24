@@ -3697,3 +3697,75 @@ write.table(ladder_step3$vcov, .lap_path("step3_vcov"),
             row.names = FALSE, col.names = FALSE)
 cat(sprintf("vcov_laplace ref: rcond=%.3g, vcov diag %s\n", rcond_lap,
             paste(format(diag(V_lap), digits = 8), collapse = " ")))
+
+# ---------------------------------------------------------------------------
+# Fixed coefficients (issue #231, ADR 0010): mlt(fixed=)
+# ---------------------------------------------------------------------------
+# A coefficient fixed through mltpy's lower / upper / fixed_params is not
+# estimated. R mlt 1.8.4 with `fixed =` drops it from the Hessian, so vcov()
+# = solve(Hessian(fit)) covers the free coefficients only; confint() gives
+# NA NA for the fixed row; and logLik's df counts only free coefficients.
+#
+# Data: the issue's witness, 120 lognormal draws from NumPy (seed 8917),
+# written by reference/write_fixed_coef_data.py. BoxCox-type model: Bernstein
+# order 4 on support (min(y) - 0.05, max(y) + 0.05), Normal. Three pins:
+#   lower    - Bs1(y) = -3      (mltpy OptimizerConfig(lower=-3.0))
+#   upper    - Bs5(y) = 3       (mltpy OptimizerConfig(upper=3.0))
+#   interior - Bs3(y) = 2.2965  (mltpy OptimizerConfig(fixed_params={2: 2.2965}))
+#
+# Writes, for each <design> (17 significant digits, NA written as nan):
+#   fixed_coef_<design>_theta.txt   - coef(fit), all 5 coefficients
+#   fixed_coef_<design>_hessian.txt - Hessian(fit), the 4 x 4 free block
+#   fixed_coef_<design>_vcov.txt    - vcov(fit), the 4 x 4 free block
+#   fixed_coef_<design>_confint.txt - confint(fit), 5 x 2 with the NA row
+#   fixed_coef_<design>_loglik.txt  - logLik, its df and AIC, one per line
+# and fixed_coef_support.txt. R's BIC is NA for mlt fits (no nobs() method).
+#
+# R's auglag stops the tied coefficients about 3e-6 (relative) short of the
+# optimum mltpy's solvers reach (on the lower design R's NLL is 1.9e-9
+# higher and its slope along the tie 3.5e-4), so the tests evaluate mltpy's
+# Hessian at R's theta-hat.
+.fixed_coef_path <- function(stem) {
+  file.path(out_dir, sprintf("fixed_coef_%s.txt", stem))
+}
+.write_rows17 <- function(M, path) {
+  M <- as.matrix(M)
+  rows <- apply(M, 1, function(r) {
+    paste(ifelse(is.na(r), "nan", sprintf("%.17g", r)), collapse = " ")
+  })
+  writeLines(rows, con = path)
+}
+y_fc <- scan(.fixed_coef_path("y"), quiet = TRUE)
+sup_fc <- c(min(y_fc) - 0.05, max(y_fc) + 0.05)
+b_fc <- Bernstein_basis(numeric_var("y", support = sup_fc), order = 4,
+                        ui = "increasing")
+m_fc <- ctm(b_fc, todistr = "Normal")
+writeLines(sprintf("%.17g", sup_fc), con = .fixed_coef_path("support"))
+designs_fc <- list(lower = c("Bs1(y)" = -3), upper = c("Bs5(y)" = 3),
+                   interior = c("Bs3(y)" = 2.2965))
+for (design_fc in names(designs_fc)) {
+  fixed_fc <- designs_fc[[design_fc]]
+  fit_fc <- mlt(m_fc, data = data.frame(y = y_fc), fixed = fixed_fc)
+  stopifnot(fit_fc$convergence == 0)
+  H_fc <- Hessian(fit_fc)
+  V_fc <- vcov(fit_fc)
+  ci_fc <- confint(fit_fc)
+  ll_fc <- logLik(fit_fc)
+  free_fc <- setdiff(names(coef(fit_fc)), names(fixed_fc))
+  stopifnot(identical(rownames(V_fc), free_fc),
+            isTRUE(all.equal(solve(H_fc), V_fc, tolerance = 0)),
+            all(is.na(ci_fc[names(fixed_fc), ])),
+            !anyNA(ci_fc[free_fc, ]),
+            attr(ll_fc, "df") == length(free_fc))
+  stem_fc <- function(name) .fixed_coef_path(paste0(design_fc, "_", name))
+  writeLines(sprintf("%.17g", coef(fit_fc)), con = stem_fc("theta"))
+  .write_rows17(H_fc, stem_fc("hessian"))
+  .write_rows17(V_fc, stem_fc("vcov"))
+  .write_rows17(ci_fc, stem_fc("confint"))
+  writeLines(sprintf("%.17g", c(as.numeric(ll_fc), attr(ll_fc, "df"),
+                                AIC(fit_fc))),
+             con = stem_fc("loglik"))
+  cat(sprintf("fixed_coef %s ref: free SE %s, df %d, AIC %.7f\n", design_fc,
+              paste(format(sqrt(diag(V_fc)), digits = 8), collapse = " "),
+              as.integer(attr(ll_fc, "df")), AIC(fit_fc)))
+}

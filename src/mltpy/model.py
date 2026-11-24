@@ -61,6 +61,7 @@ from mltpy.optimizer import (
     OptimizationResult,
     OptimizerConfig,
     _optimize,
+    _parameter_pins,
     optimize,
 )
 from mltpy.variables import CensoredData, CensoringType
@@ -135,7 +136,8 @@ def _vcov_mlt_ridge(H: NDArray[np.float64]) -> NDArray[np.float64]:
                 "along the singular direction are set by this ridge, not by "
                 "the data.",
                 UserWarning,
-                stacklevel=4,
+                # _vcov_mlt_ridge ← _vcov_of ← _vcov ← vcov ← caller
+                stacklevel=5,
             )
             return cast(NDArray[np.float64], np.linalg.inv(H_ridge))
     raise RuntimeError(
@@ -706,11 +708,20 @@ class ConditionalTransformationModel:
         ``len(y)``.  ``None`` before :meth:`fit`."""
 
         self.n_free_params_: int | None = None
-        """Number of free parameters in the fitted model — equal to
-        ``len(theta_)`` (Bernstein coefficients plus optional regression
-        coefficients).  The monotonicity constraint ``D @ theta_b >= 0`` is
-        an inequality and does not reduce the parameter count.  ``None``
-        before :meth:`fit`."""
+        """Number of free parameters in the fitted model: ``len(theta_)``
+        (Bernstein, shift and scaling coefficients) minus the fixed
+        coefficients set through ``OptimizerConfig.lower``, ``upper`` or
+        ``fixed_params`` (ADR 0010), as R's ``logLik`` df.  The monotonicity
+        constraint ``D @ theta_b >= 0`` is an inequality and does not reduce
+        the parameter count.  ``None`` before :meth:`fit`."""
+
+        self._fixed_idx_: NDArray[np.intp] | None = None
+        """Sorted indices into :attr:`theta_` of the fixed coefficients: the
+        ones ``optimize()`` pinned through ``lower`` (0), ``upper``
+        (``order``) and the ``fixed_params`` keys, snapshot at :meth:`fit`
+        (ADR 0010).  Empty when nothing is pinned, and always empty for an
+        :class:`~mltpy.basis.InteractionBasis`, whose path pins nothing.
+        ``None`` before :meth:`fit`."""
 
         self.hessian_: NDArray[np.float64] | None = None
         """Observed information matrix — analytical Hessian of the *negative*
@@ -734,8 +745,10 @@ class ConditionalTransformationModel:
 
         self._C_eq_: NDArray[np.float64] | None = None
         """Equality constraint matrix from the last auglag fit when
-        ``lower`` / ``upper`` are pinned.  ``None`` when no equality
-        constraints were imposed, or when the solver is not auglag."""
+        ``lower`` / ``upper`` / ``fixed_params`` are pinned.  ``None`` when no
+        equality constraints were imposed, or when the solver is not auglag.
+        Kept for diagnostics only: inference conditions on the fixed
+        coefficients through :attr:`_fixed_idx_` on every solver."""
 
         self.weights_: NDArray[np.float64] | None = None
         """Observation weights supplied to the last :meth:`fit` call.
@@ -1082,7 +1095,14 @@ class ConditionalTransformationModel:
         self.n_obs_ = (
             int(y_clean.n) if isinstance(y_clean, CensoredData) else len(y_clean)
         )
-        self.n_free_params_ = int(result.theta.size)
+        # ADR 0010: the coefficients optimize() pinned are fixed, not
+        # estimated; snapshot them, since optimizer_config stays mutable.
+        if self.optimizer_config is None or isinstance(self.basis, InteractionBasis):
+            fixed: list[int] = []
+        else:
+            fixed = sorted(_parameter_pins(self.optimizer_config, self.basis.order + 1))
+        self._fixed_idx_ = np.array(fixed, dtype=np.intp)
+        self.n_free_params_ = int(result.theta.size) - len(fixed)
 
         # Feature names for the covariate block of theta_.
         if X_clean is not None:
@@ -1989,6 +2009,12 @@ class ConditionalTransformationModel:
         estimator of the asymptotic covariance of the maximum-likelihood
         estimator.
 
+        A *fixed coefficient*, one set through ``OptimizerConfig.lower``,
+        ``upper`` or ``fixed_params``, is not estimated: the covariance
+        conditions on it in every ``regularize`` mode, and its row and
+        column are exactly zero (ADR 0010).  Each mode below then acts on
+        the free block of ``H``; see Notes.
+
         Parameters
         ----------
         regularize : {'active', 'auglag', None}, default 'active'
@@ -2031,7 +2057,8 @@ class ConditionalTransformationModel:
         Returns
         -------
         NDArray[np.float64]
-            Symmetric ``(p+q, p+q)`` matrix.
+            Symmetric ``(p+q, p+q)`` matrix aligned with :attr:`theta_`, with
+            zero rows and columns for fixed coefficients.
 
         Raises
         ------
@@ -2040,9 +2067,10 @@ class ConditionalTransformationModel:
         NotFittedError
             If called before :meth:`fit`.
         RuntimeError
-            If the Hessian is singular and ``regularize=None``; if R's ridge
-            fallback is singular at both steps ("Hessian is not invertible");
-            or if ``hessian_`` is unexpectedly missing after fitting.
+            If the (free block of the) Hessian is singular and
+            ``regularize=None``; if R's ridge fallback is singular at both
+            steps ("Hessian is not invertible"); or if ``hessian_`` is
+            unexpectedly missing after fitting.
 
         Warns
         -----
@@ -2074,6 +2102,22 @@ class ConditionalTransformationModel:
         the singular direction are then set by ``λ``, not by the data (about
         ``1/(p·λ)`` per coefficient for a flat direction ``1/√p``), exactly as
         in R.
+
+        **Fixed coefficients** (ADR 0010).  With ``P`` the columns of the
+        identity at the free coordinates,
+
+        .. math::
+            V = P\\,(P^\\top H P)^{-1} P^\\top,
+
+        the top-left block of the bordered KKT inverse with the pins
+        ``e_jᵀθ = c_j`` as equality rows.  Substituting the pins leaves the
+        same system on the free block, so each mode runs there: the
+        singularity test, the active rows (restricted to the free columns;
+        a row that touches only fixed coefficients constrains nothing and is
+        dropped) and R's ridge ``(PᵀHP + λI)⁻¹``.  The free block equals R
+        ``mlt``'s ``vcov()`` with ``fixed =``, which covers the free
+        coefficients only; the zero rows keep the shape aligned with
+        :attr:`theta_`, an intentional difference from R.
         """
         self._check_is_fitted()
         self._warn_if_unverified("vcov")
@@ -2093,10 +2137,40 @@ class ConditionalTransformationModel:
             )
 
         H = self.hessian_
+        fixed = self._fixed_idx_
+        if fixed is None or fixed.size == 0:
+            return self._vcov_of(H, self._A_ineq_, regularize)
+        # ADR 0010: condition on the fixed coefficients, V = P (Pᵀ H P)⁻¹ Pᵀ
+        # with P selecting the free coordinates.  Substituting the pins
+        # x_F = 0 into the bordered KKT system with pin rows e_jᵀ leaves the
+        # same system on the free block, with each active row restricted to
+        # the free columns, so every mode runs on that block and is embedded
+        # with exactly zero fixed rows and columns.
+        n = H.shape[0]
+        free = np.setdiff1d(np.arange(n), fixed)
+        V = np.zeros((n, n), dtype=np.float64)
+        if free.size:
+            A_free = None if self._A_ineq_ is None else self._A_ineq_[:, free]
+            V[np.ix_(free, free)] = self._vcov_of(
+                H[np.ix_(free, free)], A_free, regularize
+            )
+        return V
+
+    def _vcov_of(
+        self,
+        H: NDArray[np.float64],
+        A_ineq: NDArray[np.float64] | None,
+        regularize: str | None,
+    ) -> NDArray[np.float64]:
+        """Covariance from a Hessian and its inequality rows, per mode.
+
+        ``H`` and ``A_ineq`` are the full problem's, or their free block and
+        free columns on a fit with fixed coefficients (ADR 0010).
+        """
         # 'auglag': pre-augment unconditionally when active constraints exist.
         # The other two modes go through bare inv first.
         if regularize == "auglag":
-            V_constrained = self._constrained_vcov_active(H)
+            V_constrained = self._constrained_vcov_active(H, A_ineq)
             if V_constrained is not None:
                 return V_constrained
             # No binding constraint, no auglag artefacts, or a singular
@@ -2126,24 +2200,28 @@ class ConditionalTransformationModel:
 
         # regularize='active' fallback: recover a finite covariance via the
         # active-set-constrained (bordered KKT) form, else R's ridge.
-        V_constrained = self._constrained_vcov_active(H)
+        V_constrained = self._constrained_vcov_active(H, A_ineq)
         if V_constrained is not None:
             return V_constrained
         return _vcov_mlt_ridge(H)
 
     def _constrained_vcov_active(
-        self, H: NDArray[np.float64]
+        self, H: NDArray[np.float64], A_ineq: NDArray[np.float64] | None
     ) -> NDArray[np.float64] | None:
         """Constrained covariance under the active monotonicity constraints.
 
-        Returns the ``(p+q, p+q)`` covariance of the constrained MLE — the
-        top-left block of the inverse of the bordered KKT matrix
+        Returns the covariance of the constrained MLE, shaped like ``H`` —
+        the top-left block of the inverse of the bordered KKT matrix
 
         .. math::
             K = \\begin{bmatrix} H & A_a^\\top \\\\ A_a & 0 \\end{bmatrix},
 
-        where ``A_a`` collects the rows of ``_A_ineq_`` whose KKT multiplier
-        (``result_.mu_ineq / W``) exceeds :attr:`_ACTIVE_CONSTRAINT_TOL`. For a
+        where ``A_a`` collects the rows of ``A_ineq`` (``_A_ineq_``, or its
+        free columns on a fit with fixed coefficients) whose KKT multiplier
+        (``result_.mu_ineq / W``) exceeds :attr:`_ACTIVE_CONSTRAINT_TOL`.  An
+        active row with no non-zero left, one that touches only fixed
+        coefficients, constrains nothing once the pins hold and is dropped
+        (ADR 0010).  For a
         non-singular ``H`` this equals the standard projection
         ``H⁻¹ − H⁻¹A_aᵀ(A_a H⁻¹A_aᵀ)⁻¹A_a H⁻¹``; it is the ρ→∞ limit of the
         penalty form ``(H + ρ·A_aᵀA_a)⁻¹`` and matches R ``mlt::vcov.mlt`` on
@@ -2160,7 +2238,7 @@ class ConditionalTransformationModel:
         caller can fall back to bare ``H⁻¹`` or R's ridge (ADR 0014).
         """
         if (
-            self._A_ineq_ is None
+            A_ineq is None
             or self.result_ is None
             or self.result_.mu_ineq is None
             or self.n_obs_ is None
@@ -2174,7 +2252,12 @@ class ConditionalTransformationModel:
         active_mask = self.result_.mu_ineq / W > self._ACTIVE_CONSTRAINT_TOL
         if not np.any(active_mask):
             return None
-        A_active = self._A_ineq_[active_mask, :]
+        A_active = A_ineq[active_mask, :]
+        # A row restricted away by fixed coefficients (ADR 0010) is zero; on a
+        # fit without them every row has a non-zero and none is dropped.
+        A_active = A_active[np.any(A_active != 0.0, axis=1)]
+        if A_active.shape[0] == 0:
+            return None
         n = H.shape[0]
         m = A_active.shape[0]
         K = np.zeros((n + m, n + m), dtype=np.float64)
@@ -2384,7 +2467,9 @@ class ConditionalTransformationModel:
         """Vector of asymptotic standard errors for :attr:`theta_`.
 
         Computed as ``sqrt(diag(vcov(regularize=regularize)))``.  Length
-        equals ``len(theta_)``.
+        equals ``len(theta_)``.  A fixed coefficient (``OptimizerConfig``
+        ``lower``, ``upper`` or ``fixed_params``) is not estimated and gets
+        ``0.0`` (ADR 0010); R ``mlt`` omits it.
 
         Parameters
         ----------
@@ -2552,11 +2637,17 @@ class ConditionalTransformationModel:
         either the inverse-information :meth:`vcov` or the sandwich estimator
         :meth:`sandwich_vcov`.
 
+        Both covariances condition on the fixed coefficients (ADR 0010), so
+        a row that mixes free and fixed coefficients tests the free part
+        against its own variance; a row whose non-zeros all fall on fixed
+        coefficients states a hypothesis about constants and is refused.
+
         Parameters
         ----------
         R : NDArray[np.float64]
             Contrast matrix of shape ``(k, p+q)``.  Each row encodes one
-            linear restriction on :attr:`theta_`.
+            linear restriction on :attr:`theta_` and must have a non-zero on
+            at least one free coefficient.
         r : NDArray[np.float64] | None
             Null-hypothesis value vector of length ``k``.  Defaults to the
             zero vector (i.e. ``Rθ = 0``).
@@ -2582,8 +2673,10 @@ class ConditionalTransformationModel:
         NotFittedError
             If called before :meth:`fit`.
         ValueError
-            If ``R`` does not have ``len(theta_)`` columns or ``r`` has the
-            wrong length.
+            If ``R`` does not have ``len(theta_)`` columns, ``r`` has the
+            wrong length, or a row of ``R`` restricts only fixed coefficients
+            (``OptimizerConfig`` ``lower``, ``upper`` or ``fixed_params``);
+            the message names the row and those coefficients.
         RuntimeError
             If ``R V R^T`` is singular (the restriction is degenerate or
             collinear).
@@ -2612,6 +2705,7 @@ class ConditionalTransformationModel:
             r_vec = np.asarray(r, dtype=np.float64).ravel()
             if r_vec.size != k:
                 raise ValueError(f"r has {r_vec.size} elements but R has {k} rows.")
+        self._check_restrictions_on_free(R)
         self._warn_if_unverified("wald_test")
         if vcov == "information":
             V = self._vcov(regularize)
@@ -2629,6 +2723,36 @@ class ConditionalTransformationModel:
         W = float(diff @ RVR_inv @ diff)
         p_value = float(chi2.sf(W, df=k))
         return WaldTestResult(statistic=W, df=k, p_value=p_value, vcov_type=vcov)
+
+    def _check_restrictions_on_free(self, R: NDArray[np.float64]) -> None:
+        """Reject a restriction row whose non-zeros all fall on fixed coefficients.
+
+        A fixed coefficient is a constant (ADR 0010), so such a row states a
+        hypothesis about constants, which is not testable.  Rows that mix
+        free and fixed coefficients are valid tests; an all-zero row is left
+        to the singular ``R V Rᵀ`` check.
+
+        Raises
+        ------
+        ValueError
+            Naming the first such row and its coefficients.
+        """
+        fixed = self._fixed_idx_
+        if fixed is None or fixed.size == 0:
+            return
+        is_fixed = np.zeros(R.shape[1], dtype=bool)
+        is_fixed[fixed] = True
+        for i, row in enumerate(R):
+            nonzero = np.flatnonzero(row)
+            if nonzero.size and np.all(is_fixed[nonzero]):
+                names = ", ".join(f"theta[{int(j)}]" for j in nonzero)
+                raise ValueError(
+                    f"wald_test(): row {i} of R restricts only fixed "
+                    f"coefficients ({names}), which are set through "
+                    "OptimizerConfig.lower / upper / fixed_params and not "
+                    "estimated, so the hypothesis is not testable. Expected "
+                    "every row of R to have a non-zero on a free coefficient."
+                )
 
     def confint(
         self,
@@ -2713,6 +2837,15 @@ class ConditionalTransformationModel:
           on :attr:`theta_` and use its Hessian, so they have no such
           property.
 
+        **Fixed coefficients** (ADR 0010).  A coefficient set through
+        ``OptimizerConfig.lower``, ``upper`` or ``fixed_params`` is not
+        estimated, so its row is ``[nan, nan]`` for both types, with an
+        explicit ``parm`` and with ``parm=None``, as R's ``confint`` gives
+        ``NA NA``.  No refit runs for it and it emits no warning of its own;
+        under ``parm=None`` this silent ``nan`` differs from an inner-fit
+        failure, which warns.  Wald rows of free coefficients use the
+        covariance conditioned on the fixed ones (:meth:`vcov`).
+
         Parameters
         ----------
         level:
@@ -2731,7 +2864,8 @@ class ConditionalTransformationModel:
         NDArray[np.float64]
             Array of shape ``(k, 2)`` with columns ``[lower, upper]``; ``k``
             equals ``len(theta_)`` when ``parm is None`` else ``len(parm)``.
-            Row order matches the requested index order.
+            Row order matches the requested index order.  Rows of fixed
+            coefficients are ``[nan, nan]``.
 
         Raises
         ------
@@ -2792,16 +2926,30 @@ class ConditionalTransformationModel:
                     f"min={int(idx.min())}, max={int(idx.max())}."
                 )
 
+        # ADR 0010: a fixed coefficient is not estimated, so its row is
+        # [nan, nan] for both types, with no refit and no warning of its own.
+        fixed = self._fixed_idx_
+        free_rows = (
+            np.ones(idx.size, dtype=bool) if fixed is None else ~np.isin(idx, fixed)
+        )
+        out = np.full((idx.size, 2), np.nan, dtype=np.float64)
+
         if type == "profile":
             self._warn_if_unverified("profile")
-            return self._confint_profile(level=level, idx=idx, strict=parm is not None)
+            if np.any(free_rows):
+                out[free_rows] = self._confint_profile(
+                    level=level, idx=idx[free_rows], strict=parm is not None
+                )
+            return out
 
         self._warn_if_unverified("confint")
-        se = self._standard_errors("active")
-        z = float(norm.ppf(0.5 * (1.0 + level)))
-        est = self.theta_[idx]
-        half = z * se[idx]
-        return np.column_stack((est - half, est + half))
+        if np.any(free_rows):
+            se = self._standard_errors("active")
+            z = float(norm.ppf(0.5 * (1.0 + level)))
+            est = self.theta_[idx[free_rows]]
+            half = z * se[idx[free_rows]]
+            out[free_rows] = np.column_stack((est - half, est + half))
+        return out
 
     # Adaptive-bracket parameters for the profile-CI root search.  See the
     # docstring on :meth:`_confint_profile` for the algorithm; constants are
@@ -3440,9 +3588,11 @@ class ConditionalTransformationModel:
         Notes
         -----
         Lower is better.  The monotonicity inequality ``D @ theta_b >= 0``
-        is not counted as a binding equality constraint, so ``k`` equals the
-        full length of ``theta_`` — matching R ``mlt::AIC.mlt``, which uses
-        ``length(coef(fit))``.
+        is not counted as a binding equality constraint, so ``k`` is the
+        length of ``theta_`` less the fixed coefficients (``OptimizerConfig``
+        ``lower``, ``upper`` or ``fixed_params``; ADR 0010) — matching R's
+        ``AIC()``, which takes ``k`` from ``logLik(fit)``'s df, the number
+        of coefficients not fixed through ``mlt(fixed=)``.
 
         Examples
         --------
@@ -3472,8 +3622,10 @@ class ConditionalTransformationModel:
         Notes
         -----
         Lower is better.  Penalises additional parameters more heavily than
-        :meth:`aic` for ``n > 7``.  Matches R ``mlt::BIC.mlt`` which uses
-        ``length(coef(fit))`` for ``k``.
+        :meth:`aic` for ``n > 7``.  ``k`` excludes fixed coefficients, as in
+        :meth:`aic` (ADR 0010).  R's ``BIC()`` returns ``NA`` for ``mlt``
+        fits (``mlt`` 1.8.4 has no ``nobs()`` method); this is the same
+        formula with R's ``logLik`` df.
 
         Examples
         --------

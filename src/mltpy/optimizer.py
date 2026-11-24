@@ -146,8 +146,12 @@ class OptimizerConfig:
         solver: passes through to :func:`~mltpy.constraints.build_constraints`
         for SLSQP/trust-constr and
         :func:`~mltpy.constraints.build_constraint_matrices` for auglag.
+        θ[0] is then a *fixed coefficient* (ADR 0010): it is not estimated,
+        so it has zero covariance, a ``[nan, nan]`` interval and no degree
+        of freedom.
     upper:
-        If not ``None``, fixes ``θ[n_params−1] = upper`` analogously.
+        If not ``None``, fixes ``θ[n_params−1] = upper`` analogously, and
+        makes it a fixed coefficient.
     polish:
         If ``True`` (default), polish every auglag attempt, inside the
         attempt, by Newton's method on its active set (ADR 0008): the
@@ -176,10 +180,10 @@ class OptimizerConfig:
 
         * ``solver="auglag"`` (issue #85) — each entry is appended as an
           equality row ``e_i · θ = value`` on the ``C_eq``/``d_eq`` block,
-          stacked under any ``lower``/``upper`` rows.  The pin holds to the
-          auglag KKT tolerance (~1e-8); the equality row remains visible on
-          ``OptimizationResult.constraint_C_eq`` so downstream consumers
-          (``vcov(regularize='active')``) see it.
+          stacked under any ``lower``/``upper`` rows, and the active-set
+          polish (ADR 0008) holds it exactly (to auglag's KKT tolerance
+          with ``polish=False``).  The equality row is reported
+          on ``OptimizationResult.constraint_C_eq`` for diagnostics.
         * ``solver="slsqp"`` / ``"trust-constr"`` (issue #86) — the pinned
           indices are *eliminated* from the optimisation problem entirely:
           scipy sees the smaller free-subvector objective and constraint
@@ -189,6 +193,12 @@ class OptimizerConfig:
         * :class:`~mltpy.basis.InteractionBasis` is not yet supported —
           generalising to ``vec_C(Θ)`` indices needs an explicit ADR
           decision and raises :class:`NotImplementedError`.
+
+        Each pinned entry is a *fixed coefficient* (ADR 0010) on every
+        solver: the fitted model's ``vcov()`` conditions on it (zero row and
+        column, ``standard_errors()`` 0), ``confint()`` gives ``[nan, nan]``
+        for it, ``wald_test()`` refuses a row on fixed coefficients only, and
+        ``n_free_params_``, ``aic()`` and ``bic()`` do not count it.
 
         Indices outside ``[0, total_params)`` raise :class:`ValueError`.
     search_budget:
@@ -1197,6 +1207,37 @@ def _validate_parameter_pins(
             )
 
 
+def _parameter_pins(config: OptimizerConfig, n_params: int) -> dict[int, float]:
+    """The coefficients :func:`optimize` pins on a non-interaction basis.
+
+    These are the *fixed coefficients* of ADR 0010: ``fixed_params``, then
+    ``lower`` on θ[0] and ``upper`` on θ[n_params − 1]. Inference conditions
+    on them (zero covariance, no interval, no degree of freedom). The
+    interaction path pins nothing.
+
+    Parameters
+    ----------
+    config:
+        Optimiser configuration, validated by :func:`_validate_parameter_pins`
+        when :func:`optimize` uses it, so a ``fixed_params`` entry on index 0
+        or ``n_params − 1`` equals ``lower`` / ``upper``.
+    n_params:
+        Number of basis coefficients, ``basis.order + 1``.
+
+    Returns
+    -------
+    dict[int, float]
+        ``{index: value}`` into the full ``[θ_b | β | γ]`` vector; empty when
+        nothing is pinned.
+    """
+    pins = dict(config.fixed_params or {})
+    if config.lower is not None:
+        pins[0] = config.lower
+    if config.upper is not None:
+        pins[n_params - 1] = config.upper
+    return pins
+
+
 def _fixed_params_split(
     fixed_params: dict[int, float],
     total_params: int,
@@ -1205,9 +1246,8 @@ def _fixed_params_split(
 
     Used by the SLSQP / trust-constr branch of :func:`optimize` to reduce the
     problem to its free subvector (issue #86).  The auglag path keeps the
-    equality-row treatment introduced in #85 because its ``C_eq`` block is
-    consumed by ``vcov(regularize='active')`` downstream — see ADR-less note
-    in the SLSQP/trust-constr branch comment.
+    equality-row treatment introduced in #85; inference conditions on the
+    pins through the fitted model's fixed indices on both paths (ADR 0010).
 
     Parameters
     ----------
@@ -1690,11 +1730,7 @@ def _optimize(
             ),
         )
 
-    pins = dict(config.fixed_params or {})
-    if config.lower is not None:
-        pins[0] = config.lower
-    if config.upper is not None:
-        pins[n_params - 1] = config.upper
+    pins = _parameter_pins(config, n_params)
 
     def feasible_start(t: NDArray[np.float64]) -> NDArray[np.float64]:
         """``t`` if it satisfies every row once pinned, else its projection.

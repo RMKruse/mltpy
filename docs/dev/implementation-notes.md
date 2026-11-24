@@ -310,6 +310,47 @@ sets the variance along the flat direction, about `1/(p·λ)` per coefficient
 (SE 447 for p = 5), as in R. The pseudoinverse is no longer used. Profile
 brackets on such fits are seeded from the ridge SE.
 
+**Fixed coefficients (ADR 0010, #231).** A coefficient set through
+`OptimizerConfig.lower` (θ[0]), `upper` (θ[order]) or `fixed_params` is fixed:
+not estimated. `fit()` snapshots the indices `optimize()` pins
+(`optimizer._parameter_pins`, the single source) into `_fixed_idx_`; it is
+empty for an `InteractionBasis`, whose path pins nothing. With `P` selecting
+the free coordinates, `vcov()` returns `V = P (Pᵀ H P)⁻¹ Pᵀ` in every
+`regularize` mode. This is the top-left block of the bordered KKT inverse with
+the pins `e_jᵀθ = c_j` as equality rows: substituting `x_F = 0` leaves the same
+system on the free block, with each active row restricted to the free columns.
+So `_vcov` runs the unchanged mode logic (`_vcov_of`) on `H_ff` and `A_ineq[:,
+free]` and embeds the result with exactly zero fixed rows and columns: R's
+`solve()` test and R's ridge act on `H_ff` (R's `Hessian()` is free-only), and
+an active row restricted to zero, one on fixed coefficients only, is dropped
+because it constrains nothing once the pins hold. Fits without fixed
+coefficients take the old path unchanged; a replay of 21 unpinned fits (168
+outputs: `vcov` in all three modes, SEs, Wald intervals, sandwich, Wald test,
+AIC/BIC) is bitwise identical to `34001dd`. `standard_errors()` is 0 on a
+fixed row; `sandwich_vcov`, `confband` and the profile bracket seed inherit
+the conditional `V`.
+
+`confint()` decides the fixed rows before branching on `type`: they are
+`[nan, nan]` for both types and both `parm` modes, with no refit and no
+warning of their own (R's `NA NA`); only the free rows reach the Wald formula
+or `_confint_profile`. The once-per-call unverified-fit warning (#229) is
+unchanged. `wald_test()` raises `ValueError` naming the row and coefficients
+when every non-zero of a restriction row is fixed; mixed rows are valid tests
+and an all-zero row is left to the singular `R V Rᵀ` check. `n_free_params_`
+excludes fixed coefficients, so `aic()`, `bic()` and `anova()` follow R's
+`logLik` df, and a model nested by a pin (β fixed at 0) gets one degree of
+freedom fewer than the full model. Profile refits of free rows still replace a
+user's `fixed_params` with their own pin (`lower`/`upper` are kept); that is
+[Profile intervals respect fixed coefficients](https://github.com/RMKruse/mltpy/issues/233).
+
+The R reference (`fixed_coef_*`, lower, upper and interior pins on the #231
+witness) is compared at R's θ̂: R's auglag stops the tied coefficients about
+3e-6 relative short (1.6e-5 on the upper design), with an NLL 1.9e-9 above
+mltpy's on the lower design and a slope of 3.5e-4 along the tie, so mltpy's
+Hessian at R's θ̂ gives the CLAUDE.md tolerance a meaning. At that point the
+free block equals R's `vcov()` and the Wald rows R's `confint()`; the fitted
+models match R's log-likelihood, df and AIC on all three solvers.
+
 Each refit starts from `theta_` with entry `j` set to `v` (the private
 `_optimize(theta_start=...)`; the verification anchor stays the default start)
 with `search_budget=1`, whatever the fit's budget, and runs no multistart
