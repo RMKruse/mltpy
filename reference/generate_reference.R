@@ -3769,3 +3769,51 @@ for (design_fc in names(designs_fc)) {
               paste(format(sqrt(diag(V_fc)), digits = 8), collapse = " "),
               as.integer(attr(ll_fc, "df")), AIC(fit_fc)))
 }
+
+# ---------------------------------------------------------------------------
+# Constant constraint rows (issue #232, ADR 0010 Decision 7): mlt(fixed=)
+# ---------------------------------------------------------------------------
+# Two equal adjacent fixed coefficients make the monotonicity row between
+# them a constant 0 >= 0. R's .mlt_setup subtracts the fixed columns of `ui`
+# from `ci` and drops every row whose remaining columns are all zero, without
+# checking it, so R fits the reduced row set. mltpy validates such rows, then
+# drops them.
+#
+# Same data, basis and model as the fixed-coefficient block above. Designs:
+#   tie23 - Bs3(y) = Bs4(y) = 2.3  (mltpy fixed_params={2: 2.3, 3: 2.3})
+#   tie34 - Bs4(y) = Bs5(y) = 1.5  (mltpy fixed_params={3: 1.5, 4: 1.5}; also
+#           the profile refit at theta[3] = 1.5 of an upper=1.5 fit)
+#   tie01 - Bs1(y) = Bs2(y) = -1   (mltpy lower=-1, fixed_params={1: -1})
+#
+# Writes, for each <design> (17 significant digits):
+#   constant_rows_<design>_theta.txt  - coef(fit), all 5 coefficients
+#   constant_rows_<design>_loglik.txt - logLik and its df, one per line
+#
+# R's auglag stops up to 1e-5 (relative) short of the optimum along flat free
+# directions (free gradient up to 3.5e-4 at R's theta-hat; tightening its
+# tolerances does not close the gap). It also leaves the tied free
+# coefficient 2e-9 to 5e-9 on the wrong side of its fixed neighbour, an
+# infeasible point whose log-likelihood is up to 6e-8 above the feasible
+# optimum. The tests therefore compare log-likelihoods at the CLAUDE.md
+# tolerance and mltpy's likelihood at R's theta-hat, and theta only to the
+# width of R's stopping error.
+.constant_rows_path <- function(stem) {
+  file.path(out_dir, sprintf("constant_rows_%s.txt", stem))
+}
+designs_cr <- list(tie23 = c("Bs3(y)" = 2.3, "Bs4(y)" = 2.3),
+                   tie34 = c("Bs4(y)" = 1.5, "Bs5(y)" = 1.5),
+                   tie01 = c("Bs1(y)" = -1, "Bs2(y)" = -1))
+for (design_cr in names(designs_cr)) {
+  fixed_cr <- designs_cr[[design_cr]]
+  fit_cr <- mlt(m_fc, data = data.frame(y = y_fc), fixed = fixed_cr)
+  stopifnot(fit_cr$convergence == 0)
+  ll_cr <- logLik(fit_cr)
+  stopifnot(attr(ll_cr, "df") == 3L)
+  stem_cr <- function(name) .constant_rows_path(paste0(design_cr, "_", name))
+  writeLines(sprintf("%.17g", coef(fit_cr)), con = stem_cr("theta"))
+  writeLines(sprintf("%.17g", c(as.numeric(ll_cr), attr(ll_cr, "df"))),
+             con = stem_cr("loglik"))
+  cat(sprintf("constant_rows %s ref: theta %s, logLik %.10f\n", design_cr,
+              paste(format(coef(fit_cr), digits = 10), collapse = " "),
+              as.numeric(ll_cr)))
+}

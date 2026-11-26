@@ -10,7 +10,22 @@ from numpy.typing import NDArray
 from scipy.optimize import LinearConstraint, NonlinearConstraint
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from mltpy.basis import InteractionBasis
+
+
+class ConstantRowError(ValueError):
+    """A constraint row on fixed coefficients only is violated at their values.
+
+    Raised by :func:`build_constraint_matrices` and :func:`build_constraints`
+    given ``fixed=`` (ADR 0010, Decision 7): the row takes one value wherever
+    the fixed coefficients hold, so the problem has no feasible point. A
+    subclass of :class:`ValueError`, so callers that catch bad input keep
+    working; profile refits catch it to report an infeasible pinned value as
+    an inner-fit failure.
+    """
+
 
 # ---------------------------------------------------------------------------
 # Monotonicity constraint
@@ -1022,6 +1037,7 @@ def build_constraint_matrices(
     offset: NDArray[np.float64] | None = None,
     q_s: int = 0,
     X_scale: NDArray[np.float64] | None = None,
+    fixed: Mapping[int, float] | None = None,
 ) -> ConstraintMatrices:
     """Build constraint matrices for the augmented Lagrangian solver.
 
@@ -1082,6 +1098,13 @@ def build_constraint_matrices(
         non-zero offset; it defines the nonlinear support rows
         ``θ_b[0]·exp(0.5·x_s,i·γ) + X_i·β ≥ −offset_i``
         (:func:`build_scaled_support_constraint`).  Ignored otherwise.
+    fixed:
+        ``{index: value}`` of the *fixed coefficients* (ADR 0010): every
+        coefficient the caller pins, ``lower`` and ``upper`` included, with
+        the same values.  Inequality rows whose non-zeros all fall on these
+        indices are constant once the pins hold; each is checked at the fixed
+        values and then dropped (see Notes).  ``None`` (default) keeps every
+        row.  The equality rows of ``lower`` / ``upper`` are not affected.
 
     Returns
     -------
@@ -1094,12 +1117,14 @@ def build_constraint_matrices(
         carries the corresponding right-hand-side values.  On the scaled
         nonlinear case ``A_ineq`` holds the monotonicity rows only and
         ``nonlinear_ineq`` the support rows; ``nonlinear_ineq`` is ``None``
-        otherwise.
+        otherwise.  With ``fixed`` the constant rows are missing from
+        ``A_ineq`` and ``nonlinear_ineq`` (``None`` if none of its rows
+        remain); the remaining rows keep their order.
 
     Raises
     ------
     TypeError
-        If ``q_s`` is not an integer.
+        If ``q_s`` is not an integer, or an index of ``fixed`` is not.
     ValueError
         If ``X`` has invalid shape, if ``X`` columns do not match
         ``total_params - n_params``, if ``nonneg_lower=True`` with ``X``
@@ -1108,7 +1133,24 @@ def build_constraint_matrices(
         is negative or exceeds ``total_params - n_params``; or, on the scaled
         nonlinear case, if ``X_scale`` is missing, does not have ``q_s``
         columns, or does not match the rows of ``X`` / ``offset`` (see
-        :func:`build_scaled_support_constraint`).
+        :func:`build_scaled_support_constraint`); or if an index of ``fixed``
+        lies outside ``[0, total_params)`` or a value is not finite.
+    ConstantRowError
+        A :class:`ValueError`: a row that touches only ``fixed`` coefficients
+        is violated at their values, so no feasible point exists.
+
+    Notes
+    -----
+    Let ``F`` be the ``fixed`` indices and ``c_F`` their values. A row
+    ``a_rᵀθ ≥ b_r`` with all its non-zeros in ``F`` equals ``a_r,Fᵀ c_F``
+    wherever ``θ_F = c_F``, so it holds there everywhere or nowhere. Holding,
+    it is implied by the pins and dropping it leaves the feasible set
+    unchanged: an exact presolve, as R ``mlt``'s ``.mlt_setup`` drops the same
+    rows (it does not check them). Kept, an active constant row is linearly
+    dependent on the pin rows, which no rank-based first-order check can
+    certify. A scaled support row ``g_i`` is constant there when θ_b[0] and
+    the β_k with ``x_d,ik ≠ 0`` are fixed, and γ_k with ``x_s,ik ≠ 0`` are
+    fixed unless ``c_0 = 0`` (:class:`ScaledSupportConstraint`).
 
     Examples
     --------
@@ -1122,16 +1164,26 @@ def build_constraint_matrices(
     ... )
     >>> cm.b_ineq.tolist()
     [0.0, 0.0, -0.5, 0.25]
+
+    Two equal fixed neighbours make the row between them ``0 ≥ 0``:
+
+    >>> build_constraint_matrices(4, fixed={1: 2.0, 2: 2.0}).A_ineq.tolist()
+    [[-1.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 1.0]]
     """
     total = total_params if total_params is not None else n_params
-    D, support_rows, support_rhs, nonlinear = _split_support(
-        n_params,
-        total_params=total_params,
-        nonneg_lower=nonneg_lower,
-        X=X,
-        offset=offset,
-        q_s=q_s,
-        X_scale=X_scale,
+    pins = _validate_fixed(fixed, total)
+    D, support_rows, support_rhs, nonlinear = _drop_fixed_rows(
+        *_split_support(
+            n_params,
+            total_params=total_params,
+            nonneg_lower=nonneg_lower,
+            X=X,
+            offset=offset,
+            q_s=q_s,
+            X_scale=X_scale,
+        ),
+        pins,
+        total,
     )
 
     b_ineq = np.zeros(D.shape[0], dtype=np.float64)
@@ -1257,6 +1309,194 @@ def _split_support(
     return D, support_rows, support_rhs, None
 
 
+def _validate_fixed(fixed: Mapping[int, float] | None, total: int) -> dict[int, float]:
+    """Check the ``fixed=`` mapping of the builders; return it as a dict.
+
+    Raises
+    ------
+    TypeError
+        If an index is not an integer.
+    ValueError
+        If an index lies outside ``[0, total)`` or a value is not finite.
+    """
+    if not fixed:
+        return {}
+    out: dict[int, float] = {}
+    for index, value in fixed.items():
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
+            raise TypeError(
+                "fixed must map integer parameter indices to values; got index "
+                f"{index!r} of type {type(index).__name__}."
+            )
+        if not 0 <= int(index) < total:
+            raise ValueError(
+                f"fixed indices must lie in [0, {total}); got index {int(index)}."
+            )
+        if not np.isfinite(value):
+            raise ValueError(f"fixed[{int(index)}] must be finite, got {value}.")
+        out[int(index)] = float(value)
+    return out
+
+
+def fixed_only_rows(
+    A: NDArray[np.float64], fixed: Mapping[int, float]
+) -> NDArray[np.bool_]:
+    """Rows of ``A`` whose non-zeros all fall on the ``fixed`` columns.
+
+    Such a row is constant wherever the fixed coefficients hold (ADR 0010,
+    Decision 7). :func:`build_constraint_matrices` and
+    :func:`build_constraints` with ``fixed=`` validate and drop exactly these
+    rows; callers that need to map their own row bookkeeping onto the reduced
+    set use the same test.
+
+    Parameters
+    ----------
+    A:
+        Constraint rows, shape ``(m, total)``.
+    fixed:
+        ``{index: value}`` of the fixed coordinates; only the keys are used.
+
+    Returns
+    -------
+    NDArray of bool, shape ``(m,)``
+    """
+    free = np.ones(A.shape[1], dtype=bool)
+    free[list(fixed)] = False
+    return np.asarray(~np.any(A[:, free] != 0.0, axis=1), dtype=np.bool_)
+
+
+def _fixed_only_support_rows(
+    g: ScaledSupportConstraint, fixed: Mapping[int, float]
+) -> NDArray[np.bool_]:
+    """Scaled support rows that are constant wherever ``fixed`` holds.
+
+    On ``{θ_F = c_F}`` the Jacobian row of ``g_i`` is
+    ``[f_i, 0, …, 0 | x_d,i | 0.5·c_0·f_i·x_s,i]`` with ``f_i > 0``
+    (:class:`ScaledSupportConstraint`). It vanishes on every free coordinate
+    exactly when θ_b[0] is fixed, every β_k with ``x_d,ik ≠ 0`` is fixed, and
+    either ``c_0 = 0`` or every γ_k with ``x_s,ik ≠ 0`` is fixed.
+    """
+    if 0 not in fixed:
+        return np.zeros(g.n_rows, dtype=np.bool_)
+    beta = [k for k in range(g.q_d) if g.n_params + k not in fixed]
+    depends = np.any(g.X[:, beta] != 0.0, axis=1)
+    if fixed[0] != 0.0:
+        gamma = [k for k in range(g.q_s) if g.n_params + g.q_d + k not in fixed]
+        depends |= np.any(g.X_scale[:, gamma] != 0.0, axis=1)
+    return np.asarray(~depends, dtype=np.bool_)
+
+
+def _linear_row_text(row: NDArray[np.float64], rhs: float) -> str:
+    """``row @ θ ≥ rhs`` written out over its non-zeros."""
+    terms = " + ".join(
+        f"{float(row[j])!r}*theta[{int(j)}]" for j in np.flatnonzero(row)
+    )
+    return f"{terms or '0'} >= {float(rhs)!r}"
+
+
+def _constant_row_error(
+    kind: str, i: int, text: str, value: float, rhs: float
+) -> ConstantRowError:
+    """The error for violated constant row ``i`` of the ``kind`` block."""
+    return ConstantRowError(
+        f"lower, upper and fixed_params fix every coefficient in {kind} row {i} "
+        f"({text}), so the row is constant and must hold at the fixed values: "
+        f"expected at least {float(rhs)!r}, got {float(value)!r}."
+    )
+
+
+def _drop_fixed_rows(
+    D: NDArray[np.float64],
+    support_rows: NDArray[np.float64] | None,
+    support_rhs: NDArray[np.float64] | None,
+    nonlinear: ScaledSupportConstraint | None,
+    fixed: dict[int, float],
+    total: int,
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64] | None,
+    NDArray[np.float64] | None,
+    ScaledSupportConstraint | None,
+]:
+    """Validate, then drop, every row that touches only fixed coefficients.
+
+    Takes and returns the blocks of :func:`_split_support`. A block left
+    with no rows becomes ``None`` (the monotonicity block an empty matrix).
+    Without ``fixed``, or when no row is constant, the blocks are returned
+    unchanged.
+
+    Raises
+    ------
+    ConstantRowError
+        If a constant row is violated at the fixed values.
+
+    Notes
+    -----
+    Let ``F`` be the fixed coordinates with values ``c_F``, and ``θ_c`` the
+    point with ``θ_F = c_F`` and every free entry zero. A linear row
+    ``a_rᵀθ ≥ b_r`` whose non-zeros lie in ``F`` equals ``a_rᵀθ_c`` on the
+    whole set ``{θ : θ_F = c_F}``. If ``a_rᵀθ_c ≥ b_r`` the row is implied
+    by the pins and dropping it leaves the feasible set unchanged, an exact
+    presolve (R's ``.mlt_setup`` drops the same rows); otherwise no feasible
+    point exists. A scaled support row that is constant on that set
+    (:func:`_fixed_only_support_rows`) equals ``g_i(θ_c)``: with ``c_0 = 0``
+    its free γ entries multiply ``c_0``. The comparison is exact, as for the
+    monotonicity check among the pins.
+    """
+    if not fixed:
+        return D, support_rows, support_rhs, nonlinear
+    theta_c = np.zeros(total, dtype=np.float64)
+    theta_c[list(fixed)] = list(fixed.values())
+
+    def keep_linear(
+        A: NDArray[np.float64], b: NDArray[np.float64], kind: str
+    ) -> NDArray[np.bool_]:
+        constant = fixed_only_rows(A, fixed)
+        for r in np.flatnonzero(constant):
+            value = float(A[r] @ theta_c)
+            if value < b[r]:
+                raise _constant_row_error(
+                    kind, int(r), _linear_row_text(A[r], b[r]), value, b[r]
+                )
+        return np.asarray(~constant, dtype=np.bool_)
+
+    keep = keep_linear(D, np.zeros(D.shape[0]), "monotonicity")
+    if not keep.all():
+        D = D[keep]
+    if support_rows is not None and support_rhs is not None:
+        keep = keep_linear(support_rows, support_rhs, "exponential support")
+        if not keep.any():
+            support_rows = support_rhs = None
+        elif not keep.all():
+            support_rows, support_rhs = support_rows[keep], support_rhs[keep]
+    if nonlinear is not None:
+        constant = _fixed_only_support_rows(nonlinear, fixed)
+        if constant.any():
+            values, _ = nonlinear(theta_c)
+            for i in np.flatnonzero(constant):
+                if values[i] < 0.0:
+                    raise _constant_row_error(
+                        "exponential support",
+                        int(i),
+                        f"theta[0]*exp(0.5*x_s[{i}]·gamma) + x_d[{i}]·beta "
+                        f"+ offset[{i}] >= 0.0",
+                        values[i],
+                        0.0,
+                    )
+            keep = ~constant
+            nonlinear = (
+                ScaledSupportConstraint(
+                    nonlinear.n_params,
+                    nonlinear.X[keep],
+                    nonlinear.X_scale[keep],
+                    nonlinear.offset[keep],
+                )
+                if keep.any()
+                else None
+            )
+    return D, support_rows, support_rhs, nonlinear
+
+
 def _scaled_support_block(
     n_params: int,
     total: int,
@@ -1331,6 +1571,7 @@ def build_constraints(
     offset: NDArray[np.float64] | None = None,
     q_s: int = 0,
     X_scale: NDArray[np.float64] | None = None,
+    fixed: Mapping[int, float] | None = None,
 ) -> list[dict[str, Any]]: ...
 
 
@@ -1347,6 +1588,7 @@ def build_constraints(
     offset: NDArray[np.float64] | None = None,
     q_s: int = 0,
     X_scale: NDArray[np.float64] | None = None,
+    fixed: Mapping[int, float] | None = None,
 ) -> list[LinearConstraint | NonlinearConstraint]: ...
 
 
@@ -1362,6 +1604,7 @@ def build_constraints(
     offset: NDArray[np.float64] | None = None,
     q_s: int = 0,
     X_scale: NDArray[np.float64] | None = None,
+    fixed: Mapping[int, float] | None = None,
 ) -> list[dict[str, Any]] | list[LinearConstraint | NonlinearConstraint]:
     r"""Build all optimisation constraints for a Bernstein model.
 
@@ -1443,11 +1686,17 @@ def build_constraints(
     X_scale:
         Scaling design, shape ``(n, q_s)``.  Required in the nonlinear case
         above; ignored otherwise.  See :func:`build_scaled_support_constraint`.
+    fixed:
+        ``{index: value}`` of the *fixed coefficients* (ADR 0010), ``lower``
+        and ``upper`` included.  Inequality rows that touch only these
+        indices are checked at the fixed values and dropped, exactly as in
+        :func:`build_constraint_matrices`; a block left with no rows is
+        omitted from the list.  ``None`` (default) keeps every row.
 
     Raises
     ------
     TypeError
-        If ``q_s`` is not an integer.
+        If ``q_s`` is not an integer, or an index of ``fixed`` is not.
     ValueError
         If ``X`` has invalid shape, if ``X`` columns do not match
         ``total_params - n_params``, if ``nonneg_lower=True`` with ``X``
@@ -1455,7 +1704,12 @@ def build_constraints(
         finite, or does not have one entry per row of ``X``, or if ``q_s``
         is negative or exceeds ``total_params - n_params``; or, in the
         scaled nonlinear case, if ``X_scale`` is missing, does not have
-        ``q_s`` columns, or does not match the rows of ``X`` / ``offset``.
+        ``q_s`` columns, or does not match the rows of ``X`` / ``offset``;
+        or if an index of ``fixed`` lies outside ``[0, total_params)`` or a
+        value is not finite.
+    ConstantRowError
+        A :class:`ValueError`: a row that touches only ``fixed`` coefficients
+        is violated at their values.
 
     Returns
     -------
@@ -1473,6 +1727,9 @@ def build_constraints(
         g_i(θ) = θ_b[0]\, e^{0.5\, x_{s,i} γ} + x_{d,i} β + \mathrm{offset}_i
         \ge 0 .
 
+    The rows dropped under ``fixed`` and why the feasible set is unchanged:
+    see the Notes of :func:`build_constraint_matrices`.
+
     Examples
     --------
     >>> import numpy as np
@@ -1489,14 +1746,19 @@ def build_constraints(
     [0.75, 0.0]
     """
     total = total_params if total_params is not None else n_params
-    D, support_rows, support_rhs, nonlinear = _split_support(
-        n_params,
-        total_params=total_params,
-        nonneg_lower=nonneg_lower,
-        X=X,
-        offset=offset,
-        q_s=q_s,
-        X_scale=X_scale,
+    pins = _validate_fixed(fixed, total)
+    D, support_rows, support_rhs, nonlinear = _drop_fixed_rows(
+        *_split_support(
+            n_params,
+            total_params=total_params,
+            nonneg_lower=nonneg_lower,
+            X=X,
+            offset=offset,
+            q_s=q_s,
+            X_scale=X_scale,
+        ),
+        pins,
+        total,
     )
 
     if solver == "slsqp":

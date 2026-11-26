@@ -144,7 +144,11 @@ __init__.py     sole public surface
   every `regularize` mode, with exactly zero fixed rows and columns and the
   `(p+q, p+q)` shape kept; `confint()` gives `[nan, nan]` on a fixed row for
   both types, with no refit and no warning; `wald_test()` refuses a row on
-  fixed coefficients only; `n_free_params_`, AIC and BIC exclude them.
+  fixed coefficients only; `n_free_params_`, AIC and BIC exclude them. A
+  constraint row whose non-zeros all fall on fixed coefficients is checked
+  at their values (`ConstantRowError`, a `ValueError`, before solver setup)
+  and dropped on every solver path, so the gate, `_A_ineq_` and `mu_ineq` see
+  the reduced row set.
 
 ## Where the detail lives
 

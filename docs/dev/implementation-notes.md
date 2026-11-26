@@ -141,6 +141,37 @@ and its 10x/0.1x perturbations at every threshold. Dependent rows, an unstable
 rank, failed refits or mixed threshold verdicts are inconclusive. Rank is
 checked before BVLS to avoid fitting thousands of dependent support multipliers.
 
+**Constant rows (ADR 0010 Decision 7, #232).** A constraint row whose
+non-zeros all fall on fixed coefficients (`optimizer._parameter_pins`) takes
+one value wherever the pins hold, so it holds everywhere or nowhere on the
+feasible set. `build_constraint_matrices(fixed=)` and
+`build_constraints(fixed=)` check each such row at the fixed values, exactly,
+and drop it: an exact presolve that leaves the feasible set unchanged, as R's
+`.mlt_setup` drops rows whose `ui` columns all belong to `fixed` (without
+checking them). A violated one raises `ConstantRowError`, a `ValueError` naming
+the row, its form, the bound and the value, from `_optimize` before solver
+setup; pins that break monotonicity among themselves still get the earlier
+`_validate_parameter_pins` message. The rule covers monotonicity rows, linear
+support rows (θ0 fixed, plus every β with a non-zero covariate) and scaled
+support rows, which are constant once θ0 and their β are fixed and either
+`c_0 = 0` or their γ are fixed (`_fixed_only_support_rows`). `_optimize`
+(gate, start checks), `_optimize_auglag` and `_optimize_scipy` all build the
+reduced row set, so `_A_ineq_` and `mu_ineq` describe it. Before, an active
+constant row, such as `0 ≥ 0` between two equal adjacent fixed coefficients or
+`θ0 ≥ 0` under `lower=0` on an exponential fit, was dependent on the pin rows
+and the gate returned `inconclusive` on all three solvers; profile refits at a
+fixed neighbour's value failed the same way. The increment-coordinate auglag
+route (scaled exponential) keeps the bounds `δ_k ≥ 0` and `θ_b[0] ≥ 0` of
+dropped rows: the pins are only PHR equality rows there, the bounds keep the
+subproblem bounded (#114, #161), and the pins imply them. Only the rows that
+remain receive bound multipliers (`mono_rows`). A profile refit whose pin
+violates a constant row, such as θ0 below the exponential support floor, is an
+inner-fit failure, as when its solvers found no usable candidate. Fits without
+a constant row are bitwise unchanged: a replay of 51 such fits (669 outputs,
+including pinned fits, profile intervals, scaled, censored, truncated and tram
+fits) matches `c430653`; the unequal-pins fit `{2: 2.3, 3: 2.5}`, whose row
+`θ3 − θ2 ≥ 0` is a satisfied constant, moves by at most 3.6e-9 (relative).
+
 `result.converged` is true only for a verified certificate. `raw_success`,
 `raw_status` (the selected SciPy attempt's code before polish), and
 `solver_message` retain backend termination; `verification` stores the separate
@@ -323,7 +354,8 @@ So `_vcov` runs the unchanged mode logic (`_vcov_of`) on `H_ff` and `A_ineq[:,
 free]` and embeds the result with exactly zero fixed rows and columns: R's
 `solve()` test and R's ridge act on `H_ff` (R's `Hessian()` is free-only), and
 an active row restricted to zero, one on fixed coefficients only, is dropped
-because it constrains nothing once the pins hold. Fits without fixed
+because it constrains nothing once the pins hold (since #232 the optimiser
+drops such rows before solving, so none reaches `_A_ineq_`). Fits without fixed
 coefficients take the old path unchanged; a replay of 21 unpinned fits (168
 outputs: `vcov` in all three modes, SEs, Wald intervals, sandwich, Wald test,
 AIC/BIC) is bitwise identical to `34001dd`. `standard_errors()` is 0 on a

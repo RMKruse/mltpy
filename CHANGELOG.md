@@ -225,6 +225,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `fixed_params` docstring no longer claims that `vcov()` reads the stored
   equality rows. (#231)
 
+- Constraint rows that touch only fixed coefficients are validated and
+  dropped (ADR 0010, Decision 7). Such a row is constant once the pins hold.
+  Kept, it made every fit with an active one `inconclusive` ("rank-deficient
+  or rank-sensitive active Jacobian") on all three solvers: two equal adjacent
+  fixed coefficients (the `0 ≥ 0` row between them), `lower=c` with
+  `fixed_params={1: c}`, `lower=0` on an exponential fit, and the profile
+  refit at a fixed neighbour's value. **These fits now verify**, at θ within
+  2e-7 (relative) of before, and match R `mlt(fixed=)`, which drops the same
+  rows. A violated constant row, such as `lower` below the exponential
+  support floor, raises `ValueError` (`ConstantRowError`) before solver
+  setup, naming the row, the bound and the value; a profile refit pinned
+  there remains an inner-fit failure. `_A_ineq_` and `mu_ineq` describe the
+  reduced row set, and `build_constraint_matrices` / `build_constraints` take
+  `fixed=`. Fits without a constant row are bit-identical (a 669-output
+  replay of 51 fits). (#232)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

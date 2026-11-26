@@ -32,6 +32,7 @@ from scipy.special import comb, log_ndtr
 from scipy.stats import chi2, norm
 
 from mltpy.basis import BernsteinBasis, InteractionBasis
+from mltpy.constraints import ConstantRowError
 from mltpy.likelihood import (
     _EXPON_SUPPORT_TOL,
     BaseDistribution,
@@ -2994,10 +2995,13 @@ class ConditionalTransformationModel:
         ------
         _ProfileInnerFailure
             If the refit has no finite log-likelihood or no ``verified``
-            certificate (missing and inconclusive certificates included), or
-            if the optimiser raises :class:`RuntimeError` (no usable
-            candidate, #230), chained from that error.  ``ValueError``,
-            ``TypeError`` and ``NotImplementedError`` propagate unchanged.
+            certificate (missing and inconclusive certificates included), if
+            the optimiser raises :class:`RuntimeError` (no usable candidate,
+            #230), or if the pin violates a constraint row it fixes
+            (:class:`~mltpy.constraints.ConstantRowError`, such as θ0 below
+            the exponential support floor; ADR 0010, Decision 7), chained
+            from that error.  Any other ``ValueError``, ``TypeError`` and
+            ``NotImplementedError`` propagate unchanged.
         RuntimeError
             "Better solution found": the verified refit exceeds the fitted
             log-likelihood by more than ``_PROFILE_BETTER_TOL`` per unit of
@@ -3047,6 +3051,19 @@ class ConditionalTransformationModel:
                 # configuration (e.g. pins on an InteractionBasis), not a
                 # convergence failure.
                 raise
+            except ConstantRowError as exc:
+                # ADR 0010 Decision 7: the pin breaks a row it fixes, such as
+                # the exponential support floor on θ0, so the refit has no
+                # feasible point.  Before solver setup this is found at once;
+                # it stays an inner-fit failure, as when the solvers found no
+                # usable candidate there.
+                raise _ProfileInnerFailure(
+                    j=int(j),
+                    diagnostic=(
+                        f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
+                        f"infeasible: {exc}"
+                    ),
+                ) from exc
             except RuntimeError as exc:
                 # #230: a RuntimeError from the optimiser is a convergence
                 # failure, chiefly "no finite, feasible candidate" (#217).

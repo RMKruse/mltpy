@@ -43,9 +43,11 @@ from mltpy.constraints import (
     ConstraintMatrices,
     MonotonicityConstraint,
     ScaledSupportConstraint,
+    _scaled_support_is_nonlinear,
     build_constraint_matrices,
     build_constraint_matrices_interaction,
     build_constraints,
+    fixed_only_rows,
 )
 from mltpy.likelihood import (
     BaseDistribution,
@@ -198,7 +200,10 @@ class OptimizerConfig:
         solver: the fitted model's ``vcov()`` conditions on it (zero row and
         column, ``standard_errors()`` 0), ``confint()`` gives ``[nan, nan]``
         for it, ``wald_test()`` refuses a row on fixed coefficients only, and
-        ``n_free_params_``, ``aic()`` and ``bic()`` do not count it.
+        ``n_free_params_``, ``aic()`` and ``bic()`` do not count it. A
+        constraint row whose non-zeros all fall on fixed coefficients is a
+        constant: it is checked at the fixed values and dropped from the
+        problem on every solver (ADR 0010, Decision 7).
 
         Indices outside ``[0, total_params)`` raise :class:`ValueError`.
     search_budget:
@@ -535,8 +540,10 @@ class OptimizationResult:
         Inequality multiplier estimates (≥ 0) at the returned θ, restored to
         the original NLL scale, shape ``(m_ineq,)``, from the auglag solver:
         the PHR update ``max(0, μ − ρ g(θ))``, i.e. the multipliers whose
-        stationarity ``kkt_residual`` reports.  For shift models
-        ``m_ineq = order``; for interaction models ``m_ineq = order * q``.
+        stationarity ``kkt_residual`` reports, aligned with
+        ``constraint_A_ineq``.  For shift models ``m_ineq = order`` plus the
+        exponential support rows, less any row on fixed coefficients only;
+        for interaction models ``m_ineq = order * q`` plus support rows.
         ``None`` for SLSQP / trust-constr.
     lambda_eq:
         Equality multiplier estimates ``λ − ρ h(θ)`` at the returned θ on the
@@ -545,8 +552,10 @@ class OptimizationResult:
         trust-constr fits.
     constraint_A_ineq:
         Inequality constraint matrix used during optimisation, shape
-        ``(m_ineq, total_params)``.  Set for auglag fits; ``None`` for
-        SLSQP / trust-constr.  Consumed by ``model.fit()`` to stash
+        ``(m_ineq, total_params)``: the rows the gate judges, without rows
+        that touch only fixed coefficients (ADR 0010, Decision 7). Set for
+        auglag fits; ``None`` for SLSQP / trust-constr.  Consumed by
+        ``model.fit()`` to stash
         ``_A_ineq_`` for downstream inference (e.g. penalty-augmented
         Hessian in ``vcov(regularize='active')``).
     constraint_C_eq:
@@ -1537,7 +1546,10 @@ def optimize(
     ValueError
         If weights are invalid, ``config.search_budget < 1``, or boundary and
         fixed-parameter pins are nonfinite, out of range or inconsistent with
-        each other or monotonicity.
+        each other or monotonicity; or, as
+        :class:`~mltpy.constraints.ConstantRowError`, if the pins violate a
+        constraint row they fix entirely, such as ``lower`` below the
+        exponential support floor. All are raised before solver setup.
     RuntimeError
         If no attempt has finite original likelihood and passes final feasibility.
     NotImplementedError
@@ -1689,6 +1701,10 @@ def _optimize(
                 f"shape {start.shape}."
             )
         theta_init = start.copy()
+    pins = _parameter_pins(config, n_params)
+    # ADR 0010 Decision 7: rows that touch only fixed coefficients are
+    # validated here, before solver setup, and dropped; the gate judges the
+    # reduced row set, as every solver path solves it.
     cm = build_constraint_matrices(
         n_params,
         lower=None
@@ -1703,6 +1719,7 @@ def _optimize(
         offset=offset if nonneg_lower else None,
         q_s=q_s,
         X_scale=scaling if nonneg_lower else None,
+        fixed=pins,
     )
     if config.fixed_params:
         indices = list(config.fixed_params)
@@ -1729,8 +1746,6 @@ def _optimize(
                 scaling=scaling,
             ),
         )
-
-    pins = _parameter_pins(config, n_params)
 
     def feasible_start(t: NDArray[np.float64]) -> NDArray[np.float64]:
         """``t`` if it satisfies every row once pinned, else its projection.
@@ -1890,6 +1905,8 @@ def _optimize_scipy(
         offset=offset if nonneg_lower else None,
         q_s=scaling.shape[1] if scaling is not None else 0,
         X_scale=scaling if nonneg_lower else None,
+        # ADR 0010 Decision 7: the row set the gate judges (_optimize).
+        fixed=_parameter_pins(config, n_params),
     )
 
     true_nll = _make_true_nll(basis, y, X, censoring, dist, weights, offset, scaling)
@@ -2711,8 +2728,11 @@ def _increment_auglag(
         ``θ₀ ↦ AugLagResult`` with ``theta`` mapped back to θ.  Multipliers
         refer to the same constraint functions (``A_ineq`` rows, then the
         support rows; equality rows; ``nu_lower[k]`` is the bound
-        ``δ_k ≥ 0``, i.e. monotonicity row ``k − 1``, and ``nu_lower[0]`` the
-        bound ``θ_b[0] ≥ intercept_lower``), so they need no transformation.
+        ``δ_k ≥ 0``, i.e. monotonicity row ``k − 1`` of the full set, and
+        ``nu_lower[0]`` the bound ``θ_b[0] ≥ intercept_lower``), so they need
+        no transformation.  A row that ``cm`` dropped as constant (ADR 0010,
+        Decision 7) keeps its bound, which the pins imply; the caller maps
+        bound multipliers only onto the rows that remain.
     reevaluate : Callable
         ``(θ, result) ↦ AugLagResult``: ``result``'s diagnostics recomputed
         at a new θ in the same increment coordinates
@@ -2851,6 +2871,9 @@ def _optimize_auglag(
     always uses gradients regardless of ``config.use_gradient`` because
     L-BFGS-B requires them.
     """
+    q_s = scaling.shape[1] if scaling is not None else 0
+    pins = _parameter_pins(config, n_params)
+    # ADR 0010 Decision 7: the row set the gate judges (_optimize).
     cm = build_constraint_matrices(
         n_params,
         lower=config.lower,
@@ -2859,9 +2882,16 @@ def _optimize_auglag(
         nonneg_lower=nonneg_lower,
         X=X if nonneg_lower else None,
         offset=offset if nonneg_lower else None,
-        q_s=scaling.shape[1] if scaling is not None else 0,
+        q_s=q_s,
         X_scale=scaling if nonneg_lower else None,
+        fixed=pins,
     )
+    # Monotonicity row k of the full set is the bound δ_{k+1} ≥ 0 of the
+    # increment-coordinate solve below.  These are the rows that remain, in
+    # the order they head A_ineq.
+    D_full = np.zeros((n_params - 1, total_params), dtype=np.float64)
+    D_full[:, :n_params] = MonotonicityConstraint(n_params).as_matrix()
+    mono_rows = np.flatnonzero(~fixed_only_rows(D_full, pins))
     # Issue #115 — scaled exponential path with a shift block or a non-zero
     # offset: the support rows θ_b[0]·f_i + x_i·β ≥ −offset_i are the
     # nonlinear block cm.nonlinear_ineq (A_ineq holds monotonicity only).
@@ -2902,19 +2932,28 @@ def _optimize_auglag(
     # row is a pure bound, so it becomes the bound on δ_0 = θ_b[0] of the
     # increment-coordinate solve below; the row stays in A_ineq for reporting
     # and its multiplier is the bound multiplier ν_lo[0] (folded in below).
+    # With θ_b[0] fixed the row is constant and dropped (ADR 0010 Decision 7),
+    # but the bound stays: the pin is only a PHR equality row, so without it
+    # the subproblem is unbounded as above, and θ_b[0] = c ≥ 0 implies it.
     support_row: int | None = None
     intercept_lower = -np.inf
-    if nonneg_lower and scaling is not None and support_nl is None:
-        support_row = cm.A_ineq.shape[0] - 1
-        e0 = np.zeros(total_params, dtype=np.float64)
-        e0[0] = 1.0
-        if not np.array_equal(cm.A_ineq[support_row], e0):
-            raise RuntimeError(
-                "Expected the collapsed exponential support row [1, 0, …, 0] "
-                "as the last inequality row on the scaled path; got "
-                f"{cm.A_ineq[support_row].tolist()}."
-            )
-        intercept_lower = float(cm.b_ineq[support_row])
+    if (
+        nonneg_lower
+        and scaling is not None
+        and not _scaled_support_is_nonlinear(n_params, total_params, q_s, X, offset)
+    ):
+        intercept_lower = 0.0  # the collapsed row's right-hand side
+        if cm.A_ineq.shape[0] > mono_rows.size:
+            support_row = cm.A_ineq.shape[0] - 1
+            e0 = np.zeros(total_params, dtype=np.float64)
+            e0[0] = 1.0
+            if not np.array_equal(cm.A_ineq[support_row], e0):
+                raise RuntimeError(
+                    "Expected the collapsed exponential support row [1, 0, …, 0] "
+                    "as the last inequality row on the scaled path; got "
+                    f"{cm.A_ineq[support_row].tolist()}."
+                )
+            intercept_lower = float(cm.b_ineq[support_row])
     true_nll = _make_true_nll(basis, y, X, censoring, dist, weights, offset, scaling)
 
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
@@ -3059,10 +3098,11 @@ def _optimize_auglag(
             return res.mu_ineq
         # Increment coordinates (_increment_auglag): monotonicity row k is the
         # bound δ_{k+1} ≥ 0, whose multiplier is ν_lo[k+1]; the PHR copy of
-        # the row (the first n_params − 1 rows of A_ineq) never goes
-        # infeasible and keeps a zero multiplier.
+        # the row (the first rows of A_ineq, ``mono_rows``) never goes
+        # infeasible and keeps a zero multiplier.  A dropped constant row
+        # (ADR 0010 Decision 7) has no row to carry its bound's multiplier.
         mu = res.mu_ineq.copy()
-        mu[: n_params - 1] += res.nu_lower[1:n_params]
+        mu[: mono_rows.size] += res.nu_lower[mono_rows + 1]
         if support_row is not None:
             # Likewise the boxed support row θ_b[0] ≥ b (scale-only path):
             # its force is the bound multiplier on δ_0 = θ_b[0].

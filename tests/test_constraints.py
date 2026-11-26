@@ -10,9 +10,11 @@ from scipy.optimize import LinearConstraint, minimize
 
 from mltpy.constraints import (
     BoundaryConstraint,
+    ConstantRowError,
     MonotonicityConstraint,
     build_constraint_matrices,
     build_constraints,
+    fixed_only_rows,
 )
 
 # ---------------------------------------------------------------------------
@@ -727,6 +729,201 @@ class TestBuildConstraintMatricesNonnegLower:
         assert cm.C_eq.shape == (1, total)
         np.testing.assert_array_equal(cm.C_eq[0], [1.0, 0.0, 0.0, 0.0, 0.0])
         np.testing.assert_array_equal(cm.d_eq, [0.0])
+
+
+# ---------------------------------------------------------------------------
+# fixed= — rows that touch only fixed coefficients (issue #232, ADR 0010)
+# ---------------------------------------------------------------------------
+
+
+def _scaled_design() -> dict[str, np.ndarray]:
+    """Shift + scale exponential design; row 1 is a baseline (x_d = x_s = 0),
+    row 2 has x_d = 0 only."""
+    return {
+        "X": np.array([[0.5], [0.0], [0.0], [-1.0]]),
+        "X_scale": np.array([[1.0], [0.0], [2.0], [0.5]]),
+        "offset": np.array([0.1, 0.2, 0.3, 0.4]),
+    }
+
+
+class TestFixedRows:
+    """``fixed=`` validates, then drops, rows that touch only fixed
+    coefficients: on ``{θ_F = c_F}`` such a row is a constant, so dropping a
+    satisfied one leaves the feasible set unchanged."""
+
+    @pytest.mark.parametrize("fixed", [None, {}, {2: 2.3}, {0: -1.0, 3: 2.0}])
+    def test_without_constant_rows_nothing_changes(self, fixed):
+        X = np.array([[1.0], [-2.0]])
+        kwargs = dict(total_params=5, nonneg_lower=True, X=X, offset=np.ones(2))
+        plain = build_constraint_matrices(4, **kwargs)
+        cm = build_constraint_matrices(4, fixed=fixed, **kwargs)
+        for name in ("A_ineq", "b_ineq", "C_eq", "d_eq"):
+            np.testing.assert_array_equal(getattr(cm, name), getattr(plain, name))
+
+    def test_equal_neighbours_drop_their_monotonicity_row(self):
+        cm = build_constraint_matrices(5, fixed={2: 2.3, 3: 2.3})
+        D = MonotonicityConstraint(5).as_matrix()
+        np.testing.assert_array_equal(cm.A_ineq, D[[0, 1, 3]])
+        np.testing.assert_array_equal(cm.b_ineq, np.zeros(3))
+
+    def test_unequal_neighbours_drop_their_row_too(self):
+        """A satisfied constant row is dropped whatever its slack."""
+        cm = build_constraint_matrices(5, fixed={2: 2.3, 3: 2.5})
+        assert cm.A_ineq.shape == (3, 5)
+
+    def test_lower_counts_as_fixed(self):
+        cm = build_constraint_matrices(4, lower=-1.0, fixed={0: -1.0, 1: -1.0})
+        np.testing.assert_array_equal(
+            cm.A_ineq, MonotonicityConstraint(4).as_matrix()[1:]
+        )
+        np.testing.assert_array_equal(cm.C_eq, [[1.0, 0.0, 0.0, 0.0]])
+
+    def test_every_basis_coefficient_fixed_leaves_no_rows(self):
+        cm = build_constraint_matrices(3, fixed={0: 1.0, 1: 1.0, 2: 2.0})
+        assert cm.A_ineq.shape == (0, 3)
+        assert cm.b_ineq.shape == (0,)
+
+    def test_single_support_row_on_fixed_theta0_is_dropped(self):
+        cm = build_constraint_matrices(
+            4, nonneg_lower=True, offset=np.array([-0.5, 0.25]), fixed={0: 0.5}
+        )
+        np.testing.assert_array_equal(cm.A_ineq, MonotonicityConstraint(4).as_matrix())
+
+    def test_only_zero_covariate_support_rows_are_constant(self):
+        X = np.array([[1.0], [0.0], [2.0]])
+        cm = build_constraint_matrices(
+            3, total_params=4, nonneg_lower=True, X=X, fixed={0: 0.5}
+        )
+        # Monotonicity, then the support rows of observations 0 and 2.
+        np.testing.assert_array_equal(
+            cm.A_ineq[2:], [[1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 2.0]]
+        )
+
+    def test_fixed_beta_makes_every_support_row_constant(self):
+        X = np.array([[1.0], [0.0], [2.0]])
+        cm = build_constraint_matrices(
+            3, total_params=4, nonneg_lower=True, X=X, fixed={0: 0.5, 3: 0.1}
+        )
+        D = MonotonicityConstraint(3).as_matrix()
+        np.testing.assert_array_equal(cm.A_ineq, np.hstack([D, np.zeros((2, 1))]))
+
+    def test_scaled_baseline_row_leaves_the_nonlinear_block(self):
+        d = _scaled_design()
+        cm = build_constraint_matrices(
+            3, total_params=5, nonneg_lower=True, q_s=1, fixed={0: 0.5}, **d
+        )
+        g = cm.nonlinear_ineq
+        assert g is not None and g.n_rows == 3
+        np.testing.assert_array_equal(g.X, d["X"][[0, 2, 3]])
+        np.testing.assert_array_equal(g.X_scale, d["X_scale"][[0, 2, 3]])
+        np.testing.assert_array_equal(g.offset, d["offset"][[0, 2, 3]])
+
+    def test_scaled_rows_are_constant_in_gamma_when_theta0_is_zero(self):
+        """``c_0 = 0`` removes γ from ``g_i``: row 2 (x_d = 0, x_s ≠ 0)
+        is constant too."""
+        d = _scaled_design()
+        cm = build_constraint_matrices(
+            3, total_params=5, nonneg_lower=True, q_s=1, fixed={0: 0.0}, **d
+        )
+        g = cm.nonlinear_ineq
+        assert g is not None
+        np.testing.assert_array_equal(g.X, d["X"][[0, 3]])
+
+    def test_scaled_block_with_every_row_constant_is_none(self):
+        d = _scaled_design()
+        cm = build_constraint_matrices(
+            3,
+            total_params=5,
+            nonneg_lower=True,
+            q_s=1,
+            fixed={0: 0.5, 3: 0.0, 4: 0.0},
+            **d,
+        )
+        assert cm.nonlinear_ineq is None
+
+    @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
+    def test_scipy_builder_drops_the_same_rows(self, solver):
+        X = np.array([[1.0], [0.0], [2.0]])
+        kwargs = dict(total_params=5, nonneg_lower=True, X=X, lower=0.5, solver=solver)
+        cons = build_constraints(4, fixed={0: 0.5, 1: 0.5}, **kwargs)
+        if solver == "slsqp":
+            theta = np.array([0.5, 0.5, 1.0, 2.0, 0.1])
+            np.testing.assert_allclose(cons[0]["fun"](theta), [0.5, 1.0])
+            np.testing.assert_allclose(cons[1]["fun"](theta), [0.6, 0.7])
+            assert cons[2]["type"] == "eq"
+        else:
+            assert cons[0].A.shape == (2, 5)
+            assert cons[1].A.shape == (2, 5)
+            assert cons[2].A.shape == (1, 5)  # the lower pin
+
+    def test_scipy_builder_omits_an_emptied_block(self):
+        cons = build_constraints(
+            2, solver="trust-constr", nonneg_lower=True, fixed={0: 0.0, 1: 0.0}
+        )
+        assert cons == []
+
+    @pytest.mark.parametrize(
+        ("kwargs", "match"),
+        [
+            (
+                dict(nonneg_lower=True, fixed={0: -0.5}),
+                r"exponential support row 0 \(1\.0\*theta\[0\] >= 0\.0\).*"
+                r"expected at least 0\.0, got -0\.5",
+            ),
+            (
+                dict(fixed={1: 2.0, 2: 1.0}),
+                r"monotonicity row 1 \(-1\.0\*theta\[1\] \+ 1\.0\*theta\[2\] "
+                r">= 0\.0\).*expected at least 0\.0, got -1\.0",
+            ),
+            (
+                dict(
+                    total_params=4,
+                    nonneg_lower=True,
+                    X=np.array([[1.0], [0.0]]),
+                    offset=np.array([0.0, -0.75]),
+                    fixed={0: 0.5},
+                ),
+                r"exponential support row 1 .*expected at least 0\.75, got 0\.5",
+            ),
+        ],
+    )
+    def test_violated_constant_row_raises(self, kwargs, match):
+        with pytest.raises(ConstantRowError, match=match) as info:
+            build_constraint_matrices(3, **kwargs)
+        assert isinstance(info.value, ValueError)
+        assert "lower, upper and fixed_params" in str(info.value)
+
+    def test_violated_constant_nonlinear_row_raises(self):
+        d = {**_scaled_design(), "offset": np.array([0.1, -0.75, 0.3, 0.4])}
+        with pytest.raises(ConstantRowError, match=r"support row 1 .*got -0\.25"):
+            build_constraint_matrices(
+                3, total_params=5, nonneg_lower=True, q_s=1, fixed={0: 0.5}, **d
+            )
+
+    def test_scipy_builder_raises_the_same_error(self):
+        with pytest.raises(ConstantRowError, match="support row 0"):
+            build_constraints(3, solver="slsqp", nonneg_lower=True, fixed={0: -0.5})
+
+    @pytest.mark.parametrize(
+        ("fixed", "error", "match"),
+        [
+            ({5: 1.0}, ValueError, r"fixed indices must lie in \[0, 4\); got index 5"),
+            ({-1: 1.0}, ValueError, r"got index -1"),
+            ({1: np.nan}, ValueError, r"fixed\[1\] must be finite"),
+            ({1.0: 1.0}, TypeError, "integer parameter indices"),
+            ({True: 1.0}, TypeError, "integer parameter indices"),
+        ],
+    )
+    def test_invalid_fixed_mapping(self, fixed, error, match):
+        with pytest.raises(error, match=match):
+            build_constraint_matrices(4, fixed=fixed)
+
+    def test_fixed_only_rows(self):
+        A = np.array([[-1.0, 1.0, 0.0], [0.0, -1.0, 1.0], [0.0, 0.0, 0.0]])
+        np.testing.assert_array_equal(
+            fixed_only_rows(A, {1: 0.0, 2: 0.0}), [False, True, True]
+        )
+        np.testing.assert_array_equal(fixed_only_rows(A, {}), [False, False, True])
 
 
 # ---------------------------------------------------------------------------

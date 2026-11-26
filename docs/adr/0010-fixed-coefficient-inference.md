@@ -84,6 +84,11 @@ so R offers no profile reference.
   `sandwich_vcov`, `wald_test`, AIC/BIC and profiles change. Fits without fixed
   coefficients are unchanged, and the `tram` classes set no pins.
 - **Fits with equal adjacent fixed coefficients become verifiable.**
+- **A violated constant row raises.** `optimize()` raises `ValueError`
+  (`ConstantRowError`) before solver setup when the pins break a row they fix
+  entirely, such as `lower` below the exponential support floor. R's
+  `.mlt_setup` drops the row without checking it (#232). A profile refit
+  pinned there is an inner-fit failure, as before.
 - **Profile intervals near a fixed coefficient** can end exactly at c, a
   boundary where χ²₁ calibration is only nominal, as it already is for
   active monotonicity ties.

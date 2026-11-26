@@ -23,6 +23,7 @@ import pytest
 from scipy.stats import norm
 
 from mltpy import MLT, CensoredData, ConvergenceWarning, NotFittedError
+from mltpy.constraints import ConstantRowError
 from mltpy.tram import BoxCox, Colr, Coxph
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
@@ -1248,8 +1249,13 @@ def test_profile_interaction_model_still_raises_not_implemented(parm):
 def support_floor_witness(request):
     """A natural #230 witness: an unconditional exponential fit whose θ̂₀ sits
     on the support floor θ₀ ≥ 0.  Every lower-side pin of θ₀ is below the
-    floor, so no feasible point exists and the refit has no usable
-    candidate, for any positive bracket step.
+    floor, so no feasible point exists, for any positive bracket step.
+
+    Since #232 the pin makes the support row θ₀ ≥ 0 a violated constant row
+    (ADR 0010, Decision 7): the refit fails with ``ConstantRowError`` before
+    solver setup, where the solvers used to search and find no usable
+    candidate.  It is the same inner-fit failure; the optimiser's
+    ``RuntimeError`` path is exercised by ``_no_usable_candidate`` above.
 
     The original Laplace witness (found at ``e28cd2b``) no longer reaches
     this path: with R's ridge covariance (ADR 0014) its refits are rejected
@@ -1279,7 +1285,10 @@ def test_profile_witness_explicit_parm_raises_inner_fit_failure(
         RuntimeError, match=r"inner-fit failure for parameter 0 on the lower side"
     ) as excinfo:
         model.confint(level=0.95, type="profile", parm=[0])
-    assert NO_CANDIDATE in str(excinfo.value.__cause__)
+    assert "is infeasible" in str(excinfo.value)
+    cause = excinfo.value.__cause__
+    assert type(cause) is ConstantRowError
+    assert "exponential support row 0" in str(cause)
 
 
 @pytest.mark.filterwarnings("ignore:Hessian is not invertible:UserWarning")
@@ -1293,7 +1302,8 @@ def test_profile_witness_parm_none_warns_instead_of_raising(
     assert ci.shape == (model.theta_.size, 2)
     texts = [str(w.message) for w in caught if w.category is ConvergenceWarning]
     assert any(
-        "inner-fit failure for parameter 0 on the lower side" in t and NO_CANDIDATE in t
+        "inner-fit failure for parameter 0 on the lower side" in t
+        and "exponential support row 0" in t
         for t in texts
     )
     assert np.isnan(ci[0, 0])
