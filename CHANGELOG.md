@@ -241,6 +241,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `fixed=`. Fits without a constant row are bit-identical (a 669-output
   replay of 51 fits). (#232)
 
+- Profile intervals respect fixed coefficients (ADR 0010, Decision 6). Two
+  defects in `confint(type="profile")` on fits with `lower`, `upper` or
+  `fixed_params`, on all three solvers:
+  - **Refits dropped the user's pins.** A refit replaced `fixed_params` with
+    its own pin, so it profiled a larger model: on a fit with θ2 fixed, every
+    profile raised "better solution found" (1.5 nats above the fit). Refits
+    now keep every fixed coefficient and add their own pin.
+  - **The bracket stepped past a fixed neighbour.** Monotonicity bounds a
+    free basis coefficient by its nearest fixed basis neighbours,
+    `c_l ≤ θ_j ≤ c_r`. The bracket ignored this, so the merged pins broke
+    monotonicity and the pin-validation `ValueError` aborted the call, even
+    for an explicit `parm` on a free coefficient (θ3 next to `upper=1.5`).
+    The interval is now the likelihood-ratio set inside the parameter space:
+    the bracket stops at `c`, and `c` is the endpoint when the likelihood
+    ratio there is still below χ²₁, or when `θ̂_j = c` (a coefficient tied to
+    a fixed one), without a warning.
+
+  A refit at `c` that squeezes free coefficients between two equal fixed
+  values pins them as well, an exact presolve; left as two opposite rows they
+  made the refit `inconclusive`. Fits without fixed coefficients are
+  bit-identical (a 63-output replay of 21 fits). (#233)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

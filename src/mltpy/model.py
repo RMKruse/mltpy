@@ -218,6 +218,41 @@ class _ProfileInnerFailure(Exception):
         super().__init__(diagnostic)
 
 
+def _squeezed_pins(pins: dict[int, float], n_params: int) -> dict[int, float]:
+    """The free basis coefficients that monotonicity forces onto a pin value.
+
+    Monotonicity orders the basis coefficients,
+    :math:`\\theta_0 \\le \\dots \\le \\theta_{p-1}`.  A free basis coefficient
+    :math:`\\theta_k` between two fixed basis coefficients of equal value
+    (:math:`l < k < r`, :math:`c_l = c_r = c`) satisfies
+    :math:`c \\le \\theta_k \\le c`, so :math:`\\theta_k = c` on the whole
+    feasible set.  Pinning it is an exact presolve.  Left as inequality rows,
+    its two monotonicity rows restrict to :math:`e_k` and :math:`-e_k` on the
+    free coordinates, a rank-deficient active Jacobian that the gate reports
+    ``inconclusive`` (issue #233).
+
+    Parameters
+    ----------
+    pins:
+        ``{index: value}`` of the fixed coefficients, monotone on the basis
+        block (:func:`~mltpy.optimizer._validate_parameter_pins`).
+    n_params:
+        Number of basis coefficients, ``basis.order + 1``.
+
+    Returns
+    -------
+    dict[int, float]
+        The forced coefficients, none of them in ``pins``; empty when no two
+        fixed basis coefficients with a free one between them are equal.
+    """
+    basis_pins = sorted(i for i in pins if i < n_params)
+    forced: dict[int, float] = {}
+    for left, right in zip(basis_pins, basis_pins[1:], strict=False):
+        if right - left > 1 and pins[left] == pins[right]:
+            forced.update(dict.fromkeys(range(left + 1, right), float(pins[left])))
+    return forced
+
+
 # ---------------------------------------------------------------------------
 # Valid predict targets
 # ---------------------------------------------------------------------------
@@ -2789,9 +2824,12 @@ class ConditionalTransformationModel:
           parameter costs roughly ten constrained refits, so always pass
           ``parm=`` to restrict the work on larger models.
 
-          Each refit starts from :attr:`theta_` with entry :math:`j` set to
-          :math:`v` (projected onto the monotone, pinned parameter space when
-          the pin breaks a constraint row) and runs no multistart, so
+          Each refit keeps the fit's fixed coefficients (``lower``,
+          ``upper`` and ``fixed_params``) and adds the pin
+          :math:`\\theta_j = v`.  It starts from :attr:`theta_` with entry
+          :math:`j` set to :math:`v` (projected onto the monotone, pinned
+          parameter space when the pin breaks a constraint row) and runs no
+          multistart, so
           :math:`\\ell_p(v)` and the interval endpoints are *local*: they
           describe the basin of the fitted MLE, not a global profile.  A
           refit is used only if it has a finite log-likelihood and passes
@@ -2846,6 +2884,20 @@ class ConditionalTransformationModel:
         under ``parm=None`` this silent ``nan`` differs from an inner-fit
         failure, which warns.  Wald rows of free coefficients use the
         covariance conditioned on the fixed ones (:meth:`vcov`).
+
+        A profile interval of a free coefficient is the likelihood-ratio set
+        inside the parameter space.  Monotonicity
+        (:math:`\\theta_0 \\le \\dots \\le \\theta_{\\mathrm{order}}`) makes
+        the nearest fixed basis coefficients :math:`c_l` left and
+        :math:`c_r` right of a free basis coefficient bound it,
+        :math:`c_l \\le \\theta_j \\le c_r`.  The bracket stops at such a
+        :math:`c`, and :math:`c` is the endpoint when
+        :math:`2(\\hat\\ell - \\ell_p(c))` is still below the critical value,
+        or without a refit when :math:`\\hat\\theta_j = c`, as for a
+        coefficient tied to a fixed one.  This emits no warning.  Other
+        single-coefficient bounds, such as the exponential support floor on
+        :math:`\\theta_0`, are not bracket ends: a refit past one is an
+        inner-fit failure.
 
         Parameters
         ----------
@@ -2966,15 +3018,67 @@ class ConditionalTransformationModel:
     # parity fixtures exceed the MLE by at most ~2e-10 per observation.
     _PROFILE_BETTER_TOL: float = 1e-4
 
+    def _profile_base_config(self) -> OptimizerConfig:
+        """The configuration profile refits copy: the fit's, or the default."""
+        if self.optimizer_config is not None:
+            return self.optimizer_config
+        return OptimizerConfig()
+
+    def _profile_bounds(self, j: int) -> tuple[float | None, float | None]:
+        """The range of ``theta_[j]`` that fixed basis coefficients leave.
+
+        Monotonicity orders the basis coefficients,
+        :math:`\\theta_0 \\le \\dots \\le \\theta_{p-1}`, so a fixed basis
+        coefficient :math:`c_l` left of a free :math:`\\theta_j` (index
+        :math:`l < j`) gives :math:`\\theta_j \\ge c_l`, and one right of it
+        (:math:`r > j`) gives :math:`\\theta_j \\le c_r`; the nearest one on
+        each side is the tightest.  Every :math:`v` in
+        :math:`[c_l, c_r]` is feasible for the monotonicity rows (set the
+        free coefficients between them to :math:`v`), and none outside it.
+        Shift and scaling coefficients, and an
+        :class:`~mltpy.basis.InteractionBasis`, have no such bound.  Other
+        single-coefficient bounds, such as the exponential support floor on
+        θ0, are not included.
+
+        Parameters
+        ----------
+        j:
+            Index of a free coefficient in :attr:`theta_`.
+
+        Returns
+        -------
+        tuple[float | None, float | None]
+            ``(c_l, c_r)``, each ``None`` when that side has no fixed basis
+            coefficient.  The values come from
+            :func:`~mltpy.optimizer._parameter_pins`, the pins the refits
+            carry.
+        """
+        if isinstance(self.basis, InteractionBasis):
+            return None, None
+        n_params = self.basis.order + 1
+        if j >= n_params:
+            return None, None
+        pins = _parameter_pins(self._profile_base_config(), n_params)
+        left = [i for i in pins if i < j]
+        right = [i for i in pins if j < i < n_params]
+        lower = float(pins[max(left)]) if left else None
+        upper = float(pins[min(right)]) if right else None
+        return lower, upper
+
     def _profile_loglik_at(self, j: int, v: float) -> float:
         """Maximised log-likelihood with ``theta_[j]`` pinned to ``v``.
 
         Refits the model on the cached training data (``_y_train_`` etc.)
         using a fresh :class:`OptimizerConfig` that copies every field of
-        ``self.optimizer_config`` and replaces ``fixed_params`` with
-        ``{j: v}``, warm-started from :attr:`theta_` with entry ``j`` set
-        to ``v``.  The inner ``ConvergenceWarning`` is suppressed; the
-        refit's own gate decides instead.
+        ``self.optimizer_config`` and adds ``{j: v}`` to its
+        ``fixed_params``, so the refit keeps every fixed coefficient
+        (``lower``, ``upper`` and the user's ``fixed_params``; ADR 0010,
+        Decision 6).  Free basis coefficients that these pins squeeze between
+        two equal fixed values, as at ``v`` equal to a fixed neighbour's
+        value, are pinned to that value too (:func:`_squeezed_pins`, an exact
+        presolve).  The refit is warm-started from :attr:`theta_` with entry
+        ``j`` set to ``v``.  The inner ``ConvergenceWarning`` is suppressed;
+        the refit's own gate decides instead.
 
         Parameters
         ----------
@@ -2988,8 +3092,9 @@ class ConditionalTransformationModel:
         -------
         float
             ``ℓ_p(v)`` — the maximised log-likelihood subject to
-            ``theta_[j] = v`` and the model's existing monotonicity /
-            boundary / equality constraints, in original weight units.
+            ``theta_[j] = v``, the fixed coefficients and the model's
+            existing monotonicity / boundary / equality constraints, in
+            original weight units.
 
         Raises
         ------
@@ -3017,15 +3122,28 @@ class ConditionalTransformationModel:
                 "the model to have been fit on this instance."
             )
 
-        base_config = (
-            self.optimizer_config
-            if self.optimizer_config is not None
-            else OptimizerConfig()
-        )
+        base_config = self._profile_base_config()
+        # ADR 0010 Decision 6: the refit keeps the user's pins and adds its
+        # own; ``lower`` / ``upper`` carry over through ``replace``.
+        fixed_params = dict(base_config.fixed_params or {})
+        fixed_params[int(j)] = float(v)
+        if not isinstance(self.basis, InteractionBasis):
+            # At a fixed neighbour's value (the bracket's bound) the pin can
+            # squeeze free coefficients between two equal fixed ones; they
+            # are pinned too, which leaves the feasible set unchanged.
+            n_params = self.basis.order + 1
+            fixed_params.update(
+                _squeezed_pins(
+                    _parameter_pins(
+                        replace(base_config, fixed_params=fixed_params), n_params
+                    ),
+                    n_params,
+                )
+            )
         # Refits are local warm starts with no exploration (#184 decision 10).
         pinned_config = replace(
             base_config,
-            fixed_params={int(j): float(v)},
+            fixed_params=fixed_params,
             search_budget=1,
         )
         censoring_arg = CensoringType.NONE if self.censoring is None else self.censoring
@@ -3133,6 +3251,11 @@ class ConditionalTransformationModel:
         widest multiplier raises :class:`RuntimeError` naming the
         parameter and the largest ``|f|`` value observed.
 
+        The roots are sought inside the parameter space: a fixed basis
+        neighbour ``c`` bounds the bracket on its side
+        (:meth:`_profile_bounds`), and ``c`` is that side's endpoint when
+        ``f(c) ≤ 0`` or ``θ̂_j`` already lies on it (ADR 0010, Decision 6).
+
         Parameters
         ----------
         level:
@@ -3172,11 +3295,24 @@ class ConditionalTransformationModel:
             def f(v: float, _j: int = j) -> float:
                 return 2.0 * (ll_hat - self._profile_loglik_at(_j, v)) - crit
 
+            lower_bound, upper_bound = self._profile_bounds(j)
             out[row, 0] = self._profile_root(
-                f, anchor=th, step=s, j=j, side="lower", strict=strict
+                f,
+                anchor=th,
+                step=s,
+                j=j,
+                side="lower",
+                strict=strict,
+                bound=lower_bound,
             )
             out[row, 1] = self._profile_root(
-                f, anchor=th, step=s, j=j, side="upper", strict=strict
+                f,
+                anchor=th,
+                step=s,
+                j=j,
+                side="upper",
+                strict=strict,
+                bound=upper_bound,
             )
         return out
 
@@ -3189,12 +3325,19 @@ class ConditionalTransformationModel:
         j: int,
         side: Literal["lower", "upper"],
         strict: bool = True,
+        bound: float | None = None,
     ) -> float:
         """Adaptive bracket then ``brentq`` for one side of one parameter.
 
-        Returns the root ``v`` such that ``f(v) ≈ 0``.  If no sign change
-        is observed within the widest bracket multiplier the behaviour
-        splits on ``strict``:
+        Returns the root ``v`` such that ``f(v) ≈ 0``.  ``bound`` is the
+        end of the parameter space on this side (a fixed basis neighbour,
+        :meth:`_profile_bounds`), or ``None``.  A bracket endpoint past it
+        is moved onto it; if ``f(bound) ≤ 0`` there, ``bound`` is returned,
+        since the likelihood-ratio set ends at the parameter space.  When
+        ``anchor`` already lies on ``bound`` (or past it by rounding),
+        ``bound`` is returned without evaluating ``f``.  None of these
+        warns.  If no sign change is observed within the widest bracket
+        multiplier the behaviour splits on ``strict``:
 
         * ``strict=True`` (caller passed ``parm=[j]``) — raise
           :class:`RuntimeError` with the largest ``|f|`` observed and the
@@ -3206,6 +3349,10 @@ class ConditionalTransformationModel:
           single un-bracketable parameter does not abort the whole call.
         """
         sign = -1.0 if side == "lower" else 1.0
+        if bound is not None and sign * (bound - anchor) <= 0.0:
+            # ADR 0010 Decision 6: θ̂_j sits on its fixed neighbour, so the
+            # parameter space ends at θ̂_j on this side.
+            return float(bound)
         best_abs_f = -np.inf
         endpoint = anchor
         widest_mult = 0.0
@@ -3213,6 +3360,9 @@ class ConditionalTransformationModel:
             mult = self._PROFILE_BRACKET_INIT * (2.0 ** (k - 1))
             widest_mult = mult
             endpoint = anchor + sign * mult * step
+            at_bound = False
+            if bound is not None and sign * (endpoint - bound) >= 0.0:
+                endpoint, at_bound = float(bound), True
             try:
                 f_end = f(endpoint)
             except _ProfileInnerFailure as exc:
@@ -3221,6 +3371,10 @@ class ConditionalTransformationModel:
                 best_abs_f = abs(f_end)
             if f_end > 0.0:
                 break
+            if at_bound:
+                # The likelihood ratio at the fixed neighbour is still below
+                # the critical value: the interval ends at the bound.
+                return endpoint
         else:
             msg = (
                 f"Profile-CI bracket search for parameter {j} on the "

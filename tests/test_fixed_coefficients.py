@@ -10,7 +10,12 @@ Inference conditions on it:
 * ``confint()`` gives ``[nan, nan]`` for a fixed row, for both types and both
   ``parm`` modes, with no refit and no warning;
 * ``wald_test()`` rejects a restriction row whose non-zeros are all fixed;
-* ``n_free_params_``, ``aic()`` and ``bic()`` count only free coefficients.
+* ``n_free_params_``, ``aic()`` and ``bic()`` count only free coefficients;
+* profile refits of a free coefficient keep every fixed coefficient, and the
+  interval is the likelihood-ratio set inside the parameter space: with
+  monotonicity, a fixed basis coefficient c bounds its free neighbours, so the
+  bracket stops at c, which is the endpoint when the likelihood ratio there
+  is below χ²₁ (issue #233).
 
 R ``mlt`` 1.8.4 with ``fixed =`` is the reference
 (``reference/generate_reference.R``, block "Fixed coefficients"): its
@@ -19,7 +24,9 @@ fixed row and ``logLik``'s df excludes it. R's auglag stops the tied
 coefficients of these designs about 3e-6 (relative) short of the optimum
 mltpy's solvers reach, so covariance parity is checked with mltpy's Hessian
 at R's θ̂; the fitted models are checked against the formula and against
-R's log-likelihood, df and AIC.
+R's log-likelihood, df and AIC. ``profile.tram`` fails on any pinned fit, so
+profile intervals have no R reference; they are checked against the
+likelihood-ratio equation and across solvers.
 """
 
 from __future__ import annotations
@@ -31,10 +38,11 @@ import importlib.util
 import pathlib
 import warnings
 from typing import Any
+from unittest import mock
 
 import numpy as np
 import pytest
-from scipy.stats import norm
+from scipy.stats import chi2, norm
 
 import mltpy.model as model_module
 from mltpy import MLT, OptimizerConfig, anova, hessian, negative_log_likelihood
@@ -499,6 +507,257 @@ class TestConfint:
         ci = m.confint(parm=[4, 0, 4], type=ci_type)
         assert np.all(np.isnan(ci[[0, 2]]))
         np.testing.assert_array_equal(ci[1], m.confint(parm=[0], type=ci_type)[0])
+
+
+# ---------------------------------------------------------------------------
+# Profile intervals (ADR 0010, Decision 6)
+# ---------------------------------------------------------------------------
+
+CRIT = float(chi2.ppf(0.95, df=1))
+
+# Issue #233, witness 1: the free fit ties θ1 = θ2 = θ3 at 1.996506; pinning
+# θ2 0.3 above the tie keeps θ1 and θ3 tied to it.
+WITNESS_C = 1.996506 + 0.3
+WITNESS_PARM = (0, 1, 3, 4)
+WITNESS_PINS: dict[str, dict[str, Any]] = {
+    "interior": {"fixed_params": {2: WITNESS_C}},
+    "upper": {"upper": 1.5},
+}
+
+
+@functools.cache
+def _witness(design: str, solver: str) -> MLT:
+    """An issue #233 witness; shared by tests, which must not mutate it."""
+    y, support = _data()
+    model = MLT(
+        order=4,
+        support=support,
+        optimizer_config=OptimizerConfig(solver=solver, **WITNESS_PINS[design]),
+    )
+    return model.fit(y)
+
+
+def _profile_recording_refits(
+    model: MLT, parm: tuple[int, ...]
+) -> tuple[np.ndarray, tuple[OptimizerConfig, ...]]:
+    """``confint(type="profile")`` with the config of every refit, failing on
+    any warning."""
+    configs: list[OptimizerConfig] = []
+    real = model_module._optimize
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        configs.append(kwargs["config"])
+        return real(*args, **kwargs)
+
+    with mock.patch.object(model_module, "_optimize", recording):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            ci = model.confint(type="profile", parm=list(parm))
+    return ci, tuple(configs)
+
+
+@functools.cache
+def _witness_profile(solver: str) -> tuple[np.ndarray, tuple[OptimizerConfig, ...]]:
+    return _profile_recording_refits(_witness("interior", solver), WITNESS_PARM)
+
+
+def _lr(model: MLT, j: int, v: float) -> float:
+    """The likelihood ratio 2(ℓ̂ − ℓ_p(v)) of a profile refit."""
+    ll_hat = float(model.result_.log_likelihood)
+    return 2.0 * (ll_hat - model._profile_loglik_at(j, float(v)))
+
+
+class TestProfileRefitsKeepUserPins:
+    """Witness 1: the refit used to replace ``fixed_params`` with its own pin,
+    so it profiled a larger model and raised "better solution found"."""
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_witness_ties_its_neighbours_to_the_pin(self, solver):
+        m = _witness("interior", solver)
+        assert m.result_.converged
+        assert m.theta_[1] == m.theta_[2] == m.theta_[3] == WITNESS_C
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_every_refit_carries_the_user_pin(self, solver):
+        """Each refit pins θ2 = c and its own coefficient; at v = c it also
+        pins the coefficients squeezed between them (θ4 = c forces θ3 = c)."""
+        _, configs = _witness_profile(solver)
+        assert configs
+        squeezed = 0
+        for config in configs:
+            pins = config.fixed_params
+            assert pins is not None
+            assert pins[2] == WITNESS_C
+            assert set(pins) - {2} <= set(range(N_COEF))
+            if len(pins) > 2:
+                squeezed += 1
+                assert all(value == WITNESS_C for value in pins.values())
+            else:
+                assert len(pins) == 2
+                assert set(pins) - {2} <= set(WITNESS_PARM)
+        assert squeezed > 0
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_squeezed_refit_at_the_neighbour_is_verified(self, solver):
+        """θ4 = θ2 = c forces θ3 = c: the refit at the bound pins θ3 too, so
+        it verifies. With θ3 left to its two opposite rows the gate reported
+        a rank-deficient active Jacobian on every solver."""
+        m = _witness("interior", solver)
+        y, support = _data()
+        explicit = MLT(
+            order=4,
+            support=support,
+            optimizer_config=OptimizerConfig(
+                solver=solver, fixed_params=dict.fromkeys((2, 3, 4), WITNESS_C)
+            ),
+        ).fit(y)
+        assert explicit.result_.converged
+        np.testing.assert_allclose(
+            m._profile_loglik_at(4, WITNESS_C),
+            explicit.result_.log_likelihood,
+            rtol=1e-12,
+        )
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_tied_endpoints_are_the_pin_exactly(self, solver):
+        """θ1 ≤ θ2 = c and θ3 ≥ c: θ1's upper and θ3's lower endpoints are c."""
+        ci, _ = _witness_profile(solver)
+        assert ci[WITNESS_PARM.index(1), 1] == WITNESS_C
+        assert ci[WITNESS_PARM.index(3), 0] == WITNESS_C
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_other_endpoints_solve_the_lr_equation(self, solver):
+        m = _witness("interior", solver)
+        ci, _ = _witness_profile(solver)
+        tied = {(1, 1), (3, 0)}
+        for row, j in enumerate(WITNESS_PARM):
+            for side in (0, 1):
+                if (j, side) in tied:
+                    continue
+                v = ci[row, side]
+                assert (v < m.theta_[j]) if side == 0 else (v > m.theta_[j])
+                assert _lr(m, j, v) == pytest.approx(CRIT, abs=1e-4)
+
+    def test_solvers_agree(self):
+        cis = [_witness_profile(solver)[0] for solver in SOLVERS]
+        for ci in cis[1:]:
+            np.testing.assert_allclose(ci, cis[0], rtol=1e-6)
+
+    def test_parm_none_equals_explicit_parm(self):
+        m = _witness("interior", "auglag")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            ci = m.confint(type="profile")
+        assert np.all(np.isnan(ci[2]))
+        np.testing.assert_array_equal(
+            ci[list(WITNESS_PARM)], _witness_profile("auglag")[0]
+        )
+
+    def test_pinned_shift_coefficient_is_kept(self):
+        """β fixed at 0 makes the shift column inert: the profile equals the
+        unconditional model's. Without the pin the refit freed β and beat ℓ̂."""
+        rng = np.random.default_rng(1)
+        x = rng.normal(size=(80, 1))
+        y = rng.normal(size=80) + 0.5 * x[:, 0]
+        support = (float(y.min() - 0.1), float(y.max() + 0.1))
+        reduced = MLT(
+            order=4,
+            support=support,
+            optimizer_config=OptimizerConfig(fixed_params={5: 0.0}),
+        ).fit(y, X=x)
+        unconditional = MLT(order=4, support=support).fit(y)
+        ci, configs = _profile_recording_refits(reduced, (1,))
+        assert all(
+            c.fixed_params is not None and c.fixed_params[5] == 0.0 for c in configs
+        )
+        np.testing.assert_allclose(
+            ci, unconditional.confint(type="profile", parm=[1]), rtol=1e-6
+        )
+
+
+class TestProfileBracketStopsAtFixedNeighbour:
+    """Witness 2: θ3 ≤ θ4 = 1.5, so the bracket must not step past 1.5. It
+    used to, and the merged pins raised the monotonicity ``ValueError``."""
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_upper_root_lies_inside_the_bound(self, solver):
+        m = _witness("upper", solver)
+        assert m.result_.converged
+        ci, configs = _profile_recording_refits(m, (3,))
+        assert 1.45 < ci[0, 1] < 1.499
+        assert ci[0, 0] < m.theta_[3]
+        for v in ci[0]:
+            assert _lr(m, 3, v) == pytest.approx(CRIT, abs=1e-4)
+        assert configs
+        for config in configs:
+            assert config.upper == 1.5
+            assert config.fixed_params is not None
+            assert set(config.fixed_params) == {3}
+            assert config.fixed_params[3] <= 1.5
+
+
+# Strictly increasing fits on 20 normal draws whose likelihood ratio at the
+# fixed neighbour c stays below χ²₁(0.95) (1.81 and 2.27 on the interior
+# design, 2.12 on the upper one, at 5056ec4).
+NEIGHBOUR_DESIGNS: dict[str, tuple[int, dict[str, Any]]] = {
+    "interior": (0, {"fixed_params": {2: -0.51}}),
+    "upper": (2, {"upper": 2.29}),
+}
+# (design, j, side, c)
+NEIGHBOUR_CASES = [
+    ("interior", 1, "upper", -0.51),
+    ("interior", 3, "lower", -0.51),
+    ("upper", 3, "upper", 2.29),
+]
+
+
+@functools.cache
+def _neighbour_fit(design: str, solver: str) -> MLT:
+    seed, pins = NEIGHBOUR_DESIGNS[design]
+    y = np.random.default_rng(seed).normal(size=20)
+    support = (float(y.min() - 0.1), float(y.max() + 0.1))
+    model = MLT(
+        order=4,
+        support=support,
+        optimizer_config=OptimizerConfig(solver=solver, **pins),
+    )
+    return model.fit(y)
+
+
+# The trust-constr *fit* of the interior design warns from SciPy's BFGS: its
+# default linear start is not monotone once θ2 is pinned at -0.51, and only a
+# ``theta_start`` is projected (#242). The fit still verifies, and the profile
+# calls below fail on any warning.
+@pytest.mark.filterwarnings("ignore:delta_grad == 0.0:UserWarning")
+class TestProfileEndpointAtFixedNeighbour:
+    @pytest.mark.parametrize("case", NEIGHBOUR_CASES, ids=str)
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_endpoint_is_the_neighbour(self, case, solver):
+        design, j, side, c = case
+        m = _neighbour_fit(design, solver)
+        assert m.result_.converged
+        assert m.theta_[j] != c
+        assert _lr(m, j, c) < CRIT
+        ci, _ = _profile_recording_refits(m, (j,))
+        at, other = (0, 1) if side == "lower" else (1, 0)
+        assert ci[0, at] == c
+        assert _lr(m, j, ci[0, other]) == pytest.approx(CRIT, abs=1e-4)
+
+    @pytest.mark.parametrize(
+        ("side", "anchor"),
+        [("upper", 2.0), ("upper", 2.0 + 1e-9), ("lower", 2.0), ("lower", 2.0 - 1e-9)],
+    )
+    def test_estimate_on_the_neighbour_needs_no_refit(self, side, anchor):
+        """θ̂_j = c (or past c by rounding): that side's endpoint is c."""
+
+        def no_refit(v: float) -> float:
+            raise AssertionError(f"refit at {v}")
+
+        m = _witness("interior", "auglag")
+        out = m._profile_root(
+            no_refit, anchor=anchor, step=0.1, j=1, side=side, bound=2.0
+        )
+        assert out == 2.0
 
 
 # ---------------------------------------------------------------------------

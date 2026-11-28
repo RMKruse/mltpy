@@ -143,7 +143,10 @@ __init__.py     sole public surface
   (ADR 0010). `vcov()` is `P (Pᵀ H P)⁻¹ Pᵀ` over the free coordinates in
   every `regularize` mode, with exactly zero fixed rows and columns and the
   `(p+q, p+q)` shape kept; `confint()` gives `[nan, nan]` on a fixed row for
-  both types, with no refit and no warning; `wald_test()` refuses a row on
+  both types, with no refit and no warning; a profile refit keeps every
+  fixed coefficient, and the bracket of a free basis coefficient stops at its
+  nearest fixed basis neighbour `c`, which is the endpoint when the
+  likelihood ratio at `c` is below χ²₁; `wald_test()` refuses a row on
   fixed coefficients only; `n_free_params_`, AIC and BIC exclude them. A
   constraint row whose non-zeros all fall on fixed coefficients is checked
   at their values (`ConstantRowError`, a `ValueError`, before solver setup)

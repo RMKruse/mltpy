@@ -313,8 +313,9 @@ instead of `predict()`.
 `confint(level=0.95)` is the Wald default.
 
 `confint(level=0.95, type="profile")` inverts the χ²₁ likelihood-ratio test. It
-refits under `OptimizerConfig.fixed_params={j: v}` and uses brentq to find each
-bracket endpoint. A profile interval costs roughly 10× a Wald call per parameter;
+refits with `{j: v}` added to the fit's `OptimizerConfig.fixed_params`
+(`lower` and `upper` carry over) and uses brentq to find each bracket
+endpoint. A profile interval costs roughly 10× a Wald call per parameter;
 pass `parm=[j]` to limit it to selected parameters.
 
 Use profile intervals whenever a Bernstein coefficient sits on the monotonicity
@@ -371,9 +372,37 @@ when every non-zero of a restriction row is fixed; mixed rows are valid tests
 and an all-zero row is left to the singular `R V Rᵀ` check. `n_free_params_`
 excludes fixed coefficients, so `aic()`, `bic()` and `anova()` follow R's
 `logLik` df, and a model nested by a pin (β fixed at 0) gets one degree of
-freedom fewer than the full model. Profile refits of free rows still replace a
-user's `fixed_params` with their own pin (`lower`/`upper` are kept); that is
-[Profile intervals respect fixed coefficients](https://github.com/RMKruse/mltpy/issues/233).
+freedom fewer than the full model.
+
+**Profiles of free coefficients (ADR 0010 Decision 6, #233).** A refit keeps
+every fixed coefficient and adds its own pin: `_profile_loglik_at` merges
+`{j: v}` into the user's `fixed_params`, and `lower`/`upper` carry over
+through `replace`. Before, it replaced `fixed_params`, so it profiled a larger
+model and raised "better solution found". The interval is the likelihood-ratio
+set inside the parameter space. Monotonicity makes the nearest fixed basis
+coefficients bound a free basis coefficient, `c_l ≤ θ_j ≤ c_r`
+(`_profile_bounds`, from `_parameter_pins`), and every `v` in that range is
+feasible for the monotonicity rows. `_profile_root` moves a bracket endpoint
+past `c` onto `c`. If `f(c) ≤ 0`, the endpoint is `c`; otherwise brentq runs on
+`[θ̂_j, c]`. When `θ̂_j` lies on `c`, or past it by rounding, the endpoint is
+`c` without a refit. None of this warns, as for coefficients tied by active
+monotonicity rows. Shift and scaling coefficients have no such bound. Other
+single-coefficient bounds, such as the exponential support floor on θ0, are
+not bracket ends (open on the map).
+
+The refit at `v = c` can squeeze free coefficients between two equal fixed
+values: on the #233 witness (θ2 fixed at `c`), pinning θ4 at `c` leaves
+`c ≤ θ3 ≤ c`. Left as two inequality rows, they restrict to `e₃` and `−e₃` on
+the free coordinates, a rank-deficient active Jacobian, and the gate reported
+the refit `inconclusive` on every solver. `_squeezed_pins` pins such
+coefficients to `c` as well. This is an exact presolve, like Decision 7: the
+feasible set is unchanged, and #232's presolve then drops the constant rows. A
+user fit with the same squeeze (`fixed_params={2: c, 4: c}`) is not changed
+by this; it stays `inconclusive`
+([#245](https://github.com/RMKruse/mltpy/issues/245)). Profiles of fits without fixed coefficients
+take the old path unchanged: a replay of 21 unpinned fits (63 outputs: θ̂,
+every profile and Wald interval, on all three solvers) is bitwise identical
+to `5056ec4`.
 
 The R reference (`fixed_coef_*`, lower, upper and interior pins on the #231
 witness) is compared at R's θ̂: R's auglag stops the tied coefficients about
