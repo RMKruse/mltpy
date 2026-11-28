@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from collections import Counter
 from dataclasses import replace
 from functools import cache
 from pathlib import Path
@@ -915,10 +916,13 @@ def test_threshold_sensitive_frozen_shift_point() -> None:
     assert stationarity == pytest.approx(0.8131193221716082, rel=1e-9)
 
 
+EXP_OFFSET = ROOT / "research/exp-offset-remeasure"
+
+
 @cache
 def exp_offset_harness() -> ModuleType:
     """The #212 re-measurement harness, which builds the four designs."""
-    path = ROOT / "research/exp-offset-remeasure/run.py"
+    path = EXP_OFFSET / "run.py"
     spec = importlib.util.spec_from_file_location("exp_offset_remeasure", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -926,13 +930,16 @@ def exp_offset_harness() -> ModuleType:
     return module
 
 
-def test_nonzero_offset_exponential_interval_points_are_out_of_class() -> None:
+def exp_offset_returned() -> list[S.Record]:
+    """The 57 returned points of the #212 re-measurement, in record order."""
+    results = json.loads((EXP_OFFSET / "results.json").read_text())
+    return [r for r in results["records"] if r.get("theta") is not None]
+
+
+@cache
+def exp_offset_problems() -> dict[str, tuple[S.Record, S.Problem]]:
+    """Each design and the harness's problem, with its definition attached."""
     harness = exp_offset_harness()
-    results = json.loads(
-        (ROOT / "research/exp-offset-remeasure/results.json").read_text()
-    )
-    returned = [r for r in results["records"] if r.get("theta") is not None]
-    assert len(returned) == 57
     problems = {}
     for case in harness.designs():
         basis, y = case["basis"], case["y"]
@@ -948,7 +955,14 @@ def test_nonzero_offset_exponential_interval_points_are_out_of_class() -> None:
             offset=case["offset"],
         )
         prob = harness.problem(case, harness.package_start(case))
-        problems[case["name"]] = replace(prob, definition=design)
+        problems[case["name"]] = case, replace(prob, definition=design)
+    return problems
+
+
+def test_nonzero_offset_exponential_interval_points_are_out_of_class() -> None:
+    returned = exp_offset_returned()
+    assert len(returned) == 57
+    problems = {name: prob for name, (_, prob) in exp_offset_problems().items()}
     assert len(problems) == 4
     for record in returned:
         out = S.certify_convex(problems[record["case"]], np.array(record["theta"]))
@@ -957,3 +971,55 @@ def test_nonzero_offset_exponential_interval_points_are_out_of_class() -> None:
         assert out["reasons"][2].endswith(
             "positive-weight rows are neither exact nor right-censored"
         )
+
+
+def test_oracle_kink_band_is_the_primal_tolerance() -> None:
+    # ADR 0011, Decision 1: the band is the checker's, not the library's.
+    assert O.KINK_BAND == S.GATES["primal"] == S.KINK_BAND
+
+
+def test_nonzero_offset_exponential_interval_points_agree_with_the_oracle() -> None:
+    """The feasible-side oracle derivative at the #212 points (ADR 0011).
+
+    At the common vertex θ0 = -offset, β = γ = 0, each lowest-bin row's lower
+    endpoint is its own active support row, so h_lo = 0 up to rounding. The
+    library and oracle gradients agree there, and the 56 vertex points are
+    inconclusive on rank only, with every residual gate passed. That is what
+    the separately built feasible-side recheck in ``diagnosis.json`` found.
+    """
+    diagnosis = json.loads((EXP_OFFSET / "diagnosis.json").read_text())
+    problems = exp_offset_problems()
+    verdicts: Counter[str] = Counter()
+    vertex = kink_rows = 0
+    for record, recheck in zip(exp_offset_returned(), diagnosis, strict=True):
+        key = (record["case"], record["solver"], record["start"])
+        assert key == (recheck["case"], recheck["solver"], recheck["start"])
+        case, prob = problems[record["case"]]
+        theta = np.array(record["theta"])
+        out = S.check(prob, theta)
+        expected = recheck["feasible_side"]
+        assert out["grad_err_max"] <= 1e-12, key
+        assert out["reasons"] == expected["reasons"], key
+        assert out["verdict"] == expected["verdict"], key
+        for tau, row in out["per_threshold"].items():
+            want = expected["per_threshold"][tau]
+            assert (row["n_active"], row["rank"]) == (want["n_active"], want["rank"])
+        # Lowest-bin rows start at the support end: h_lo is their support row.
+        y, support = case["y"], case["basis"].support
+        lowest_bin = (y.lower == support[0]) & np.isfinite(y.upper)
+        assert prob.nl is not None
+        kink_rows += int(np.sum(prob.nl(theta)[0][lowest_bin] <= 0))
+        p = case["basis"].order + 1
+        if (
+            max(np.abs(theta[0] + case["offset"]).max(), np.abs(theta[p:]).max())
+            <= 1e-12
+        ):
+            vertex += 1
+            assert out["reasons"] == [
+                "rank-deficient or rank-sensitive active Jacobian"
+            ]
+            assert all(row["pass"] for row in out["per_threshold"].values())
+        verdicts[out["verdict"]] += 1
+    assert vertex == 56
+    assert verdicts == {"inconclusive": 56, "rejected": 1}
+    assert kink_rows > 0  # the replay reaches lower endpoints at h <= 0

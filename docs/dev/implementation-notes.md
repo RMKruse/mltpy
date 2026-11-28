@@ -719,3 +719,39 @@ Calibration lives in `tests/test_solver_checker.py`:
 Wherever the strict checker accepts an in-class fixture, the certificate
 certifies it. Replaying the 36 frozen sparse-support cells on current code gives
 22 certified, 11 not certified and 3 raising (`research/convex-kkt-certificate/`).
+
+### The oracle at the exponential support kink (ADR 0011, #235)
+
+The oracle gives censored exponential terms R's `pexp` values, with F = 0 and
+S = 1 for h ≤ 0. An endpoint whose h lies in the band −1e-8 ≤ Re h ≤ 0
+(`KINK_BAND`) keeps that value but is differentiated from the feasible side:
+
+- an interval's lower endpoint as log(e^{−h_lo} − e^{−h_hi}), so the score
+  keeps −f(h_lo)/P;
+- a survival term as −h.
+
+The same rule holds where a truncation correction uses these terms. On the
+feasible set h(a|x_i) ≥ 0 the likelihood equals the smooth extension, so its
+KKT conditions are the extension's. An active support row that is also an
+observation's lower endpoint therefore no longer reads as a gradient
+disagreement. Below the band nothing changes, and exact rows keep log f = −h.
+
+The band is the checker's primal tolerance, not the library's
+`_EXPON_SUPPORT_TOL` (1e-7). It applies to raw h, while the primal gate reads
+normalised slacks. The library and the oracle still differ in two places:
+
+- **Survival values.** The library keeps −h on the whole line, where `pexp`
+  gives 0 for h ≤ 0. Inside the band the values differ by |h| ≤ 1e-8 per row
+  while the derivatives agree; below it both differ.
+- **Interval weights.** For −1e-7 ≤ h_lo < −1e-8 the library keeps the
+  feasible-side weight and the oracle does not.
+
+Such points can fail oracle agreement. Calibration:
+
+- `tests/test_likelihood_oracle.py` tests the interval, survival, exact and
+  left-truncated terms at points just above the kink, inside the band, at its
+  closed end, and below it from the next float down;
+- `tests/test_solver_checker.py` replays the 57 returned nonzero-offset points
+  through the strict checker. None shows a gradient disagreement, and the 56 at
+  the common vertex are inconclusive on rank only, as in the feasible-side
+  recheck of `research/exp-offset-remeasure/`.

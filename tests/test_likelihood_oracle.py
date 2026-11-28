@@ -13,7 +13,7 @@ import subprocess
 import sys
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import _likelihood_oracle as O
 import numpy as np
@@ -456,6 +456,125 @@ def test_library_normal_upper_tail_witness() -> None:
         t, BernsteinBasis(1, (0.0, 1.0)), cd, censoring=CensoringType.INTERVAL
     )
     assert_allclose(cast(float, got), O.mean_nll(d, t), rtol=0, atol=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Exponential support kink: feasible-side derivative (ADR 0011, Decision 1)
+# ---------------------------------------------------------------------------
+
+# h at the kink row's lower endpoint: just above the kink, inside the band
+# -1e-8 <= h <= 0 (its closed end included), then below it from the next float
+# down. True marks the smooth (feasible-side) derivative.
+ABOVE_KINK = (1e-9,)
+IN_BAND = (0.0, -1e-16, -1e-9, -5e-9, -1e-8)
+BELOW_BAND = (float(np.nextafter(-1e-8, -1.0)), -2e-8, -1e-3)
+KINK_POINTS = [(h, True) for h in ABOVE_KINK + IN_BAND] + [
+    (h, False) for h in BELOW_BAND
+]
+KINK_X = np.array([0.7, -0.4])
+KINK_S = np.array([0.5, 1.2])
+type KinkKind = Literal["interval", "survival", "exact", "truncated"]
+KINK_KINDS: tuple[KinkKind, ...] = ("interval", "survival", "exact", "truncated")
+
+
+def kink_design(kind: KinkKind, h_kink: float) -> tuple[O.Design, O.Arr]:
+    """Two rows whose row 0 has h = h_kink at the support end y = 0.
+
+    Order 1 on (0, 1): h(y|x) = (θ0 (1 - y) + θ1 y) exp(0.5 s γ) + x β, at
+    θ = (h_kink, 2, 0, 0), so h(0|x) = θ0 exactly. Row 1 stays inside the
+    support.
+    """
+    nan, tl = np.full(2, np.nan), None
+    if kind == "interval":
+        exact, lower, upper = nan, np.array([0.0, 0.25]), np.array([0.5, 0.75])
+    elif kind == "survival":
+        exact, lower, upper = nan, np.array([0.0, 0.25]), np.full(2, np.inf)
+    elif kind == "exact":
+        exact = lower = upper = np.array([0.0, 0.6])
+    elif kind == "truncated":
+        exact = lower = upper = np.array([0.4, 0.6])
+        tl = np.array([0.0, 0.1])
+    else:
+        raise ValueError(f"kind must be a KinkKind, received {kind!r}")
+    d = O.Design(
+        "exponential",
+        1,
+        (0.0, 1.0),
+        exact,
+        lower,
+        upper,
+        X=KINK_X[:, None],
+        Xs=KINK_S[:, None],
+        tl=tl,
+    )
+    return d, np.array([h_kink, 2.0, 0.0, 0.0])
+
+
+def kink_reference(
+    d: O.Design, theta: O.Arr, kind: KinkKind, feasible: bool
+) -> tuple[O.Arr, O.Arr]:
+    """Row log-likelihoods (R pexp values) and the mean-NLL gradient.
+
+    Written from the model at β = γ = 0, where h(y) = θ0 (1 - y) + θ1 y,
+    dh/dθ = (1 - y, y, x, 0.5 s h) and h' = θ1 - θ0. pexp clamps a censored
+    endpoint at h = 0 (F = 0, S = 1 below the support). With ``feasible`` row
+    0's endpoint at y = 0 is differentiated as the smooth extension
+    F = 1 - e^{-h}, f = e^{-h}: an interval gets (-f(h_lo) dh_lo + f(h_hi)
+    dh_hi) / (e^{-h_lo} - e^{-h_hi}), and log S = -h gets -dh. Otherwise that
+    endpoint adds no derivative. Exact rows use log f = -h on the whole line,
+    whatever ``feasible`` says.
+    """
+
+    def trafo(y: O.Arr) -> tuple[O.Arr, O.Arr]:
+        h = theta[0] * (1 - y) + theta[1] * y
+        return h, np.column_stack([1 - y, y, KINK_X, 0.5 * KINK_S * h])
+
+    side = np.array([[feasible], [True]])  # row 1 is a regular row
+    if kind == "interval":
+        h_lo, J_lo = trafo(d.lower)
+        h_hi, J_hi = trafo(d.upper)
+        lo = np.maximum(h_lo, 0.0)
+        ll = -lo + np.log(-np.expm1(-(h_hi - lo)))
+        width = h_hi - h_lo
+        smooth = (-J_lo + np.exp(-width)[:, None] * J_hi) / -np.expm1(-width)[:, None]
+        score = np.where(side, smooth, J_hi / np.expm1(h_hi)[:, None])
+    elif kind == "survival":
+        h_lo, J_lo = trafo(d.lower)
+        ll, score = -np.maximum(h_lo, 0.0), np.where(side, -J_lo, 0.0)
+    else:
+        h, J = trafo(d.exact)
+        slope = theta[1] - theta[0]
+        ll = -h + np.log(slope)
+        score = -J + np.column_stack(
+            [np.full((2, 2), [-1 / slope, 1 / slope]), np.zeros(2), 0.5 * KINK_S]
+        )
+        if kind == "truncated":  # minus log S at the left truncation bound
+            h_t, J_t = trafo(cast(O.Arr, d.tl))
+            ll = ll + np.maximum(h_t, 0.0)
+            score = score + np.where(side, J_t, 0.0)
+    return ll, -score.sum(axis=0) / d.W
+
+
+@pytest.mark.parametrize("kind", KINK_KINDS)
+@pytest.mark.parametrize("h_kink,feasible", KINK_POINTS)
+def test_exponential_kink_derivative(
+    kind: KinkKind, h_kink: float, feasible: bool
+) -> None:
+    """Values keep R pexp; inside the band the derivative is the feasible side's.
+
+    That is the limit of the regular derivative just above the kink. Below the
+    band a censored endpoint has the derivative of its flat pexp value. A
+    truncation bound is the same survival term, so the same rule holds there;
+    exact rows keep the full-line extension.
+    """
+    d, theta = kink_design(kind, h_kink)
+    ll, grad = kink_reference(d, theta, kind, feasible)
+    assert_allclose(O.row_loglik(d, theta), ll, rtol=0, atol=1e-15)
+
+    def fun(t: O.CArr) -> O.Scalar:
+        return O.mean_nll(d, t)
+
+    assert_allclose(O.grad_complex_step(fun, theta), grad, rtol=0, atol=1e-12)
 
 
 def test_library_exact_normal_clipping_witness() -> None:

@@ -15,7 +15,12 @@ in the lower one, so neither tail suffers cancellation.
 
 Exponential follows R ``pexp``/``dexp`` (F = 0 below the support) for
 censored contributions and the documented full-line extension
-``log f = -h`` for exact rows (the library convention, ADR 0005).
+``log f = -h`` for exact rows (the library convention, ADR 0005). An interval's
+lower endpoint or a survival term with ``-KINK_BAND <= Re h <= 0`` keeps its
+``pexp`` value, but its complex-step derivative is the feasible side's: that
+of ``log(exp(-h_lo) - exp(-h_hi))`` or ``-h`` (ADR 0011, Decision 1). On the
+feasible set h(a|x_i) >= 0 the likelihood equals that smooth extension, so its
+KKT conditions are the extension's. Truncation corrections use the same terms.
 """
 
 from __future__ import annotations
@@ -47,6 +52,11 @@ LINKS = (
     "cauchy",
 )
 ANALYTIC = {"normal", "logistic", "min_extreme_value", "max_extreme_value", "cauchy"}
+# ADR 0011, Decision 1: a censored exponential endpoint with -KINK_BAND <= Re h
+# <= 0 keeps its pexp value but is differentiated from the feasible side.  The
+# band is the checker's primal-feasibility tolerance, not the library's
+# _EXPON_SUPPORT_TOL; it is written out because the oracle imports neither.
+KINK_BAND = 1e-8
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +112,20 @@ def _log1mexp(r: CArr) -> CArr:
     out[small] = np.log(-np.expm1(r[small]))
     out[~small] = np.log1p(-np.exp(r[~small]))
     return out
+
+
+def _in_kink_band(h: CArr) -> NDArray[np.bool_]:
+    hr = np.real(h)
+    return (hr >= -KINK_BAND) & (hr <= 0)
+
+
+def _feasible_side(value: CArr, extension: CArr) -> CArr:
+    """The real part of ``value`` with the complex-step part of ``extension``.
+
+    Real input returns ``value``. Under a complex step the imaginary part, and
+    so the derivative, is the smooth extension's.
+    """
+    return cast(CArr, np.real(value) + (extension - np.real(extension)))
 
 
 def logpdf(h: CArr, link: str) -> CArr:
@@ -160,7 +184,9 @@ def logsf(h: CArr, link: str) -> CArr:
     if link == "max_extreme_value":
         return _log1mexp(-np.exp(-h))
     if link == "exponential":
-        return np.where(np.real(h) > 0, -h, 0.0 * h)
+        value = np.where(np.real(h) > 0, -h, 0.0 * h)  # pexp: S = 1 below 0
+        # log S = -h is the smooth extension to h <= 0.
+        return np.where(_in_kink_band(h), _feasible_side(value, -h), value)
     if link == "laplace":
         return np.where(
             np.real(h) >= 0, -h - np.log(2.0), np.log1p(-0.5 * np.exp(-np.abs(h)))
@@ -185,7 +211,12 @@ def log_interval(lo: CArr, hi: CArr, link: str) -> CArr:
     straddle = (np.real(lo) < 0) & (np.real(hi) > 0)
     out = np.where(upper, up, np.where(straddle, mid, dn))
     if link == "exponential":
-        out = np.where(np.real(lo) <= 0, c_hi, out)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            # log(e^{-lo} - e^{-hi}), the smooth extension to lo <= 0.
+            extension = -lo + _log1mexp(lo - hi)
+            kink = _feasible_side(c_hi, extension)
+        out = np.where(np.real(lo) <= 0, c_hi, out)  # pexp: F(lo) = 0
+        out = np.where(_in_kink_band(lo), kink, out)
         out = np.where(np.real(hi) <= 0, -np.inf, out)
     return out
 
@@ -475,7 +506,11 @@ class InteractionDesign:
 
 @dataclass
 class OrdinalDesign:
-    """Ordinal rows from level codes 1..K, independent of censoring encodings."""
+    """Ordinal rows from level codes 1..K, independent of censoring encodings.
+
+    Exponential cutpoints are outside the calibrated domain: ``Polr`` has no
+    exponential link, and no support row justifies the kink rule there.
+    """
 
     link: str
     K: int
