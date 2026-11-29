@@ -654,14 +654,14 @@ tails, while exact terms stay central. Simulation uniform clipping, finite
 quantile brackets, exponential support conventions and Laplace kink conventions
 are unchanged. Unsupported truncation combinations are separate remediation.
 
-## Test-side acceptance (ADR 0009)
+## Test-side acceptance (ADR 0009, ADR 0011)
 
 The test suite judges a returned point with the independent checker in
 `tests/_solver_checker.py`, against the oracle in `tests/_likelihood_oracle.py`.
 Neither imports `mltpy`, and neither reads solver status. A point is an
-*accepted solution* when at least one verdict below establishes it. `accept(prob,
-theta)` returns every verdict, the strict record with all of its per-threshold
-evidence, and the combined `accepted` flag.
+*accepted solution* when at least one of the three verdicts below establishes
+it. `accept(prob, theta)` returns all three, the strict record with all of its
+per-threshold evidence, and the combined `accepted` flag.
 
 - **Strict** (`check`): `accepted`, `rejected` or `inconclusive`. Oracle
   agreement (same-parameter F ≤ 1e-9, gradient atol 1e-7 / rtol 1e-6), primal
@@ -674,10 +674,20 @@ evidence, and the combined `accepted` flag.
   veto: `certified` needs oracle agreement, primal feasibility and a residual
   pass at all three thresholds. It reads that record rather than refitting, so
   the two cannot drift apart. Ranks and singular values stay diagnostics.
+- **MFCQ certificate** (`certify_mfcq`): `certified`, `not certified` or
+  `out of class`. The same gates as the convex certificate, from the same
+  strict record, plus the Mangasarian–Fromovitz constraint qualification at
+  every threshold (below). Its class is any objective smooth on its feasible
+  set.
 
-Class membership comes from `Problem.definition`, never from library state.
-The definition is the oracle's `Design` or `InteractionDesign`, or a
-`Quadratic(H)` for closed-form calibration problems. In class means:
+Class membership comes from `Problem.definition`, never from library state, for
+both certificates. The definition is the oracle's `Design`, `InteractionDesign`
+or `OrdinalDesign`, or a `Quadratic(H)` for closed-form calibration problems.
+A missing definition is out of class for both.
+
+### Convex KKT certificate (ADR 0009)
+
+In class means:
 
 - an exponential base, no scaling columns and nonnegative weights;
 - every positive-weight row exact or right-censored, with no finite truncation
@@ -689,9 +699,9 @@ The definition is the oracle's `Design` or `InteractionDesign`, or a
 A point is out of class when any positive-weight observation's h (exact rows at
 the observation, right-censored rows at the lower endpoint, offset included) is
 at or below 1e-8. That is the h = 0 kink within the checker's primal tolerance,
-or outside the support, and the same band as ADR 0011. A missing or ordinal
-definition is out of class. `Problem` rejects a definition whose coefficient
-count differs from the anchor's.
+or outside the support, and the same band as ADR 0011. An ordinal definition is
+out of class. `Problem` rejects a definition whose coefficient count differs
+from the anchor's.
 
 Limitations:
 
@@ -702,7 +712,7 @@ Limitations:
   class until each has its own convexity proof.
 
 Library reporting is unchanged: `_convergence.verify`, `converged`, warnings,
-restart ranking and profile refits do not see the certificate (#227).
+restart ranking and profile refits see neither certificate (#227).
 
 Calibration lives in `tests/test_solver_checker.py`:
 
@@ -719,6 +729,98 @@ Calibration lives in `tests/test_solver_checker.py`:
 Wherever the strict checker accepts an in-class fixture, the certificate
 certifies it. Replaying the 36 frozen sparse-support cells on current code gives
 22 certified, 11 not certified and 3 raising (`research/convex-kkt-certificate/`).
+
+### MFCQ certificate (ADR 0011, #236)
+
+**Class.** Every objective smooth on its feasible set: any `Quadratic`, and any
+oracle likelihood, whatever its base, censoring, truncation, scaling, shift or
+interaction, under linear or nonlinear rows. Censored exponential terms are
+smooth there through the feasible-side derivative below, and exact exponential
+rows through log f = −h. Out of class are:
+
+- a declared kink (`nonsmooth=True`) or a missing definition;
+- weights that are not finite and nonnegative;
+- a positive-weight exact Laplace row with |h| ≤ 1e-8 (the kink of #205, in
+  the band of `KINK_BAND`), with scaling and offset included in h. Censored
+  Laplace terms are continuously differentiable at h = 0 and stay in class, as
+  in the library's `laplace_differentiable`;
+- exponential ordinal cutpoints, which no support row keeps on one side of the
+  kink.
+
+**MFCQ.** At each τ, with the checker's normalised rows (linear rows by
+max(1, |b_i|, ‖A_i‖₁), nonlinear rows at the anchor):
+
+- the equality and pin rows, all active, must have full rank under the strict
+  checker's rank rule (all three cut-offs);
+- the LP margin t* = max{t : a_i·d ≥ t on the active inequality rows, C d = 0,
+  −1 ≤ d ≤ 1} must be at least `MFCQ_FLOOR` = 1e-3.
+
+The LP runs on d = Z u, with Z an orthonormal basis of null(C), through HiGHS
+with feasibility tolerances 1e-10. The recorded t* is recomputed in float64 as
+min_i a_i·d at the returned direction, rescaled into the box, so it never
+exceeds the margin that direction attains. A failed LP records t* = NaN and
+fails. With no active inequality row, t* = ∞. A failure at any threshold means
+`not certified`. The record keeps t*, the LP status and direction, and the
+equality rank per threshold.
+
+**The floor.** With normalised rows (‖a_i‖₁ ≤ 1), t* is at most about 1. Any
+multipliers that meet stationarity with residual r satisfy
+Σμ ≤ (‖G‖₁ + ‖r‖₁) / t*. A floor of 1e-3 therefore bounds the multiplier mass
+by 1e3 (‖G‖₁ + ‖r‖₁), and it sits between the calibration points:
+
+| point | t* | verdict |
+|---|---|---|
+| failed-CQ singleton (min x, x² ≤ 0) at 0; opposing rows x ≥ 0, −x ≥ 0 | 0 | not certified |
+| the singleton at x = −1e-6: the strict checker accepts, with multiplier 1e6 | 1e-6 | not certified |
+| smallest margin of the 62 all-active scaled exponential fits | 0.097 | certified |
+| frozen sparse-support cells: interaction / shift | 0.20 / 0.33 | as the residuals decide |
+| smallest margin at a strict acceptance anywhere in the suite | 0.34 | certified |
+| the four nonzero-offset interval designs | 0.8218, 1.0, 0.8475, 1.0 | certified |
+
+The strict rank rule is relative to the largest singular value, while the floor
+is absolute. Strict acceptance therefore does not imply this certificate when
+the active gradients nearly vanish, as at the singleton at −1e-6. No fixture in
+the suite is such a point.
+
+**Calibration** (`tests/test_solver_checker.py`): duplicate active rows at the
+optimum are certified (t* = 1); the same rank defect off the optimum is not, on
+its residuals (t* = 1); the failed-CQ singleton is not certified (t* = 0); a
+positive-weight exact Laplace row at h = 0 is out of class. Beyond the ticket's
+adversaries:
+
+- opposing rows fail on the margin alone, while the convex certificate
+  certifies them;
+- a pin stated twice fails on dependent equality rows;
+- the singleton at −1e-6 shows the floor refusing a strict acceptance;
+- an indefinite quadratic's saddle is certified, since the certificate is
+  first-order only.
+
+**Agreement.** Every test that calls `accept` on a fitted point asserts that a
+strict acceptance is also MFCQ-certified. A suite-wide log of every `check` call
+(657 calls) found 345 strict acceptances. 342 are certified, all with
+t* ≥ 0.34. The other three are deliberate adversaries in
+`tests/test_solver_checker.py`: no definition, a failed LP, and the singleton
+at −1e-6. Before this change, the binary fits of
+`tests/test_empty_constraints.py` (18 strict acceptances) had no definition.
+They now carry their `OrdinalDesign` and are certified.
+
+**Corpus record** (`research/mfcq-certificate/`), recorded evidence and not
+acceptance of those fits:
+
+- the 57 returned nonzero-offset points: 56 certified at the common vertex, and
+  the rejected trust-constr point not certified;
+- the 36 frozen sparse-support cells, refitted: 22 certified, 11 not certified
+  and 3 raising, the same split as the convex certificate, cell by cell;
+- the 62 all-active scaled exponential fits of
+  `research/degenerate-support-mle/structure/breadth.json`: all 62 certified,
+  as saved and as refitted on current code, while the library still reports
+  `converged=False`.
+
+**Limitations.** First-order only: it claims no local or global minimum, and
+establishes no objective-gap bound (ADR 0011, Decision 5). Like the convex
+certificate, it trusts the caller to attach the definition its oracle
+evaluates, and it does not check that a censored exponential problem carries
+its support rows.
 
 ### The oracle at the exponential support kink (ADR 0011, #235)
 

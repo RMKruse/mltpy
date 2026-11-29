@@ -299,6 +299,8 @@ class TestFitRespectsSupport:
         assert all(row["pass"] for row in checked["per_threshold"].values())
         # The design is convex (ADR 0009), so the dependent rows do not matter.
         assert out["convex"]["verdict"] == "certified", out["convex"]
+        # MFCQ holds on the dependent rows too (ADR 0011).
+        assert out["mfcq"]["verdict"] == "certified", out["mfcq"]
         assert out["accepted"]
 
     def test_solvers_agree(self) -> None:

@@ -172,10 +172,12 @@ def test_weight_sweep(solver, path):
             basis, y, config=replace(config, fixed_params=pins), **kwargs
         )
         out = S.accept(prob, result.theta)
-        checked, convex = out["strict"], out["convex"]
+        checked, convex, mfcq = out["strict"], out["convex"], out["mfcq"]
+        if checked["verdict"] == "accepted":
+            assert mfcq["verdict"] == "certified", mfcq
         if baseline is None:
-            baseline = result, checked, convex
-        unit, unit_checked, unit_convex = baseline
+            baseline = result, checked, convex, mfcq
+        unit, unit_checked, unit_convex, unit_mfcq = baseline
         assert_allclose(result.theta, unit.theta, rtol=0, atol=2e-5)
         assert_allclose(
             result.log_likelihood / scale, unit.log_likelihood, rtol=1e-9, atol=1e-8
@@ -183,6 +185,7 @@ def test_weight_sweep(solver, path):
         assert result.converged == unit.converged
         assert checked["verdict"] == unit_checked["verdict"], checked
         assert convex["verdict"] == unit_convex["verdict"], convex
+        assert mfcq["verdict"] == unit_mfcq["verdict"], mfcq
 
 
 @pytest.mark.parametrize("solver", SOLVERS)

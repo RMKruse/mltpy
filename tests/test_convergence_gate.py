@@ -420,6 +420,12 @@ def test_real_paths_match_independent_gate(solver, path):
     assert (convex["verdict"] != "out of class") == in_class, convex
     if in_class and expected["verdict"] == "accepted":
         assert convex["verdict"] == "certified", convex
+    # ADR 0011: every path is smooth on its feasible set, and strict acceptance
+    # (full rank, so LICQ) implies the MFCQ certificate.
+    mfcq = out["mfcq"]
+    assert mfcq["verdict"] != "out of class", mfcq
+    if expected["verdict"] == "accepted":
+        assert mfcq["verdict"] == "certified", mfcq
 
 
 # Frozen returned points from the start-contract investigation, not rerun solver

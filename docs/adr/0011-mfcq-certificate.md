@@ -131,3 +131,28 @@ feasible-side oracle:
 - ADR 0009 is amended to name the third verdict. Its own class and gates are
   unchanged.
 - The validation criteria are in the implementation tickets.
+
+## Amendment (2026-11-29, [#236](https://github.com/RMKruse/mltpy/issues/236)) — the calibrated floor
+
+The implementation sets the floor of Decision 4 at t* ≥ 1e-3. On the
+checker's normalised rows t* is at most about 1, and any multipliers that meet
+stationarity with residual r satisfy Σμ ≤ (‖G‖₁ + ‖r‖₁) / t*, so the floor
+bounds the multiplier mass by 1e3 (‖G‖₁ + ‖r‖₁). The calibration points lie
+two decades or more on either side:
+
+- t* = 0 for the failed-CQ singleton and for two opposing rows, and t* = 1e-6
+  for the singleton at x = −1e-6, a point the strict checker accepts with a
+  multiplier of 1e6;
+- t* ≥ 0.097 at every point the certificate certifies: 0.8218–1.0 for the
+  four designs, 0.097–1.0 for the 62 all-active scaled exponential fits, and
+  at least 0.34 at every strict acceptance in the test suite.
+
+The class follows the library's Laplace rule (#205): only a positive-weight
+exact Laplace row on its kink is out of class, since censored Laplace terms
+are continuously differentiable at h = 0. Exponential ordinal cutpoints are
+out of class, because no support row keeps them on one side of the kink. As
+Decision 7 requires, the four designs' 56 returned vertex points come out
+`certified` and the rejected trust-constr point `not certified`. The library
+still reports `converged=False`. Details, the calibration table and the
+corpus record are in the implementation notes, "Test-side acceptance", and in
+`research/mfcq-certificate/`.

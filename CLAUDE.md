@@ -163,7 +163,8 @@ __init__.py     sole public surface
   data-driven start for truncated fits, singular Hessians and R's ridge.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API, the exponential per-path map and
-  test-side acceptance (strict verdict and convex KKT certificate).
+  test-side acceptance (strict verdict, convex KKT certificate and MFCQ
+  certificate).
 - `docs/examples/01`–`07`: worked notebooks.
 - Verify numerical claims against the code and the independent likelihood oracle.
 

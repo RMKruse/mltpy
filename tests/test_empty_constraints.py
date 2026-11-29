@@ -63,6 +63,7 @@ def test_binary_fits_pass_independent_gate(
         C=np.array([[0.0, 1.0]]) if pin else np.zeros((0, expected.size)),
         d=expected[1:] if pin else np.zeros(0),
         anchor=expected,
+        definition=oracle,
     )
     # Inspect the actual SciPy boundary, including the fixed-parameter reduction.
     calls: list[str] = []
@@ -102,8 +103,10 @@ def test_binary_fits_pass_independent_gate(
             ).fit(cd, X)
         assert model.result_ is not None and model.result_.converged
         assert model.theta_ is not None
-        checked = S.check(problem, model.theta_)
-        assert checked["verdict"] == "accepted", checked
+        out = S.accept(problem, model.theta_)
+        assert out["strict"]["verdict"] == "accepted", out["strict"]
+        # Full-rank strict acceptance implies the MFCQ certificate (ADR 0011).
+        assert out["mfcq"]["verdict"] == "certified", out["mfcq"]
         assert_allclose(model.theta_, expected, rtol=0, atol=1e-6)
     assert calls == ["slsqp", "slsqp", "trust-constr", "slsqp"]
 

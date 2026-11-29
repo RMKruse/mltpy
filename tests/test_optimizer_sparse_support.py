@@ -255,6 +255,7 @@ def test_dense_sparse_equivalence_passes_independent_gates(
         checked = out["strict"]
         assert checked["verdict"] == "accepted", checked
         assert out["convex"]["verdict"] == "certified", out["convex"]  # ADR 0009
+        assert out["mfcq"]["verdict"] == "certified", out["mfcq"]  # ADR 0011
         if case == "reference":
             assert_allclose(
                 result.log_likelihood,

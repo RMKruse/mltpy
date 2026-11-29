@@ -10,12 +10,19 @@ Acceptance certifies smooth first-order gates only, not full audit acceptance
 or a local/global minimum. Rank-deficient, activity-sensitive and nonsmooth
 certificates remain inconclusive. No mltpy or research imports are needed.
 
-Beside this strict ``check`` sits the convex KKT certificate of ADR 0009
-(``certify_convex``). It applies the same gates minus only the rank veto, and
-only when the problem definition proves the objective convex with affine rows;
-anything else is ``out of class``, whatever its residuals. ``accept`` records
-both verdicts: a point is accepted when the strict verdict is ``accepted`` or
-the certificate's is ``certified``. Neither verdict bounds the objective gap.
+Beside this strict ``check`` sit two certificates. Both apply the same gates
+minus only the rank veto, and both read their class from the problem
+definition; outside it they say ``out of class``, whatever the residuals.
+
+- The convex KKT certificate of ADR 0009 (``certify_convex``) applies only when
+  the definition proves the objective convex with affine rows.
+- The MFCQ certificate of ADR 0011 (``certify_mfcq``) applies to any objective
+  smooth on its feasible set, and also requires the Mangasarian–Fromovitz
+  constraint qualification with a calibrated LP margin at every threshold.
+
+``accept`` records all three verdicts: a point is accepted when the strict
+verdict is ``accepted`` or either certificate's is ``certified``. No verdict
+bounds the objective gap, and none claims a local or global minimum.
 """
 
 from __future__ import annotations
@@ -27,7 +34,7 @@ from typing import Any
 import _likelihood_oracle as O
 import numpy as np
 from numpy.typing import NDArray
-from scipy.optimize import lsq_linear
+from scipy.optimize import linprog, lsq_linear
 
 type Arr = NDArray[np.float64]
 type Objective = Callable[[Arr], tuple[float, Arr]]
@@ -63,9 +70,9 @@ class Quadratic:
     H: Arr
 
 
-# The independent definition of the problem the oracle evaluates. The convex
-# certificate reads its class from it, never from library state, and trusts the
-# caller to attach the definition its oracle was built from.
+# The independent definition of the problem the oracle evaluates. Both
+# certificates read their class from it, never from library state, and trust
+# the caller to attach the definition its oracle was built from.
 type Definition = O.Design | O.InteractionDesign | O.OrdinalDesign | Quadratic
 
 
@@ -432,14 +439,238 @@ def certify_convex(prob: Problem, theta: Arr) -> Record:
     return _convex_verdict(prob, theta, check(prob, theta))
 
 
-def accept(prob: Problem, theta: Arr) -> Record:
-    """Both verdicts at one point, and whether together they accept it.
+# ---------------------------------------------------------------------------
+# MFCQ certificate (ADR 0011)
+# ---------------------------------------------------------------------------
 
-    A point is accepted when the strict verdict is ``accepted`` or the convex
-    KKT certificate's is ``certified``.
+# Floor on the LP margin t* (see ``certify_mfcq``), calibrated in #236: the
+# adversaries sit at 0 and 1e-6, every point certified in calibration at
+# t* >= 0.097 (ADR 0011 amendment; implementation notes, test-side acceptance).
+MFCQ_FLOOR = 1e-3
+# HiGHS's default feasibility tolerance (1e-7) is loose against the gates.
+LP_OPTIONS = {
+    "primal_feasibility_tolerance": 1e-10,
+    "dual_feasibility_tolerance": 1e-10,
+}
+
+
+def _exact_h(d: O.Design | O.InteractionDesign, theta: Arr) -> Arr:
+    """h at every positive-weight exact row, scaling included, as in the oracle."""
+    keep = _weights(d) > 0
+    if isinstance(d, O.InteractionDesign):
+        Th = theta[: d.pq].reshape(d.a.shape[1], d.bx.shape[1])
+        h = np.einsum("ij,jk,ik->i", d.a[keep], Th, d.bx[keep])
+        if d.Xs is not None:
+            h = h * np.exp(0.5 * (d.Xs[keep] @ theta[d.pq :]))
+    else:
+        keep &= np.isfinite(d.exact)
+        qd = 0 if d.X is None else d.X.shape[1]
+        B, _ = O.bernstein(d.exact[keep], d.order, d.support)
+        h = B @ theta[: d.p]
+        if d.Xs is not None:
+            h = h * np.exp(0.5 * (d.Xs[keep] @ theta[d.p + qd :]))
+        if d.X is not None:
+            h = h + d.X[keep] @ theta[d.p : d.p + qd]
+    if d.offset is not None:
+        h = h + d.offset[keep]
+    return np.asarray(h, dtype=np.float64)
+
+
+def _smooth_class(prob: Problem, theta: Arr) -> list[str]:
+    """Reasons the objective may not be smooth on the feasible set; empty if it is.
+
+    The class is ADR 0011's: any analytic quadratic, or any likelihood of the
+    oracle (any base, censoring, truncation, scaling, shift or interaction)
+    under linear or nonlinear rows. Censored exponential terms are smooth on
+    the feasible set through the oracle's feasible-side derivative. The
+    exceptions are a positive-weight exact Laplace row on its h = 0 kink and
+    exponential ordinal cutpoints, which no support row places on one side of
+    the kink (``_likelihood_oracle.OrdinalDesign``). Censored Laplace terms are
+    continuously differentiable and stay in class.
+    """
+    reasons = ["objective declared nonsmooth"] if prob.nonsmooth else []
+    d = prob.definition
+    if d is None:
+        return [*reasons, "no problem definition"]
+    if isinstance(d, Quadratic):
+        if not np.isfinite(d.H).all():
+            reasons.append("quadratic Hessian is not finite")
+        return reasons
+    if isinstance(d, O.OrdinalDesign):
+        w = np.ones(len(d.level)) if d.weights is None else np.asarray(d.weights)
+    else:
+        w = _weights(d)
+    if not (np.isfinite(w).all() and np.all(w >= 0)):
+        reasons.append("weights are not finite and nonnegative")
+    if isinstance(d, O.OrdinalDesign):
+        if d.link == "exponential":
+            reasons.append("exponential ordinal cutpoints have no support row")
+        return reasons
+    if d.link == "laplace" and np.isfinite(theta).all():
+        # A NaN h is not off the kink either.
+        on_kink = int(np.sum(~(np.abs(_exact_h(d, theta)) > KINK_BAND)))
+        if on_kink:
+            reasons.append(
+                f"{on_kink} positive-weight exact Laplace rows have |h| <= "
+                f"{KINK_BAND:g}: on the h = 0 kink"
+            )
+    return reasons
+
+
+def _full_column_rank(M: Arr) -> tuple[int, bool]:
+    """The strict checker's rank rule: rank, and full rank at every cut-off."""
+    if not M.shape[1]:
+        return 0, True
+    sv = np.linalg.svd(M, compute_uv=False)
+    tol = 100 * np.finfo(float).eps * max(M.shape) * (sv[0] if sv.size else 0)
+    ranks = [int(np.sum(sv > tol * factor)) for factor in (1, 10, 0.1)]
+    return ranks[0], all(rank == M.shape[1] for rank in ranks)
+
+
+def _mfcq_margin(J_active: Arr, Z: Arr, identity: bool) -> Record:
+    """The LP margin t* over directions d = Z u with -1 <= d <= 1.
+
+    t* = max{t : J_active d >= t}. The returned ``t_star`` is recomputed from
+    the LP's direction, rescaled into the box, so it never exceeds the margin
+    that direction attains.
+    """
+    n, k = Z.shape
+    m = J_active.shape[0]
+    if not m:
+        return {"t_star": np.inf, "lp_status": None}
+    if not k:  # the equality rows fix every coordinate: d = 0
+        return {"t_star": 0.0, "lp_status": None}
+    JZ = J_active @ Z
+    A_ub = np.hstack([-JZ, np.ones((m, 1))])
+    b_ub = np.zeros(m)
+    bounds: list[tuple[float | None, float | None]]
+    if identity:
+        bounds = [(-1.0, 1.0)] * k + [(None, None)]
+    else:
+        box = np.hstack([np.vstack([Z, -Z]), np.zeros((2 * n, 1))])
+        A_ub, b_ub = np.vstack([A_ub, box]), np.r_[b_ub, np.ones(2 * n)]
+        bounds = [(None, None)] * (k + 1)
+    c = np.r_[np.zeros(k), -1.0]
+    res = linprog(
+        c, A_ub=A_ub, b_ub=b_ub, bounds=bounds, method="highs", options=LP_OPTIONS
+    )
+    if res.status != 0 or res.x is None or not np.isfinite(res.x).all():
+        return {"t_star": np.nan, "lp_status": int(res.status)}
+    direction = Z @ res.x[:k]
+    direction = direction / max(1.0, float(np.max(np.abs(direction))))
+    return {
+        "t_star": float(np.min(J_active @ direction)),
+        "lp_status": 0,
+        "lp_value": float(-res.fun),
+        "direction": direction,
+    }
+
+
+def _mfcq_rows(prob: Problem, theta: Arr) -> Record:
+    """Equality independence and the LP margin at every activity threshold."""
+    _, g, J = prob.ineq(theta)
+    Cn = prob.C / prob.s_eq[:, None]
+    rank, independent = _full_column_rank(Cn.T)
+    if Cn.shape[0]:
+        Z = np.linalg.svd(Cn)[2][rank:].T
+    else:
+        Z = np.eye(theta.size)
+    rec: Record = {"equality_rank": rank, "equality_independent": independent}
+    per: dict[str, Record] = {}
+    for tau in SLACK_THRESHOLDS:
+        act = g <= tau
+        margin = _mfcq_margin(J[act], Z, identity=not Cn.shape[0])
+        per[f"{tau:g}"] = {
+            "n_active": int(act.sum()),
+            **margin,
+            "pass": bool(independent and margin["t_star"] >= MFCQ_FLOOR),
+        }
+    rec["per_threshold"] = per
+    return rec
+
+
+def _mfcq_verdict(prob: Problem, theta: Arr, strict: Record) -> Record:
+    """The certificate's verdict, given the strict record at the same point."""
+    reasons = _smooth_class(prob, theta)
+    if reasons:
+        return {"verdict": "out of class", "reasons": reasons}
+    per = strict.get("per_threshold", {})
+    rec: Record = {
+        "residual_pass": {tau: bool(row["pass"]) for tau, row in per.items()}
+    }
+    # Oracle agreement and primal feasibility come first, as in the strict gates.
+    if len(per) < len(SLACK_THRESHOLDS):
+        return {**rec, "verdict": "not certified", "reasons": list(strict["reasons"])}
+    rows = _mfcq_rows(prob, theta)
+    rec.update(
+        equality_rank=rows["equality_rank"],
+        equality_independent=rows["equality_independent"],
+        mfcq=rows["per_threshold"],
+        t_star={tau: row["t_star"] for tau, row in rows["per_threshold"].items()},
+    )
+    reasons = []
+    failed = [tau for tau, ok in rec["residual_pass"].items() if not ok]
+    if failed:
+        reasons.append(f"first-order gates fail at tau = {', '.join(failed)}")
+    if not rows["equality_independent"]:
+        reasons.append("equality and pin gradients are linearly dependent")
+    low = [
+        tau
+        for tau, row in rows["per_threshold"].items()
+        if not row["t_star"] >= MFCQ_FLOOR  # a NaN margin fails too
+    ]
+    if low:
+        reasons.append(f"MFCQ margin t* < {MFCQ_FLOOR:g} at tau = {', '.join(low)}")
+    verdict = "not certified" if reasons else "certified"
+    return {**rec, "verdict": verdict, "reasons": reasons}
+
+
+def certify_mfcq(prob: Problem, theta: Arr) -> Record:
+    """MFCQ certificate: ``certified``, ``not certified`` or ``out of class``.
+
+    For an objective smooth on its feasible set, the Mangasarian–Fromovitz
+    constraint qualification at a point makes the KKT conditions necessary
+    for a local minimum and the multiplier set compact, whatever the rank of
+    the active rows. ``certified`` needs every gate of ``check`` at every
+    activity threshold, minus only its rank veto, and MFCQ at each threshold:
+
+    - the equality and pin rows (all active) have full rank under the strict
+      checker's rank rule;
+    - t* = max{t : a_i·d >= t on the active normalised inequality rows,
+      C d = 0, -1 <= d <= 1} is at least ``MFCQ_FLOOR``.
+
+    The normalised rows of ``Problem`` have ‖a_i‖₁ <= 1 (nonlinear rows at the
+    anchor), so t* is a scale-free margin of at most about 1. Any multipliers
+    that meet stationarity then satisfy
+    Σμ <= (‖G‖₁ + ‖r‖₁) / t* for gradient G and residual r, which is what
+    keeps the residual gates meaningful when the active rows are dependent.
+    Ranks, singular values and t* are diagnostics.
+
+    Notes
+    -----
+    This is first-order evidence only: it does not claim a local or global
+    minimum (a saddle can be certified), and it establishes no objective-gap
+    bound (ADR 0011, Decision 5).
+    """
+    theta = np.asarray(theta, dtype=np.float64)
+    # ``check`` validates theta before the class reads h from it.
+    return _mfcq_verdict(prob, theta, check(prob, theta))
+
+
+def accept(prob: Problem, theta: Arr) -> Record:
+    """All three verdicts at one point, and whether together they accept it.
+
+    A point is accepted when the strict verdict is ``accepted``, the convex
+    KKT certificate's is ``certified`` or the MFCQ certificate's is
+    ``certified``.
     """
     theta = np.asarray(theta, dtype=np.float64)
     strict = check(prob, theta)
     convex = _convex_verdict(prob, theta, strict)
-    accepted = strict["verdict"] == "accepted" or convex["verdict"] == "certified"
-    return {"accepted": accepted, "strict": strict, "convex": convex}
+    mfcq = _mfcq_verdict(prob, theta, strict)
+    accepted = (
+        strict["verdict"] == "accepted"
+        or convex["verdict"] == "certified"
+        or mfcq["verdict"] == "certified"
+    )
+    return {"accepted": accepted, "strict": strict, "convex": convex, "mfcq": mfcq}

@@ -1,7 +1,8 @@
 """Calibrate first-order gates against analytic audit adversaries and the oracle.
 
 Each fixture also states its problem definition, so every strict verdict is
-paired with the convex KKT certificate's (ADR 0009).
+paired with the convex KKT certificate's (ADR 0009) and the MFCQ certificate's
+(ADR 0011).
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ import _solver_checker as S
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
-from scipy.optimize import brentq
+from scipy.optimize import OptimizeResult, brentq
 
 from mltpy._auglag import auglag_minimize
 from mltpy.basis import BernsteinBasis, InteractionBasis
@@ -73,6 +74,11 @@ def test_audit_false_kkt_success() -> None:
     assert S.check(prob, np.array([1.0, 2.0]))["verdict"] == "accepted"
     assert S.certify_convex(prob, result.theta)["verdict"] == "not certified"
     assert S.certify_convex(prob, np.array([1.0, 2.0]))["verdict"] == "certified"
+    false_success = S.certify_mfcq(prob, result.theta)
+    assert false_success["verdict"] == "not certified"
+    # MFCQ holds at the false success; only the residual gates refuse it.
+    assert false_success["t_star"] == dict.fromkeys(ALL_PASS, 1.0)
+    assert S.certify_mfcq(prob, np.array([1.0, 2.0]))["verdict"] == "certified"
 
 
 @pytest.mark.parametrize("weight", [1e-8, 1.0, 1e8])
@@ -93,6 +99,7 @@ def test_weight_and_translation_invariance(
         assert row["complementarity_sum"] == 0
         assert_allclose(row["mu_ineq"], [1], atol=1e-14, rtol=0)
     assert S.certify_convex(prob, np.array(point))["verdict"] == CONVEX[verdict]
+    assert S.certify_mfcq(prob, np.array(point))["verdict"] == CONVEX[verdict]
 
 
 def test_activity_sensitive_is_inconclusive() -> None:
@@ -105,6 +112,11 @@ def test_activity_sensitive_is_inconclusive() -> None:
     assert convex["verdict"] == "not certified"
     assert convex["residual_pass"] == {"1e-08": False, "1e-07": True, "1e-06": True}
     assert convex["reasons"] == ["first-order gates fail at tau = 1e-08"]
+    mfcq = S.certify_mfcq(prob, np.array([1 + 5e-8, 2.0]))
+    assert mfcq["verdict"] == "not certified"
+    assert mfcq["reasons"] == ["first-order gates fail at tau = 1e-08"]
+    # The row is inactive at 1e-8, so no active row bounds the margin there.
+    assert mfcq["t_star"] == {"1e-08": np.inf, "1e-07": 1.0, "1e-06": 1.0}
 
 
 def test_rank_deficient_is_inconclusive() -> None:
@@ -115,6 +127,10 @@ def test_rank_deficient_is_inconclusive() -> None:
     assert all(r["pass"] and not r["regular"] for r in result["per_threshold"].values())
     # Convexity, not rank, justifies the certificate (ADR 0009).
     assert S.certify_convex(prob, np.array([1.0, 2.0]))["verdict"] == "certified"
+    # So does MFCQ: both normalised rows are (1, 0), and d = (1, 0) raises them.
+    mfcq = S.certify_mfcq(prob, np.array([1.0, 2.0]))
+    assert mfcq["verdict"] == "certified"
+    assert mfcq["t_star"] == dict.fromkeys(ALL_PASS, 1.0)
 
 
 def test_rank_tolerance_sensitivity_is_inconclusive() -> None:
@@ -126,6 +142,7 @@ def test_rank_tolerance_sensitivity_is_inconclusive() -> None:
         r["rank_x10"][0] != r["rank_x10"][1] for r in result["per_threshold"].values()
     )
     assert S.certify_convex(prob, np.array([1.0, 0.0]))["verdict"] == "not certified"
+    assert S.certify_mfcq(prob, np.array([1.0, 0.0]))["verdict"] == "not certified"
 
 
 @pytest.mark.parametrize(
@@ -157,6 +174,13 @@ def test_primal_gate(violation: float, verdict: str, equality: bool) -> None:
     assert result["verdict"] == verdict
     assert result["primal_viol"] == violation
     assert S.certify_convex(prob, np.array([-violation]))["verdict"] == CONVEX[verdict]
+    mfcq = S.certify_mfcq(prob, np.array([-violation]))
+    assert mfcq["verdict"] == CONVEX[verdict]
+    if verdict == "accepted":
+        # One pin leaves no free direction; with no active inequality the
+        # margin is vacuous. One active inequality row is raised by d = 1.
+        assert mfcq["equality_independent"]
+        assert mfcq["t_star"] == dict.fromkeys(ALL_PASS, np.inf if equality else 1.0)
 
 
 def test_equality_pins_and_both_bound_signs() -> None:
@@ -181,6 +205,25 @@ def test_equality_pins_and_both_bound_signs() -> None:
         assert_allclose(row["lambda_eq"], [-2], atol=1e-14)
         assert_allclose(row["mu_ineq"], [3, 4], atol=1e-14)
     assert S.certify_convex(prob, np.array([1.0, 0.0, 1.0]))["verdict"] == "certified"
+    # d = (0, 1, -1) keeps the pin and raises both active rows.
+    mfcq = S.certify_mfcq(prob, np.array([1.0, 0.0, 1.0]))
+    assert mfcq["verdict"] == "certified"
+    assert (mfcq["equality_rank"], mfcq["equality_independent"]) == (1, True)
+    assert_allclose(list(mfcq["t_star"].values()), 1.0, rtol=0, atol=1e-12)
+    for row in mfcq["mfcq"].values():
+        assert row["direction"][0] == pytest.approx(0.0, abs=1e-15)
+
+    # The same pin stated twice: the residual gates pass with any split of its
+    # multiplier, but the equality gradients are dependent.
+    twice = replace(prob, C=np.vstack([prob.C, prob.C]), d=np.ones(2))
+    out = S.accept(twice, np.array([1.0, 0.0, 1.0]))
+    assert out["strict"]["verdict"] == "inconclusive"
+    assert out["convex"]["verdict"] == "certified"
+    assert out["mfcq"]["residual_pass"] == ALL_PASS
+    assert out["mfcq"]["verdict"] == "not certified"
+    assert out["mfcq"]["reasons"] == [
+        "equality and pin gradients are linearly dependent"
+    ]
 
 
 def test_complementarity_uses_sum_not_maximum() -> None:
@@ -273,6 +316,10 @@ def test_nonlinear_scale_uses_common_anchor() -> None:
         "verdict": "out of class",
         "reasons": ["nonlinear constraint rows"],
     }
+    # Nonlinear rows are in the MFCQ class. The row gradient 2 at θ = 1, over
+    # its anchor scale 4, is the margin.
+    assert out["mfcq"]["verdict"] == "certified"
+    assert out["mfcq"]["t_star"] == dict.fromkeys(ALL_PASS, 0.5)
 
 
 @pytest.mark.parametrize(
@@ -305,12 +352,15 @@ def test_unreliable_evaluations_never_accept(fault: str) -> None:
     assert "per_threshold" not in result
     out = S.accept(altered, np.array([1.0, 2.0]))
     assert not out["accepted"]
-    if fault == "kink":
-        assert out["convex"]["verdict"] == "out of class"
-        assert out["convex"]["reasons"] == ["objective declared nonsmooth"]
-    else:
-        assert out["convex"]["verdict"] == "not certified"
-        assert out["convex"]["reasons"] == result["reasons"]
+    for certificate in ("convex", "mfcq"):
+        if fault == "kink":
+            assert out[certificate] == {
+                "verdict": "out of class",
+                "reasons": ["objective declared nonsmooth"],
+            }
+        else:
+            assert out[certificate]["verdict"] == "not certified"
+            assert out[certificate]["reasons"] == result["reasons"]
 
 
 def test_independent_likelihood_oracle_drives_gradient_gate() -> None:
@@ -353,6 +403,10 @@ def test_independent_likelihood_oracle_drives_gradient_gate() -> None:
         "verdict": "out of class",
         "reasons": ["base distribution 'normal', not exponential"],
     }
+    # A smooth base is in the MFCQ class; the residual gates refuse the point.
+    mfcq = S.certify_mfcq(prob, prob.anchor)
+    assert mfcq["verdict"] == "not certified"
+    assert mfcq["reasons"] == ["first-order gates fail at tau = 1e-08, 1e-07, 1e-06"]
 
 
 @pytest.mark.parametrize("weight", [0.0, -1.0, np.inf, np.nan])
@@ -367,9 +421,24 @@ def test_failed_bvls_is_inconclusive(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(S, "lsq_linear", failed)
     assert S.check(quadratic(), np.array([1.0, 2.0]))["verdict"] == "inconclusive"
-    convex = S.certify_convex(quadratic(), np.array([1.0, 2.0]))
-    assert convex["verdict"] == "not certified"
-    assert "multiplier/rank check raised" in convex["reasons"][0]
+    for certify in (S.certify_convex, S.certify_mfcq):
+        out = certify(quadratic(), np.array([1.0, 2.0]))
+        assert out["verdict"] == "not certified"
+        assert "multiplier/rank check raised" in out["reasons"][0]
+
+
+def test_failed_mfcq_lp_is_not_certified(monkeypatch: pytest.MonkeyPatch) -> None:
+    def failed(*args: object, **kwargs: object) -> OptimizeResult:
+        return OptimizeResult(status=4, x=None, fun=None)
+
+    monkeypatch.setattr(S, "linprog", failed)
+    out = S.accept(quadratic(), np.array([1.0, 2.0]))
+    assert out["strict"]["verdict"] == "accepted"  # strict acceptance stands
+    mfcq = out["mfcq"]
+    assert mfcq["verdict"] == "not certified"
+    assert all(np.isnan(t) for t in mfcq["t_star"].values())
+    assert {row["lp_status"] for row in mfcq["mfcq"].values()} == {4}
+    assert mfcq["reasons"] == ["MFCQ margin t* < 0.001 at tau = 1e-08, 1e-07, 1e-06"]
 
 
 @pytest.mark.parametrize(
@@ -397,6 +466,10 @@ def test_unconstrained_stationarity_gate(slope: float, verdict: str) -> None:
         r["n_active"] == 0 and r["regular"] for r in result["per_threshold"].values()
     )
     assert S.certify_convex(prob, np.zeros(1))["verdict"] == CONVEX[verdict]
+    # With no active row, MFCQ holds vacuously.
+    mfcq = S.certify_mfcq(prob, np.zeros(1))
+    assert mfcq["verdict"] == CONVEX[verdict]
+    assert mfcq["t_star"] == dict.fromkeys(ALL_PASS, np.inf)
 
 
 def test_failed_constraint_qualification_is_inconclusive() -> None:
@@ -423,6 +496,14 @@ def test_failed_constraint_qualification_is_inconclusive() -> None:
     assert result["verdict"] == "inconclusive"
     assert result["stationarity"] == 1
     assert S.certify_convex(prob, np.zeros(2))["verdict"] == "out of class"
+    # The active gradients (0, -1) and (0, 1) admit no direction raising both.
+    mfcq = S.certify_mfcq(prob, np.zeros(2))
+    assert mfcq["verdict"] == "not certified"
+    assert mfcq["t_star"] == dict.fromkeys(ALL_PASS, 0.0)
+    assert mfcq["reasons"] == [
+        "first-order gates fail at tau = 1e-08, 1e-07, 1e-06",
+        "MFCQ margin t* < 0.001 at tau = 1e-08, 1e-07, 1e-06",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -479,16 +560,20 @@ def test_same_rank_defect_off_the_optimum_is_not_certified() -> None:
     assert not out["accepted"]
 
 
-def test_failed_cq_singleton_is_out_of_class() -> None:
-    # Report adversary 3: min x subject to x² <= 0. The feasible set is {0}, so 0
-    # is optimal, but the active gradient vanishes and no KKT multiplier exists.
+def singleton() -> S.Problem:
+    """Report adversary 3: min x subject to x² <= 0.
+
+    The feasible set is {0}, so 0 is optimal, but the active gradient vanishes
+    and no KKT multiplier exists. The row is normalised by 2 at the anchor 1.
+    """
+
     def linear(t: S.Arr) -> tuple[float, S.Arr]:
         return float(t[0]), np.ones(1)
 
     def nonlinear(t: S.Arr) -> tuple[S.Arr, S.Arr]:
         return -(t**2), (-2 * t).reshape(1, 1)
 
-    prob = S.Problem(
+    return S.Problem(
         1.0,
         linear,
         linear,
@@ -500,7 +585,10 @@ def test_failed_cq_singleton_is_out_of_class() -> None:
         nl=nonlinear,
         definition=S.Quadratic(np.zeros((1, 1))),
     )
-    out = S.accept(prob, np.zeros(1))
+
+
+def test_failed_cq_singleton_is_out_of_class() -> None:
+    out = S.accept(singleton(), np.zeros(1))
     assert out["strict"]["verdict"] == "inconclusive"
     assert out["convex"] == {
         "verdict": "out of class",
@@ -534,6 +622,12 @@ def test_class_is_read_from_the_definition_whatever_the_residuals(
     assert out["strict"]["verdict"] == "accepted"
     assert out["convex"] == {"verdict": "out of class", "reasons": [reason]}
     assert out["accepted"]
+    if definition is None:
+        assert out["mfcq"] == {"verdict": "out of class", "reasons": [reason]}
+    else:
+        # A smooth saddle is a first-order point: the MFCQ certificate is
+        # first-order evidence and claims no minimum (ADR 0011, Decision 5).
+        assert out["mfcq"]["verdict"] == "certified"
 
 
 @pytest.mark.parametrize(
@@ -547,6 +641,157 @@ def test_class_is_read_from_the_definition_whatever_the_residuals(
 def test_definition_must_match_the_coefficients(definition: S.Definition) -> None:
     with pytest.raises(ValueError, match="definition"):
         replace(quadratic(), definition=definition)
+
+
+# ---------------------------------------------------------------------------
+# MFCQ certificate (ADR 0011): calibration adversaries and class
+# ---------------------------------------------------------------------------
+
+MARGIN_FAILS = "MFCQ margin t* < 0.001 at tau = 1e-08, 1e-07, 1e-06"
+RESIDUALS_FAIL = "first-order gates fail at tau = 1e-08, 1e-07, 1e-06"
+
+
+def test_mfcq_duplicate_active_rows_at_the_optimum_are_certified() -> None:
+    out = S.accept(duplicate_rows(), np.zeros(2))
+    assert out["strict"]["verdict"] == "inconclusive"
+    mfcq = out["mfcq"]
+    assert (mfcq["verdict"], mfcq["reasons"]) == ("certified", [])
+    # d = (1, 0) raises both copies of x >= 0 by their full normalised length.
+    assert mfcq["t_star"] == dict.fromkeys(ALL_PASS, 1.0)
+
+
+def test_mfcq_same_rank_defect_off_the_optimum_is_not_certified() -> None:
+    out = S.accept(duplicate_rows(), np.array([0.0, 1.0]))
+    mfcq = out["mfcq"]
+    # MFCQ holds as at the optimum; the residual gates refuse the point.
+    assert mfcq["t_star"] == dict.fromkeys(ALL_PASS, 1.0)
+    assert (mfcq["verdict"], mfcq["reasons"]) == ("not certified", [RESIDUALS_FAIL])
+    assert not out["accepted"]
+
+
+def test_mfcq_failed_cq_singleton_is_not_certified() -> None:
+    mfcq = S.certify_mfcq(singleton(), np.zeros(1))
+    assert mfcq["verdict"] == "not certified"
+    assert mfcq["t_star"] == dict.fromkeys(ALL_PASS, 0.0)
+    assert mfcq["reasons"] == [RESIDUALS_FAIL, MARGIN_FAILS]
+
+
+def test_mfcq_opposing_rows_fail_on_the_margin_alone() -> None:
+    # x >= 0 and -x >= 0 state x = 0 as two inequalities. At the optimum of
+    # (x + 1)² + y², G = (2, 0) is met by any μ1 - μ2 = 2, an unbounded
+    # multiplier set, and no direction raises both rows.
+    prob = replace(duplicate_rows(), A=np.array([[1.0, 0.0], [-1.0, 0.0]]))
+    out = S.accept(prob, np.zeros(2))
+    assert out["strict"]["verdict"] == "inconclusive"
+    assert out["convex"]["verdict"] == "certified"  # convexity needs no CQ
+    mfcq = out["mfcq"]
+    assert mfcq["residual_pass"] == ALL_PASS
+    assert all(t <= 0 for t in mfcq["t_star"].values())
+    assert (mfcq["verdict"], mfcq["reasons"]) == ("not certified", [MARGIN_FAILS])
+    assert out["accepted"]
+
+
+def test_mfcq_vanishing_margin_on_a_full_rank_row_is_not_certified() -> None:
+    # At x = -1e-6, inside the primal tolerance of the singleton, the active
+    # gradient is 1e-6 after normalisation. The strict rank rule is relative to
+    # the largest singular value, so the single row is regular, and the
+    # multiplier 1e6 passes every residual gate. The margin is the gradient
+    # itself, and the floor refuses it: Σμ <= (‖G‖₁ + ‖r‖₁) / t* = 1e6.
+    out = S.accept(singleton(), np.array([-1e-6]))
+    assert out["strict"]["verdict"] == "accepted"
+    for row in out["strict"]["per_threshold"].values():
+        assert_allclose(row["mu_ineq"], [1e6], rtol=1e-9)
+    mfcq = out["mfcq"]
+    assert mfcq["residual_pass"] == ALL_PASS
+    assert_allclose(list(mfcq["t_star"].values()), 1e-6, rtol=1e-9)
+    assert (mfcq["verdict"], mfcq["reasons"]) == ("not certified", [MARGIN_FAILS])
+
+
+def oracle_problem(
+    definition: O.Design | O.InteractionDesign | O.OrdinalDesign,
+    F: O.Objective,
+    A: S.Arr,
+    anchor: S.Arr,
+) -> S.Problem:
+    """The oracle as both objectives: a class test needs no library."""
+    W = definition.W
+
+    def objective(t: S.Arr) -> tuple[float, S.Arr]:
+        return float(np.real(F(t))) * W, O.grad_complex_step(F, t) * W
+
+    return S.Problem(
+        W,
+        objective,
+        objective,
+        A,
+        np.zeros(len(A)),
+        np.zeros((0, anchor.size)),
+        np.zeros(0),
+        anchor,
+        definition=definition,
+    )
+
+
+@pytest.mark.parametrize(
+    "kind,theta0,weight,on_kink",
+    [
+        ("exact", 0.0, 1.0, True),
+        ("exact", -2e-9, 1.0, True),  # |h| within 1e-8 of the kink
+        ("exact", 1e-6, 1.0, False),
+        ("exact", 0.0, 0.0, False),  # a zero-weight row contributes nothing
+        ("right", 0.0, 1.0, False),  # censored Laplace terms are C¹ at h = 0
+        ("interaction", 0.0, 1.0, True),
+    ],
+)
+def test_mfcq_laplace_row_on_the_kink_is_out_of_class(
+    kind: str, theta0: float, weight: float, on_kink: bool
+) -> None:
+    y = np.array([0.0, 0.3, 0.5, 0.7, 0.9])
+    w = np.array([weight, 1.0, 1.0, 1.0, 1.0])
+    prob: S.Problem
+    if kind == "interaction":
+        a, ad = O.bernstein(y, 1, (0.0, 1.0))
+        bx, _ = O.bernstein(np.linspace(0.1, 0.9, 5), 1, (0.0, 1.0))
+        inter = O.InteractionDesign("laplace", a, ad, bx, weights=w)
+        A = np.kron([[-1.0, 1.0]], np.eye(2))
+        prob = oracle_problem(inter, inter.F, A, np.ones(4))
+        theta = np.array([theta0, theta0, 1.0, 1.0])  # h = θ0 (1 - y) + y
+    else:
+        exact, upper = y.copy(), y.copy()
+        if kind == "right":
+            exact[0], upper[0] = np.nan, np.inf
+        d = O.Design("laplace", 1, (0.0, 1.0), exact, y, upper, weights=w)
+
+        def F(t: O.CArr) -> O.Scalar:
+            return O.mean_nll(d, t)
+
+        prob = oracle_problem(d, F, np.array([[-1.0, 1.0]]), np.ones(2))
+        theta = np.array([theta0, 1.0])  # h = θ0 (1 - y) + y
+    out = S.certify_mfcq(prob, theta)
+    if on_kink:
+        assert out == {
+            "verdict": "out of class",
+            "reasons": [
+                "1 positive-weight exact Laplace rows have |h| <= 1e-08: "
+                "on the h = 0 kink"
+            ],
+        }
+    else:
+        assert out["verdict"] != "out of class", out
+
+
+@pytest.mark.parametrize("link", ["logistic", "exponential"])
+def test_mfcq_exponential_ordinal_cutpoints_are_out_of_class(link: str) -> None:
+    d = O.OrdinalDesign(link, 3, np.array([1, 2, 3, 2, 1, 3, 2]))
+    prob = oracle_problem(d, d.F, np.array([[-1.0, 1.0]]), np.array([0.5, 1.0]))
+    out = S.certify_mfcq(prob, np.array([-0.5, 0.5]))
+    if link == "exponential":
+        assert out == {
+            "verdict": "out of class",
+            "reasons": ["exponential ordinal cutpoints have no support row"],
+        }
+    else:
+        assert out["verdict"] != "out of class", out
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +892,10 @@ def test_offset_support_optimum_is_certified() -> None:
     assert out["convex"]["min_observation_h"] == pytest.approx(
         SUPPORT_Y.min() / SUPPORT_Y.mean(), rel=1e-12
     )
+    # Only the support rows are active, normalised by 1 + |x_i|. The margin
+    # balances the extreme covariates: d = (1, 0, 1/11) gives (1 - 1/11)/2.
+    assert out["mfcq"]["verdict"] == "certified"
+    assert_allclose(list(out["mfcq"]["t_star"].values()), 5 / 11, rtol=1e-9)
     assert out["accepted"]
 
 
@@ -666,6 +915,8 @@ def test_offset_support_perturbed_feasible_point_is_not_certified(move: str) -> 
     )
     assert out["convex"]["verdict"] == "not certified"
     assert out["convex"]["residual_pass"] == dict.fromkeys(ALL_PASS, False)
+    assert out["mfcq"]["verdict"] == "not certified"
+    assert out["mfcq"]["reasons"] == [RESIDUALS_FAIL]
     assert not out["accepted"]
 
 
@@ -720,19 +971,23 @@ def test_out_of_class_designs_whatever_the_residuals(kind: str) -> None:
     assert out["strict"]["verdict"] == "accepted", out["strict"]
     assert out["convex"] == {"verdict": "out of class", "reasons": [reason]}
     assert out["accepted"]  # strict acceptance stands on its own
+    # Scaling, interval censoring and truncation keep the objective smooth.
+    assert out["mfcq"]["verdict"] == "certified", out["mfcq"]
 
 
 @pytest.mark.parametrize(
-    "y0,kind,verdict",
+    "y0,kind,verdict,mfcq",
     [
-        (0.0, "exact", "out of class"),
-        (2e-9, "exact", "out of class"),  # h within 1e-8 of the kink
-        (1e-6, "exact", "certified"),
-        (0.0, "right", "out of class"),
+        # The exact-row term -h is smooth: only the convex class excludes it.
+        (0.0, "exact", "out of class", "certified"),
+        (2e-9, "exact", "out of class", "certified"),  # h within 1e-8 of the kink
+        (1e-6, "exact", "certified", "certified"),
+        # In class through the feasible-side derivative; not the optimum here.
+        (0.0, "right", "out of class", "not certified"),
     ],
 )
 def test_observation_on_the_kink_is_out_of_class(
-    y0: float, kind: str, verdict: str
+    y0: float, kind: str, verdict: str, mfcq: str
 ) -> None:
     y = np.array([y0, 0.3, 0.5, 0.7, 0.9])
     exact = y.copy()
@@ -757,6 +1012,7 @@ def test_observation_on_the_kink_is_out_of_class(
             "1 positive-weight observations have h <= 1e-08: on the h = 0 kink "
             "or outside the support"
         ]
+    assert out["mfcq"]["verdict"] == mfcq, out["mfcq"]
 
 
 @pytest.mark.parametrize("weights", ["zero", "negative"])
@@ -767,15 +1023,18 @@ def test_weights_enter_the_class(weights: str) -> None:
     prob = library_problem(d, y, CensoringType.NONE, *unconditional_rows(2))
     theta = np.array([0.0, 1 / y[1:].mean()])
     out = S.certify_convex(prob, theta)
+    mfcq = S.certify_mfcq(prob, theta)
     if weights == "zero":
         # The zero-weight row on the kink contributes nothing to the objective.
         assert out["verdict"] == "certified"
         assert out["min_observation_h"] == pytest.approx(0.3 / y[1:].mean())
+        assert mfcq["verdict"] == "certified"
     else:
-        assert out == {
-            "verdict": "out of class",
-            "reasons": ["weights are not finite and nonnegative"],
-        }
+        for verdict in (out, mfcq):
+            assert verdict == {
+                "verdict": "out of class",
+                "reasons": ["weights are not finite and nonnegative"],
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -894,6 +1153,9 @@ def test_frozen_sparse_support_points_are_not_certified(record: dict[str, Any]) 
     assert out["strict"]["verdict"] == record["original_gate"]["verdict"]
     assert out["convex"]["verdict"] == "not certified"
     assert out["convex"]["min_observation_h"] > S.KINK_BAND
+    # Their residual gates fail somewhere, whatever the margin.
+    assert out["mfcq"]["verdict"] == "not certified"
+    assert out["mfcq"]["reasons"][0].startswith("first-order gates fail at tau =")
     assert not out["accepted"]
 
 
@@ -912,6 +1174,7 @@ def test_threshold_sensitive_frozen_shift_point() -> None:
         "1e-06": True,
     }
     assert out["convex"]["reasons"] == ["first-order gates fail at tau = 1e-08"]
+    assert out["mfcq"]["reasons"] == ["first-order gates fail at tau = 1e-08"]
     stationarity = out["strict"]["per_threshold"]["1e-08"]["stationarity"]
     assert stationarity == pytest.approx(0.8131193221716082, rel=1e-9)
 
@@ -1023,3 +1286,45 @@ def test_nonzero_offset_exponential_interval_points_agree_with_the_oracle() -> N
     assert vertex == 56
     assert verdicts == {"inconclusive": 56, "rejected": 1}
     assert kink_rows > 0  # the replay reaches lower endpoints at h <= 0
+
+
+# MFCQ margin at the common vertex, per design, to the four digits of
+# research/degenerate-support-mle/structure (fact 1).
+VERTEX_T_STAR = {
+    "coverage_interval_shift_False_offset_-0.2": 0.8218,
+    "coverage_interval_shift_False_offset_+0.2": 1.0,
+    "coverage_interval_shift_True_offset_-0.2": 0.8475,
+    "coverage_interval_shift_True_offset_+0.2": 1.0,
+}
+
+
+def test_nonzero_offset_exponential_interval_points_are_mfcq_certified() -> None:
+    """ADR 0011, Decision 7: the umbrella's re-measurement completion item.
+
+    Every returned point at the common vertex is certified, with the margin
+    the research measured, and the rejected trust-constr point is not.
+    """
+    problems = exp_offset_problems()
+    verdicts: Counter[str] = Counter()
+    for record in exp_offset_returned():
+        key = (record["case"], record["solver"], record["start"])
+        _, prob = problems[record["case"]]
+        out = S.accept(prob, np.array(record["theta"]))
+        mfcq = out["mfcq"]
+        if out["strict"]["verdict"] == "rejected":
+            assert (mfcq["verdict"], mfcq["reasons"]) == (
+                "not certified",
+                [RESIDUALS_FAIL],
+            ), key
+            assert not out["accepted"]
+        else:
+            assert out["strict"]["reasons"] == [
+                "rank-deficient or rank-sensitive active Jacobian"
+            ], key
+            assert out["convex"]["verdict"] == "out of class", key
+            assert (mfcq["verdict"], mfcq["reasons"]) == ("certified", []), key
+            for t_star in mfcq["t_star"].values():
+                assert t_star == pytest.approx(VERTEX_T_STAR[key[0]], abs=5e-5), key
+            assert out["accepted"]
+        verdicts[mfcq["verdict"]] += 1
+    assert verdicts == {"certified": 56, "not certified": 1}

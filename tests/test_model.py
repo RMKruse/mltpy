@@ -1673,6 +1673,7 @@ def test_integration_r_reference_new_distributions(name, stem, theta_rtol, theta
         checked = out["strict"]
         assert checked["verdict"] == "accepted", checked
         assert out["convex"]["verdict"] == "certified", out["convex"]  # ADR 0009
+        assert out["mfcq"]["verdict"] == "certified", out["mfcq"]  # ADR 0011
 
 
 # ---------------------------------------------------------------------------
