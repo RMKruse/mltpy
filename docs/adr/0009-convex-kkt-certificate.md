@@ -92,3 +92,10 @@ this certificate's is `certified`, or the MFCQ certificate's is `certified`.
 This certificate's class, gates and verdicts are unchanged. The
 nonzero-offset exponential interval designs stay out of its class, and their
 acceptance goes through the MFCQ certificate.
+
+## Amendment (2026-11-30, [#227](https://github.com/RMKruse/mltpy/issues/227))
+
+[ADR 0015](0015-mfcq-library-gate.md) resolves Decision 5: the library gate
+does not issue this certificate. It accepts MFCQ instead, which covers every
+point this certificate certifies on the measured corpus. This certificate
+stays test-only; its class, gates and verdicts are unchanged.

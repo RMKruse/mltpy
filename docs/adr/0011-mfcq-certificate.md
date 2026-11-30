@@ -156,3 +156,14 @@ Decision 7 requires, the four designs' 56 returned vertex points come out
 still reports `converged=False`. Details, the calibration table and the
 corpus record are in the implementation notes, "Test-side acceptance", and in
 `research/mfcq-certificate/`.
+
+## Amendment (2026-11-30, [#227](https://github.com/RMKruse/mltpy/issues/227)) — library adoption
+
+[ADR 0015](0015-mfcq-library-gate.md) supersedes Decision 6. The library gate
+accepts MFCQ, with the same margin, as a second constraint qualification
+beside full rank. A point it passes through MFCQ is `verified`, with
+`converged=True`. The test-side certificate is unchanged: its class, gates and
+floor stay as they are, and it remains the independent check. Once
+[Library gate verifies rank-deficient fits under MFCQ](https://github.com/RMKruse/mltpy/issues/247)
+lands, the four designs of Decision 7 are expected to report
+`converged=True`.

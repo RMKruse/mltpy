@@ -11,9 +11,18 @@ _Avoid_: Verified convergence
 
 **Verified first-order convergence**:
 The returned point passes all applicable smooth feasibility, stationarity,
-multiplier-sign and complementarity checks, with inconclusive checks excluded.
-This is neither full audit acceptance nor a claim of local or global optimality.
+multiplier-sign and complementarity checks at every activity threshold, and its
+active rows meet a constraint qualification at every threshold, with
+inconclusive checks excluded. This is neither full audit acceptance nor a claim
+of local or global optimality.
 _Avoid_: Raw solver success, accepted solution
+
+**Constraint qualification**:
+The regularity of the active rows that lets first-order checks count as
+evidence: either the active rows have full rank (LICQ), or they satisfy the
+Mangasarian–Fromovitz condition with a calibrated margin (MFCQ), in either case
+at every activity threshold. Dependent active rows alone do not void it.
+_Avoid_: Full rank (as a synonym), regularity (unqualified)
 
 **Accepted solution**:
 A fitted point that passes the applicable independent model, evaluation and
@@ -126,8 +135,9 @@ original row at every activity threshold, where the active rows satisfy the
 Mangasarian–Fromovitz constraint qualification with a calibrated margin. The
 constraint qualification, not active-row rank, justifies it: dependent active
 rows and non-unique multipliers do not void it. Like strict acceptance it is
-first-order evidence, not a claim of local or global optimality. It can
-establish an accepted solution, not verified first-order convergence.
+first-order evidence, not a claim of local or global optimality. The library
+gate accepts the same evidence as verified first-order convergence; the
+test-side certificate is its independent check.
 _Avoid_: Rank-aware certificate, relaxed checker
 
 **Fixed coefficient**:
