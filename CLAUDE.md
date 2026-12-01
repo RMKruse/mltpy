@@ -125,6 +125,16 @@ __init__.py     sole public surface
   a candidate, which competes with the attempt's raw point under the restart
   ranking. That candidate is what the failure-retry stop test, the ranking and
   the search records judge; nothing is polished after selection.
+- **trust-constr barrier:** every attempt with the exact objective Hessian
+  starts at `initial_barrier_parameter = 1e-6` on `F`, whatever `tol`; BFGS
+  attempts (exponential interval censoring, interaction, an undefined start
+  NLL) keep SciPy's default (ADR 0012).
+- **trust-constr polish:** fits with observation-wise exponential support
+  rows polish each attempt whose point is usable, whatever its raw status,
+  with the auglag polish on full θ (pins as equality rows) and its candidate
+  rule. When it proposes no accepted candidate, the SLSQP refinement
+  (≤ 1000 rows) is the fallback; every other SciPy fit keeps that
+  refinement. Interaction support-row designs stay on BFGS (ADR 0012).
 - **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is

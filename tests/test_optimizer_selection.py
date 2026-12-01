@@ -12,7 +12,7 @@ from scipy.optimize import OptimizeResult
 
 import mltpy.optimizer as opt
 from mltpy._auglag import AugLagResult
-from mltpy._polish import PolishResult
+from mltpy._polish import PolishProblem, PolishResult
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.likelihood import negative_log_likelihood
 
@@ -130,7 +130,7 @@ def test_all_routes_stop_only_on_verification(
         assert result.verification["primal_violation"] <= 1e-8
 
 
-@pytest.mark.parametrize("backend", ["scipy", "auglag"])
+@pytest.mark.parametrize("backend", ["scipy", "auglag", "trust-constr"])
 @pytest.mark.parametrize(
     "before,after,after_nll,primal,accept",
     [
@@ -170,7 +170,7 @@ def test_polish_competes_under_the_same_ranking(
         if accept:
             assert result.raw_status == 2 and result.raw_success
             assert "polish raw failure" in result.message
-    else:
+    elif backend == "auglag":
         initial = AugLagResult(
             theta, 0.0, 1, 2, False, 0.0, "raw failure", np.zeros(0), np.zeros(0), 1.0
         )
@@ -180,7 +180,159 @@ def test_polish_competes_under_the_same_ranking(
         actual = result.theta
         assert result.converged is False
         assert "raw failure" in result.message
+    else:
+        # ADR 0012: trust-constr's active-set polish, same rule and allowance.
+        initial = OptimizeResult(x=theta, nit=2, success=False, status=0, message="max")
+        monkeypatch.setattr(opt, "active_set_polish", lambda *a: _polish_stub(polished))
+        result = opt._polish_scipy_attempt(
+            initial,
+            _dummy_problem(1),
+            solver="trust-constr",
+            true_nll=score,
+            verification_fn=check,
+            weight_sum=1.0,
+        )
+        actual = result.x
+        assert result.nit == 2
+        if accept:
+            assert result.raw_status == 0 and result.raw_success is False
+            assert result.message.startswith("trust-constr: max; active-set polish")
+        else:
+            assert result is initial
     assert_array_equal(actual, polished if accept else theta)
+
+
+def _dummy_problem(n):
+    """A polish problem that is never evaluated (``active_set_polish`` is stubbed)."""
+    return PolishProblem(
+        fun=lambda t: (0.0, np.zeros(n)),
+        hess=lambda t: np.eye(n),
+        A=np.zeros((0, n)),
+        b=np.zeros(0),
+        C=np.zeros((0, n)),
+        d=np.zeros(0),
+    )
+
+
+def _trust_constr_raw(theta):
+    return OptimizeResult(
+        x=np.asarray(theta, dtype=np.float64),
+        nit=3,
+        success=True,
+        status=2,
+        message="xtol",
+    )
+
+
+@pytest.mark.parametrize(
+    "nll,primal", [(0.0, 2e-8), (np.inf, 0.0), (np.nan, 0.0), ("raises", 0.0)]
+)
+def test_trust_constr_polish_skips_an_unusable_raw_point(nll, primal, monkeypatch):
+    """ADR 0012, Decision 3: only a usable candidate is polished."""
+
+    def never(*args):
+        raise AssertionError("an unusable raw point must not be polished")
+
+    def score(t):
+        if nll == "raises":
+            raise opt.InfeasibleParameterError("h' <= 0")
+        return nll
+
+    monkeypatch.setattr(opt, "active_set_polish", never)
+    raw = _trust_constr_raw([0.0])
+    result = opt._polish_scipy_attempt(
+        raw,
+        _dummy_problem(1),
+        solver="trust-constr",
+        true_nll=score,
+        verification_fn=lambda t: evidence("rejected", primal),
+        weight_sum=1.0,
+    )
+    assert result is raw
+
+
+@pytest.mark.parametrize(
+    "outcome", ["not converged", "InfeasibleParameterError", "LinAlgError", "unchanged"]
+)
+def test_trust_constr_polish_without_a_candidate_keeps_the_raw_point(
+    outcome, monkeypatch
+):
+    """A non-converged or failed polish proposes nothing; θ, status and message stay."""
+
+    def polish(*args):
+        if outcome == "InfeasibleParameterError":
+            raise opt.InfeasibleParameterError("trial outside the domain")
+        if outcome == "LinAlgError":
+            raise np.linalg.LinAlgError("singular")
+        if outcome == "unchanged":
+            return _polish_stub([0.0])
+        return replace(_polish_stub([1.0]), converged=False, reason="iteration limit")
+
+    monkeypatch.setattr(opt, "active_set_polish", polish)
+    raw = _trust_constr_raw([0.0])
+    result = opt._polish_scipy_attempt(
+        raw,
+        _dummy_problem(1),
+        solver="trust-constr",
+        true_nll=lambda t: float(t[0] ** 2) - 1.0 if t[0] == 0 else -5.0,
+        verification_fn=lambda t: evidence("verified" if t[0] else "rejected"),
+        weight_sum=1.0,
+    )
+    assert result is raw
+
+
+def test_trust_constr_polish_allowance_is_the_feasibility_price(monkeypatch):
+    """Within one class the polished NLL may exceed the raw one by W·(price + 1e-12)."""
+    weight_sum, price = 50.0, 1e-6
+
+    def run(excess):
+        monkeypatch.setattr(
+            opt,
+            "active_set_polish",
+            lambda *a: replace(_polish_stub([1.0]), price=price),
+        )
+        return opt._polish_scipy_attempt(
+            _trust_constr_raw([0.0]),
+            _dummy_problem(1),
+            solver="trust-constr",
+            true_nll=lambda t: excess if t[0] else 0.0,
+            verification_fn=lambda t: evidence("inconclusive"),
+            weight_sum=weight_sum,
+        ).x
+
+    allowance = weight_sum * (price + 1e-12)
+    assert_array_equal(run(0.99 * allowance), [1.0])
+    assert_array_equal(run(1.01 * allowance), [0.0])
+
+
+def test_trust_constr_polish_restores_eliminated_pins_exactly(monkeypatch):
+    """The polish works on full θ; the free vector maps back with exact pins."""
+    pinned = 0.3
+    polished = np.array([0.5 + 1e-17, pinned + 4e-17, 1.5])
+
+    def to_full(x):
+        return np.array([x[0], pinned, x[1]])
+
+    seen = []
+
+    def polish(problem, theta0):
+        seen.append(theta0.copy())
+        return _polish_stub(polished)
+
+    monkeypatch.setattr(opt, "active_set_polish", polish)
+    result = opt._polish_scipy_attempt(
+        _trust_constr_raw([0.4, 1.4]),
+        _dummy_problem(3),
+        solver="trust-constr",
+        true_nll=lambda t: -float(t[2]),
+        verification_fn=lambda t: evidence("inconclusive"),
+        weight_sum=1.0,
+        to_full=to_full,
+        to_free=lambda t: t[[0, 2]],
+    )
+    assert_array_equal(seen[0], [0.4, pinned, 1.4])
+    assert_array_equal(result.x, polished[[0, 2]])
+    assert to_full(result.x)[1] == pinned
 
 
 def _two_point_design(interaction):
@@ -428,3 +580,74 @@ def test_frozen_audit_points_obey_current_gate(frozen_attempts, monkeypatch):
     )
     assert not result.converged
     assert result.verification["primal_violation"] <= 1e-8
+
+
+@pytest.mark.parametrize("polish", [True, False])
+def test_trust_constr_attempt_verified_by_its_polish_ends_failure_retries(
+    polish, monkeypatch
+):
+    """ADR 0012, Decision 3: the stop test judges the polished candidate.
+
+    A support-row design (exponential, one covariate): every raw trust-constr
+    point has a failed raw status. The polish runs whatever that status, and
+    the gate verifies its point, so no failure retry and no SLSQP refinement
+    runs. (Exponential shift MLEs put every support row on the floor, so the
+    real gate reports them inconclusive on rank until MFCQ is adopted, #247;
+    the gate is therefore told to verify exactly the polished point.)
+    """
+    rng = np.random.default_rng(5)
+    y = rng.uniform(0.05, 0.95, 40)
+    X = rng.uniform(-0.5, 0.5, (40, 1))
+    basis = BernsteinBasis(2, (0.0, 1.0))
+    kwargs = dict(offset=np.full(40, 0.5), base_distribution="exponential")
+    target = opt.optimize(
+        basis, y, X, config=opt.OptimizerConfig(random_state=0), **kwargs
+    ).theta
+    raw = target + 1e-3 * np.array([0.0, 1.0, 2.0, 0.0])
+    methods, polished = [], []
+    real_verify = opt.verify
+
+    def verify(theta, *args):
+        out = real_verify(theta, *args)
+        if np.array_equal(theta, target):
+            return {**out, "verdict": "verified", "reason": "test: polished point"}
+        return out
+
+    def run(fun, x0, **kw):
+        methods.append(kw["method"])
+        if kw["method"] == "slsqp":
+            raise AssertionError("no SLSQP refinement after an accepted polish")
+        return OptimizeResult(
+            x=raw.copy(), fun=0.0, nit=5, success=False, status=0, message="raw"
+        )
+
+    def polish_stub(problem, theta0):
+        polished.append(theta0.copy())
+        return _polish_stub(target)
+
+    monkeypatch.setattr(opt, "verify", verify)
+    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr(opt, "active_set_polish", polish_stub)
+    result = opt.optimize(
+        basis,
+        y,
+        X,
+        config=opt.OptimizerConfig(
+            solver="trust-constr", polish=polish, max_restarts=2, random_state=0
+        ),
+        **kwargs,
+    )
+    assert result.raw_success is False and result.raw_status == 0
+    if polish:
+        assert methods == ["trust-constr"] and result.n_restarts == 0
+        assert len(polished) == 1
+        assert_array_equal(polished[0], raw)
+        assert result.converged
+        assert_array_equal(result.theta, target)
+        assert result.solver_message.startswith("trust-constr: raw; active-set")
+        assert result.search.statuses == ("verified",)
+        assert result.search.objectives[0] == -result.log_likelihood
+    else:
+        assert methods == ["trust-constr"] * 3 and result.n_restarts == 2
+        assert not polished and not result.converged
+        assert_array_equal(result.theta, raw)

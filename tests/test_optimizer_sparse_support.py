@@ -19,31 +19,30 @@ from scipy.sparse import isspmatrix_csr
 import mltpy.optimizer as opt
 from mltpy.basis import BernsteinBasis, InteractionBasis, InterceptBasis
 from mltpy.likelihood import negative_log_likelihood
+from mltpy.variables import CensoredData, CensoringType
+
+ROUTES = [
+    "shift",
+    "scaled",
+    "scaled_offset",
+    "pinned",
+    "scaled_pinned",
+    "intercept",
+    "scale_only",
+    "empty_shift",
+    "interaction",
+    "interaction_intercept",
+]
 
 
-@pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
-@pytest.mark.parametrize("link", ["normal", "exponential"])
-@pytest.mark.parametrize(
-    "path",
-    [
-        "shift",
-        "scaled",
-        "scaled_offset",
-        "pinned",
-        "scaled_pinned",
-        "intercept",
-        "scale_only",
-        "empty_shift",
-        "interaction",
-        "interaction_intercept",
-    ],
-)
-def test_constraint_routing(
-    solver: str, link: str, path: str, monkeypatch: pytest.MonkeyPatch
+def _routing_fit(
+    path: str, link: str, solver: str, *, tol: float = 1e-8, polish: bool = False
 ) -> None:
+    """Fit the six-point routing design of ``path`` (``minimize`` is stubbed)."""
     y = np.linspace(0.1, 0.9, 6)
-    X = np.linspace(-0.5, 0.5, len(y))[:, None]
-    basis = BernsteinBasis(order=2, support=(0.0, 1.0))
+    X: S.Arr | None = np.linspace(-0.5, 0.5, len(y))[:, None]
+    shift_basis = BernsteinBasis(order=2, support=(0.0, 1.0))
+    basis: BernsteinBasis | InteractionBasis = shift_basis
     scaling = (
         X
         if path in ("scaled", "scaled_offset", "scaled_pinned", "scale_only")
@@ -62,24 +61,64 @@ def test_constraint_routing(
             if path.endswith("intercept")
             else BernsteinBasis(1, (-0.5, 0.5))
         )
-        basis = InteractionBasis(basis, xb)
+        basis = InteractionBasis(shift_basis, xb)
     pinned = path in ("pinned", "scaled_pinned")
-    sparse = (
+    opt.optimize(
+        basis,
+        y,
+        X=X,
+        scaling=scaling,
+        offset=offset,
+        base_distribution=link,
+        config=opt.OptimizerConfig(
+            solver=solver,  # type: ignore[arg-type]
+            tol=tol,
+            polish=polish,
+            max_restarts=0,
+            random_state=210,
+            fixed_params={3: 0.1} if pinned else None,
+            lower=None if path.startswith("interaction") else 0.2,
+        ),
+    )
+
+
+def _support_rows(solver: str, link: str, path: str) -> bool:
+    """Observation-wise exponential support rows on trust-constr (#210)."""
+    return (
         solver == "trust-constr"
         and link == "exponential"
         and path not in ("intercept", "scale_only", "empty_shift")
     )
+
+
+@pytest.mark.parametrize("tol", [1e-8, 1e-12])
+@pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
+@pytest.mark.parametrize("link", ["normal", "exponential"])
+@pytest.mark.parametrize("path", ROUTES)
+def test_constraint_routing(
+    tol: float, solver: str, link: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Options and constraint representation of every SciPy route.
+
+    Exact-Hessian trust-constr attempts (every shift path here) start at the
+    fixed initial barrier 1e-6 whatever ``tol`` (ADR 0012, Decision 1);
+    interaction trust-constr runs on BFGS and takes SciPy's default.
+    """
+    sparse = _support_rows(solver, link, path)
     calls = []
 
     # SciPy's heterogeneous kwargs include callbacks, constraints and options.
     def inspect(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
         calls.append(kwargs)
         options = kwargs["options"]
-        expected = {"maxiter": 1000, "ftol" if solver == "slsqp" else "gtol": 1e-8}
+        expected = {"maxiter": 1000, "ftol" if solver == "slsqp" else "gtol": tol}
         if solver == "trust-constr":
-            expected["xtol"] = 1e-8
+            expected["xtol"] = tol
         if solver == "trust-constr" and not path.startswith("interaction"):
-            expected["initial_barrier_parameter"] = 1e-8
+            assert kwargs["hess"] is not None
+            expected["initial_barrier_parameter"] = 1e-6
+        elif solver == "trust-constr":
+            assert kwargs.get("hess") is None
         if sparse:
             expected.update(
                 sparse_jacobian=True, factorization_method="AugmentedSystem"
@@ -99,7 +138,7 @@ def test_constraint_routing(
                     [(c.fun(x0 + e) - c.fun(x0 - e)) / (2 * eps) for e in eye]
                 )
                 assert_allclose(dense, fd, atol=1e-9, rtol=1e-9)
-                assert np.asarray(c.hess(x0, np.ones(len(y)))).shape == (
+                assert np.asarray(c.hess(x0, np.ones(6))).shape == (
                     len(x0),
                     len(x0),
                 )
@@ -108,24 +147,58 @@ def test_constraint_routing(
         return OptimizeResult(x=x0, success=True, nit=0, message="routing test")
 
     monkeypatch.setattr(opt, "minimize", inspect)
-    opt.optimize(
-        basis,
-        y,
-        X=X,
-        scaling=scaling,
-        offset=offset,
-        base_distribution=link,
-        config=opt.OptimizerConfig(
-            solver=solver,
-            tol=1e-8,
-            polish=False,
-            max_restarts=0,
-            random_state=210,
-            fixed_params={3: 0.1} if pinned else None,
-            lower=None if path.startswith("interaction") else 0.2,
-        ),
-    )
+    _routing_fit(path, link, solver, tol=tol)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("polish_outcome", ["accepted", "declined"])
+@pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
+@pytest.mark.parametrize("link", ["normal", "exponential"])
+@pytest.mark.parametrize("path", ROUTES)
+def test_refinement_routing(
+    polish_outcome: str,
+    solver: str,
+    link: str,
+    path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Which refinement each SciPy route runs (ADR 0012, Decision 2, amended).
+
+    Support-row trust-constr attempts run the active-set polish first, on full
+    θ with every pin as an equality row and the scaled support rows as the
+    nonlinear block. Only when it proposes no accepted candidate does the
+    SLSQP refinement run. Every other route runs the SLSQP refinement and
+    never the active-set polish.
+    """
+    support = _support_rows(solver, link, path)
+    methods: list[str] = []
+    problems: list[Any] = []
+
+    def inspect(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
+        methods.append(kwargs["method"])
+        return OptimizeResult(
+            x=x0.copy(), success=True, status=1, nit=0, message="routing test"
+        )
+
+    def polish(result: OptimizeResult, problem: Any, **kwargs: Any) -> Any:
+        problems.append(problem)
+        if polish_outcome == "declined":
+            return result
+        return OptimizeResult({**result, "message": "polished"})
+
+    monkeypatch.setattr(opt, "minimize", inspect)
+    monkeypatch.setattr(opt, "_polish_scipy_attempt", polish)
+    _routing_fit(path, link, solver, polish=True)
+    assert methods[0] == solver
+    assert len(problems) == (1 if support else 0)
+    refined = not support or polish_outcome == "declined"
+    assert methods[1:] == (["slsqp"] if refined else [])
+    if support and not path.startswith("interaction"):
+        problem = problems[0]
+        assert problem.C.shape[1] == problem.A.shape[1]
+        assert (problem.nonlinear is not None) == path.startswith("scaled")
+        pins = {int(np.flatnonzero(row)[0]) for row in problem.C}
+        assert pins == ({0, 3} if path.endswith("pinned") else {0})
 
 
 def test_sparse_options_survive_undefined_start(
@@ -160,6 +233,35 @@ def test_sparse_options_survive_undefined_start(
                 polish=False,
             ),
         )
+
+
+@pytest.mark.parametrize("tol", [1e-8, 1e-12])
+def test_exponential_interval_attempts_keep_bfgs_without_a_barrier(
+    tol: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BFGS attempts keep SciPy's default barrier (ADR 0012, Decision 1)."""
+    seen: list[dict[str, Any]] = []
+
+    def inspect(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
+        seen.append(kwargs)
+        return OptimizeResult(x=x0, success=True, status=1, nit=0, message="test")
+
+    monkeypatch.setattr(opt, "minimize", inspect)
+    mid = np.linspace(0.2, 0.8, 8)
+    opt.optimize(
+        BernsteinBasis(2, (0.0, 1.0)),
+        CensoredData.interval_censored(mid - 0.1, mid + 0.1),
+        X=np.linspace(-0.5, 0.5, len(mid))[:, None],
+        censoring=CensoringType.INTERVAL,
+        base_distribution="exponential",
+        config=opt.OptimizerConfig(
+            solver="trust-constr", tol=tol, max_restarts=0, polish=False
+        ),
+    )
+    assert len(seen) == 1
+    assert seen[0]["hess"] is None
+    assert "initial_barrier_parameter" not in seen[0]["options"]
+    assert seen[0]["options"]["gtol"] == tol
 
 
 @pytest.mark.parametrize("case", ["shift", "interaction", "reference"])
@@ -264,3 +366,204 @@ def test_dense_sparse_equivalence_passes_independent_gates(
                 atol=1e-10,
             )
     assert abs((dense.log_likelihood - sparse.log_likelihood) / len(y)) <= 1e-9
+
+
+def _all_active_exponential(
+    variant: str, n: int = 50
+) -> tuple[BernsteinBasis, S.Arr, S.Arr, S.Arr | None, S.Arr, S.Problem]:
+    """The all-active exponential designs of the #238 witness comment.
+
+    Order 6, two normal covariates, every support row active at the MLE;
+    ``variant`` adds a normal scale covariate and sets the offset (0.2 or 0).
+    Returns the basis, data and the independent checker problem.
+    """
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(n, 2))
+    Xs = None if variant == "unscaled_0.2" else rng.normal(size=(n, 1))
+    y = rng.exponential(scale=np.exp(-0.3 * X[:, 0] + 0.2 * X[:, 1]))
+    offset = np.full(n, 0.0 if variant == "scaled_0" else 0.2)
+    support = (0.0, float(y.max()) * 1.01)
+    basis = BernsteinBasis(6, support)
+    oracle = O.Design("exponential", 6, support, y, y, y, X=X, Xs=Xs, offset=offset)
+    p, q_s = 7, 0 if Xs is None else 1
+
+    def library(t: S.Arr) -> tuple[float, S.Arr]:
+        out = negative_log_likelihood(
+            t,
+            basis,
+            y,
+            X=X,
+            scaling=Xs,
+            offset=offset,
+            base_distribution="exponential",
+            gradient=True,
+        )
+        assert isinstance(out, tuple)
+        return out
+
+    def independent(t: S.Arr) -> tuple[float, S.Arr]:
+        F = lambda u: O.mean_nll(oracle, u)  # noqa: E731
+        return float(np.real(F(t))) * n, O.grad_complex_step(F, t) * n
+
+    D = np.c_[np.diff(np.eye(p), axis=0), np.zeros((p - 1, 2 + q_s))]
+    nl = None
+    A, b = D, np.zeros(p - 1)
+    if Xs is None:
+        A = np.vstack([D, np.c_[np.ones(n), np.zeros((n, p - 1)), X]])
+        b = np.r_[b, -offset]
+    else:
+        scale = Xs
+
+        def nl(t: S.Arr) -> tuple[S.Arr, S.Arr]:
+            fac = np.exp(0.5 * (scale @ t[p + 2 :]))
+            g = t[0] * fac + X @ t[p : p + 2] + offset
+            J = np.c_[fac, np.zeros((n, p - 1)), X, 0.5 * t[0] * fac[:, None] * scale]
+            return g, J
+
+    anchor = np.r_[np.linspace(0.0, 1.0, p), np.zeros(2 + q_s)]
+    problem = S.Problem(
+        n,
+        library,
+        independent,
+        A,
+        b,
+        np.zeros((0, p + 2 + q_s)),
+        np.zeros(0),
+        anchor,
+        nl=nl,
+        definition=oracle,
+    )
+    return basis, y, X, Xs, offset, problem
+
+
+@pytest.mark.parametrize("variant", ["unscaled_0.2", "scaled_0.2", "scaled_0"])
+def test_fixed_barrier_keeps_a_feasible_start_feasible(
+    variant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0012, cause 1: the initial barrier no longer follows ``tol``.
+
+    From the package start (strictly feasible with offset 0.2), the exact-
+    Hessian attempt with the old barrier ``tol = 1e-12`` ends in status 4
+    outside the support, and with no retries ``optimize`` raises. With the
+    fixed barrier 1e-6 it ends feasible, and the returned point is accepted
+    by the independent checker (#238's witness comment).
+    """
+    basis, y, X, Xs, offset, problem = _all_active_exponential(variant)
+    g0 = problem.A @ problem.anchor - problem.b
+    if problem.nl is not None:
+        g0 = np.r_[g0, problem.nl(problem.anchor)[0]]
+    assert g0.min() >= 0.0
+    if variant.endswith("0.2"):
+        assert g0[6:].min() >= 0.2  # every support row strictly feasible
+    raw: list[OptimizeResult] = []
+
+    def spy(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
+        assert_allclose(x0, problem.anchor, rtol=0, atol=0)
+        out = minimize(fun, x0, **kwargs)
+        raw.append(out)
+        return out
+
+    monkeypatch.setattr(opt, "minimize", spy)
+
+    def fit() -> opt.OptimizationResult:
+        return opt.optimize(
+            basis,
+            y,
+            X=X,
+            scaling=Xs,
+            offset=offset,
+            base_distribution="exponential",
+            config=opt.OptimizerConfig(
+                solver="trust-constr", max_restarts=0, random_state=0
+            ),
+        )
+
+    with monkeypatch.context() as old:
+        old.setattr(opt, "_TRUST_CONSTR_BARRIER", 1e-12)
+        with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
+            fit()
+    assert raw[0].status == 4 and raw[0].constr_violation > 1e-8
+    raw.clear()
+    result = fit()
+    assert raw[0].status in (1, 2) and raw[0].constr_violation == 0.0
+    assert S.accept(problem, result.theta)["accepted"]
+
+
+def test_polish_removes_interaction_barrier_bias() -> None:
+    """ADR 0012, cause 2: interaction trust-constr stops barrier-biased.
+
+    BFGS with SciPy's default barrier stops with the support rows just off
+    their boundary (stationarity about 0.4 at τ = 1e-8). The design has
+    1,006 rows, so no SLSQP refinement ran; the active-set polish inside the
+    attempt puts the rows on their boundary and the point is accepted.
+    """
+    n, order = 1000, 3
+    rng = np.random.default_rng(2)
+    x = rng.uniform(size=n)
+    y = 0.05 + 0.9 / (1 + np.exp(-((x - 0.5) + rng.logistic(size=n)) / 2))
+    X, offset = x[:, None], np.zeros(n)
+    basis = InteractionBasis(
+        BernsteinBasis(order, (0.0, 1.0)), BernsteinBasis(1, (0.0, 1.0))
+    )
+    a, ad = O.bernstein(y, order, (0.0, 1.0))
+    bx, _ = O.bernstein(x, 1, (0.0, 1.0))
+    oracle = O.InteractionDesign("exponential", a, ad, bx, offset=offset)
+    p = order + 1
+
+    def library(t: S.Arr) -> tuple[float, S.Arr]:
+        out = negative_log_likelihood(
+            t,
+            basis,
+            y,
+            X=X,
+            offset=offset,
+            base_distribution="exponential",
+            gradient=True,
+        )
+        assert isinstance(out, tuple)
+        return out
+
+    def independent(t: S.Arr) -> tuple[float, S.Arr]:
+        return float(np.real(oracle.F(t))) * n, O.grad_complex_step(oracle.F, t) * n
+
+    A = np.vstack(
+        [
+            np.kron(np.diff(np.eye(p), axis=0), np.eye(2)),
+            np.c_[bx, np.zeros((n, 2 * p - 2))],
+        ]
+    )
+    problem = S.Problem(
+        n,
+        library,
+        independent,
+        A,
+        np.r_[np.zeros(len(A) - n), -offset],
+        np.zeros((0, 2 * p)),
+        np.zeros(0),
+        np.repeat(np.linspace(0.0, 1.0, p), 2),
+        definition=oracle,
+    )
+
+    def fit(polish: bool) -> opt.OptimizationResult:
+        return opt.optimize(
+            basis,
+            y,
+            X=X,
+            offset=offset,
+            base_distribution="exponential",
+            config=opt.OptimizerConfig(
+                solver="trust-constr", max_restarts=0, random_state=0, polish=polish
+            ),
+        )
+
+    raw, polished = fit(False), fit(True)
+    raw_out = S.accept(problem, raw.theta)
+    assert not raw_out["accepted"]
+    assert raw_out["strict"]["per_threshold"]["1e-08"]["stationarity"] > 0.1
+    out = S.accept(problem, polished.theta)
+    assert out["accepted"], out
+    assert polished.raw_status == raw.raw_status
+    assert polished.solver_message.startswith(f"trust-constr: {raw.solver_message}; ")
+    assert "active-set polish" in polished.solver_message
+    assert np.max(np.abs(polished.theta - raw.theta)) < 1e-5
+    assert polished.log_likelihood >= raw.log_likelihood

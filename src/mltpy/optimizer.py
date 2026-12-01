@@ -20,6 +20,7 @@ from numpy.typing import NDArray
 from scipy.optimize import (
     LinearConstraint,
     NonlinearConstraint,
+    OptimizeResult,
     minimize,
 )
 from scipy.sparse import csr_matrix, issparse
@@ -81,9 +82,15 @@ from mltpy.variables import CensoredData, CensoringType
 _INFEASIBLE_NLL = 1e10
 
 # Round-off allowance, per unit weight, when a polished candidate's original NLL
-# is compared with auglag's (ADR 0008). Far below the 1e-4 per unit weight at
-# which verified objectives count as distinct.
+# is compared with the raw attempt's (ADR 0008). Far below the 1e-4 per unit
+# weight at which verified objectives count as distinct.
 _POLISH_NLL_TOL = 1e-12
+
+# Initial barrier of every trust-constr attempt with the exact objective
+# Hessian, on F's scale and independent of ``tol`` (ADR 0012, Decision 1).
+# Empirical: the smallest tested value at which no frozen feasible start of
+# the #210 corpus loses feasibility.
+_TRUST_CONSTR_BARRIER = 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -104,10 +111,13 @@ class OptimizerConfig:
         and trust-constr remain opt-in alternatives — SLSQP is faster on
         easy problems, trust-constr handles ill-conditioned ones better.
     max_iter:
-        Maximum number of iterations per SciPy attempt, including polish.
+        Maximum number of iterations per SciPy attempt, including the SLSQP
+        refinement (see ``polish``).
     tol:
         Convergence tolerance.  Mapped to ``ftol`` (SLSQP) or ``gtol``
-        and ``xtol`` (trust-constr). Default ``1e-12``. All backends minimise
+        and ``xtol`` (trust-constr). Default ``1e-12``. It does not set
+        trust-constr's initial barrier, which is ``1e-6`` on ``F`` whenever
+        the exact Hessian is used (ADR 0012). All backends minimise
         ``F = NLL / sum(weights)``
         (``NLL / n`` without weights), with gradient and Hessian on that scale.
         SLSQP's ``ftol`` now applies to ``F``, rather than the historical
@@ -168,12 +178,19 @@ class OptimizerConfig:
         their boundaries. The attempt's candidate, its raw point or its
         accepted polish, is what the failure-retry stop test, the restart
         ranking and :attr:`OptimizationResult.search` judge, so an attempt
-        that only the polish verifies ends the failure retries. For SLSQP and
-        trust-constr, refine a raw success with a fresh SLSQP solve within
-        the attempt's remaining ``max_iter`` budget. Accept only a finite,
-        feasible result with non-increasing original NLL. Iterations include
-        rejected refinements; messages retain both solver stages on acceptance.
-        Fits with more than 1000 constraint rows skip the dense refinement.
+        that only the polish verifies ends the failure retries.
+        trust-constr fits with observation-wise exponential support rows
+        (a covariate shift block, scaled support rows or an
+        :class:`~mltpy.basis.InteractionBasis`) get the same polish
+        inside each attempt whose point is finite and feasible, whatever
+        the raw status, under the same candidate rule (ADR 0012).
+        For SLSQP, the other trust-constr fits, and a support-row attempt
+        whose polish proposes no accepted candidate, refine a raw success
+        with a fresh SLSQP solve within the attempt's remaining ``max_iter``
+        budget. Accept only a finite, feasible result with non-increasing
+        original NLL. Iterations include rejected refinements; messages
+        retain both solver stages on acceptance. Fits with more than 1000
+        constraint rows skip the dense refinement.
     fixed_params:
         Optional ``{index: value}`` mapping that pins arbitrary entries of
         the full parameter vector ``[theta_b | beta | gamma]`` at the given
@@ -954,6 +971,175 @@ def _scipy_polish(
         return polished
     except (InfeasibleParameterError, LinAlgError):
         return result
+
+
+# Errors that make a candidate unscorable: :func:`_restart_loop` ranks such a
+# point as unusable.
+_SCORING_ERRORS = (InfeasibleParameterError, FloatingPointError, LinAlgError)
+
+
+def _polish_competes(
+    before: tuple[int, float],
+    theta_polished: NDArray[np.float64],
+    true_nll: Callable[[NDArray[np.float64]], float],
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
+    nll_allowance: float,
+) -> bool:
+    """Whether a converged polish replaces its attempt's raw point.
+
+    ADR 0008, Decision 3, on every solver that polishes on the active set.
+    ``before`` is the raw point's :func:`_candidate_rank`. A polished θ in a
+    better class (verified over finite and feasible) wins, and an unusable,
+    unscorable or worse-class one never does. Within one class its original
+    NLL may exceed the raw point's by at most ``nll_allowance``.
+    """
+    try:
+        rank = _candidate_rank(
+            true_nll(theta_polished), verification_fn(theta_polished)
+        )
+    except _SCORING_ERRORS:
+        return False
+    if rank[0] == 2 or rank[0] > before[0]:
+        return False
+    return not (rank[0] == before[0] and rank[1] > before[1] + nll_allowance)
+
+
+def _identity(theta: NDArray[np.float64]) -> NDArray[np.float64]:
+    return theta
+
+
+def _polish_scipy_attempt(
+    result: Any,
+    problem: PolishProblem,
+    *,
+    solver: str,
+    true_nll: Callable[[NDArray[np.float64]], float],
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
+    weight_sum: float,
+    to_full: Callable[[NDArray[np.float64]], NDArray[np.float64]] = _identity,
+    to_free: Callable[[NDArray[np.float64]], NDArray[np.float64]] = _identity,
+) -> Any:
+    """Polish one trust-constr attempt on its active set (ADR 0012).
+
+    Runs on trust-constr fits with observation-wise exponential support rows,
+    inside each attempt and so before the restart stop test, ahead of
+    :func:`_scipy_polish`. It runs whenever the attempt's point is a usable
+    candidate (finite original NLL, feasible), whatever the raw status. An
+    infeasible point is not polished: the polish cannot evaluate ``F`` there.
+    When it proposes no accepted candidate it returns ``result`` itself, and
+    the caller falls back to the SLSQP refinement (ADR 0012, amended): from a
+    point whose rows all sit well off their boundary the local Newton polish
+    can stall where a fresh SLSQP solve still converges.
+
+    ``problem`` is ADR 0008's polish problem in full-θ coordinates, with
+    ``fixed_params`` pins (which the SciPy route eliminates) as equality rows;
+    ``to_full`` lifts the solver's free vector to full θ with the pins exact,
+    ``to_free`` takes it back. ``true_nll`` and ``verification_fn`` act on
+    full θ. Only a converged polish proposes a candidate, and it competes
+    with the raw point under :func:`_polish_competes` with ADR 0008's
+    allowance ``W·(price + 1e-12)``, ``W = weight_sum``. An accepted polish
+    keeps the raw status and success, and its message names both stages. A
+    polish that fails numerically keeps the raw point.
+    """
+    theta = to_full(np.asarray(result.x, dtype=np.float64))
+    if not np.all(np.isfinite(theta)):
+        return result
+    try:
+        before = _candidate_rank(true_nll(theta), verification_fn(theta))
+    except _SCORING_ERRORS:
+        return result
+    if before[0] == 2:
+        return result
+    try:
+        polished = active_set_polish(problem, theta)
+    except (InfeasibleParameterError, LinAlgError):
+        return result
+    if not polished.converged:
+        return result
+    x = to_free(polished.theta)
+    candidate = to_full(x)
+    if np.array_equal(candidate, theta) or not _polish_competes(
+        before,
+        candidate,
+        true_nll,
+        verification_fn,
+        weight_sum * (polished.price + _POLISH_NLL_TOL),
+    ):
+        return result
+    step = float(np.max(np.abs(candidate - theta)))
+    out = OptimizeResult(result)
+    out.x = x
+    out.message = (
+        f"{solver}: {result.message}; active-set polish ({polished.n_iter} "
+        f"iterations, {polished.working.size} working inequality rows: "
+        f"{polished.reason}) moved θ by {step:.2e} (max abs)."
+    )
+    out.raw_status = getattr(result, "status", None)
+    out.raw_success = bool(result.success)
+    return out
+
+
+def _shift_polish_problem(
+    basis: BernsteinBasis,
+    y: NDArray[np.float64] | CensoredData,
+    X: NDArray[np.float64] | None,
+    censoring: CensoringType,
+    dist: DistOps,
+    weights: NDArray[np.float64],
+    offset: NDArray[np.float64] | None,
+    scaling: NDArray[np.float64] | None,
+    cm: ConstraintMatrices,
+) -> PolishProblem:
+    """ADR 0008's polish problem for a shift fit, in full-θ coordinates.
+
+    The objective is ``F`` itself on the unit-sum solver ``weights``: it
+    raises outside the likelihood's domain instead of returning the solver's
+    penalty, and is not centred. ``∇²F`` is the analytic Hessian. The rows
+    are those of ``cm``: linear inequalities, equality rows (``lower`` /
+    ``upper`` and ``fixed_params`` pins) and the scaled support rows as the
+    nonlinear block.
+    """
+
+    def fun(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+        value, grad = cast(
+            tuple[float, NDArray[np.float64]],
+            _negative_log_likelihood_from_dist(
+                t,
+                basis,
+                y,
+                X,
+                censoring,
+                gradient=True,
+                dist=dist,
+                weights=weights,
+                offset=offset,
+                scaling=scaling,
+            ),
+        )
+        return float(value), np.asarray(grad, dtype=np.float64)
+
+    def hess(t: NDArray[np.float64]) -> NDArray[np.float64]:
+        return _hessian_from_dist(
+            t,
+            basis,
+            y,
+            X,
+            censoring,
+            dist,
+            weights=weights,
+            offset=offset,
+            scaling=scaling,
+        )
+
+    return PolishProblem(
+        fun=fun,
+        hess=hess,
+        A=cm.A_ineq,
+        b=cm.b_ineq,
+        C=cm.C_eq,
+        d=cm.d_eq,
+        nonlinear=cm.nonlinear_ineq,
+    )
 
 
 def _fit_auglag_options(
@@ -1832,6 +2018,7 @@ def _optimize(
             theta_init=theta_init,
             scaling=scaling,
             verification_fn=verification,
+            cm=cm,
             search=search,
             retry_start=feasible_start,
         )
@@ -1862,6 +2049,7 @@ def _optimize_scipy(
     theta_init: NDArray[np.float64],
     scaling: NDArray[np.float64] | None = None,
     verification_fn: Callable[[NDArray[np.float64]], Verification],
+    cm: ConstraintMatrices,
     search: _Search | None = None,
     retry_start: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None,
 ) -> OptimizationResult:
@@ -1873,6 +2061,9 @@ def _optimize_scipy(
     the shared :func:`_restart_loop`.  The inner solver is scipy's ``minimize``
     with ``method=config.solver``.  ``retry_start`` maps a failure-retry
     start whose re-applied pins break a row onto a feasible one (#242).
+    ``cm`` holds the rows the gate judges in full-θ coordinates, with the
+    ``fixed_params`` pins as equality rows; trust-constr's active-set polish
+    (ADR 0012) solves on them.
     """
     # This path only ever runs for the two scipy solvers; narrow the type so
     # the overloaded ``build_constraints`` matches (auglag is dispatched away
@@ -1930,7 +2121,7 @@ def _optimize_scipy(
 
     # Only solver callbacks use F; candidate scoring retains the original NLL.
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
-    obj_weights, _ = _solver_weights(weights, n)
+    obj_weights, weight_sum = _solver_weights(weights, n)
     obj_true_nll = _make_true_nll(
         basis, y, X, censoring, dist, obj_weights, offset, scaling
     )
@@ -1948,6 +2139,9 @@ def _optimize_scipy(
         scaling=scaling,
     )
     jac = True if config.use_gradient else None
+    # Observation-wise exponential support rows (linear shift rows or the
+    # scaled nonlinear block) select sparse trust-constr (#210) and, ahead
+    # of the SLSQP refinement, the active-set polish (ADR 0012).
     sparse_jacobian = (
         solver == "trust-constr"
         and nonneg_lower
@@ -2089,6 +2283,24 @@ def _optimize_scipy(
             constraints=constraints_used,
             options=options_try,
         )
+        refined = result
+        if polish_problem is not None:
+            # ADR 0012: support-row trust-constr attempts get the active-set
+            # polish first, on full θ with the pins as equality rows.
+            refined = _polish_scipy_attempt(
+                result,
+                polish_problem,
+                solver=solver,
+                true_nll=true_nll,
+                verification_fn=verification_fn,
+                weight_sum=weight_sum,
+                to_full=_full_theta,
+                to_free=_free_theta,
+            )
+        if refined is not result:
+            return refined
+        # Every other fit, and a support-row attempt whose polish proposed no
+        # accepted candidate (ADR 0012, amended), gets the SLSQP refinement.
         return _scipy_polish(
             result,
             obj_used,
@@ -2112,6 +2324,18 @@ def _optimize_scipy(
         full[fixed_idx] = fixed_vals
         return full
 
+    def _free_theta(theta: NDArray[np.float64]) -> NDArray[np.float64]:
+        # Inverse of ``_full_theta`` on the free coordinates.
+        return theta if free_idx is None else theta[free_idx]
+
+    polish_problem = (
+        _shift_polish_problem(
+            basis, y, X, censoring, dist, obj_weights, offset, scaling, cm
+        )
+        if sparse_jacobian and config.polish
+        else None
+    )
+
     def hess(theta: NDArray[np.float64]) -> NDArray[np.float64]:
         H = _hessian(
             _full_theta(theta),
@@ -2132,9 +2356,12 @@ def _optimize_scipy(
         nonneg_lower and censoring is CensoringType.INTERVAL
     ):
         hess_used = hess
-        # Exact curvature can meet gtol before the default barrier decays,
-        # leaving a biased constrained estimate despite reporting success.
-        options["initial_barrier_parameter"] = config.tol
+        # Exact curvature can meet gtol before SciPy's default barrier (0.1)
+        # decays, leaving a barrier-biased estimate despite reporting success
+        # (#166). A negligible barrier leaves the slacks uncentred, and from a
+        # strictly feasible start the iterate can end outside F's domain with
+        # status 4 (#237). So the barrier is fixed, not ``tol`` (ADR 0012).
+        options["initial_barrier_parameter"] = _TRUST_CONSTR_BARRIER
 
     best_scipy_result, best_nll, n_restarts_used = _restart_loop(
         theta_init,
@@ -2303,6 +2530,13 @@ def _optimize_interaction(
         )
         return float(value), np.asarray(grad, dtype=np.float64)
 
+    # ADR 0008's polish problem: auglag polishes every attempt, trust-constr
+    # the attempts of support-row designs (ADR 0012). The Hessian is the
+    # finite-difference one until P3 (#118).
+    polish_problem = PolishProblem(
+        fun=polish_fun, hess=hess, A=cm.A_ineq, b=cm.b_ineq, C=cm.C_eq, d=cm.d_eq
+    )
+
     def original(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         return _interaction_nll_and_grad(
             kron,
@@ -2347,8 +2581,7 @@ def _optimize_interaction(
         result = _interaction_auglag(
             obj=obj,
             true_nll=true_nll,
-            polish_fun=polish_fun,
-            hess=hess,
+            polish_problem=polish_problem,
             theta_init=theta_init,
             cm=cm,
             config=config,
@@ -2363,10 +2596,12 @@ def _optimize_interaction(
         result = _interaction_scipy(
             obj=obj,
             true_nll=true_nll,
+            polish_problem=polish_problem,
             theta_init=theta_init,
             cm=cm,
             config=config,
             perturb=perturb,
+            obj_scale=obj_scale,
             nonneg_lower=nonneg_lower,
             verification_fn=verification,
             search=search,
@@ -2382,8 +2617,7 @@ def _interaction_auglag(
     *,
     obj: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
     true_nll: Callable[[NDArray[np.float64]], float],
-    polish_fun: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
-    hess: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+    polish_problem: PolishProblem,
     theta_init: NDArray[np.float64],
     cm: Any,
     config: OptimizerConfig,
@@ -2395,10 +2629,10 @@ def _interaction_auglag(
 ) -> OptimizationResult:
     """PHR augmented-Lagrangian path for the interaction basis.
 
-    ``polish_fun`` (``F`` and ``∇F``, raising outside the domain) and ``hess``
-    (``∇²F``) define the active-set polish (ADR 0008), which runs inside each
-    attempt (#228). ``obj``, ``true_nll``, ``polish_fun`` and ``hess`` all
-    evaluate on the same fit-scoped designs built in
+    ``polish_problem`` (``F`` and ``∇F``, raising outside the domain, ``∇²F``
+    and the rows of ``cm``) defines the active-set polish (ADR 0008), which
+    runs inside each attempt (#228). ``obj``, ``true_nll`` and the polish
+    problem all evaluate on the same fit-scoped designs built in
     :func:`_optimize_interaction`.
     """
     auglag_opts = _fit_auglag_options(config, rho_init=1.0 if nonneg_lower else 0.1)
@@ -2415,10 +2649,6 @@ def _interaction_auglag(
             options=auglag_opts,
         )
 
-    problem = PolishProblem(
-        fun=polish_fun, hess=hess, A=cm.A_ineq, b=cm.b_ineq, C=cm.C_eq, d=cm.d_eq
-    )
-
     def run(t: NDArray[np.float64]) -> AugLagResult:
         result = auglag_minimize(
             obj,
@@ -2432,7 +2662,7 @@ def _interaction_auglag(
         if not config.polish:
             return result
         return _polish_auglag(
-            result, problem, reevaluate, true_nll, verification_fn, obj_scale
+            result, polish_problem, reevaluate, true_nll, verification_fn, obj_scale
         )
 
     best_result, ia_final_nll, n_restarts_used = _restart_loop(
@@ -2471,10 +2701,12 @@ def _interaction_scipy(
     *,
     obj: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
     true_nll: Callable[[NDArray[np.float64]], float],
+    polish_problem: PolishProblem,
     theta_init: NDArray[np.float64],
     cm: Any,
     config: OptimizerConfig,
     perturb: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+    obj_scale: float,
     nonneg_lower: bool = False,
     verification_fn: Callable[[NDArray[np.float64]], Verification],
     search: _Search | None = None,
@@ -2486,9 +2718,16 @@ def _interaction_scipy(
     (Kronecker monotonicity, plus the exponential support rows whose
     right-hand side is ``−offset``) — SLSQP via a ``type='ineq'`` dict and
     trust-constr via a :class:`scipy.optimize.LinearConstraint`.
+
+    trust-constr attempts on designs with exponential support rows get the
+    active-set polish (``polish_problem``, ADR 0012) first, and the SLSQP
+    refinement only when the polish proposes no accepted candidate;
+    ``obj_scale`` is the total weight ``W`` of the polish's allowance.
     """
     A_ineq = cm.A_ineq
     b_ineq = cm.b_ineq
+    # Exponential support rows select sparse trust-constr (#210) and, ahead
+    # of the SLSQP refinement, the active-set polish (ADR 0012).
     sparse_jacobian = config.solver == "trust-constr" and nonneg_lower
 
     constraints: Any = []
@@ -2511,11 +2750,13 @@ def _interaction_scipy(
             ]
 
     options = _scipy_options(config, sparse_jacobian=sparse_jacobian)
-    # No ``initial_barrier_parameter``: as on the shift path, the small barrier
+    # No ``initial_barrier_parameter``: as on the shift path, the fixed barrier
     # goes only with trust-constr's exact Hessian, and this path runs on BFGS.
-    # With BFGS it leaves exponential support rows infeasible (#204: NLL 183.5
-    # instead of 3.2 on the audit's offset case); the gate reports the
-    # resulting barrier bias as unverified instead.
+    # With BFGS a small barrier leaves exponential support rows infeasible
+    # (#204: NLL 183.5 instead of 3.2 on the audit's offset case). SciPy's
+    # default barrier leaves the support rows barrier-biased instead, which the
+    # active-set polish removes (ADR 0012). An exact Hessian here makes the
+    # Newton iterates leave the support, so support-row designs keep BFGS.
 
     def run(theta: NDArray[np.float64]) -> Any:
         result = minimize(
@@ -2526,6 +2767,19 @@ def _interaction_scipy(
             constraints=constraints,
             options=options,
         )
+        if sparse_jacobian and config.polish:
+            refined = _polish_scipy_attempt(
+                result,
+                polish_problem,
+                solver=config.solver,
+                true_nll=true_nll,
+                verification_fn=verification_fn,
+                weight_sum=obj_scale,
+            )
+            if refined is not result:
+                return refined
+        # Every other fit, and a support-row attempt whose polish proposed no
+        # accepted candidate (ADR 0012, amended), gets the SLSQP refinement.
         return _scipy_polish(
             result, obj, true_nll, constraints, config, True, verification_fn
         )
@@ -2649,20 +2903,13 @@ def _accept_auglag_polish(
     """
     if np.array_equal(theta_polished, result.theta):
         return result
-    scoring_errors = (InfeasibleParameterError, FloatingPointError, LinAlgError)
-    try:
-        rank = _candidate_rank(
-            true_nll(theta_polished), verification_fn(theta_polished)
-        )
-    except scoring_errors:
-        return result
     try:
         before = _candidate_rank(true_nll(result.theta), verification_fn(result.theta))
-    except scoring_errors:
+    except _SCORING_ERRORS:
         before = (2, np.inf)
-    if rank[0] == 2 or rank[0] > before[0]:
-        return result
-    if rank[0] == before[0] and rank[1] > before[1] + nll_allowance:
+    if not _polish_competes(
+        before, theta_polished, true_nll, verification_fn, nll_allowance
+    ):
         return result
     step = float(np.max(np.abs(theta_polished - result.theta)))
     out = reevaluate(theta_polished, result)
@@ -3019,50 +3266,10 @@ def _optimize_auglag(
         )
 
     # Active-set polish (ADR 0008) on the θ-coordinate problem: every row,
-    # including the boxed ones of the increment solve, is a row of ``cm``. The
-    # polish objective is F itself: it raises outside the likelihood's domain
-    # instead of returning the solver's penalty.
-    def polish_fun(
-        t: NDArray[np.float64],
-    ) -> tuple[float, NDArray[np.float64]]:
-        value, grad = cast(
-            tuple[float, NDArray[np.float64]],
-            _negative_log_likelihood_from_dist(
-                t,
-                basis,
-                y,
-                X,
-                censoring,
-                gradient=True,
-                dist=dist,
-                weights=obj_weights,
-                offset=offset,
-                scaling=scaling,
-            ),
-        )
-        return float(value), np.asarray(grad, dtype=np.float64)
-
-    def shift_hess(t: NDArray[np.float64]) -> NDArray[np.float64]:
-        return _hessian_from_dist(
-            t,
-            basis,
-            y,
-            X,
-            censoring,
-            dist,
-            weights=obj_weights,
-            offset=offset,
-            scaling=scaling,
-        )
-
-    problem = PolishProblem(
-        fun=polish_fun,
-        hess=shift_hess,
-        A=cm.A_ineq,
-        b=cm.b_ineq,
-        C=cm.C_eq,
-        d=cm.d_eq,
-        nonlinear=support_nl,
+    # including the boxed ones of the increment solve, is a row of ``cm``
+    # (its nonlinear block is ``support_nl``).
+    problem = _shift_polish_problem(
+        basis, y, X, censoring, dist, obj_weights, offset, scaling, cm
     )
 
     def run_attempt(t: NDArray[np.float64]) -> AugLagResult:

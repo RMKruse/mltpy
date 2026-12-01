@@ -52,7 +52,9 @@ Newton iterates leave the support.
    support rows get ADR 0008's active-set polish. That covers shift linear
    rows, scaled nonlinear rows and interaction rows: the routes that use CSR
    Jacobians (#210). There the polish replaces the SLSQP refinement. Every
-   other trust-constr fit keeps the SLSQP refinement.
+   other trust-constr fit keeps the SLSQP refinement. *Amended
+   2026-12-01: the polish runs first, and the SLSQP refinement remains its
+   fallback (see the amendment below).*
 3. **Placement and trigger.** The polish runs inside each attempt, before the
    restart stop test, on every attempt whose returned point is a usable
    candidate, whatever its raw status. Only a converged polish proposes a
@@ -68,8 +70,9 @@ Newton iterates leave the support.
 - `tol` no longer moves trust-constr's initial barrier. An exact-Hessian fit
   can stop at a slightly different point. On support-row fits the polish
   then moves θ, by at most 1.4e-6 on the interaction cells.
-- ADR 0008 Decision 2 is amended: the SLSQP refinement stays only on
-  trust-constr fits without exponential support rows.
+- ADR 0008 Decision 2 is amended: on trust-constr fits with exponential
+  support rows the active-set polish runs first, and the SLSQP refinement
+  runs only as its fallback (as amended below).
 - The [#185 resource contract](https://github.com/RMKruse/mltpy/issues/185#issuecomment-6616292601)
   no longer holds for the initial barrier ("every other trust-constr fit keeps
   today's options"). Routing and constraint representation are unchanged.
@@ -113,3 +116,54 @@ Full suite at `69b5901` with only the initial barrier fixed at 1e-6, no
 polish: 5,747 passed, 36 skipped, and 16 failed. The failures are exactly the
 `test_constraint_routing` cases that assert `barrier = tol`. At 1e-4 one
 search-budget test fails as well.
+
+## Amendment (2026-12-01, [#238](https://github.com/RMKruse/mltpy/issues/238))
+
+Decided with RMKruse while implementing this ADR. Decision 2's "the polish
+replaces the SLSQP refinement" was measured only on the frozen cells, which
+have at least 10,000 rows, and the SLSQP refinement never runs above 1000
+rows. On smaller support-row fits it did run, and replacing it regressed them.
+trust-constr can stop on `xtol` with every support row 1e-4 to 1e-3 off its
+boundary. No row is then within the polish's 1e-6 working-set distance, and
+the local Newton polish stalls on its line search or iteration cap. On the
+#174 finding-5 interaction case its working set is inconsistent, as it is for
+auglag there. A fresh SLSQP solve converges in both situations.
+
+- **Decision 2, amended.** On trust-constr fits with observation-wise
+  exponential support rows the active-set polish runs first. When it proposes
+  no accepted candidate (it is not run, does not converge, fails numerically
+  or loses the ranking), the attempt gets the unchanged SLSQP refinement: on
+  a raw success, within the remaining `max_iter` budget, up to 1000 rows. Every
+  other trust-constr fit keeps the SLSQP refinement alone, as before.
+- Decisions 1, 3 and 4 are unchanged. Above 1000 rows, the case the evidence
+  above covers, the rule is the polish alone, as first decided.
+
+Evidence in `research/trust-constr-barrier-polish/` (`probe.py`,
+`results.json`): Python 3.13.13, NumPy 2.5.4, SciPy 1.18.1. The four rules
+were emulated on the committed code; `base` is the parent commit `697f08f`.
+The 96 exponential interaction designs have n = 200, 500 and 1000, y-order 3
+and 4, four offsets and four data seeds. Counts are of `accept` in
+`tests/_solver_checker.py`, accepted out of 32 at n = 200 / 500 / 1000.
+
+| Rule | 1 attempt | default retries | #174 case: ll vs SLSQP (rel.) | #238 witness raises (8 seeds) |
+|---|---|---|---|---|
+| base (barrier = `tol`, refinement only) | 32 / 32 / 12 | 32 / 32 / 23 | −2.6e-13 | 2, 3, 8 |
+| polish replaces refinement | 29 / 25 / 27 | 32 / 31 / 32 | −1.4e-9 | 0, 0, 0 |
+| **polish, refinement as fallback** | **32 / 32 / 27** | **32 / 32 / 32** | **−2.6e-13** | **0, 0, 0** |
+| refinement, then polish | 32 / 32 / 27 | 32 / 32 / 32 | −2.6e-13 | 0, 0, 0 |
+| refinement ≤ 1000 rows, polish above | 32 / 32 / 27 | 32 / 32 / 32 | −2.6e-13 | 0, 0, 0 |
+
+The last three rules tie on this evidence. The fallback was chosen as the
+smallest change to the decision: the polish stays primary on every usable
+attempt, whatever its raw status (Decision 3), and a small fit is never left
+worse than the refinement alone would leave it. On the #238 comment's
+all-active shift witnesses (n = 50, 200 and 1000; unscaled and scaled, offset
+0.2 or 0), every rule but the base fits from one attempt, with a
+log-likelihood within 1e-15 per observation of auglag's. The base raises on
+all of them. Which individual interaction design is accepted is
+sensitive to last-bit changes in its data, so only the counts carry weight.
+
+On the final code, `research/convex-kkt-certificate/replay.py` accepts all
+36 frozen cells (`replay.json`: 36 convex-certified, strict verdict
+`inconclusive` on rank), against 22 certified, 11 not certified and 3 raising
+before. The full suite passes with no tolerance changed.

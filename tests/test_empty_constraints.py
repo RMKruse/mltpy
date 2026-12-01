@@ -17,6 +17,7 @@ from mltpy import (
     OrdinalBasis,
     Polr,
 )
+from mltpy._polish import PolishProblem
 from mltpy.basis import BernsteinBasis
 from mltpy.constraints import build_constraint_matrices, build_constraints
 from mltpy.likelihood import negative_log_likelihood
@@ -155,13 +156,23 @@ def test_interaction_scipy_omits_empty_rows(
         return minimize(fun, x0, **kwargs)
 
     monkeypatch.setattr(optimizer, "minimize", inspect_constraints)
+    cm = build_constraint_matrices(1)
     result = optimizer._interaction_scipy(
         obj=quadratic,
         true_nll=lambda t: quadratic(t)[0],
+        polish_problem=PolishProblem(
+            fun=quadratic,
+            hess=lambda t: 2 * np.eye(1),
+            A=cm.A_ineq,
+            b=cm.b_ineq,
+            C=cm.C_eq,
+            d=cm.d_eq,
+        ),
         theta_init=np.ones(1),
-        cm=build_constraint_matrices(1),
+        cm=cm,
         config=OptimizerConfig(solver=solver, max_restarts=0),
         perturb=lambda t: t,
+        obj_scale=1.0,
         verification_fn=lambda t: optimizer._verify_point(
             t, quadratic, build_constraint_matrices(1), np.ones(1), 1.0
         ),

@@ -148,7 +148,11 @@ cap).
 trust-constr fits with observation-wise exponential support rows. There it
 replaces the SLSQP refinement and runs inside each attempt. Decision 2's "SLSQP
 and trust-constr keep their SLSQP refinement" no longer covers those fits.
-The method, the candidate rule and its allowance are unchanged.
+The method, the candidate rule and its allowance are unchanged. As amended on
+2026-12-01 (#238, ADR 0012's amendment), the polish runs first there and the
+SLSQP refinement remains its fallback when the polish proposes no accepted
+candidate. The candidate rule is one function, `_polish_competes`, for both
+solvers.
 
 ## Amendment (2026-11-22, [#228](https://github.com/RMKruse/mltpy/issues/228))
 

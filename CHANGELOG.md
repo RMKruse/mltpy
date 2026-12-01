@@ -71,6 +71,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     whose attempts all stay unverified still run every retry and now polish
     each, up to 21% slower on the ADR 0007 cost designs. (#228)
 
+- **trust-constr's initial barrier no longer follows `tol`; support-row fits
+  are polished on their active set** (ADR 0012, amended).
+  - **Barrier.** Every trust-constr attempt with the exact objective Hessian
+    now starts at `initial_barrier_parameter = 1e-6` on `F`, whatever `tol`.
+    It was `tol`, which fell to 1e-12 with the mean-weight fixes, and with a
+    negligible barrier an attempt from a strictly feasible start could end
+    outside the support with status 4. BFGS attempts (exponential interval
+    censoring, interaction, an undefined start NLL) keep SciPy's default.
+    This is an intentional value change: an exact-Hessian fit can stop at a
+    slightly different point, and an explicit `tol` no longer moves the
+    barrier.
+  - **Polish.** trust-constr fits with observation-wise exponential support
+    rows (a covariate shift block, scaled support rows, or an interaction
+    basis) now get auglag's active-set polish inside each attempt whose point
+    is finite and feasible, whatever its raw status. Only a converged polish
+    is offered, and it competes under the same rule and allowance as on
+    auglag. When it offers no accepted candidate, the SLSQP refinement runs
+    as before (raw success, at most 1000 rows). Accepted polishes keep the
+    raw status, and their message names both stages; the polished θ can move
+    at the gradient tolerance (by at most 1.4e-6 on the frozen interaction
+    cells). Every other SciPy fit is unchanged.
+  - **Effect.** On the 36 frozen n = 10,000 support-row cells, trust-constr
+    returns an accepted point on all 36, where it did on 22 (3 raised). The
+    all-active exponential designs of #238, which raised "no finite,
+    feasible candidate" on up to 8 of 8 seeds, now fit from one attempt at
+    auglag's log-likelihood. Of 96 small exponential interaction designs,
+    single attempts are accepted on 91 instead of 76, and all 96 with
+    retries instead of 87. The library still reports these all-active fits
+    `inconclusive` on rank until MFCQ is adopted in the gate (#247). (#238)
+
 - **Truncated fits now run a five-start search by default** (ADR 0007). This
   is an intentional default change with no deprecation period: a deprecation
   period would keep returning silently worse distributions. The truncation

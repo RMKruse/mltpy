@@ -96,7 +96,8 @@ and auglag's penalty updates therefore act on the same objective scale under
 a uniform weight multiplier. SLSQP previously minimised `n * F`: an explicit
 `tol` now bounds changes in `F`, so callers requiring the former accuracy may
 need a smaller value. The SciPy default is now `tol=1e-12`; trust-constr uses
-it for both `gtol` and `xtol`.
+it for both `gtol` and `xtol`, but not for its initial barrier (ADR 0012; see
+below).
 
 The fit-scoped auglag defaults use `rho_init=0.1` (`1` for exponential
 interaction support rows), `outer_tol=feas_tol=1e-10`, `theta_tol=1e-12` and
@@ -120,7 +121,30 @@ iterations still count; accepted messages retain both stages and the original
 backend's status. `polish=False` skips the refinement.
 Dense SLSQP refinement is limited to at most 1000 constraint rows; larger
 systems retain the sparse backend's point and budget. The 100,000-row probe
-exposed a >90-second dense refinement, so large fits await sparse polishing.
+exposed a >90-second dense refinement.
+
+trust-constr fits with observation-wise exponential support rows (the routes
+that select CSR Jacobians, below) run the active-set polish first (ADR 0012),
+in `_polish_scipy_attempt`, inside each attempt (`_run` on the shift path,
+`run` in `_interaction_scipy`). It runs whenever the attempt's point is a
+usable candidate, whatever the raw status; an infeasible point is not
+polished, because `F` cannot be evaluated there. It solves on full θ: the
+gate's `ConstraintMatrices` (`_optimize`'s `cm`) with every `fixed_params` pin
+as an equality row, although the SciPy route eliminates the pins, and the
+scaled support rows as the nonlinear block. The polished θ maps back to the
+free vector, so the pins hold exactly. `_shift_polish_problem` builds this
+problem for auglag and trust-constr alike; the interaction path builds it once
+in `_optimize_interaction` with the finite-difference Hessian. Only a
+converged polish proposes a candidate, and `_polish_competes` (the rule
+`_accept_auglag_polish` also uses) ranks it against the raw point with ADR
+0008's allowance `W·(price + 1e-12)`. An accepted polish keeps the raw status
+and success, and its message names both stages. When the polish proposes no
+accepted candidate, the attempt falls back to the SLSQP refinement above (ADR
+0012, amended). From a point whose support rows all sit 1e-4 to 1e-3 off their
+boundary, no row enters the polish's 1e-6 working set and the local Newton
+polish can stall, where a fresh SLSQP solve on at most 1000 rows still
+converges. Above 1000 rows the fallback is skipped as before, which is where
+the polish matters.
 
 For every attempt and polish, `_convergence.py` verifies the
 actual returned point independently of backend status. It recomputes the
@@ -200,9 +224,11 @@ updated estimates `λ − ρh(θ)` and `max(0, μ − ρg(θ))` that the residua
 stationarity term certifies. Those estimates are what the result reports.
 Inner `success=False` is counted, not fatal. An inner `LinAlgError` stops the
 run with its own message, and `_restart_loop` then sees an ordinary
-unconverged attempt. Interaction trust-constr has no exact Hessian yet, so it
-takes no `initial_barrier_parameter`. The shift path sets it only alongside the
-exact Hessian; on BFGS it left the audit's exponential offset case infeasible.
+unconverged attempt. Interaction trust-constr runs on BFGS, so it takes no
+`initial_barrier_parameter`. The shift path sets it only alongside the exact
+Hessian; on BFGS a small barrier left the audit's exponential offset case
+infeasible. SciPy's default barrier leaves interaction support rows
+barrier-biased instead, which the active-set polish removes (ADR 0012).
 
 The active-set polish (`mltpy._polish`, ADR 0008) runs inside every auglag
 attempt (#228), in the run function that `_restart_loop` calls (`run_attempt`
@@ -241,12 +267,21 @@ The independent gate evaluates the original, uncentered objective.
 On the shift path, trust-constr receives `likelihood.hessian` as its objective
 Hessian (#166), evaluated with the objective's weights, offset and scaling.
 With `fixed_params`, it reconstructs the full θ and returns the free/free
-block. The initial barrier parameter is `.tol`: exact curvature can otherwise
-meet the gradient stopping rule before the default barrier has decayed enough
-for R parity. Exponential interval censoring retains BFGS because Newton steps
-at its `h(lower) = 0` support kink can stall at the initial θ. Interaction
-trust-constr also retains BFGS; its Hessian is finite-difference. The decision
-and before/after sweep are in `research/trust-constr-hessian/README.md`.
+block. Every attempt with the exact Hessian starts at
+`initial_barrier_parameter = 1e-6` on `F` (`_TRUST_CONSTR_BARRIER`, ADR 0012),
+whatever `tol`. A small barrier matters because exact curvature can otherwise
+meet the gradient stopping rule before SciPy's default barrier (0.1) has
+decayed (#166). It used to be `.tol` and followed `tol` to 1e-12 (#201). With
+a negligible barrier nothing centres SciPy's slacks, which start at
+`max(−1.5·c(x₀), 1)`, and from a strictly feasible start the iterate can leave
+`F`'s domain and end with status 4. 1e-6 is the smallest tested barrier at
+which no frozen #210 start loses feasibility; it has no derivation. Exponential
+interval censoring retains BFGS because Newton steps at its `h(lower) = 0`
+support kink can stall at the initial θ. Interaction trust-constr also retains
+BFGS; its Hessian is finite-difference. On designs with exponential support
+rows it keeps BFGS even after P3, because an exact Hessian there makes the
+Newton iterates leave the support (ADR 0012, Decision 4). The decision and
+before/after sweep are in `research/trust-constr-hessian/README.md`.
 An attempt starting at an undefined NLL also retains BFGS and its original
 barrier options, so the finite objective penalty can recover from, for example,
 a fixed parameter making the initial derivative zero.
