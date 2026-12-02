@@ -1,100 +1,118 @@
-# Sparse support-row acceptance checkpoint
+# Sparse support-row resource tier
 
-The CSR representation removes the measured memory failure. **The implementation
-is not acceptance-complete.** Resource compliance does not certify the returned
-point or its convergence flag. This checkpoint covers
-[Sparse constraint Jacobians for trust-constr fits with exponential support rows](https://github.com/RMKruse/mltpy/issues/210)
-under the accepted
+The slow resource tier of
+[Sparse constraint Jacobians for trust-constr fits with exponential support rows](https://github.com/RMKruse/mltpy/issues/210),
+under the
 [resource contract](https://github.com/RMKruse/mltpy/issues/185#issuecomment-6616292601).
+It runs each fit in an isolated worker and samples the worker's RSS from
+outside. Each returned point is judged by `accept` in `tests/_solver_checker.py`:
+the strict verdict, the convex KKT certificate (ADR 0009) and the MFCQ
+certificate (ADR 0011).
 
 ## Reproduce
 
-From the repository root, with the dev environment active:
+From the repository root, with the dev environment active (about three
+minutes):
 
 ```sh
 env PYTHONPATH=src OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
-  python research/sparse-support-acceptance/run.py
+  PYTHONWARNINGS=ignore python research/sparse-support-acceptance/run.py
 ```
 
 The harness reads the historical corpus and saved starts without modifying them.
 It replays all 36 memory-limit cells, each in a separate worker, followed by the
-scaled n=10,000 and shift n=100,000 probes from the original sparse investigation.
-The parent samples worker RSS externally with `ps` every 50 ms, kills over-budget
-workers, and asserts the resource budgets. Workers spawn no subprocesses.
-The 90-second wall cap includes startup and independent verification. Only the
-growth probe omits quality verification, matching its resource-only criterion.
-This monitor requires permission to inspect processes on macOS.
+scaled n = 10,000 and shift n = 100,000 probes from the original sparse
+investigation. The parent samples worker RSS with `ps` every 50 ms and kills a
+worker that exceeds its memory budget or 90 s of wall time, startup and
+checking included. Workers spawn no subprocesses. On macOS the monitor needs
+permission to inspect processes. The growth probe is not checked for quality,
+because its criterion is memory only.
 
-[`results.json`](results.json) records every returned point, gate summary,
-sampled peak RSS, wall time, code hash, environment and corpus data hash.
-The worker log is scratch output. The script's exit status checks resources;
-the per-record `gate` fields must be inspected separately for numerical acceptance.
+The exit status checks:
+
+- every worker completes within its budget: 1 GiB (2 GiB for the growth probe)
+  and 90 s;
+- all 36 cells return a point that `accept` accepts;
+- the scaled probe does not report `converged=True` on a point `accept`
+  rejects.
+
+[`results.json`](results.json) records every returned point, its three
+verdicts, sampled peak RSS, wall time, the source hashes, the environment and
+the corpus data hashes. The worker log (`results.worker.log`) is scratch
+output.
 
 ## Evidence
 
-Measured on base `6f87ab5`, with the optimizer source hash in the results file:
-Python 3.13.13, NumPy 2.5.4, SciPy 1.18.1, macOS arm64; one BLAS thread.
+Measured at `19f04f9` (ADR 0012's barrier and active-set polish included),
+with Python 3.13.13, NumPy 2.5.4, SciPy 1.18.1, macOS arm64 and one BLAS thread.
 
-| Workload | Maximum sampled RSS | Maximum worker wall time | Resource criterion |
-|---|---:|---:|---|
-| All 36 historical n=10,000 shift/interaction cells | 153.72 MiB | 2.46 s | <1 GiB, <90 s: pass |
-| Scaled n=10,000 probe | 150.59 MiB | 6.04 s | <1 GiB, <90 s: pass |
-| Shift n=100,000 growth probe | 649.09 MiB | 15.72 s | <2 GiB: pass |
+| Workload | Max sampled RSS | Max worker wall time | Criterion | Result |
+|---|---:|---:|---|---|
+| 21 shift cells, n = 10,000 | 157.1 MiB | 1.91 s | < 1 GiB, < 90 s, accepted | 21 accepted |
+| 15 interaction cells, n = 10,000 | 169.5 MiB | 8.84 s | < 1 GiB, < 90 s, accepted | 15 accepted |
+| Scaled probe, n = 10,000 | 173.5 MiB | 10.82 s | < 1 GiB, < 90 s, truthful status | `converged=False`, MFCQ-certified |
+| Shift growth probe, n = 100,000 | 777.1 MiB | 86.46 s | < 2 GiB | pass |
 
-These are sampled RSS measurements, not an allocator-level peak guarantee or a
-speed comparison against R. All 38 workers exited successfully. The original
-dense 10,000-row failures were not rerun: the saved corpus already records them.
+These are sampled RSS values, not an allocator-level peak.
 
-The 36 corpus certificates are **18 rejected and 18 inconclusive; none accepted**.
-All report raw `converged=True`. Same-parameter mean-NLL errors are at most
-1.67e-16; normalized gradient errors are at most 1.00e-15. Thus the observed
-failures are in convergence/certification, not an oracle/library disagreement.
+**The 36 cells.** Every cell's strict verdict is `inconclusive`, on the rank of
+its active Jacobian alone. Every cell is convex-certified and MFCQ-certified,
+with t* = 0.333 on the shift cells and 0.200 on the interaction cells.
+Stationarity is at most 1.4e-11 at every activity threshold, primal violation
+at most 2.2e-16, and complementarity at most 1.1e-17. The library's NLL and
+gradient agree with the independent oracle to 2.8e-16 and 8.9e-16. Twenty
+shift cells stop on `gtol` and one on `xtol`; 11 interaction cells stop on
+`xtol` and 4 on `gtol`. The active-set polish converges on all 36.
 
-- Default interaction seed 0: stationarity 0.3284 despite raw `gtol` success.
-  Barrier-biased rows are not close enough to count as active at any of the
-  three checker thresholds. The already-approved interaction barrier correction
-  and final gate belong to
-  [converged=True only after the independent first-order gate passes](https://github.com/RMKruse/mltpy/issues/203).
-- Default shift seed 0: stationarity 5.87e-9 and complementarity 8.49e-8 at the
-  central activity threshold, but a rank-deficient active Jacobian prevents
-  certification. Its positive constant offset can put all observation-wise
-  support rows on the same boundary. This requires an explicit acceptance
-  decision; these certificates have not been reclassified as accepted.
-- Scaled probe: raw success, stationarity 7.03e-6, rank-deficient certificate.
-  Truthful status remains incomplete even though its resource budget passes.
+**Library status.** All 36 cells and the scaled probe report
+`converged=False`. The library gate calls each point `inconclusive` on rank,
+because MFCQ in the library gate (ADR 0015) is not implemented yet:
+[Library gate verifies rank-deficient fits under MFCQ](https://github.com/RMKruse/mltpy/issues/247).
+The flag never claims a point the checker rejects, so the status is truthful.
+Because no attempt verifies, every failure retry runs. On cells run with
+`max_restarts=3` this costs up to 3.6 times the single-attempt time (interaction:
+8.4 s against 2.4 s), and every retry returns the same point.
 
-## Fast checks and regression limits
+**Scaled probe.** trust-constr stops on `gtol` after 271 iterations. The polish
+moves θ by 1.7e-8, with all 10,001 support rows in its working set. The point
+is out of the convex class (scaled, nonlinear rows) and MFCQ-certified at
+t* = 0.101, with stationarity 4.4e-16. In the first measurement at `6f87ab5`
+it reported a raw success at stationarity 7.0e-6, inconclusive on rank.
 
-The new test module has 44 passing cases: a solver/link/path routing matrix,
-the undefined-start Hessian fallback, and dense/sparse comparisons checked with
-the ported independent oracle and checker. The comparisons include the existing
-explicit-constraint exponential offset R fixture. At `tol=1e-13`, both dense and
-sparse points pass every gate and their mean NLLs differ by at most 1e-9.
-The R fixture additionally retains its valid likelihood comparison. These tight
-small-problem checks do not establish default-tolerance corpus acceptance.
+**Growth probe.** Memory is well inside its budget. Its wall time went from
+15.7 s at `6f87ab5` to 86.5 s, close to the harness's 90 s kill. The probe has
+no time budget in the contract. Timing the same fit in one process
+(`max_restarts=0` against the default 3) attributes the growth:
 
-The unchanged base has 36 test failures from the objective-normalization draft.
-The final sparse draft run has 4,661 passed, 38 failed, 36 skipped and four
-xfails (43.81 s). It adds two failures, with no thresholds relaxed:
+- one attempt takes 24.7 s, almost all inside trust-constr (225 iterations,
+  stopping on `xtol`). The active-set polish takes 0.09 s and the gate 0.03 s;
+- with the default three failure retries, the fit takes 88.7 s: four attempts,
+  all returning the same log-likelihood, because the gate calls each one
+  `inconclusive` on rank.
 
-- `TestFitRespectsSupport.test_solvers_agree`: interaction trust-constr returns
-  logLik -3.7576658294 versus auglag -3.7555954554 (gap 0.0020703740;
-  permitted absolute gap 0.001). A temporary barrier-at-`tol` probe reduces the
-  gap to 2.76e-5. That probe is not a production change or full gate acceptance.
-- `test_weight_sweep[exponential-trust-constr]`: a 1e-8 weight multiplier changes
-  gamma by 1.22e-4 (permitted 2e-5). All five tested scales exit on `xtol`, not
-  verified first-order convergence; central stationarity ranges from 2.91e-7
-  to 1.12e-5, and their certificates are rank-deficient. Their mean-NLL spread
-  is only 5.35e-10, which does not justify removing the parameter check.
+Once #247 verifies the first attempt, the retries stop and the probe should
+take about 25 s.
 
-Ruff, format checking and strict source mypy pass. Sphinx reports `build succeeded`
-with exit 0; its notebook-kernel cleanup emits sandbox permission noise and
-font-cache warnings. Full suite logs are in `/private/tmp/mltpy-210-baseline.log`
-and `/private/tmp/mltpy-210-pytest-final.log` on the task host.
+## History
 
-Keep the implementation issue open. Do not infer acceptance from a raw SciPy
-status, waive the rank condition, change defaults, or land this checkpoint as a
-completed resource contract. The existing objective/convergence work and the
-[rank-deficient acceptance decision](https://github.com/RMKruse/mltpy/issues/213)
-must settle the outstanding evidence.
+- **`6f87ab5` (CSR draft, `106cb8c`).** All budgets passed: at most 153.7 MiB
+  and 2.46 s on the 36 cells, 150.6 MiB and 6.04 s on the scaled probe,
+  649.1 MiB and 15.72 s on the growth probe. No cell was accepted: 18 were
+  rejected and 18 were inconclusive on rank. That run judged points with the
+  strict checker only.
+- **`69b5901`** (`research/convex-kkt-certificate/`): 22 cells certified,
+  11 not certified and 3 raising.
+- **`19f04f9`** (this record): all 36 accepted.
+
+The diagnosis between the last two is in
+[`../trust-constr-support-polish/`](../trust-constr-support-polish/README.md)
+and the fix in [`../trust-constr-barrier-polish/`](../trust-constr-barrier-polish/README.md).
+
+## Fast tier
+
+`tests/test_optimizer_sparse_support.py` holds the fast routing and
+equivalence tests. They cover the solver, link and path routing matrix, the
+undefined-start Hessian fallback, and dense/sparse comparisons checked with
+the ported oracle and checker. They also cover the fixed barrier (ADR 0012) and
+the polish of the interaction barrier bias.

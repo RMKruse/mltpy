@@ -297,8 +297,16 @@ fixed-parameter reduction, and a fallback to BFGS retains the sparse options.
 Nonlinear constraint Hessians remain dense parameter-sized matrices. The
 single-row intercept/scale-only simplifications and all non-exponential fits
 keep their existing dense constraints and options. This changes representation,
-not the feasible set, and does not certify convergence or fix the scaled
-all-active-start stall. Numerical estimates can move at the stopping tolerance.
+not the feasible set. Numerical estimates can move at the stopping tolerance.
+The resource tier, `research/sparse-support-acceptance/run.py`, runs each fit in
+an isolated worker under an external RSS monitor. At `19f04f9` the 36 n = 10,000
+memory-limit cells stay under 170 MiB and 9 s, and the test checker accepts
+every returned point (convex KKT and MFCQ certificates). The scaled n = 10,000
+probe stays under 174 MiB and returns an MFCQ-certified point. An n = 100,000
+shift fit stays under 780 MiB. The library gate still calls these all-active
+points inconclusive on rank and reports `converged=False` until it applies MFCQ
+(ADR 0015, #247), so every failure retry runs: the n = 100,000 fit takes four
+attempts of about 22 s each.
 
 Auglag can report `converged=False` on degenerate active sets even when θ
 matches R to many decimals. The stall exit requires projected stationarity and
@@ -762,8 +770,10 @@ Calibration lives in `tests/test_solver_checker.py`:
   all out of class.
 
 Wherever the strict checker accepts an in-class fixture, the certificate
-certifies it. Replaying the 36 frozen sparse-support cells on current code gives
+certifies it. Replaying the 36 frozen sparse-support cells at `69b5901` gave
 22 certified, 11 not certified and 3 raising (`research/convex-kkt-certificate/`).
+Since ADR 0012 (`19f04f9`) all 36 are certified
+(`research/sparse-support-acceptance/`).
 
 ### MFCQ certificate (ADR 0011, #236)
 
@@ -844,8 +854,9 @@ acceptance of those fits:
 
 - the 57 returned nonzero-offset points: 56 certified at the common vertex, and
   the rejected trust-constr point not certified;
-- the 36 frozen sparse-support cells, refitted: 22 certified, 11 not certified
-  and 3 raising, the same split as the convex certificate, cell by cell;
+- the 36 frozen sparse-support cells, refitted at `91a64cd`: 22 certified,
+  11 not certified and 3 raising, the same split as the convex certificate,
+  cell by cell (all 36 certified since ADR 0012);
 - the 62 all-active scaled exponential fits of
   `research/degenerate-support-mle/structure/breadth.json`: all 62 certified,
   as saved and as refitted on current code, while the library still reports

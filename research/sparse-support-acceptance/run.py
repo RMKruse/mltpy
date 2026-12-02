@@ -2,7 +2,11 @@
 
 Run with PYTHONPATH=src and one BLAS thread, using the dev environment.
 The parent samples each isolated worker's RSS externally every 50 ms and
-enforces the preregistered budgets. Historical audit artifacts are read-only.
+enforces the preregistered budgets. Each returned point is judged by the test
+checker's ``accept`` (strict verdict, convex KKT certificate, MFCQ
+certificate). The exit status checks the budgets, that all 36 cells are
+accepted, and that the scaled probe does not report ``converged=True`` on a
+point the checker does not accept. Historical audit artifacts are read-only.
 """
 
 from __future__ import annotations
@@ -30,6 +34,35 @@ from mltpy.likelihood import negative_log_likelihood  # noqa: E402
 from mltpy.variables import CensoredData, CensoringType  # noqa: E402
 
 CORPUS = ROOT / "research/solver-mandatory-corpus"
+STRICT_FIELDS = (
+    "verdict",
+    "reasons",
+    "F_ind",
+    "same_param_dF",
+    "grad_err_max",
+    "stationarity",
+    "primal_viol",
+    "complementarity",
+)
+
+
+def gate_record(prob, theta):
+    """``accept``'s three verdicts, with the strict record's summary fields."""
+    out = S.accept(prob, theta)
+    strict, convex, mfcq = out["strict"], out["convex"], out["mfcq"]
+    return dict(
+        accepted=out["accepted"],
+        **{k: strict.get(k) for k in STRICT_FIELDS},
+        stationarity_per_threshold={
+            tau: float(row["stationarity"])
+            for tau, row in strict.get("per_threshold", {}).items()
+        },
+        convex_verdict=convex["verdict"],
+        convex_reasons=convex["reasons"],
+        mfcq_verdict=mfcq["verdict"],
+        mfcq_reasons=mfcq["reasons"],
+        mfcq_t_star=mfcq.get("t_star"),
+    )
 
 
 def worker(job):
@@ -93,20 +126,9 @@ def worker(job):
                 np.zeros(0),
                 anchor,
                 nl=nonlinear,
+                definition=oracle,
             )
-            checked = S.check(prob, r.theta)
-            gate = {
-                k: checked.get(k)
-                for k in (
-                    "verdict",
-                    "reasons",
-                    "same_param_dF",
-                    "grad_err_max",
-                    "stationarity",
-                    "primal_viol",
-                    "complementarity",
-                )
-            }
+            gate = gate_record(prob, r.theta)
         return dict(
             job=job,
             fit_s=fit_s,
@@ -189,6 +211,7 @@ def worker(job):
         np.zeros((0, len(anchor))),
         np.zeros(0),
         anchor,
+        definition=oracle,
     )
     if label != "package default":
         saved_start = z["start_" + label]
@@ -208,7 +231,6 @@ def worker(job):
         **kwargs,
     )
     fit_s = time.monotonic() - started
-    checked = S.check(prob, result.theta)
     return dict(
         job=job,
         fit_s=fit_s,
@@ -217,19 +239,7 @@ def worker(job):
         n_iter=result.n_iter,
         theta=result.theta.tolist(),
         data_sha256=hashlib.sha256(data_path.read_bytes()).hexdigest(),
-        gate={
-            k: checked.get(k)
-            for k in (
-                "verdict",
-                "reasons",
-                "F_ind",
-                "same_param_dF",
-                "grad_err_max",
-                "stationarity",
-                "primal_viol",
-                "complementarity",
-            )
-        },
+        gate=gate_record(prob, result.theta),
     )
 
 
@@ -263,9 +273,18 @@ def main():
         base=subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip(),
-        optimizer_sha256=hashlib.sha256(
-            (ROOT / "src/mltpy/optimizer.py").read_bytes()
-        ).hexdigest(),
+        source_sha256={
+            rel: hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
+            for rel in (
+                "src/mltpy/optimizer.py",
+                "src/mltpy/_polish.py",
+                "src/mltpy/_convergence.py",
+                "src/mltpy/likelihood.py",
+                "tests/_solver_checker.py",
+                "tests/_likelihood_oracle.py",
+                "research/sparse-support-acceptance/run.py",
+            )
+        },
         environment=dict(
             python=sys.version,
             numpy=np.__version__,
@@ -323,10 +342,33 @@ def main():
             round(record["wall_s"], 2),
             round(peak / 2**20, 1),
             outcome,
+            (record.get("gate") or {}).get("accepted"),
             (record.get("gate") or {}).get("verdict"),
+            (record.get("gate") or {}).get("convex_verdict"),
+            (record.get("gate") or {}).get("mfcq_verdict"),
             record.get("converged"),
             flush=True,
         )
+    cells = records[:36]
+    scaled = records[36]
+    evidence["summary"] = dict(
+        cells_accepted=sum(bool((r.get("gate") or {}).get("accepted")) for r in cells),
+        cells_converged=sum(r.get("converged") is True for r in cells),
+        scaled_converged=scaled.get("converged"),
+        scaled_accepted=(scaled.get("gate") or {}).get("accepted"),
+        max_peak_rss_mib={
+            "cells": max(r["peak_rss_bytes"] for r in cells) / 2**20,
+            "scaled_10000": scaled["peak_rss_bytes"] / 2**20,
+            "shift_100000": records[37]["peak_rss_bytes"] / 2**20,
+        },
+        max_wall_s={
+            "cells": max(r["wall_s"] for r in cells),
+            "scaled_10000": scaled["wall_s"],
+            "shift_100000": records[37]["wall_s"],
+        },
+    )
+    args.output.write_text(json.dumps(evidence, indent=2))
+    print(evidence["summary"], flush=True)
     assert len(records) == 38 and all(
         r["outcome"] == "completed"
         and r["returncode"] == 0
@@ -335,7 +377,13 @@ def main():
         < (2 if r["job"][0] == "shift_100000" else 1) * 1024**3
         and r["wall_s"] <= 90
         for r in records
-    ), "Resource budgets failed; inspect results.json (quality gates are separate)"
+    ), "Resource budgets failed; inspect results.json"
+    assert all((r.get("gate") or {}).get("accepted") is True for r in cells), (
+        "A memory-limit cell returned a point the checker does not accept"
+    )
+    assert scaled.get("converged") is not True or (
+        (scaled.get("gate") or {}).get("accepted") is True
+    ), "The scaled probe reports converged=True on a point the checker rejects"
 
 
 if __name__ == "__main__":

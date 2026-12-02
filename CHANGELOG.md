@@ -385,7 +385,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   SciPy's quadratic dense slack block. This includes scaled nonlinear rows,
   interaction models and pinned refits. Other fits retain their dense routing.
   The feasible set is unchanged; estimates can move at the gradient stopping
-  tolerance. Independent convergence verification remains a separate fix. (#210)
+  tolerance. At n = 10,000 these fits exceeded 4 GiB without returning a point;
+  they now stay under 175 MiB and 11 s, and an n = 100,000 shift fit under
+  780 MiB. Their all-active support optima pass the test checker's MFCQ
+  certificate (unscaled ones also its convex KKT certificate) but are still
+  reported `converged=False`, inconclusive on rank, until the library gate
+  applies MFCQ (ADR 0015). (#210)
 
 - All three fit backends and auglag's Newton-CG polish now minimise
   `F = NLL / sum(weights)` (`NLL / n` without weights), including shift,
