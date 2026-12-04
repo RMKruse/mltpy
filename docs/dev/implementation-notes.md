@@ -71,6 +71,33 @@ start's radius, point, status and original NLL; `OptimizationResult.search`
 summarises them as `SearchDiagnostics`. The five-start default for truncated
 fits, its warning and its fixed default seed are #209 (ADR 0007).
 
+The package start (#239, ADR 0013) is the *linear start* (`_initial_theta`)
+except on a truncated fit whose positive-weight responses are all exact
+(`_uses_data_driven_start`; zero-weight rows do not count, scaled and
+interaction fits never qualify). There `_optimize` computes the
+*data-driven start*, R's `mlt:::.mlt_start` before any lift
+(`_data_driven_start`): the weighted ECDF of the exact responses
+(`_weighted_ecdf`, normalised by its last cumulative sum so the largest
+response gets exactly 1), `Z = DistOps.ppf_log_p(min(0, log P)) − offset` with
+nonfinite rows dropped, and R's QP
+`min ‖√w (M θ − Z)‖² + 1e-8 ‖θ‖²` s.t. `D θ_b ≥ √eps`, `M = [B(y) | X]`,
+solved exactly as BVLS (`scipy.optimize.lsq_linear`) in the increments
+`θ_b = cumsum(δ)`, `δ_k ≥ √eps`. Weights are the original, not unit-sum,
+weights, as R's ridge sees them. R's quadprog retry loop and `coneproj`
+fallback are not ported. The start then goes through `_project_shift_start`
+(pins, monotone clip, parallel lift onto exponential support rows) and the
+1e-12 start feasibility check; when no row has a finite `Z`, the least squares
+fails, or the check fails, the linear start is the package start and nothing
+else changes. With a data-driven package start the exploration set is the
+data-driven start, then the linear start (radius `0.0`, its pins set), then
+`_draw_starts(center, K − 1, …)` around the data-driven start, so the radii
+start the cycle from `0.1`; the child stream is spawned exactly as before.
+Failure retries perturb `theta_init`, the data-driven start. A caller's
+`theta_start` (profile refits) replaces the package start and adds no linear
+start. The verification anchor stays the linear start. The reference values
+are `reference/mlt_start/` (`generate_mlt_start_reference.R`, all seven
+links); evidence is in `research/truncated-data-driven-start/`.
+
 The `random_state` plumbing and the `ConvergenceWarning` semantics are shared by
 all paths. With `random_state=None`, `optimize()` draws a fresh integer seed
 without mutating the caller's config and records it as
@@ -151,8 +178,8 @@ actual returned point independently of backend status. It recomputes the
 original, unpenalised NLL and analytical gradient, using `gradient / W` for
 stationarity. Canonical linear/equality rows have fixed scales
 `max(1, abs(rhs), sum(abs(row)))`; nonlinear rows use
-`max(1, abs(g(anchor)), sum(abs(J(anchor))))` at the common package start
-(with pins restored), never at the returned point. Pins and support rows are
+`max(1, abs(g(anchor)), sum(abs(J(anchor))))` at the common anchor, the
+linear start (with pins restored; ADR 0013 keeps it on data-driven fits), never at the returned point. Pins and support rows are
 included. No projection or extra solve changes the returned parameters.
 
 Verification requires normalised primal violation <= `1e-8`, negative

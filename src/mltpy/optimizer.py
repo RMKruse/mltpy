@@ -1,11 +1,15 @@
 """Optimisation wrapper for conditional transformation models.
 
-This module contains no mathematical logic — it only orchestrates calls to
-:func:`~mltpy.likelihood.negative_log_likelihood` and
-:func:`~mltpy.constraints.build_constraints`.
+The likelihood and the constraints live in :mod:`mltpy.likelihood` and
+:mod:`mltpy.constraints`; this module chooses starts, runs the solvers on
+them and verifies what they return.
 
-Analogue to R's ``mltoptim.R`` (sequential solver attempts) and the ``maxtry``
-restart mechanism in ``mlt()``.
+One fit runs one solver (``OptimizerConfig.solver``) from its exploration
+starts, then failure retries if none verifies; there is no solver cascade
+like R's ``mltoptim()``. Failure retries are the analogue of the ``maxtry``
+restarts R ``mlt`` had before 1.7-0. The package start is R's data-driven
+start (``mlt:::.mlt_start``) for truncated fits whose positive-weight
+responses are exact (ADR 0013) and the linear start otherwise.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from scipy.optimize import (
     LinearConstraint,
     NonlinearConstraint,
     OptimizeResult,
+    lsq_linear,
     minimize,
 )
 from scipy.sparse import csr_matrix, issparse
@@ -127,7 +132,8 @@ class OptimizerConfig:
         They run only when no exploration start (see ``search_budget``) yields
         a verified candidate. Only verified first-order convergence ends the
         retries early; raw success alone does not. Each retry perturbs the
-        package start and projects it back to the feasible region.
+        package start (the data-driven start where it is used) and projects
+        it back to the feasible region.
     use_gradient:
         If ``True`` (default), the analytical gradient from
         :func:`~mltpy.likelihood.negative_log_likelihood` is passed to scipy.
@@ -226,9 +232,14 @@ class OptimizerConfig:
     search_budget:
         Number of exploration starts, ``K ≥ 1``, all of which always run;
         there is no early stopping. Start 1 is the deterministic package
-        start. Starts ``k = 2, …, K`` are seeded perturbations at radii
-        ``0.1, 0.1, 1, 1`` (repeating), applied to every free entry of θ and
-        projected onto every constraint. They draw from a child stream
+        start: the linear start, or the data-driven start on a truncated fit
+        whose positive-weight responses are all exact (see Notes). With the
+        linear start, starts ``k = 2, …, K`` are seeded perturbations at radii
+        ``0.1, 0.1, 1, 1`` (repeating). With the data-driven start, start 2
+        is the linear start and starts ``k = 3, …, K`` are perturbations of
+        the data-driven start at radii ``0.1, 0.1, 1, 1`` (repeating).
+        Perturbations apply to every free entry of θ and are projected onto
+        every constraint. They draw from a child stream
         spawned from the seed, so failure retries are those of ``K = 1``. A
         start that no draw can make feasible within 100 draws is reported as
         not run; it is never replaced and never a candidate. Verified
@@ -250,6 +261,20 @@ class OptimizerConfig:
     hold two or more distinct objective values, ``fit()`` emits
     :class:`~mltpy.model.CompetingSolutionsWarning`. Set
     ``search_budget=1`` for the single-start fit.
+
+    **Truncated fits with exact responses start from the data.** Where the
+    start decides the basin, mltpy follows R (ADR 0013): the package start of
+    a truncated fit whose positive-weight responses are all exact is R's
+    data-driven start ``mlt:::.mlt_start``, a least-squares fit of
+    ``[B(y) | X]`` to ``F⁻¹(P̂(y)) − offset``, with ``P̂`` the weighted
+    empirical CDF of the responses, under the monotone rows tightened by
+    ``√eps`` and with a ``1e-8`` ridge. The pins are then set, and the start
+    is projected onto every constraint, exponential support rows included;
+    if no response has a finite quantile or the projection is infeasible,
+    the linear start is used. R moves fixed coefficients into the offset
+    instead, so with ``fixed_params`` the two starts differ. The linear
+    start stays in the search as start 2. Every other fit, censored
+    truncated fits included, starts from the linear start.
     """
 
     solver: Literal["auglag", "slsqp", "trust-constr"] = "auglag"
@@ -279,7 +304,8 @@ class SearchDiagnostics:
     budget:
         Search budget ``K``: the number of exploration starts.
     radii:
-        Perturbation radius of each start; ``0.0`` for the package start.
+        Perturbation radius of each start; ``0.0`` for the package start and,
+        when that is the data-driven start, for the linear start (start 2).
     starts:
         Each start in the full ``theta`` layout, ``None`` when it was not run.
     statuses:
@@ -366,6 +392,10 @@ _TRUNCATED_SEARCH_BUDGET = 5
 # Seed of a truncated fit under ``random_state="auto"`` (#184 decision 8). Fixed
 # before any evidence was consulted; it is not tuned to a witness (ADR 0007).
 _DEFAULT_SEARCH_SEED = 0
+# Ridge and monotone margin of R's data-driven start ``.mlt_start`` (mlt
+# 1.8-4): ``diag(Dmat) + 1e-8`` and ``ci + sqrt(.Machine$double.eps)``.
+_DATA_DRIVEN_RIDGE = 1e-8
+_DATA_DRIVEN_MARGIN = float(np.sqrt(np.finfo(np.float64).eps))
 
 
 @dataclass
@@ -1249,6 +1279,124 @@ def _initial_theta(
     return cast(NDArray[np.float64], np.concatenate(parts))
 
 
+def _uses_data_driven_start(
+    y: NDArray[np.float64] | CensoredData,
+    weights: NDArray[np.float64] | None,
+    scaling: NDArray[np.float64] | None,
+) -> bool:
+    """Whether the package start is the data-driven start (ADR 0013, Decision 1).
+
+    It is for a truncated fit (:func:`_is_truncated_fit`) whose positive-weight
+    responses are all exact. Zero-weight rows do not count. Scaled fits keep
+    the linear start; truncation with scaling is rejected before this point
+    anyway.
+    """
+    if scaling is not None or not isinstance(y, CensoredData):
+        return False
+    if not _is_truncated_fit(y, weights):
+        return False
+    positive = np.ones(y.n, dtype=bool) if weights is None else weights > 0
+    return bool(np.isfinite(y.exact[positive]).all())
+
+
+def _weighted_ecdf(
+    values: NDArray[np.float64], weights: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """R's ``mlt:::.wecdf`` evaluated at ``values``: each value's weight share.
+
+    ``P_i = Σ_{j: v_j ≤ v_i} w_j / Σ_j w_j``. The denominator is the last
+    cumulative sum, as R's ``sum(wmatch)`` is, so the largest value gets
+    exactly 1 (#234); ``weights.sum()`` would sum in another order.
+    """
+    unique, inverse = np.unique(values, return_inverse=True)
+    cumulative = np.cumsum(np.bincount(inverse, weights=weights, minlength=unique.size))
+    return cast(NDArray[np.float64], cumulative[inverse] / cumulative[-1])
+
+
+def _data_driven_start(
+    basis: BernsteinBasis,
+    y: CensoredData,
+    X: NDArray[np.float64] | None,
+    weights: NDArray[np.float64] | None,
+    offset: NDArray[np.float64] | None,
+    dist: DistOps,
+) -> NDArray[np.float64] | None:
+    """R's data-driven start ``mlt:::.mlt_start`` before pins and support rows.
+
+    Parameters
+    ----------
+    basis:
+        The response basis, ``p = order + 1`` coefficients.
+    y:
+        Responses; only rows with a finite exact value are used, and the
+        caller guarantees that every positive-weight row is one of them
+        (:func:`_uses_data_driven_start`). Truncation bounds are ignored, as
+        R's ``pstart`` ignores them.
+    X:
+        Shift covariates ``(n, q)``, or ``None``.
+    weights, offset:
+        Original (not unit-sum) weights and the offset, or ``None``.
+    dist:
+        The base distribution.
+
+    Returns
+    -------
+    NDArray[np.float64] | None
+        ``[θ_b | β]``, or ``None`` when no row has a finite quantile (all
+        responses tied, or one response) or the least squares fails; the
+        caller then keeps the linear start.
+
+    Notes
+    -----
+    With ``P`` the weighted ECDF of the exact responses
+    (:func:`_weighted_ecdf`), ``Z_i = F⁻¹(min(0, log P_i)) − offset_i``
+    (:meth:`~mltpy.likelihood.DistOps.ppf_log_p`), rows with a nonfinite
+    ``Z_i`` dropped, and ``M = [B(y) | X]``, the start solves R's QP
+
+    ``min ‖√w (M θ − Z)‖² + 1e-8 ‖θ‖²  s.t.  θ_{b,k} − θ_{b,k−1} ≥ √eps.``
+
+    The substitution ``θ = T δ``, with ``θ_b = cumsum(δ_b)`` and ``β = δ_β``,
+    is a bijection that turns the monotone rows into the bounds
+    ``δ_{b,k} ≥ √eps`` (``k ≥ 1``), so the QP is the bounded least squares
+
+    ``min ‖[√w M T; 1e-4 T] δ − [√w Z; 0]‖²``,
+
+    solved exactly by BVLS. The ridge gives the design full column rank, so
+    the minimiser is unique. R's quadprog retry loop (an extra ``1e-3`` ridge,
+    up to five times) and its ``coneproj`` fallback are not ported (ADR 0013).
+    """
+    n = y.n
+    w = np.ones(n) if weights is None else np.asarray(weights, dtype=np.float64)
+    off = np.zeros(n) if offset is None else np.asarray(offset, dtype=np.float64)
+    rows = np.flatnonzero(np.isfinite(y.exact))
+    if rows.size == 0 or not np.sum(w[rows]) > 0.0:
+        return None
+    response = y.exact[rows]
+    with np.errstate(divide="ignore"):
+        log_p = np.minimum(0.0, np.log(_weighted_ecdf(response, w[rows])))
+    Z = dist.ppf_log_p(log_p) - off[rows]
+    keep = np.isfinite(Z)
+    if not keep.any():
+        return None
+    design = basis.evaluate(response[keep])
+    if X is not None:
+        design = np.hstack([design, np.asarray(X, dtype=np.float64)[rows[keep]]])
+    p = basis.order + 1
+    k = design.shape[1]
+    T = np.eye(k)
+    T[:p, :p] = np.tril(np.ones((p, p)))
+    root_w = np.sqrt(w[rows[keep]])
+    A = np.vstack([(design * root_w[:, None]) @ T, np.sqrt(_DATA_DRIVEN_RIDGE) * T])
+    b = np.concatenate([Z[keep] * root_w, np.zeros(k)])
+    lb = np.full(k, -np.inf)
+    lb[1:p] = _DATA_DRIVEN_MARGIN
+    fit = lsq_linear(A, b, bounds=(lb, np.inf), method="bvls", tol=1e-14)
+    theta = T @ fit.x
+    if fit.status <= 0 or not np.isfinite(theta).all():
+        return None
+    return cast(NDArray[np.float64], theta)
+
+
 def _validate_search_budget(budget: object) -> None:
     """Require ``"auto"`` or an integer search budget ``K ≥ 1``.
 
@@ -1784,8 +1932,9 @@ def _optimize(
 ) -> OptimizationResult:
     """:func:`optimize` with an optional first-attempt start (shift basis only).
 
-    ``theta_start`` replaces the default start of attempt 0, with
-    ``fixed_params`` entries overwritten by their pins; restarts perturb it.
+    ``theta_start`` replaces the package start of attempt 0, with
+    ``fixed_params`` entries overwritten by their pins; exploration starts
+    and failure retries perturb it, and no linear start is added (ADR 0013).
     A start that violates a constraint row once pinned is replaced by its
     pin-aware projection (:func:`_project_shift_start`, as for exploration
     starts); a feasible one is used unchanged (#242). The verification
@@ -1952,6 +2101,32 @@ def _optimize(
     if theta_start is not None:
         theta_init = feasible_start(theta_init)
 
+    def project(t: NDArray[np.float64]) -> NDArray[np.float64]:
+        return _project_shift_start(t, n_params, pins, cm)
+
+    def start_feasible(t: NDArray[np.float64]) -> bool:
+        return primal_violation(t, cm, anchor) <= _START_FEASIBILITY_TOL
+
+    # ADR 0013: a truncated fit with exact responses starts from R's
+    # data-driven start, pinned and projected; the linear start is kept as
+    # exploration start 2. A caller-supplied start replaces both.
+    linear_start: NDArray[np.float64] | None = None
+    if theta_start is None and _uses_data_driven_start(y, weights, scaling):
+        data_driven = _data_driven_start(
+            basis,
+            cast(CensoredData, y),
+            X,
+            weights,
+            offset,
+            dist,
+        )
+        if data_driven is not None:
+            data_driven = project(data_driven)
+            if np.isfinite(data_driven).all() and start_feasible(data_driven):
+                linear_start = theta_init.copy()
+                linear_start[list(pins)] = list(pins.values())
+                theta_init = data_driven
+
     def verification(t: NDArray[np.float64]) -> Verification:
         return _verify_point(
             t,
@@ -1967,14 +2142,21 @@ def _optimize(
 
     center = theta_init.copy()
     center[list(pins)] = list(pins.values())
+    budget = _resolved_budget(config)
+    explore_rng = _exploration_rng(rng, budget)
+    perturbed: list[tuple[float, NDArray[np.float64] | None]]
+    if linear_start is None:
+        perturbed = _draw_starts(center, budget, explore_rng, project, start_feasible)
+    else:
+        # ADR 0013, Decision 4: the data-driven start, the linear start, then
+        # perturbations of the data-driven start from the start of the radius
+        # cycle. The child stream is spawned as before, so failure retries
+        # draw what they draw at K = 1.
+        perturbed = [(0.0, linear_start)][: budget - 1] + _draw_starts(
+            center, budget - 1, explore_rng, project, start_feasible
+        )
     search = _Search(
-        perturbed=_draw_starts(
-            center,
-            _resolved_budget(config),
-            _exploration_rng(rng, _resolved_budget(config)),
-            lambda t: _project_shift_start(t, n_params, pins, cm),
-            lambda t: primal_violation(t, cm, anchor) <= _START_FEASIBILITY_TOL,
-        ),
+        perturbed=perturbed,
         weight_sum=float(n if weights is None else weights.sum()),
     )
 

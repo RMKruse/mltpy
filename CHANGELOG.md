@@ -101,6 +101,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     retries instead of 87. The library still reports these all-active fits
     `inconclusive` on rank until MFCQ is adopted in the gate (#247). (#238)
 
+- **Truncated fits with exact responses start from R's data-driven start**
+  (ADR 0013). This is an intentional default change with no deprecation
+  period, for ADR 0007's reason. When some positive-weight row has a finite
+  truncation bound and every positive-weight response is exact, the package
+  start is now R's `mlt:::.mlt_start`: a least-squares fit of `[B(y) | X]` to
+  the base quantiles of the weighted empirical CDF minus the offset, under
+  the monotone rows tightened by `√eps` and with a `1e-8` ridge. It is solved
+  exactly as bounded least squares (equal to R's start to 1.8e-10 on all
+  seven links), then pinned and projected onto every constraint, exponential
+  support rows included. If no response has a finite quantile or the
+  projection is infeasible, the linear start is used. The default search
+  runs the data-driven start, then the linear start, then three
+  perturbations of the data-driven start (radii 0.1, 0.1, 1). Failure
+  retries perturb the data-driven start, and verification stays anchored at
+  the linear start. Censored truncated fits, untruncated fits and every
+  other path keep the linear start, and replay bit for bit (30 fits,
+  including R's left-truncated right-censored fixture). Covered fits may
+  return a different θ, finish faster or slower, and emit
+  `CompetingSolutionsWarning` more often.
+  - **Effect.** On the 62 truncated corpus cases at the default, misses fall
+    from 26 to 0 (auglag), 22 to 3 (SLSQP) and 19 to 8 (trust-constr), and
+    nothing newly raises. All three solvers verify the lower basin of the
+    audit witness, which retires ADR 0007's SLSQP limitation. Six
+    (case, solver) pairs verify a basin 2e-4 to 1.4e-3 nats per unit weight
+    worse than before. Each better basin was reached only from a
+    perturbation of the linear start, and they are recorded rather than
+    retuned. On ADR 0007's cost designs, auglag is 1.4–6.7× faster, SLSQP up
+    to 1.22× slower, and peak memory grows by at most 1.3 MiB at
+    n = 10,000. Evidence is in `research/truncated-data-driven-start/`.
+    (#239)
+
 - **Truncated fits now run a five-start search by default** (ADR 0007). This
   is an intentional default change with no deprecation period: a deprecation
   period would keep returning silently worse distributions. The truncation

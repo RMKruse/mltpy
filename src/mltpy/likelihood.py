@@ -91,7 +91,16 @@ from typing import Any, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.special import erfcx, expit, expm1, log1p, log_expit, log_ndtr, ndtr
+from scipy.special import (
+    erfcx,
+    expit,
+    expm1,
+    log1p,
+    log_expit,
+    log_ndtr,
+    ndtr,
+    ndtri_exp,
+)
 from scipy.stats import cauchy as _cauchy
 from scipy.stats import expon as _expon
 from scipy.stats import gumbel_l as _mev
@@ -172,6 +181,9 @@ class DistOps:
     ``rtol≈1e-10`` (the one intentional divergence is exponential
     :meth:`logpdf`, which returns ``-h`` on the whole line rather than scipy's
     ``-inf`` for ``h < 0`` — see :func:`_ll_none`).
+
+    :meth:`ppf_log_p`, the quantile of a log probability (R's
+    ``q(p, log.p = TRUE)``), is a closed form too; scipy has no such method.
 
     Every *other* method (``ppf``, ``sf``, ``isf``, ...) is exposed unchanged
     through the ``__getattr__`` forwarder to the underlying scipy distribution.
@@ -289,6 +301,58 @@ class DistOps:
     def pdf(self, h: NDArray[np.float64]) -> NDArray[np.float64]:
         """Closed-form density, ``exp(logpdf(h))`` for every :attr:`kind`."""
         return cast(NDArray[np.float64], np.exp(self.logpdf(h)))
+
+    def ppf_log_p(self, log_p: NDArray[np.float64]) -> NDArray[np.float64]:
+        """Quantile ``F⁻¹(exp(log_p))`` from a log probability ``log_p ≤ 0``.
+
+        R's ``q(p, log.p = TRUE)``, used by the data-driven start
+        (``mlt:::.mlt_start``). ``log_p = 0`` gives ``+inf`` and
+        ``log_p = −inf`` the lower support end (``−inf``, or ``0`` for the
+        exponential); ``log_p > 0`` and NaN give NaN.
+
+        Notes
+        -----
+        With ``L(x) = log(1 − eˣ)`` evaluated by :func:`_log1mexp`:
+
+        * normal: ``ndtri_exp(log_p)``;
+        * logistic: ``log_p − L(log_p)``;
+        * minimum extreme value: ``log(−L(log_p))``, which is ``log_p`` to
+          float64 precision below ``−36``;
+        * maximum extreme value: ``−log(−log_p)``;
+        * exponential: ``−L(log_p)``;
+        * Laplace: ``log 2 + log_p`` for ``p < ½``, else
+          ``−(log 2 + L(log_p))``;
+        * Cauchy: ``−1/tan(πp)`` for ``p ≤ ½``, else ``1/tan(π(1 − p))``
+          with ``1 − p = −expm1(log_p)``.
+        """
+        lp = np.asarray(log_p, dtype=np.float64)
+        bad = ~(lp <= 0.0)
+        lp = np.where(bad, -1.0, lp)
+        kind = self.kind
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if kind == "normal":
+                q = ndtri_exp(lp)
+            elif kind == "logistic":
+                q = lp - _log1mexp(lp)
+            elif kind == "min_extreme_value":
+                q = np.where(lp < -36.0, lp, np.log(-_log1mexp(lp)))
+            elif kind == "max_extreme_value":
+                q = -np.log(-lp)
+            elif kind == "exponential":
+                q = -_log1mexp(lp)
+            elif kind == "laplace":
+                q = np.where(lp < -_LOG2, _LOG2 + lp, -(_LOG2 + _log1mexp(lp)))
+            elif kind == "cauchy":
+                p = np.exp(lp)
+                # |expm1| = 1 − p, without the signed zero −expm1(0) = −0.0.
+                q = np.where(
+                    p <= 0.5,
+                    -1.0 / np.tan(np.pi * p),
+                    1.0 / np.tan(np.pi * np.abs(expm1(lp))),
+                )
+            else:
+                raise AssertionError(f"unhandled dist.kind={kind!r}")
+        return cast(NDArray[np.float64], np.where(bad, np.nan, q))
 
 
 _NORM_OPS = DistOps("normal", norm)

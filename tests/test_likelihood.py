@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 from hypothesis import given, settings
@@ -1547,3 +1549,67 @@ class TestDistOpsClosedForm:
         np.testing.assert_allclose(ops.ppf(p), scipy_dist.ppf(p), rtol=1e-10)
         x = np.array([0.2, 1.1])
         np.testing.assert_allclose(ops.sf(x), scipy_dist.sf(x), rtol=1e-10)
+
+
+class TestPpfLogP:
+    """``DistOps.ppf_log_p``: R's ``q(p, log.p = TRUE)`` (#239, ADR 0013)."""
+
+    KINDS = list(_VALID_BASE_DISTRIBUTIONS)
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_matches_scipy_ppf(self, kind):
+        p = np.linspace(1e-6, 1 - 1e-6, 2001)
+        got = _get_dist(kind).ppf_log_p(np.log(p))
+        ref = TestDistOpsClosedForm._scipy_for(kind).ppf(p)
+        np.testing.assert_allclose(got, ref, rtol=1e-9, atol=1e-12)
+
+    @pytest.mark.parametrize("kind", KINDS)
+    @pytest.mark.parametrize("log_p", [-700.0, -200.0, -40.0])
+    def test_deep_lower_tail_inverts_logcdf(self, kind, log_p):
+        """Probabilities far below float64's resolution near 0 stay exact."""
+        ops = _get_dist(kind)
+        q = ops.ppf_log_p(np.array([log_p]))
+        assert np.isfinite(q).all()
+        np.testing.assert_allclose(ops.logcdf(q), [log_p], rtol=1e-10)
+
+    @pytest.mark.parametrize("kind", KINDS)
+    @pytest.mark.parametrize("log_p", [-1e-14, -1e-10, -1e-6])
+    def test_upper_tail_inverts_logsf(self, kind, log_p):
+        """``log p`` near 0 keeps ``1 − p = −expm1(log p)`` exact."""
+        ops = _get_dist(kind)
+        q = ops.ppf_log_p(np.array([log_p]))
+        np.testing.assert_allclose(ops.logsf(q), [np.log(-np.expm1(log_p))], rtol=1e-8)
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_boundary_values(self, kind):
+        ops = _get_dist(kind)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            got = ops.ppf_log_p(np.array([0.0, -np.inf, 1e-3, np.inf, np.nan]))
+        lower = 0.0 if kind == "exponential" else -np.inf
+        assert got[0] == np.inf and got[1] == lower
+        assert np.isnan(got[2:]).all()
+
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_empty_input_and_monotone(self, kind):
+        ops = _get_dist(kind)
+        assert ops.ppf_log_p(np.array([])).shape == (0,)
+        q = ops.ppf_log_p(np.linspace(-50.0, -1e-12, 5001))
+        assert np.all(np.diff(q) > 0.0)
+
+    def test_does_not_touch_scipy(self):
+        from mltpy.likelihood import DistOps
+
+        for kind in self.KINDS:
+            canonical = _get_dist(kind)
+
+            class _NoScipy:
+                def __getattr__(self, name):
+                    raise AssertionError(f"ppf_log_p must not call scipy.{name}")
+
+            ops = DistOps(kind=canonical.kind, scipy=_NoScipy())
+            np.testing.assert_allclose(
+                ops.ppf_log_p(np.array([-2.0, -0.1])),
+                canonical.ppf_log_p(np.array([-2.0, -0.1])),
+                rtol=0,
+            )

@@ -30,6 +30,7 @@ from mltpy import (
     ConvergenceWarning,
     OptimizerConfig,
     Polr,
+    optimizer,
 )
 from mltpy.tram import BoxCox
 
@@ -131,12 +132,21 @@ class SimpleWitness:
     offset: np.ndarray
 
     def fit(self, **config: Any) -> MLT:
+        """Fit from the linear start, as before ADR 0013.
+
+        From the data-driven start auglag verifies the lower basin, whose
+        Hessian is positive definite. Without a data-driven start the fit
+        takes its documented fallback, the linear start and ADR 0007's
+        search set, which reproduces the fits these tests were written for.
+        """
         model = MLT(
             order=4, support=(0.0, 1.0), optimizer_config=OptimizerConfig(**config)
         )
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            model.fit(self.y, offset=self.offset)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(optimizer, "_data_driven_start", lambda *a, **k: None)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                model.fit(self.y, offset=self.offset)
         return model
 
 
@@ -145,9 +155,9 @@ def witness() -> SimpleWitness:
     """``features_27_s1``, the auglag truncated witness (``test_optimizer_search``).
 
     Covariate-free, two-sided truncation at ``[0.01, 0.99]``, offset 0.3,
-    normal link, Bernstein order 4. ``polish=False`` reproduces the
-    ``rejected`` auglag fit measured at ``e28cd2b``; with the per-attempt
-    polish (ADR 0008) the default fit verifies its shallow basin instead.
+    normal link, Bernstein order 4. From the linear start, ``polish=False``
+    reproduces the ``rejected`` auglag fit measured at ``e28cd2b``; with the
+    per-attempt polish (ADR 0008) the fit verifies its shallow basin instead.
     """
     rng = np.random.default_rng(1)
     n = 100

@@ -99,3 +99,16 @@ than 0.01 above the best accepted F of the case:
 - **Known gaps, left open on the map.** Censored truncated fits need a Turnbull
   NPMLE in R; for right censoring alone that is Kaplan–Meier. Untruncated scaled
   fits are non-convex but have no witness of start dependence.
+
+## Implementation record (2026-12-04, [#239](https://github.com/RMKruse/mltpy/issues/239))
+
+The decision is implemented as written. On the 62 truncated corpus cases at
+the default, against `v0.6.0` (`21fc60f`, with ADR 0012), misses fall from 26
+to 0 (auglag), 22 to 3 (SLSQP) and 19 to 8 (trust-constr), and nothing newly
+raises. Six (case, solver) pairs verify a basin 2e-4 to 1.4e-3 nats per unit
+weight worse than before, inside the 0.01 miss threshold. Each better basin
+was reached only from a perturbation of the linear start, which Decision 4
+no longer draws. Decided with RMKruse: the start set stays as decided, and
+these six are recorded rather than retuned on the corpus they are measured
+on. The decision evidence without the linear start had 8–10 such pairs per
+solver. Evidence: `research/truncated-data-driven-start/`.

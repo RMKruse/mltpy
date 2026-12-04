@@ -9,7 +9,7 @@ from numpy.linalg import LinAlgError
 from numpy.testing import assert_array_equal
 
 import mltpy.optimizer as opt
-from mltpy import MLT, CompetingSolutionsWarning, ConvergenceWarning, SearchDiagnostics
+from mltpy import MLT, CompetingSolutionsWarning, SearchDiagnostics
 from mltpy._convergence import primal_violation
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.constraints import build_constraint_matrices
@@ -612,7 +612,7 @@ def test_profile_refits_run_a_single_start(data):
 
 # Lower verified F = NLL / n of the witness (#180, basins.json).
 WITNESS_F = -0.335036629398
-# Upper verified basin SLSQP reaches from the package start alone.
+# Upper verified basin auglag and SLSQP reach from the linear start alone.
 WITNESS_SHALLOW_F = -0.302663677622
 
 
@@ -664,7 +664,8 @@ def truncated_kwargs(data, lower=0.01, upper=0.99):
 def test_truncated_fit_defaults_to_five_starts(lower, upper, data):
     result = fit(truncated_kwargs(data, lower, upper))
     assert result.search.budget == 5
-    assert result.search.radii == (0.0, 0.1, 0.1, 1.0, 1.0)
+    # ADR 0013: the data-driven start, the linear start, three perturbations.
+    assert result.search.radii == (0.0, 0.0, 0.1, 0.1, 1.0)
 
 
 @pytest.mark.parametrize(
@@ -761,61 +762,55 @@ def test_untruncated_default_is_the_single_start_fit(solver, name, data):
     assert default.n_iter == single.n_iter
 
 
-def test_witness_trust_constr_default_reaches_the_lower_basin_and_warns(witness):
-    result, F, competing = fit_witness(witness, "trust-constr")
-    assert result.converged and result.search.budget == 5
-    assert F == pytest.approx(WITNESS_F, abs=1e-8)
-    assert result.search.distinct_verified_objectives >= 2
-    assert len(competing) == 1
-    message = str(competing[0].message)
-    assert "competing local minima or weakly identified directions" in message
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_witness_default_verifies_the_lower_basin(witness, solver):
+    """ADR 0013: from the data-driven start every solver verifies −0.335037.
 
-
-def test_witness_slsqp_default_is_no_worse_than_one_start(witness):
-    """SLSQP misses the lower basin around the package start (ADR 0007)."""
-    single, F1, _ = fit_witness(witness, "slsqp", search_budget=1)
-    result, F, competing = fit_witness(witness, "slsqp")
+    The default (K = 5) is also no worse than the data-driven start alone
+    (K = 1), ADR 0007's former SLSQP criterion, now the full witness
+    criterion.
+    """
+    single, F1, _ = fit_witness(witness, solver, search_budget=1)
+    result, F, competing = fit_witness(witness, solver)
     assert single.converged and result.converged
-    assert F1 == pytest.approx(WITNESS_SHALLOW_F, abs=1e-8)
+    assert single.search.radii == (0.0,)
+    assert F1 == pytest.approx(WITNESS_F, abs=1e-8)
+    assert F == pytest.approx(WITNESS_F, abs=1e-8)
     assert F <= F1 + 1e-12
     diag = result.search
-    assert diag.budget == 5 and diag.verified_candidates >= 2
+    assert diag.budget == 5 and diag.radii == (0.0, 0.0, 0.1, 0.1, 1.0)
     verified = [o for o, s in zip(diag.objectives, diag.statuses) if s == "verified"]
     assert -result.log_likelihood == pytest.approx(min(verified), rel=1e-12)
     assert len(competing) == (1 if diag.distinct_verified_objectives >= 2 else 0)
+    if competing:
+        message = str(competing[0].message)
+        assert "competing local minima or weakly identified directions" in message
 
 
-def test_witness_auglag_default_never_reports_a_false_pass(witness):
-    """auglag's raw attempts on the witness end infeasible (ADR 0007, #224).
+def test_witness_auglag_polish_rescues_an_unusable_linear_start_attempt(witness):
+    """auglag's raw point from the linear start ends infeasible (#224, #228).
 
-    The contract never counts such a failure as a pass: the default either
-    verifies a point no worse than the shallow basin or returns
-    ``converged=False`` with a ``ConvergenceWarning``.
-
-    With K = 1, attempt 1's raw point violates monotonicity rows by 6.4e-6,
-    so it is unusable. Since #228 its polish is a candidate: it restores the
-    violated rows, settles and verifies the shallow basin, so no failure retry
-    runs. Before #228 the polish ran only on a selected usable point, all four
-    attempts were unusable and the fit raised.
+    With K = 1 from the linear start (passed as the start, which adds no
+    linear start to the set), the raw point violates monotonicity rows by
+    6.4e-6, so it is unusable. Since #228 its polish is a candidate: it
+    restores the violated rows, settles and verifies the shallow basin, so no
+    failure retry runs. Before #228 all four attempts were unusable and the
+    fit raised.
     """
-    single, F1, _ = fit_witness(witness, "auglag", search_budget=1)
+    basis = BernsteinBasis(order=4, support=(0.0, 1.0))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        single = opt._optimize(
+            basis,
+            witness.y,
+            offset=witness.offset,
+            config=OptimizerConfig(solver="auglag", search_budget=1),
+            theta_start=opt._initial_theta(5, None),
+        )
     assert single.converged and single.n_restarts == 0
     assert single.raw_success is False
     assert "active-set polish" in single.solver_message
-    assert F1 == pytest.approx(WITNESS_SHALLOW_F, abs=1e-8)
-    model = MLT(
-        order=4,
-        support=(0.0, 1.0),
-        optimizer_config=OptimizerConfig(solver="auglag"),
-    )
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        model.fit(witness.y, offset=witness.offset)
-    result = model.result_
-    if result.converged:
-        assert -result.log_likelihood / 100 <= WITNESS_SHALLOW_F + 1e-8
-    else:
-        assert any(w.category is ConvergenceWarning for w in caught)
+    assert -single.log_likelihood / 100 == pytest.approx(WITNESS_SHALLOW_F, abs=1e-8)
 
 
 def test_no_competing_warning_with_one_verified_objective(data):

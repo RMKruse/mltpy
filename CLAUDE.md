@@ -142,7 +142,12 @@ __init__.py     sole public surface
 - **Truncated fits** (a positive-weight row with a finite truncation bound)
   default to a K = 5 search with seed 0; all other fits default to K = 1
   (ADR 0007). Exploration starts use a spawned stream, so failure retries
-  never depend on K.
+  never depend on K. When every positive-weight response is exact, the
+  package start is R's data-driven start (`.mlt_start`, solved as BVLS),
+  pinned and projected, with the linear start as start 2 and perturbations
+  around the data-driven start; otherwise, or if that projection is
+  infeasible, it is the linear start (ADR 0013). Verification stays anchored
+  at the linear start.
 - **Covariance:** a matrix is singular when R's `solve()` refuses it (LAPACK
   1-norm reciprocal condition number below machine epsilon), not only when
   `np.linalg.inv` raises. A singular Hessian gets the active-set form if that
