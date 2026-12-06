@@ -48,6 +48,8 @@ Newton iterates leave the support.
    The value is empirical. It is the smallest tested barrier at which no
    frozen start loses feasibility. With the polish, 1e-6, 1e-4 and 1e-2 all
    certify the 21 shift cells, and 1e-6 is the most accurate of them.
+   *Amended 2026-12-06: interaction designs without support rows, other than
+   Laplace, use the exact Hessian and this barrier (Decision 5).*
 2. **Polish scope.** trust-constr fits with observation-wise exponential
    support rows get ADR 0008's active-set polish. That covers shift linear
    rows, scaled nonlinear rows and interaction rows: the routes that use CSR
@@ -63,7 +65,8 @@ Newton iterates leave the support.
 4. **Interaction Hessian.** On designs with exponential support rows,
    interaction trust-constr keeps BFGS, also after P3. The analytic Hessian
    serves the polish and `vcov()`. For interaction fits without support rows,
-   P3 decides from its own measurement.
+   P3 decides from its own measurement. *Decided 2026-12-06 in Decision 5:
+   the exact Hessian, except on Laplace.*
 
 ## Consequences
 
@@ -167,3 +170,71 @@ On the final code, `research/convex-kkt-certificate/replay.py` accepts all
 36 frozen cells (`replay.json`: 36 convex-certified, strict verdict
 `inconclusive` on rank), against 22 certified, 11 not certified and 3 raising
 before. The full suite passes with no tolerance changed.
+
+## Amendment (2026-12-06, [#255](https://github.com/RMKruse/mltpy/issues/255)) — the closed-form Hessian on interaction fits without support rows
+
+Decided with RMKruse on 2026-12-06. Decision 4 left this call to P3's "own
+measurement". [#118](https://github.com/RMKruse/mltpy/issues/118) landed the
+closed-form `_hessian_interaction` (`bc04384`) but did not measure the route,
+so every interaction trust-constr fit still ran on BFGS with SciPy's default
+barrier.
+
+5. **Interaction fits without support rows use the exact Hessian, except on
+   Laplace.** A trust-constr attempt on an interaction design with no
+   exponential support rows and a base other than Laplace passes the
+   closed-form Hessian on F's mean-weight scale (the callable the polish
+   uses) and starts at `initial_barrier_parameter = 1e-6` (Decision 1). As
+   on the shift path, an attempt whose start NLL is undefined keeps BFGS.
+   Laplace interaction fits keep BFGS and SciPy's default barrier.
+   Support-row designs keep BFGS (Decision 4, unchanged). Decision 1's list
+   of BFGS attempts becomes: exponential interval censoring, interaction
+   designs with support rows, Laplace interaction designs, and a start where
+   the NLL is undefined. Decisions 2 and 3 are unchanged: these fits keep the
+   SLSQP refinement and get no active-set polish.
+
+**Evidence** (`research/interaction-trust-constr-hessian/`, at `bc04384`).
+The measurement covers 192 configurations: the #139 and #148 interaction cells
+(3×1 to 6×3 Bernstein, n = 250 to 10,000), every base the path accepts without
+support rows, unscaled and scaled, unweighted and weighted. Each was fitted by
+trust-constr on BFGS, by trust-constr on the exact Hessian, and by auglag, and
+each fit was judged by the library gate and by `accept` in
+`tests/_solver_checker.py`.
+
+| | BFGS | Hessian |
+|---|---|---|
+| Smooth bases (160): verified, checker-accepted | 158 | 159 |
+| Worst verified F above the best of the three routes | 1.8e-10 | 1.7e-10 |
+| Status-4 exits, raises | 0, 0 | 0, 0 |
+| Median time, 6×3 at n = 2000 / 10,000 (s) | 0.21 / 0.52 | 0.055 / 0.34 |
+| Laplace (32): F more than 1e-6 above the lowest of the three routes | 13 | 27 |
+| Laplace: median, worst F gap | 2.1e-8, 3.7e-3 | 1.9e-3, 2.1e-2 |
+
+- On the smooth bases (normal, logistic, min- and max-extreme-value, Cauchy)
+  the routes agree on every verdict but one. On the 6×3, n = 10,000
+  max-extreme-value fit, BFGS hits `maxiter` on all four attempts and is
+  rejected; the Hessian route verifies at auglag's F on its first attempt.
+  Where both verify, F differs by at most 1.4e-10. Both routes are rejected
+  on the 4×2, n = 1000 max-extreme-value fit, where auglag verifies.
+- The Hessian route is faster in every smooth cell, by a median factor of
+  1.9 to 3.5.
+- Above 1000 rows, where the SLSQP refinement does not run, the active-set
+  polish from the returned point lowers F by at most 1.7e-10 (BFGS: 4.3e-10).
+  Neither route ends materially barrier-biased.
+- Laplace: no route verifies, auglag included, because the MLE lies on h = 0
+  kinks (#205). The closed form takes ψ' = 0 there (ADR 0003, #118). That is
+  right for inference at a smooth point, but it leaves Newton's model with no
+  curvature in h, and the route lands at a clearly worse F.
+- R parity: on all 9 interaction fixtures both routes pass the fixture tests'
+  tolerances, and their θ differ by at most 9.1e-7. The Hessian route needs
+  29–64 trust-constr iterations against BFGS's 79–134.
+- Suite with the change: only the four `test_constraint_routing` cases that
+  assert `hess is None` on normal-link interaction fail. Every other library
+  and checker verdict is unchanged.
+
+**Consequences.** Smooth-base interaction trust-constr fits can stop at a
+slightly different point, within 1.4e-10 in F on the evidence. The routing
+test's interaction expectation changes for non-exponential links. The shift
+path still passes its exact Hessian to Laplace fits. Whether that route has
+the same weakness was not measured here.
+
+**Implementation:** [Interaction trust-constr fits without support rows use the closed-form Hessian (Laplace keeps BFGS)](https://github.com/RMKruse/mltpy/issues/256).
