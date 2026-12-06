@@ -557,7 +557,8 @@ class OptimizationResult:
         with a movable, positive-weight exact row at ``h = 0`` sits on a kink
         that no available check can certify, so it is ``False`` there.
     n_iter:
-        Number of iterations used by the final (best) scipy run.
+        Number of iterations used by the final (best) solver run; 0 when every
+        coefficient is fixed and no solver ran.
     n_restarts:
         Number of failure retries run after the exploration starts (0 when an
         exploration start was verified).
@@ -620,7 +621,8 @@ class OptimizationResult:
         a :class:`numpy.random.Generator` was supplied; its state is not recorded.
     raw_success:
         Backend success of the selected attempt before polishing and independent
-        verification. ``solver_message`` retains its raw reason.
+        verification. ``solver_message`` retains its raw reason. ``None`` when
+        every coefficient is fixed and no solver ran.
     raw_status:
         SciPy termination code of the selected attempt before polishing. ``None`` for
         auglag.
@@ -1827,6 +1829,64 @@ def _restart_loop(
     return best_result, float(best_rank[1]), n_restarts_used
 
 
+_ALL_FIXED_MESSAGE = (
+    "every coefficient is fixed: the pinned point is evaluated without a solver run"
+)
+
+
+def _evaluate_all_fixed(
+    pins: dict[int, float],
+    total_params: int,
+    original: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
+    weight_sum: float,
+) -> OptimizationResult:
+    """The result of a fit whose pins cover every coefficient (#243).
+
+    Nothing is estimated, so, as R ``mlt(fixed=)`` does, the pinned point is
+    evaluated: θ is the pins exactly, on every solver and every pin source,
+    with no iterative solve, no exploration start and no failure retry. The
+    gate certifies it on full θ with the pins as equality rows; every
+    constraint row touches only fixed coefficients, so it was checked and
+    dropped before this point (ADR 0010, Decision 7).
+
+    Raises
+    ------
+    RuntimeError
+        If the pinned point is not a usable candidate: its original NLL is
+        not finite (for example a flat ``h`` with exact observations), or it
+        fails final feasibility.
+    """
+    theta = np.empty(total_params, dtype=np.float64)
+    theta[list(pins)] = list(pins.values())
+    try:
+        nll = float(original(theta)[0])
+        evidence = verification_fn(theta)
+        rank = _candidate_rank(nll, evidence)
+        reason = str(evidence["reason"])
+    except _SCORING_ERRORS as exc:
+        rank, reason = (2, np.inf), str(exc)
+    if rank[0] == 2:
+        raise RuntimeError(
+            f"optimizer.py: {_ALL_FIXED_MESSAGE}, and it has no finite "
+            f"original likelihood or fails final feasibility. Last failure: "
+            f"{reason}"
+        )
+    status: StartStatus = "verified" if rank[0] == 0 else "unverified"
+    search = _Search(weight_sum=weight_sum)
+    search.records.append((0.0, theta.copy(), status, nll))
+    return OptimizationResult(
+        theta=theta,
+        log_likelihood=-nll,
+        converged=status == "verified",
+        n_iter=0,
+        n_restarts=0,
+        solver_message=_ALL_FIXED_MESSAGE,
+        verification=evidence,
+        search=search.diagnostics(),
+    )
+
+
 def optimize(
     basis: BernsteinBasis | InteractionBasis,
     y: NDArray[np.float64] | CensoredData,
@@ -1871,6 +1931,10 @@ def optimize(
         Verified candidates take priority, then original likelihood. If none
         verifies, the lowest-NLL finite, feasible attempt is returned with
         ``converged=False``; ``model.fit()`` emits a convergence warning.
+        When ``lower``, ``upper`` and ``fixed_params`` together pin every
+        coefficient, no solver runs: ``theta`` is the pins, certified by the
+        gate, with ``n_iter = 0``, one search record and no backend
+        diagnostics, on every solver (ADR 0010, Decision 8).
 
     Raises
     ------
@@ -1885,7 +1949,9 @@ def optimize(
         constraint row they fix entirely, such as ``lower`` below the
         exponential support floor. All are raised before solver setup.
     RuntimeError
-        If no attempt has finite original likelihood and passes final feasibility.
+        If no attempt has finite original likelihood and passes final
+        feasibility; with every coefficient pinned, if the pinned point does
+        not.
     NotImplementedError
         For an :class:`~mltpy.basis.InteractionBasis` when ``y`` is a
         :class:`~mltpy.variables.CensoredData` with censored rows (the
@@ -2139,6 +2205,20 @@ def _optimize(
                 t, basis, y, X, weights, offset, scaling, pins
             ),
         )
+
+    if len(pins) == total_params:
+        # #243: nothing is free. SciPy must not see the empty free subvector
+        # of the fixed_params reduction (it aborted the process in LAPACK),
+        # and no solver has anything to do.
+        result = _evaluate_all_fixed(
+            pins,
+            total_params,
+            original,
+            verification,
+            float(n if weights is None else weights.sum()),
+        )
+        result.random_seed = random_seed
+        return result
 
     center = theta_init.copy()
     center[list(pins)] = list(pins.values())

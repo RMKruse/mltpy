@@ -166,7 +166,9 @@ __init__.py     sole public surface
   constraint row whose non-zeros all fall on fixed coefficients is checked
   at their values (`ConstantRowError`, a `ValueError`, before solver setup)
   and dropped on every solver path, so the gate, `_A_ineq_` and `mu_ineq` see
-  the reduced row set.
+  the reduced row set. When the pins cover every coefficient, `optimize()`
+  evaluates the pinned point on every solver with no solver run, and the
+  gate certifies it (Decision 8). SciPy never sees an empty free vector.
 
 ## Where the detail lives
 

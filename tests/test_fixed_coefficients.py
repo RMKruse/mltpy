@@ -45,8 +45,12 @@ import pytest
 from scipy.stats import chi2, norm
 
 import mltpy.model as model_module
+import mltpy.optimizer as optimizer_module
 from mltpy import MLT, OptimizerConfig, anova, hessian, negative_log_likelihood
+from mltpy.basis import BernsteinBasis
+from mltpy.optimizer import optimize
 from mltpy.tram import BoxCox
+from mltpy.variables import CensoredData
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
 SOLVERS = ("auglag", "slsqp", "trust-constr")
@@ -853,3 +857,223 @@ class TestDegreesOfFreedom:
         result = anova(reduced, full)
         assert result.df[1] == 1
         assert result.deviance[1] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Every coefficient fixed (issue #243)
+# ---------------------------------------------------------------------------
+# When the pins cover every coefficient, optimize() evaluates the pinned point
+# on every solver and every pin source, without an iterative solve: θ is the
+# pins exactly, the gate certifies it on full θ with the pins as equality
+# rows, and the result fields agree across solvers. R mlt 1.8.4 does the same
+# (convergence 0, logLik at the pins, df 0). Before, SLSQP and trust-constr
+# eliminated every pinned index and handed SciPy an empty vector, which
+# aborted the process inside LAPACK.
+
+ALL_FIXED_MESSAGE = (
+    "every coefficient is fixed: the pinned point is evaluated without a solver run"
+)
+
+# design → OptimizerConfig pins of an order-1 model; all pin θ = [−2, 2].
+ALL_FIXED_ORDER1: dict[str, dict[str, Any]] = {
+    "fixed_params": {"fixed_params": {0: -2.0, 1: 2.0}},
+    "lower_upper": {"lower": -2.0, "upper": 2.0},
+    "fixed_params_and_lower": {"fixed_params": {1: 2.0}, "lower": -2.0},
+    "fixed_params_and_upper": {"fixed_params": {0: -2.0}, "upper": 2.0},
+    "all_three": {"fixed_params": {0: -2.0, 1: 2.0}, "lower": -2.0, "upper": 2.0},
+}
+
+
+def _order1_data() -> tuple[np.ndarray, tuple[float, float]]:
+    y = np.random.default_rng(1).normal(size=60)
+    return y, (float(y.min() - 0.1), float(y.max() + 0.1))
+
+
+def _no_solver(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make any solver dispatch fail the test."""
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a solver ran on an all-fixed problem")
+
+    for name in ("_optimize_auglag", "_optimize_scipy", "_restart_loop"):
+        monkeypatch.setattr(optimizer_module, name, refuse)
+
+
+def _assert_pinned_result(
+    result: Any, theta: np.ndarray, nll: float, solver: str
+) -> None:
+    np.testing.assert_array_equal(result.theta, theta)
+    np.testing.assert_allclose(result.log_likelihood, -nll, rtol=1e-14)
+    assert result.converged is True
+    assert result.verification["verdict"] == "verified"
+    assert result.n_iter == 0
+    assert result.n_restarts == 0
+    assert result.solver_message == ALL_FIXED_MESSAGE
+    for name in (
+        "n_outer_iter",
+        "kkt_residual",
+        "rho_final",
+        "mu_ineq",
+        "lambda_eq",
+        "constraint_A_ineq",
+        "constraint_C_eq",
+        "raw_success",
+        "raw_status",
+    ):
+        assert getattr(result, name) is None, (solver, name)
+    search = result.search
+    assert search.budget == 1
+    assert search.radii == (0.0,)
+    assert search.statuses == ("verified",)
+    np.testing.assert_array_equal(search.starts[0], theta)
+    np.testing.assert_allclose(search.objectives, [nll], rtol=1e-14)
+    assert search.verified_candidates == 1
+    assert search.runner_up_gap is None
+
+
+class TestEveryCoefficientFixed:
+    @pytest.mark.parametrize("design", list(ALL_FIXED_ORDER1))
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_order1_pin_sources(self, solver, design, monkeypatch):
+        y, support = _order1_data()
+        basis = BernsteinBasis(order=1, support=support)
+        theta = np.array([-2.0, 2.0])
+        nll = float(negative_log_likelihood(theta, basis, y))
+        _no_solver(monkeypatch)
+        config = OptimizerConfig(solver=solver, **ALL_FIXED_ORDER1[design])
+        result = optimize(basis, y, config=config)
+        _assert_pinned_result(result, theta, nll, solver)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_r_reference(self, solver, monkeypatch):
+        """R mlt(fixed=) with all five coefficients: logLik, df 0 and AIC."""
+        theta_r = np.loadtxt(REF_DIR / "all_fixed_theta.txt", dtype=np.float64)
+        ll_r, df_r, aic_r = np.loadtxt(
+            REF_DIR / "all_fixed_loglik.txt", dtype=np.float64
+        )
+        y, support = _data()
+        _no_solver(monkeypatch)
+        model = BoxCox(
+            order=4,
+            support=support,
+            optimizer_config=OptimizerConfig(
+                solver=solver, fixed_params=dict(enumerate(theta_r.tolist()))
+            ),
+        ).fit(y)
+        np.testing.assert_array_equal(model.theta_, theta_r)
+        np.testing.assert_allclose(
+            model.result_.log_likelihood, ll_r, rtol=1e-6, atol=1e-10
+        )
+        assert model.n_free_params_ == df_r == 0
+        np.testing.assert_allclose(model.aic(), aic_r, rtol=1e-6, atol=1e-10)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_shift_scaled_and_exponential_designs(self, solver, monkeypatch):
+        """β, γ and the exponential support rows are pinned too: every
+        constraint row is constant, checked and dropped (ADR 0010)."""
+        rng = np.random.default_rng(243)
+        n = 40
+        x = rng.normal(size=(n, 1))
+        y = rng.uniform(0.1, 2.0, size=n)
+        basis = BernsteinBasis(order=2, support=(0.0, 2.1))
+        cases = [
+            ({"X": x}, np.array([-1.0, 0.0, 1.0, 0.5]), "normal"),
+            ({"scaling": x}, np.array([-1.0, 0.0, 1.0, 0.3]), "normal"),
+            ({"X": x}, np.array([3.0, 4.0, 5.0, 0.5]), "exponential"),
+        ]
+        _no_solver(monkeypatch)
+        for data, theta, dist in cases:
+            nll = float(
+                negative_log_likelihood(theta, basis, y, base_distribution=dist, **data)
+            )
+            config = OptimizerConfig(
+                solver=solver, fixed_params=dict(enumerate(theta.tolist()))
+            )
+            result = optimize(basis, y, config=config, base_distribution=dist, **data)
+            _assert_pinned_result(result, theta, nll, solver)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_truncated_fit_runs_no_search(self, solver, monkeypatch):
+        """The K = 5 default of a truncated fit has nothing to explore."""
+        y, support = _order1_data()
+        cd = CensoredData(
+            exact=y.copy(),
+            lower=y.copy(),
+            upper=y.copy(),
+            trunc_lower=np.full(y.size, support[0] + 0.05),
+        )
+        basis = BernsteinBasis(order=1, support=support)
+        theta = np.array([-2.0, 2.0])
+        nll = float(negative_log_likelihood(theta, basis, cd))
+        _no_solver(monkeypatch)
+        config = OptimizerConfig(solver=solver, fixed_params={0: -2.0, 1: 2.0})
+        result = optimize(basis, cd, config=config)
+        _assert_pinned_result(result, theta, nll, solver)
+        assert result.random_seed == 0
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_one_observation(self, solver):
+        y = np.array([0.3])
+        basis = BernsteinBasis(order=1, support=(0.0, 1.0))
+        theta = np.array([-1.0, 1.0])
+        config = OptimizerConfig(solver=solver, fixed_params={0: -1.0, 1: 1.0})
+        result = optimize(basis, y, config=config)
+        nll = float(negative_log_likelihood(theta, basis, y))
+        _assert_pinned_result(result, theta, nll, solver)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_violated_constant_row_raises_before_evaluation(self, solver):
+        y, support = _order1_data()
+        basis = BernsteinBasis(order=1, support=support)
+        config = OptimizerConfig(solver=solver, fixed_params={0: 2.0, 1: -2.0})
+        with pytest.raises(ValueError, match="fixed_params"):
+            optimize(basis, y, config=config)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_zero_density_at_the_pins_raises(self, solver):
+        """θ0 = θ1 makes h flat: every exact observation has density 0, so
+        there is no usable candidate."""
+        y, support = _order1_data()
+        basis = BernsteinBasis(order=1, support=support)
+        config = OptimizerConfig(solver=solver, fixed_params={0: 1.0, 1: 1.0})
+        with pytest.raises(RuntimeError, match="every coefficient is fixed"):
+            optimize(basis, y, config=config)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_inference_through_fixed_params(self, solver):
+        y, support = _order1_data()
+        m = MLT(
+            order=1,
+            support=support,
+            optimizer_config=OptimizerConfig(
+                solver=solver, fixed_params={0: -2.0, 1: 2.0}
+            ),
+        ).fit(y)
+        np.testing.assert_array_equal(m.theta_, [-2.0, 2.0])
+        assert m.n_free_params_ == 0
+        for regularize in ("active", "auglag", None):
+            np.testing.assert_array_equal(
+                m.vcov(regularize=regularize), np.zeros((2, 2))
+            )
+        for ci_type in ("wald", "profile"):
+            assert np.all(np.isnan(m.confint(type=ci_type)))
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_profile_of_the_only_free_coefficient(self, solver):
+        """Each refit pins θ1 beside the user's fixed_params pin on θ0, so
+        nothing is free; this aborted the process on the SciPy solvers."""
+        y, support = _order1_data()
+        pinned = MLT(
+            order=1,
+            support=support,
+            optimizer_config=OptimizerConfig(solver=solver, fixed_params={0: -2.0}),
+        ).fit(y)
+        bounded = MLT(
+            order=1,
+            support=support,
+            optimizer_config=OptimizerConfig(solver=solver, lower=-2.0),
+        ).fit(y)
+        ci = pinned.confint(type="profile")
+        assert np.all(np.isnan(ci[0]))
+        assert np.all(np.isfinite(ci[1]))
+        np.testing.assert_allclose(ci[1], bounded.confint(type="profile")[1], rtol=1e-6)

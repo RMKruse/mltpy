@@ -324,6 +324,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   made the refit `inconclusive`. Fits without fixed coefficients are
   bit-identical (a 63-output replay of 21 fits). (#233)
 
+- A fit whose pins cover every coefficient is evaluated, not optimised (ADR
+  0010, Decision 8). With every coefficient in `fixed_params`, SLSQP and
+  trust-constr handed SciPy an empty free vector, and **the process aborted
+  inside LAPACK** with nothing raised. This also hit a profile interval on a
+  model whose only free coefficient was profiled. Now `optimize()` returns
+  the pinned θ exactly, on every solver and for every mix of `fixed_params`,
+  `lower` and `upper`, with no solver run. It is certified by the gate, with
+  `n_iter = 0` and one search record. The log-likelihood matches R
+  `mlt(fixed=)` with df 0. A nonfinite likelihood at the pins raises
+  `RuntimeError`. auglag and `lower`/`upper` fits returned the same θ before;
+  now they skip their iterations, and their messages and diagnostics change.
+  (#243)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

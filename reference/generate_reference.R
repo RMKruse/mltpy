@@ -3817,3 +3817,39 @@ for (design_cr in names(designs_cr)) {
               paste(format(coef(fit_cr), digits = 10), collapse = " "),
               as.numeric(ll_cr)))
 }
+
+# ---------------------------------------------------------------------------
+# Every coefficient fixed (issue #243): mlt(fixed=) with nothing free
+# ---------------------------------------------------------------------------
+# When `fixed =` names every coefficient, R mlt 1.8.4 evaluates the model at
+# the pins: convergence 0, coef() the pins, logLik at the pins with df 0.
+# (Its vcov() and confint() then fail on the 0 x 0 Hessian; mltpy returns a
+# zero covariance and nan intervals instead, ADR 0010.) R warns "no
+# non-missing arguments to max" from its empty projected gradient, which is
+# suppressed here. mltpy returns the pinned point on every solver without an
+# iterative solve.
+#
+# Same data, basis and model as the fixed-coefficient block above, with the
+# monotone pins Bs1..Bs5 = -3, -1, 0.5, 2.3, 3 (mltpy fixed_params, or
+# lower / upper for the ends).
+#
+# Writes (17 significant digits):
+#   all_fixed_theta.txt  - coef(fit), the 5 pins
+#   all_fixed_loglik.txt - logLik, its df and AIC, one per line
+.all_fixed_path <- function(stem) {
+  file.path(out_dir, sprintf("all_fixed_%s.txt", stem))
+}
+fixed_af <- c("Bs1(y)" = -3, "Bs2(y)" = -1, "Bs3(y)" = 0.5, "Bs4(y)" = 2.3,
+              "Bs5(y)" = 3)
+fit_af <- suppressWarnings(mlt(m_fc, data = data.frame(y = y_fc),
+                               fixed = fixed_af))
+ll_af <- logLik(fit_af)
+stopifnot(fit_af$convergence == 0,
+          identical(unname(coef(fit_af)), unname(fixed_af)),
+          attr(ll_af, "df") == 0L)
+writeLines(sprintf("%.17g", coef(fit_af)), con = .all_fixed_path("theta"))
+writeLines(sprintf("%.17g", c(as.numeric(ll_af), attr(ll_af, "df"),
+                              AIC(fit_af))),
+           con = .all_fixed_path("loglik"))
+cat(sprintf("all_fixed ref: logLik %.10f, df %d\n", as.numeric(ll_af),
+            as.integer(attr(ll_af, "df"))))

@@ -60,6 +60,18 @@ so R offers no profile reference.
 7. **Constant rows.** A constraint row that touches only fixed coefficients is
    validated, then dropped. This is an exact presolve: the feasible set is
    unchanged.
+8. **Every coefficient fixed** (#243, decided with RMKruse on 2026-12-06).
+   When the pins cover every coefficient, `optimize()` evaluates the pinned
+   point, as R `mlt(fixed=)` does (convergence 0, `logLik` at the pins, df 0).
+   This holds on every solver and for every pin source. θ is exactly the pins.
+   No iterative solve, exploration start or failure retry runs. The gate
+   certifies θ on full θ with the pins as equality rows. The result fields
+   are the same on all solvers: `n_iter = 0`, one search record and no
+   backend diagnostics. A nonfinite likelihood at the pins raises
+   `RuntimeError`, as a fit with no usable candidate does. Before this
+   decision, the `fixed_params` reduction on SLSQP and trust-constr gave
+   SciPy an empty vector, which aborted the process. That included profile
+   refits of the only free coefficient.
 
 ## Considered options
 
@@ -92,5 +104,9 @@ so R offers no profile reference.
 - **Profile intervals near a fixed coefficient** can end exactly at c, a
   boundary where χ²₁ calibration is only nominal, as it already is for
   active monotonicity ties.
+- **An all-fixed fit is evaluated, not optimised** (Decision 8). Its
+  inference is defined by Decisions 2–4: a zero `vcov()`, `[nan, nan]`
+  intervals and df 0. R's `vcov()` and `confint()` instead fail on the
+  0 × 0 Hessian.
 - **Other single-coefficient bounds remain open.** Profile brackets at bounds
   such as the exponential support floor on θ0 are not decided here.
