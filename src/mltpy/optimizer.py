@@ -67,6 +67,7 @@ from mltpy.likelihood import (
     _InteractionDesign,
     _negative_log_likelihood_from_dist,
     _validate_likelihood_input,
+    _validate_nonempty,
     _validate_weights_offset,
 )
 from mltpy.likelihood import (
@@ -2165,7 +2166,9 @@ def optimize(
         If ``config.search_budget`` is neither an integer nor ``"auto"``, or
         ``config.random_state`` is a string other than ``"auto"``.
     ValueError
-        If weights are invalid, ``config.search_budget < 1``, or boundary and
+        If ``y`` has no observations (checked first, on every solver and
+        basis path), weights are invalid, ``config.search_budget < 1``, or
+        boundary and
         fixed-parameter pins are nonfinite, out of range or inconsistent with
         each other or monotonicity; or, as
         :class:`~mltpy.constraints.ConstantRowError`, if the pins violate a
@@ -2244,6 +2247,7 @@ def _optimize(
     # Fail fast for unsupported base distributions before entering scipy.
     dist = _get_dist(base_distribution)
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
+    _validate_nonempty(n)
     weights, offset = _validate_weights_offset(weights, offset, n)
     _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     if config is None:

@@ -198,6 +198,32 @@ class TestValidateInput:
         with pytest.raises(ValueError, match="at least one observation"):
             model.fit(np.array([], dtype=float))
 
+    @pytest.mark.parametrize(
+        "y",
+        [
+            np.zeros(0),
+            CensoredData.from_exact(np.zeros(0)),
+            CensoredData.right_censored(np.zeros(0), np.zeros(0, dtype=bool)),
+            CensoredData.interval_censored(np.zeros(0), np.zeros(0)),
+        ],
+        ids=["array", "exact", "right", "interval"],
+    )
+    def test_empty_y_raises_before_weights_offset_and_scaling(self, y):
+        """Empty CensoredData no longer reaches optimize()'s 1/n (#250).
+
+        The fit layer runs the same check as optimize(), before weights,
+        offset and scaling are validated against n.
+        """
+        model = ConditionalTransformationModel(
+            BernsteinBasis(order=3, support=(0.0, 1.0)),
+            scaling=np.zeros((5, 1)),
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"at least one observation \(expected n ≥ 1\), got n = 0",
+        ):
+            model.fit(y, weights=np.ones(3), offset=np.ones(4))
+
     def test_x_1d_reshaped(self):
         """A 1-D X array is promoted to a column vector; fit must succeed."""
         model = make_ctm()

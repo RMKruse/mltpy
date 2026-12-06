@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **Empty input raises `ValueError`.** `optimize()` with zero observations
+  raised `ZeroDivisionError` from the solver weights `1/n` on every solver,
+  shift and `InteractionBasis` alike. With every coefficient pinned it
+  returned a "fit" of zero rows. `fit()` already rejected an empty array but
+  let an empty `CensoredData` through, so censored tram fits and `Polr` with
+  explicit `levels` reached the same division. Both layers now run one check
+  first, before weights, offset, scaling or any solver setup: "y must contain
+  at least one observation (expected n ≥ 1), got n = 0." (#250)
+
 - **The negative-diagonal refusal on a verified fit cites R** (ADR 0014
   amendment). `standard_errors()`, Wald `confint()` and the profile bracket
   seed raised "…may not be identified or the optimisation may have stalled at

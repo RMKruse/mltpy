@@ -44,6 +44,7 @@ from mltpy.likelihood import (
     _split_theta_scaled,
     _tail_curvature,
     _tail_weight,
+    _validate_nonempty,
     _validate_offset,
     _validate_weights_offset,
     log_likelihood,
@@ -944,12 +945,16 @@ class ConditionalTransformationModel:
         Raises
         ------
         ValueError
-            If observations fall outside ``basis.support``, if ``X`` shape
+            If ``y`` has no observations (array or ``CensoredData``), if
+            observations fall outside ``basis.support``, if ``X`` shape
             does not match ``y``, or if censored bounds are inconsistent.
         """
         a, b = self.basis.support
 
         if isinstance(y, CensoredData):
+            # #250: optimize()'s check, run here before weights, offset and
+            # scaling are validated against n.
+            _validate_nonempty(y.n)
             # Check finite lower/upper bounds lie within support
             fin_lo = y.lower[np.isfinite(y.lower)]
             fin_hi = y.upper[np.isfinite(y.upper)]
@@ -964,10 +969,7 @@ class ConditionalTransformationModel:
         else:
             # Coerce without importing pandas: np.asarray handles pd.Series
             y_arr = np.asarray(y, dtype=float).ravel()
-            if y_arr.size == 0:
-                raise ValueError(
-                    "y must contain at least one observation, got empty array"
-                )
+            _validate_nonempty(y_arr.size)
             if y_arr.min() < a or y_arr.max() > b:
                 raise ValueError(
                     f"y contains values outside support [{a}, {b}]. "
@@ -1037,8 +1039,10 @@ class ConditionalTransformationModel:
         Raises
         ------
         ValueError
-            If ``y`` contains values outside ``basis.support``, or if
-            ``weights``/``offset`` have the wrong shape or invalid values.
+            If ``y`` has no observations (checked before ``weights``,
+            ``offset`` and ``scaling``), contains values outside
+            ``basis.support``, or if ``weights``/``offset`` have the wrong
+            shape or invalid values.
         """
         feature_names = _extract_feature_names(X)
         y_clean, X_clean = self._validate_input(y, X)

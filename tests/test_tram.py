@@ -153,6 +153,21 @@ def test_boxcox_fitted_transformation_monotone(seed: int):
     assert np.all(np.diff(h) >= -1e-6), f"seed={seed}: min diff={np.diff(h).min():.2e}"
 
 
+@pytest.mark.parametrize("cls", [BoxCox, Colr, Coxph, Lehmann, Lm])
+@pytest.mark.parametrize(
+    "y",
+    [
+        np.zeros(0),
+        CensoredData.right_censored(np.zeros(0), np.zeros(0, dtype=bool)),
+    ],
+    ids=["array", "right"],
+)
+def test_empty_y_raises_value_error(cls, y):
+    """tram fits inherit MLT.fit's empty-input check; censored y too (#250)."""
+    with pytest.raises(ValueError, match="at least one observation"):
+        cls(support=(0.1, 2.0)).fit(y)
+
+
 # ---------------------------------------------------------------------------
 # Coxph: survival properties
 # ---------------------------------------------------------------------------

@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from mltpy._auglag import AugLagOptions
-from mltpy.basis import BernsteinBasis, InteractionBasis
+from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.constraints import MonotonicityConstraint
 from mltpy.likelihood import InfeasibleParameterError, negative_log_likelihood
 from mltpy.optimizer import (
@@ -2160,3 +2160,88 @@ def test_interaction_barrier_bias_case_is_reported_truthfully() -> None:
     np.testing.assert_allclose(
         result.log_likelihood, fits["slsqp"].log_likelihood, rtol=1e-10
     )
+
+
+# ---------------------------------------------------------------------------
+# Empty input (#250)
+# ---------------------------------------------------------------------------
+
+_SOLVERS = ("auglag", "slsqp", "trust-constr")
+_EMPTY = np.zeros(0)
+_EMPTY_Y = {
+    "array": lambda: _EMPTY,
+    "exact": lambda: CensoredData.from_exact(_EMPTY),
+    "right": lambda: CensoredData.right_censored(_EMPTY, np.zeros(0, dtype=bool)),
+    "interval": lambda: CensoredData.interval_censored(_EMPTY, _EMPTY),
+    "left_truncated": lambda: CensoredData.left_truncated(_EMPTY, _EMPTY),
+}
+_EMPTY_MESSAGE = (
+    r"y must contain at least one observation \(expected n ≥ 1\), got n = 0"
+)
+
+
+@pytest.mark.parametrize("solver", _SOLVERS)
+@pytest.mark.parametrize("kind", list(_EMPTY_Y))
+@pytest.mark.parametrize("base", ["normal", "exponential"])
+@pytest.mark.parametrize("with_x", [False, True])
+def test_empty_y_raises_value_error_on_shift_path(solver, kind, base, with_x):
+    """Zero observations are bad input, not a division by zero (#250)."""
+    with pytest.raises(ValueError, match=_EMPTY_MESSAGE):
+        optimize(
+            BernsteinBasis(order=2, support=(0.0, 2.0)),
+            _EMPTY_Y[kind](),
+            X=np.zeros((0, 1)) if with_x else None,
+            config=OptimizerConfig(solver=solver),
+            base_distribution=base,
+        )
+
+
+@pytest.mark.parametrize("solver", _SOLVERS)
+@pytest.mark.parametrize("kind", ["array", "exact", "interval"])
+def test_empty_y_raises_value_error_on_interaction_path(solver, kind):
+    """The interaction path rejects empty input before its exact-data check."""
+    basis = InteractionBasis(BernsteinBasis(3, (0.0, 1.0)), OneHotBasis(K=2))
+    with pytest.raises(ValueError, match=_EMPTY_MESSAGE):
+        optimize(
+            basis,
+            _EMPTY_Y[kind](),
+            X=np.zeros((0, 1)),
+            config=OptimizerConfig(solver=solver),
+        )
+
+
+@pytest.mark.parametrize("solver", _SOLVERS)
+@pytest.mark.parametrize("kind", ["array", "right"])
+def test_empty_y_raises_when_every_coefficient_is_pinned(solver, kind):
+    """The all-fixed short-circuit returned a 'fit' of zero rows (#250)."""
+    config = OptimizerConfig(solver=solver, fixed_params={0: -1.0, 1: 0.0, 2: 1.0})
+    with pytest.raises(ValueError, match=_EMPTY_MESSAGE):
+        optimize(
+            BernsteinBasis(order=2, support=(0.0, 2.0)),
+            _EMPTY_Y[kind](),
+            config=config,
+        )
+
+
+@pytest.mark.parametrize("solver", _SOLVERS)
+def test_empty_y_is_checked_before_weights_and_config(solver):
+    """Emptiness is checked first, before weights and config are read."""
+    config = OptimizerConfig(solver=solver, search_budget=0)
+    with pytest.raises(ValueError, match=_EMPTY_MESSAGE):
+        optimize(
+            BernsteinBasis(order=2, support=(0.0, 2.0)),
+            _EMPTY,
+            config=config,
+            weights=np.zeros(0),
+        )
+
+
+@pytest.mark.parametrize("solver", _SOLVERS)
+def test_single_observation_passes_the_empty_check(solver):
+    """n = 1 is the boundary: it passes the check and is fitted."""
+    result = optimize(
+        BernsteinBasis(order=1, support=(0.0, 2.0)),
+        np.array([1.0]),
+        config=OptimizerConfig(solver=solver, random_state=0),
+    )
+    assert np.isfinite(result.log_likelihood)

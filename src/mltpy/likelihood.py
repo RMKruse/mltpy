@@ -1327,6 +1327,29 @@ def _validate_weights_offset(
     return weights, offset
 
 
+def _validate_nonempty(n: int) -> None:
+    """Reject a response with no observations.
+
+    The model and optimiser layers share this check (#250): an empty ``y``
+    has no likelihood to maximise, and the solver objective's mean weight
+    ``1/n`` is undefined.
+
+    Parameters
+    ----------
+    n:
+        Number of observations in ``y``.
+
+    Raises
+    ------
+    ValueError
+        If ``n == 0``.
+    """
+    if n == 0:
+        raise ValueError(
+            "y must contain at least one observation (expected n ≥ 1), got n = 0."
+        )
+
+
 def _validate_offset(
     offset: NDArray[np.float64],
     n: int,

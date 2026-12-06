@@ -195,6 +195,12 @@ def _make_synthetic_polr(
 
 
 class TestPolrSmoke:
+    @pytest.mark.parametrize("with_x", [False, True])
+    def test_empty_y_with_explicit_levels_raises_value_error(self, with_x):
+        """Polr fits CensoredData; empty y was a ZeroDivisionError (#250)."""
+        with pytest.raises(ValueError, match="at least one observation"):
+            Polr(levels=["a", "b", "c"]).fit([], X=np.zeros((0, 1)) if with_x else None)
+
     def test_fit_and_basic_attributes(self):
         y, X, levels = _make_synthetic_polr(seed=1)
         m = Polr(levels=levels).fit(y, X)
