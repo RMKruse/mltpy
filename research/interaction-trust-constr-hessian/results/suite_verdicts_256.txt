@@ -1,0 +1,29 @@
+('after', 'chk', 'accepted') 345
+('after', 'chk', 'inconclusive') 228
+('after', 'chk', 'rejected') 104
+('after', 'lib', 'inconclusive') 107
+('after', 'lib', 'rejected') 1464
+('after', 'lib', 'verified') 24949
+('before', 'chk', 'accepted') 345
+('before', 'chk', 'inconclusive') 228
+('before', 'chk', 'rejected') 104
+('before', 'lib', 'inconclusive') 108
+('before', 'lib', 'rejected') 1456
+('before', 'lib', 'verified') 24948
+
+5 tests whose verdict multiset differs:
+- tests/test_interaction_hessian.py::TestRReference::test_fitted_vcov_matches_r[normal-trust-constr] (call)
+    before {('lib', 'verified'): 3, ('lib', 'inconclusive'): 1}
+    after  {('lib', 'verified'): 4}
+- tests/test_optimizer_sparse_support.py::test_constraint_routing[interaction-normal-trust-constr-1e-08] (call)
+    before {}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_constraint_routing[interaction-normal-trust-constr-1e-12] (call)
+    before {}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_constraint_routing[interaction_intercept-normal-trust-constr-1e-08] (call)
+    before {}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_constraint_routing[interaction_intercept-normal-trust-constr-1e-12] (call)
+    before {}
+    after  {('lib', 'rejected'): 2}

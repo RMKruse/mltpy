@@ -103,6 +103,46 @@ on both trees (`results/suite_verdicts.txt`).
 `test_interaction_barrier_bias_case_is_reported_truthfully` is exponential, so
 its route is unchanged and it passes.
 
+## Rerun on the implementation (#256)
+
+[#256](https://github.com/RMKruse/mltpy/issues/256) implemented the route in
+`_interaction_scipy` (`4222c23`). `measure.py --routes library` fits every
+configuration with trust-constr and no patch, so the library's own routing
+decides, and `compare_library.py` compares each fit with the measurement run
+(`results/library_summary.txt`). Same machine and environment as above, src
+clean at `4222c23`.
+
+- Smooth bases (160): every fit is bit-identical to the `hess` route of
+  `results/grid.jsonl` in θ, log-likelihood, library verdict and checker
+  record. All 163 trust-constr attempts received the Hessian. 159 verified and
+  checker-accepted, the worst verified F is 1.7e-10 above the best verified F
+  of all routes, and no fit raised or exited with status 4.
+- Laplace (32): every fit is bit-identical to the `bfgs` route; none of the
+  128 attempts received a Hessian.
+
+Reproduce:
+
+```sh
+VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python research/interaction-trust-constr-hessian/measure.py --routes library --out research/interaction-trust-constr-hessian/results/library.jsonl   # ~7 min
+.venv/bin/python research/interaction-trust-constr-hessian/compare_library.py research/interaction-trust-constr-hessian/results/grid.jsonl research/interaction-trust-constr-hessian/results/library.jsonl
+```
+
+Suite-wide verdicts (`results/suite_verdicts_256.txt`): the #256 test suite run
+once on the parent library (`c5aed87`'s `optimizer.py` in a copy of `src`) and
+once on `4222c23`, each with `research/mfcq-library-gate/verdict_log.py`. The
+parent fails only the four `test_constraint_routing[interaction{,_intercept}-normal-trust-constr-*]`
+cases, which now expect the Hessian; the implementation passes all 7,071 tests
+(36 skipped). Checker verdicts are identical (345 / 228 / 104). Library
+verdicts differ in five tests:
+
+- the four routing cases, whose stub now reaches the gate instead of failing
+  first (2 `rejected` calls each, on the stub's unmoved start);
+- `test_fitted_vcov_matches_r[normal-trust-constr]`, a case #256 added. One
+  intermediate gate call moves from `inconclusive` (pass/fail depends on the
+  activity threshold, LICQ) to `verified`: on BFGS the raw trust-constr point
+  needed the SLSQP refinement to verify, on the Hessian route it verifies as
+  returned. The fit's final verdict is `verified` on both.
+
 ## Files
 
 | File | Content |
@@ -111,6 +151,9 @@ its route is unchanged and it passes.
 | `summarize.py` | `results/summary.md` from `results/grid.jsonl` |
 | `parity.py` | R fixtures on both routes and auglag |
 | `suite_verdicts.py` | Per-test verdict multisets of two `verdict_log.py` runs |
-| `candidate.patch` | The library change the suite was run against (not applied) |
+| `candidate.patch` | The library change the suite was run against (implemented in #256) |
+| `compare_library.py` | #256: the implemented route against `results/grid.jsonl` |
 | `results/grid.jsonl` | 576 fits, every attempt's status, refinement and polish data |
+| `results/library.jsonl`, `results/library_summary.txt` | #256: 192 fits on the implemented route, and their comparison |
+| `results/suite_verdicts_256.txt` | #256: per-test verdicts, parent library against the implementation |
 | `results/summary.md`, `results/parity.json`, `results/suite_verdicts.txt` | Tables and raw parity data |

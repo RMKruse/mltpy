@@ -238,3 +238,33 @@ path still passes its exact Hessian to Laplace fits. Whether that route has
 the same weakness was not measured here.
 
 **Implementation:** [Interaction trust-constr fits without support rows use the closed-form Hessian (Laplace keeps BFGS)](https://github.com/RMKruse/mltpy/issues/256).
+
+**Implementation record (2026-12-07, [#256](https://github.com/RMKruse/mltpy/issues/256)).**
+Decision 5 is implemented in `_interaction_scipy` (`4222c23`), as measured in
+`candidate.patch`. `_optimize_interaction` passes `exact_hessian = dist.name
+!= "laplace"`. With it, a trust-constr fit without support rows passes
+`polish_problem.hess` and `_TRUST_CONSTR_BARRIER`. An attempt whose start NLL
+raises `InfeasibleParameterError` gets `hess=None` and fresh
+`_scipy_options`, as on the shift path.
+
+- **Rerun** (`research/interaction-trust-constr-hessian/`,
+  `measure.py --routes library`, `compare_library.py`). All 192
+  configurations are bit-identical to the measurement: smooth bases to the
+  Hessian route and Laplace to BFGS. Every smooth trust-constr attempt
+  received the Hessian and no Laplace attempt did. 159 of 160 smooth fits
+  verify, the worst verified F is 1.7e-10 above the best of all routes, and
+  nothing raises or ends with status 4.
+- **Tests.** `test_constraint_routing` checks the interaction Hessian against
+  a central difference of the objective's gradient. Two new routing cases keep
+  Laplace and an undefined start (minimum extreme value, offset 800) on BFGS
+  with SciPy's default options. `test_optimizer_interaction_trust_constr.py`
+  verifies all five smooth bases, unscaled and scaled, unweighted and weighted
+  with zero weights, at auglag's log-likelihood to `rtol=1e-10`. The
+  interaction R-parity tests on all nine fixtures now also run on
+  trust-constr, with no tolerance changed.
+- **Suite verdicts.** Checker verdicts are unchanged. Library verdicts move
+  only in the four routing stubs and in one intermediate gate call of the new
+  `test_fitted_vcov_matches_r[normal-trust-constr]` case. That call, on the
+  raw trust-constr point before the SLSQP refinement, was `inconclusive` on
+  BFGS and is `verified` on the Hessian route. The fit's final verdict is
+  `verified` on both.
