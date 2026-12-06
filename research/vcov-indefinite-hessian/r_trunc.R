@@ -1,0 +1,20 @@
+suppressPackageStartupMessages(library(mlt))
+S <- commandArgs(TRUE)[1]
+y <- scan(file.path(S, "trunc_y.txt"), quiet = TRUE); n <- length(y)
+J <- jsonlite::fromJSON(file.path(S, "py_trunc.json"))
+d <- data.frame(y = y); d$y <- R(y, tleft = rep(0.01, n), tright = rep(0.99, n))
+yv <- numeric_var("y", support = c(0, 1))
+m <- ctm(Bernstein_basis(yv, order = 4, ui = "increasing"))
+off <- rep(0.3, n); nm <- paste0("Bs", 1:5, "(y)")
+show <- function(lbl, th) {
+  f <- mlt(m, data = d, offset = off, theta = setNames(th, nm), dofit = FALSE)
+  H <- Hessian(f)
+  cat(lbl, " logLik/n:", logLik(f) / n, " eig:", signif(eigen(H, symmetric = TRUE)$values, 4), "\n")
+  r <- try(vcov(f), silent = TRUE)
+  cat("   vcov diag:", if (inherits(r, "try-error")) conditionMessage(attr(r, "condition")) else signif(diag(r), 6), "\n")
+}
+show("mltpy HEAD point", J$trunc_auglag$theta)
+show("ticket shallow pt", c(0.6366, 0.6366, 0.6366, 2.1788, 2.1788))
+fit <- mlt(m, data = d, offset = off)
+cat("R fit coef:", signif(coef(fit), 6), " conv:", fit$convergence, "\n")
+show("R fit point", unname(coef(fit)))

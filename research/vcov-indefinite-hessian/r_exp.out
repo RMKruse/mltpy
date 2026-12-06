@@ -1,0 +1,55 @@
+
+==== scaled = FALSE 
+R coef names: Bs1(y) Bs2(y) Bs3(y) Bs4(y) Bs5(y) Bs6(y) Bs7(y) x1 x2 
+R logLik at mltpy theta: -1053.894 
+eig H (R, at mltpy theta): 358.8 30.19 4.939 0.9141 0.5626 0.1216 0 0 -6.72e-14 
+Error in solve.default(H + (step - 1) * lam * diag(nrow(H))) : 
+  Lapack routine dgesv: system is exactly singular: U[8,8] = 0
+R vcov diag: 142857 142857 142858 142859 142862 142860 142859 1e+06 1e+06 
+Error in optim(par = par, fn = fun, gr = gradient, control = control.optim,  : 
+  initial value in 'vmmin' is not finite
+In addition: Warning message:
+In vcov.mlt(f0) : Hessian is not invertible, an approximation is used
+Error in BB::BBoptim(par = theta, fn = f, gr = g, project = "projectLinear",  : 
+  All calls to spg failed. Last error: Error in spg(par = par, fn = fn, gr = gr, method = cpars[1], project = project,  : 
+  Failure in initial function evaluation!
+
+In addition: Warning message:
+In object$optimfct(theta, weights = weights, subset = subset, offset = offset,  :
+  auglag did not converge, trying spg
+R fit coef: -0.21545 1.3292 2.4753 2.4753 5.5739 5.5851 7.7687 -0.00059101 0.00044688 
+ R logLik: -Inf  conv: 0 
+R fit vcov diag: NaN NaN NaN NaN NaN NaN NaN NaN NaN 
+Error in eigen(Hessian(fit), symmetric = TRUE) : 
+  infinite or missing values in 'x'
+In addition: Warning message:
+In object$optimfct(theta, weights = weights, subset = subset, offset = offset,  :
+  spg did not converge, trying nloptr
+
+==== scaled = TRUE 
+R coef names: Bs1(y) Bs2(y) Bs3(y) Bs4(y) Bs5(y) Bs6(y) Bs7(y) sft_x1 sft_x2 scl_xs 
+R logLik at mltpy theta: -1053.894 
+eig H (R, at mltpy theta): 358.8 179.6 30.09 4.892 0.8984 0.5611 0.1213 0 0 -0.08013 
+Error in solve.default(H + (step - 1) * lam * diag(nrow(H))) : 
+  Lapack routine dgesv: system is exactly singular: U[8,8] = 0
+Error in vcov.mlt(f0) : Hessian is not invertible
+Error in optim(par = par, fn = fun, gr = gradient, control = control.optim,  : 
+  initial value in 'vmmin' is not finite
+Error in sign(mu) : non-numeric argument to mathematical function
+In addition: Warning message:
+In object$optimfct(theta, weights = weights, subset = subset, offset = offset,  :
+  auglag did not converge, trying constrOptim
+Error in stats::optim(par = theta, fn = objfun, gr = g, method = method,  : 
+  initial value in 'vmmin' is not finite
+In addition: Warning message:
+In object$optimfct(theta, weights = weights, subset = subset, offset = offset,  :
+  constrOptim did not converge, trying optim
+R fit coef: -0.21543 1.3291 2.4756 2.4756 5.5728 5.587 7.7676 -0.00057451 0.00045721 0.00038041 
+ R logLik: -Inf  conv: 1 
+Error in solve.default(H + (step - 1) * lam * diag(nrow(H))) : 
+  Lapack routine dgesv: system is exactly singular: U[8,8] = 0
+In addition: Warning message:
+In object$optimfct(theta, weights = weights, subset = subset, offset = offset,  :
+  Optimisation did not converge
+Error in vcov.mlt(fit) : Hessian is not invertible
+eig H (R fit): 334.1 180.4 30.09 4.645 0.8321 0.6378 0.1225 0 0 -0.08143 

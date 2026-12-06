@@ -87,3 +87,50 @@ negative. On the witness it reports SE ≈ 447 for every coefficient.
   removes the flat direction, and the pinned θ₀'s variance comes out as
   rounding noise either side of zero, so `standard_errors()` can raise
   "negative diagonal entries". This predates the ADR.
+
+## Amendment (2026-12-06, [#240](https://github.com/RMKruse/mltpy/issues/240)) — verified fits with an indefinite or singular Hessian
+
+Decided with RMKruse on 2026-12-06. The question was whether a **verified**
+fit whose active rows leave the Hessian indefinite or singular should get an
+active-set or null-space covariance by default, instead of `inv(H)`, R's
+ridge or the negative-diagonal refusal.
+
+R `mlt` 1.8.4's `vcov.mlt` has no active-set branch. It is `solve(H)`, then
+`solve(H + 1e-6·I)` and `solve(H + 2e-6·I)`, and it stops with "Hessian is not
+invertible" when both are refused or any diagonal entry is negative.
+`Hessian()` is the plain likelihood Hessian (`optimHess` on scaled models).
+Evaluated at mltpy's θ̂ on the ticket's witnesses (code `9488313`):
+
+| Witness | mltpy `vcov()` (`"active"`) | R `vcov()` |
+|---|---|---|
+| Truncated `features_27_s1`, as fit today: all three solvers verify θ̂ = (−4.164, −0.185 ×3, 4.411), and R's own fit lands at the same point; H positive definite | `inv(H)`, variances 1.259, 2.945, 4.470, 4.164, 2.642 | identical |
+| The same data at the ticket's shallow point (NLL/n −0.3027; H eigenvalues −16.5 and −2.41) | negative diagonal; `standard_errors()` raises | refuses |
+| Exponential, unscaled, every support row active | ridge: variance 142857 per basis coefficient, 1e6 per β | identical |
+| Exponential, scaled (H minimum eigenvalue −0.080) | ridge with negative diagonal; `standard_errors()` raises | refuses |
+
+R's own fits of both exponential designs end at logLik −Inf.
+
+5. **Verified fits follow R too.** The default stays this ADR's sequence:
+   `inv(H)`, the active-set form only when R's test refuses `H`, then the
+   ridge, then the refusal. No covariance is substituted because a fit is
+   verified or has active rows.
+6. **The refusal says what happened.** On a verified fit, the negative-diagonal
+   error states that θ̂ is a verified constrained optimum, held there by
+   active constraints rather than curvature, and that R `vcov.mlt` refuses
+   this Hessian too. It no longer suggests a saddle point. Unverified fits
+   keep the existing text.
+
+**Considered and rejected: the null-space covariance** `Z(ZᵀHZ)⁻¹Zᵀ`, with Z
+spanning the null space of the active rows. It tolerates dependent rows, but
+it is a new estimator and a departure from R. It gives zero variance to the
+coordinates the active rows hold (θ₀ and β on the exponential vertex), where
+the estimator's distribution is not normal, so any Wald covariance there is a
+convention rather than an estimate. `regularize="auglag"` remains the opt-in
+active-set form. Its docstring's claim that it mirrors R's `vcov.mlt` is
+corrected: R has no such branch, and the tested Coxph match is empirical.
+
+**Left open:** profile `confint()` seeds its bracket from the standard errors,
+so it raises before any refit wherever R refuses the Hessian, although a
+likelihood-ratio interval does not need a positive definite Hessian.
+
+Evidence: `research/vcov-indefinite-hessian/`.
