@@ -337,6 +337,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   now they skip their iterations, and their messages and diagnostics change.
   (#243)
 
+- A free basis coefficient between two fixed basis coefficients of equal
+  value c is a fixed coefficient (ADR 0010, Decision 9). Monotonicity forces
+  it onto c, so `optimize()` pins it there on every solver. Such fits were
+  always `inconclusive`, because its two monotonicity rows made the active
+  Jacobian rank-deficient; they now verify at θ = c exactly. Inference
+  treats it as fixed: zero covariance, `[nan, nan]` intervals, no degree of
+  freedom. The fit equals the one with the squeezed coefficient written into
+  `fixed_params`, and matches R's written-out `mlt(fixed=)` fit (df 2).
+  **Intentional R difference:** R's fit with only the two outer pins counts
+  the squeezed coefficient (df 3) and gives it a finite Wald interval. The
+  profile refits' private squeeze (#233) is now this rule. The
+  `OptimizerConfig` is not modified, and no warning is given. (#245)
+
 - `lower` and `upper` on an `InteractionBasis` fit raise
   `NotImplementedError` before fitting, on every solver, as `fixed_params`
   already did. They were silently ignored: the fit came back unpinned, and

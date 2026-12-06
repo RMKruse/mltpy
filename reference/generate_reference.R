@@ -3853,3 +3853,47 @@ writeLines(sprintf("%.17g", c(as.numeric(ll_af), attr(ll_af, "df"),
            con = .all_fixed_path("loglik"))
 cat(sprintf("all_fixed ref: logLik %.10f, df %d\n", as.numeric(ll_af),
             as.integer(attr(ll_af, "df"))))
+
+# ---------------------------------------------------------------------------
+# Squeezed coefficient (issue #245, ADR 0010 Decision 9): mlt(fixed=)
+# ---------------------------------------------------------------------------
+# Monotonicity forces a free basis coefficient between two fixed basis
+# coefficients of equal value c onto c. mltpy treats it as a fixed coefficient
+# and pins it, so a fit with Bs3(y) = Bs5(y) = c is the fit with
+# Bs3(y) = Bs4(y) = Bs5(y) = c, df 2. That written-out fit is the reference.
+#
+# R mlt 1.8.4 does not presolve. With only Bs3 and Bs5 fixed it returns
+# Bs4(y) = c - 1.4e-10 (infeasible), a logLik 3.6e-6 above the constrained
+# optimum, df 3, an SE of 4.8e-5 from the unconstrained Hessian and a Wald
+# interval for Bs4(y) that extends past c. mltpy diverges from that fit on
+# purpose (ADR 0010 Decision 9); it is not a fixture.
+#
+# Same data, basis and model as the fixed-coefficient block above, with
+# c = 1.996506 + 0.3 (mltpy fixed_params={2: c, 4: c}).
+#
+# Writes (17 significant digits, NA written as nan):
+#   squeezed_theta.txt   - coef(fit), all 5 coefficients
+#   squeezed_vcov.txt    - vcov(fit), the 2 x 2 free block
+#   squeezed_confint.txt - confint(fit), 5 x 2 with NA rows for Bs3..Bs5
+#   squeezed_loglik.txt  - logLik, its df and AIC, one per line
+.squeezed_path <- function(stem) {
+  file.path(out_dir, sprintf("squeezed_%s.txt", stem))
+}
+c_sq <- 1.996506 + 0.3
+fit_sq <- mlt(m_fc, data = data.frame(y = y_fc),
+              fixed = c("Bs3(y)" = c_sq, "Bs4(y)" = c_sq, "Bs5(y)" = c_sq))
+ll_sq <- logLik(fit_sq)
+V_sq <- vcov(fit_sq)
+ci_sq <- confint(fit_sq)
+stopifnot(fit_sq$convergence == 0,
+          attr(ll_sq, "df") == 2L,
+          identical(rownames(V_sq), c("Bs1(y)", "Bs2(y)")),
+          all(is.na(ci_sq[3:5, ])), !anyNA(ci_sq[1:2, ]))
+writeLines(sprintf("%.17g", coef(fit_sq)), con = .squeezed_path("theta"))
+.write_rows17(V_sq, .squeezed_path("vcov"))
+.write_rows17(ci_sq, .squeezed_path("confint"))
+writeLines(sprintf("%.17g", c(as.numeric(ll_sq), attr(ll_sq, "df"),
+                              AIC(fit_sq))),
+           con = .squeezed_path("loglik"))
+cat(sprintf("squeezed ref: logLik %.10f, df %d, AIC %.7f\n",
+            as.numeric(ll_sq), as.integer(attr(ll_sq, "df")), AIC(fit_sq)))

@@ -35,7 +35,9 @@ so R offers no profile reference.
 ## Decision
 
 1. **Fixed coefficient** (`GLOSSARY.md`): any coefficient set through `lower`,
-   `upper` or `fixed_params`. Every rule below applies to all three.
+   `upper` or `fixed_params`, and, by Decision 9, any coefficient
+   monotonicity squeezes between two of them of equal value. Every rule
+   below applies to all of them.
 2. **Covariance.** `vcov()` conditions on the fixed coefficients in every
    `regularize` mode: `V = P (Pᵀ H P)⁻¹ Pᵀ`, where `P` selects the free
    coordinates. This equals the top-left block of the bordered KKT inverse
@@ -72,6 +74,23 @@ so R offers no profile reference.
    decision, the `fixed_params` reduction on SLSQP and trust-constr gave
    SciPy an empty vector, which aborted the process. That included profile
    refits of the only free coefficient.
+9. **Squeezed coefficients** (#245, decided with RMKruse on 2026-12-06).
+   Monotonicity is the full first-difference matrix on θ_b on every
+   non-interaction fit. So a free basis coefficient θ_k between two
+   consecutive fixed basis coefficients of equal value c (l < k < r,
+   c_l = c_r = c) satisfies c ≤ θ_k ≤ c on the whole feasible set. Such a
+   *squeezed* coefficient is a fixed coefficient: it is derived from the
+   user's validated pins in `_parameter_pins`, the single source, and
+   `optimize()` pins it to exactly c on every solver. The presolve is
+   exact, like Decision 7. Decisions 2–8 then apply to it unchanged, with
+   no warning. The user's `OptimizerConfig` is not modified, and
+   `lower = upper = c` squeezes every basis coefficient into Decision 8.
+   Left free, θ_k's two monotonicity rows restrict to e_k and −e_k on the
+   free coordinates, a rank-deficient active Jacobian, so the gate reported
+   the constrained MLE `inconclusive` on every solver. ADR 0015's MFCQ does
+   not rescue it, because no direction makes both rows strictly positive
+   (t* = 0). A profile refit at a fixed neighbour's value squeezes the same
+   way. Before this decision it was pinned only there (#233).
 
 ## Considered options
 
@@ -84,6 +103,18 @@ so R offers no profile reference.
   with certainty, and R reports `NA`.
 - **`ValueError` for an explicit `parm` on a fixed index.** Rejected: R returns
   `NA` either way, and `parm=None` must not abort.
+- **A squeezed coefficient left estimated, as R does** (Decision 9). R
+  `mlt` 1.8.4 with only θ2 and θ4 fixed on the #245 witness returns
+  θ̂3 = c − 1.4e-10, which is infeasible. Its logLik is 3.6e-6 above the
+  constrained optimum, with df 3 and an SE of 4.8e-5 from the unconstrained
+  Hessian. Its Wald interval for θ3 extends past c. Rejected: with θ2, θ3
+  and θ4 written into `fixed=`, the same model has df 2, so R's df depends
+  on how the pins are written, and no data can move θ3.
+- **A gate rule that reads the opposing rows e_k, −e_k as one equality**
+  (Decision 9). Rejected: special-case row algebra in the certificate for
+  rows that are already known to be redundant.
+- **A squeezed coefficient with interval [c, c].** Rejected for the reason
+  given above for a degenerate interval.
 - **Stopping the profile bracket an ε inside c.** Rejected: it is an
   approximation, and it leaves user fits with equal adjacent pins
   `inconclusive`.
@@ -108,5 +139,10 @@ so R offers no profile reference.
   inference is defined by Decisions 2–4: a zero `vcov()`, `[nan, nan]`
   intervals and df 0. R's `vcov()` and `confint()` instead fail on the
   0 × 0 Hessian.
+- **Squeezed coefficients are fixed** (Decision 9). On the #245 witness
+  (`fixed_params={2: c, 4: c}`) every solver verifies θ3 = c exactly, with
+  df 2 and AIC 406.664. The tests compare against R's written-out fit
+  (`reference/squeezed_*`). R's own fit of the witness is an intentional
+  difference: df 3, AIC 408.664, and a finite Wald interval for θ3.
 - **Other single-coefficient bounds remain open.** Profile brackets at bounds
   such as the exponential support floor on θ0 are not decided here.

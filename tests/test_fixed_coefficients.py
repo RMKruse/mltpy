@@ -583,14 +583,16 @@ class TestProfileRefitsKeepUserPins:
 
     @pytest.mark.parametrize("solver", SOLVERS)
     def test_every_refit_carries_the_user_pin(self, solver):
-        """Each refit pins θ2 = c and its own coefficient; at v = c it also
-        pins the coefficients squeezed between them (θ4 = c forces θ3 = c)."""
+        """Each refit pins θ2 = c and its own coefficient; at v = c the
+        coefficients squeezed between them are fixed too (θ4 = c forces
+        θ3 = c), which ``_parameter_pins`` derives (ADR 0010 Decision 9)."""
         _, configs = _witness_profile(solver)
         assert configs
         squeezed = 0
         for config in configs:
-            pins = config.fixed_params
-            assert pins is not None
+            assert config.fixed_params is not None
+            assert len(config.fixed_params) == 2
+            pins = optimizer_module._parameter_pins(config, N_COEF)
             assert pins[2] == WITNESS_C
             assert set(pins) - {2} <= set(range(N_COEF))
             if len(pins) > 2:
@@ -1077,3 +1079,195 @@ class TestEveryCoefficientFixed:
         assert np.all(np.isnan(ci[0]))
         assert np.all(np.isfinite(ci[1]))
         np.testing.assert_allclose(ci[1], bounded.confint(type="profile")[1], rtol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Squeezed coefficients (issue #245, ADR 0010 Decision 9)
+# ---------------------------------------------------------------------------
+# Monotonicity forces a free basis coefficient θ_k between two fixed basis
+# coefficients of equal value c (l < k < r) onto c: c ≤ θ_k ≤ c on the whole
+# feasible set. It is a fixed coefficient, and optimize() pins it. The witness
+# fixes θ2 = θ4 = c, which squeezes θ3; R's reference is the written-out fit
+# with θ2 = θ3 = θ4 = c (block "Squeezed coefficient").
+
+SQUEEZE_C = WITNESS_C
+SQUEEZE_PINS = {2: SQUEEZE_C, 4: SQUEEZE_C}
+SQUEEZED_FIXED = (2, 3, 4)
+SQUEEZED_FREE = np.array([0, 1])
+
+
+def _squeezed_ref() -> dict[str, np.ndarray]:
+    return {
+        name: np.loadtxt(_ref_path_squeezed(name), dtype=np.float64)
+        for name in ("theta", "vcov", "confint", "loglik")
+    }
+
+
+def _ref_path_squeezed(name: str) -> pathlib.Path:
+    path = REF_DIR / f"squeezed_{name}.txt"
+    if not path.exists():
+        pytest.skip(f"{path.name} missing; run reference/generate_reference.R")
+    return path
+
+
+@functools.cache
+def _squeezed(solver: str, written_out: bool = False) -> MLT:
+    """The squeezed witness, or its written-out form; must not be mutated."""
+    y, support = _data()
+    pins = dict.fromkeys(SQUEEZED_FIXED, SQUEEZE_C) if written_out else SQUEEZE_PINS
+    model = MLT(
+        order=4,
+        support=support,
+        optimizer_config=OptimizerConfig(solver=solver, fixed_params=dict(pins)),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        return model.fit(y)
+
+
+class TestSqueezedPins:
+    """``_parameter_pins`` is the single source: user pins plus the squeeze."""
+
+    @pytest.mark.parametrize(
+        ("config", "expected"),
+        [
+            ({}, {}),
+            ({"fixed_params": {2: 1.0, 4: 1.0}}, {2: 1.0, 3: 1.0, 4: 1.0}),
+            ({"fixed_params": {1: 1.0, 4: 1.0}}, {1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0}),
+            ({"lower": 1.0, "fixed_params": {2: 1.0}}, {0: 1.0, 1: 1.0, 2: 1.0}),
+            ({"fixed_params": {2: 1.0}, "upper": 1.0}, {2: 1.0, 3: 1.0, 4: 1.0}),
+            ({"lower": 1.0, "upper": 1.0}, dict.fromkeys(range(5), 1.0)),
+            # Adjacent equal pins squeeze nothing; that row is Decision 7's.
+            ({"fixed_params": {2: 1.0, 3: 1.0}}, {2: 1.0, 3: 1.0}),
+            # Unequal pins leave the coefficient between them free.
+            ({"fixed_params": {1: 0.0, 3: 1.0}}, {1: 0.0, 3: 1.0}),
+            # Two separate segments.
+            (
+                {"lower": 0.0, "fixed_params": {2: 0.0, 3: 1.0}, "upper": 1.0},
+                {0: 0.0, 1: 0.0, 2: 0.0, 3: 1.0, 4: 1.0},
+            ),
+            # Only consecutive pins squeeze: θ1 = 0 < θ3 = 1 frees θ2.
+            (
+                {"fixed_params": {0: 0.0, 1: 0.0, 3: 1.0}},
+                {0: 0.0, 1: 0.0, 3: 1.0},
+            ),
+            # Shift coefficients are outside the monotone block.
+            ({"fixed_params": {4: 1.0, 6: 1.0}}, {4: 1.0, 6: 1.0}),
+        ],
+    )
+    def test_squeeze(self, config, expected):
+        pins = optimizer_module._parameter_pins(OptimizerConfig(**config), 5)
+        assert pins == expected
+        assert all(isinstance(v, float) for v in pins.values())
+
+    def test_user_config_is_not_modified(self):
+        config = OptimizerConfig(fixed_params={2: 1.0, 4: 1.0})
+        optimizer_module._parameter_pins(config, 5)
+        assert config.fixed_params == {2: 1.0, 4: 1.0}
+
+
+class TestSqueezedCoefficient:
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_fit_is_verified_at_c_exactly(self, solver):
+        """It was ``inconclusive`` on every solver: θ3's two monotonicity
+        rows restrict to e₃ and −e₃, a rank-deficient active Jacobian."""
+        m = _squeezed(solver)
+        assert m.result_.converged
+        assert m.result_.verification["verdict"] == "verified"
+        assert np.all(m.theta_[list(SQUEEZED_FIXED)] == SQUEEZE_C)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_equals_the_written_out_fit(self, solver):
+        m = _squeezed(solver)
+        explicit = _squeezed(solver, written_out=True)
+        np.testing.assert_allclose(m.theta_, explicit.theta_, rtol=1e-12, atol=0)
+        np.testing.assert_allclose(
+            m.result_.log_likelihood, explicit.result_.log_likelihood, rtol=1e-12
+        )
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_user_config_keeps_what_the_user_wrote(self, solver):
+        assert _squeezed(solver).optimizer_config.fixed_params == SQUEEZE_PINS
+
+    def test_constant_rows_are_dropped(self):
+        """With θ3 fixed, the rows θ3 − θ2 and θ4 − θ3 are constant rows
+        (Decision 7): auglag keeps the two monotonicity rows on θ0, θ1, θ2."""
+        m = _squeezed("auglag")
+        assert m._A_ineq_ is not None
+        np.testing.assert_array_equal(m._A_ineq_, np.diff(np.eye(N_COEF), axis=0)[:2])
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_matches_R(self, solver):
+        """R's written-out fit: logLik, df 2 and AIC at the CLAUDE.md
+        tolerance; θ to R's auglag stopping error."""
+        ref = _squeezed_ref()
+        ll_r, df_r, aic_r = ref["loglik"]
+        m = _squeezed(solver)
+        np.testing.assert_allclose(
+            m.result_.log_likelihood, ll_r, rtol=1e-6, atol=1e-10
+        )
+        assert m.n_free_params_ == df_r == 2
+        np.testing.assert_allclose(m.aic(), aic_r, rtol=1e-6, atol=1e-10)
+        np.testing.assert_allclose(m.theta_, ref["theta"], rtol=2e-5, atol=1e-8)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_vcov_and_wald_match_R(self, solver):
+        """At R's θ̂: the free block is R's ``vcov``, the squeezed rows and
+        columns are exactly zero, and ``confint`` is R's with ``NA`` on
+        θ2..θ4."""
+        y, _ = _data()
+        ref = _squeezed_ref()
+        m = copy.copy(_squeezed(solver))
+        m.theta_ = ref["theta"].copy()
+        m.hessian_ = hessian(m.theta_, m.basis, y)
+        for regularize in ("active", "auglag", None):
+            V = m.vcov(regularize=regularize)
+            np.testing.assert_allclose(
+                V[np.ix_(SQUEEZED_FREE, SQUEEZED_FREE)],
+                ref["vcov"],
+                rtol=1e-6,
+                atol=1e-10,
+            )
+            _assert_fixed_rows_zero(V, SQUEEZED_FIXED)
+        np.testing.assert_allclose(m.confint(), ref["confint"], rtol=1e-6, atol=1e-10)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_intervals_are_nan_without_refit_or_warning(self, solver, spy_optimize):
+        m = _squeezed(solver)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for ci_type in ("wald", "profile"):
+                assert np.all(np.isnan(m.confint(parm=[3], type=ci_type)))
+        assert spy_optimize == []
+
+    def test_wald_test_refuses_the_squeezed_coefficient(self):
+        m = _squeezed("auglag")
+        with pytest.raises(ValueError, match=r"row 0 .*theta\[3\]"):
+            m.wald_test(np.eye(N_COEF)[[3]], r=np.array([SQUEEZE_C]))
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_lower_equal_upper_is_an_all_fixed_fit(self, solver, monkeypatch):
+        """``lower = upper = c`` squeezes every basis coefficient: Decision 8
+        evaluates the pinned point and runs no solver. h is then flat, every
+        density is zero, so the evaluation raises."""
+        y, support = _order1_data()
+        basis = BernsteinBasis(order=3, support=support)
+        _no_solver(monkeypatch)
+        config = OptimizerConfig(solver=solver, lower=1.0, upper=1.0)
+        with pytest.raises(RuntimeError, match="every coefficient is fixed"):
+            optimize(basis, y, config=config)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_shift_model(self, solver):
+        """A covariate does not change the squeeze: θ_b[1..3] = c, β free."""
+        rng = np.random.default_rng(245)
+        x = rng.normal(size=(80, 1))
+        y = 0.5 * x[:, 0] + rng.normal(size=80)
+        support = (float(y.min() - 0.1), float(y.max() + 0.1))
+        basis = BernsteinBasis(order=4, support=support)
+        config = OptimizerConfig(solver=solver, fixed_params={1: 0.5, 3: 0.5})
+        result = optimize(basis, y, X=x, config=config)
+        assert result.converged
+        assert result.verification["verdict"] == "verified"
+        assert np.all(result.theta[1:4] == 0.5)
+        assert np.isfinite(result.theta[5])

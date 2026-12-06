@@ -153,7 +153,8 @@ __init__.py     sole public surface
   `np.linalg.inv` raises. A singular Hessian gets the active-set form if that
   is not singular, else R `vcov.mlt`'s ridge `H + 1e-6·I`, then `2e-6·I`,
   with R's warning; never a pseudoinverse (ADR 0014).
-- **Fixed coefficients** (set by `lower`, `upper` or `fixed_params`;
+- **Fixed coefficients** (set by `lower`, `upper` or `fixed_params`, plus
+  any basis coefficient squeezed between two equal ones, Decision 9;
   `optimizer._parameter_pins` is the single source) are not estimated
   (ADR 0010). `vcov()` is `P (Pᵀ H P)⁻¹ Pᵀ` over the free coordinates in
   every `regularize` mode, with exactly zero fixed rows and columns and the

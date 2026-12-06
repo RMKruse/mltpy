@@ -166,13 +166,16 @@ class OptimizerConfig:
         :func:`~mltpy.constraints.build_constraint_matrices` for auglag.
         θ[0] is then a *fixed coefficient* (ADR 0010): it is not estimated,
         so it has zero covariance, a ``[nan, nan]`` interval and no degree
-        of freedom. An :class:`~mltpy.basis.InteractionBasis` fit raises
-        :class:`NotImplementedError` before fitting, on every solver, as
-        for ``fixed_params``: pinning entries of ``vec_C(Θ)`` needs its own
-        design decision.
+        of freedom. With ``lower`` equal to a fixed basis coefficient θ[k],
+        the coefficients between them are fixed too (see ``fixed_params``;
+        ADR 0010, Decision 9). An :class:`~mltpy.basis.InteractionBasis`
+        fit raises :class:`NotImplementedError` before fitting, on every
+        solver, as for ``fixed_params``: pinning entries of ``vec_C(Θ)``
+        needs its own design decision.
     upper:
         If not ``None``, fixes ``θ[n_params−1] = upper`` analogously, and
-        makes it a fixed coefficient. Not supported with an
+        makes it a fixed coefficient; ``lower = upper`` fixes every basis
+        coefficient (Decision 9). Not supported with an
         :class:`~mltpy.basis.InteractionBasis` (see ``lower``).
     polish:
         If ``True`` (default), polish every auglag attempt, inside the
@@ -232,6 +235,13 @@ class OptimizerConfig:
         constraint row whose non-zeros all fall on fixed coefficients is a
         constant: it is checked at the fixed values and dropped from the
         problem on every solver (ADR 0010, Decision 7).
+
+        A free basis coefficient between two fixed basis coefficients of
+        equal value ``c`` (from ``fixed_params``, ``lower`` or ``upper``) is
+        a fixed coefficient too: monotonicity forces it onto ``c``, so it is
+        pinned there on every solver and treated as fixed in inference,
+        without a warning (ADR 0010, Decision 9). This config is not
+        modified.
 
         Indices outside ``[0, total_params)`` raise :class:`ValueError`.
     search_budget:
@@ -1557,12 +1567,64 @@ def _validate_parameter_pins(
             )
 
 
+def _user_pins(config: OptimizerConfig, n_params: int) -> dict[int, float]:
+    """The pins the user wrote: ``fixed_params``, ``lower`` and ``upper``.
+
+    ``lower`` pins θ[0] and ``upper`` θ[n_params − 1]; with a validated
+    configuration a ``fixed_params`` entry there has the same value.
+    """
+    pins = {int(i): float(v) for i, v in (config.fixed_params or {}).items()}
+    if config.lower is not None:
+        pins[0] = float(config.lower)
+    if config.upper is not None:
+        pins[n_params - 1] = float(config.upper)
+    return pins
+
+
+def _squeezed_coefficients(pins: dict[int, float], n_params: int) -> dict[int, float]:
+    """The free basis coefficients that monotonicity forces onto a pin value.
+
+    Monotonicity orders the basis coefficients,
+    :math:`\\theta_0 \\le \\dots \\le \\theta_{p-1}`, on every non-interaction
+    fit.  A free basis coefficient :math:`\\theta_k` between two consecutive
+    fixed basis coefficients of equal value (:math:`l < k < r`,
+    :math:`c_l = c_r = c`) satisfies :math:`c \\le \\theta_k \\le c`, so
+    :math:`\\theta_k = c` on the whole feasible set (ADR 0010, Decision 9).
+    Left as inequality rows, its two monotonicity rows restrict to
+    :math:`e_k` and :math:`-e_k` on the free coordinates, a rank-deficient
+    active Jacobian that the gate reports ``inconclusive`` (issue #245).
+
+    Parameters
+    ----------
+    pins:
+        ``{index: value}`` of the user's pins, monotone on the basis block
+        (:func:`_validate_parameter_pins`).
+    n_params:
+        Number of basis coefficients, ``basis.order + 1``.
+
+    Returns
+    -------
+    dict[int, float]
+        The squeezed coefficients, none of them in ``pins``; empty when no two
+        consecutive fixed basis coefficients with a free one between them are
+        equal.
+    """
+    basis_pins = sorted(i for i in pins if i < n_params)
+    squeezed: dict[int, float] = {}
+    for left, right in zip(basis_pins, basis_pins[1:], strict=False):
+        if right - left > 1 and pins[left] == pins[right]:
+            squeezed.update(dict.fromkeys(range(left + 1, right), pins[left]))
+    return squeezed
+
+
 def _parameter_pins(config: OptimizerConfig, n_params: int) -> dict[int, float]:
     """The coefficients :func:`optimize` pins on a non-interaction basis.
 
     These are the *fixed coefficients* of ADR 0010: ``fixed_params``, then
-    ``lower`` on θ[0] and ``upper`` on θ[n_params − 1]. Inference conditions
-    on them (zero covariance, no interval, no degree of freedom). The
+    ``lower`` on θ[0] and ``upper`` on θ[n_params − 1], then every free basis
+    coefficient that monotonicity squeezes between two of them of equal value
+    (Decision 9, :func:`_squeezed_coefficients`). Inference conditions on
+    them (zero covariance, no interval, no degree of freedom). The
     interaction path pins nothing.
 
     Parameters
@@ -1570,7 +1632,7 @@ def _parameter_pins(config: OptimizerConfig, n_params: int) -> dict[int, float]:
     config:
         Optimiser configuration, validated by :func:`_validate_parameter_pins`
         when :func:`optimize` uses it, so a ``fixed_params`` entry on index 0
-        or ``n_params − 1`` equals ``lower`` / ``upper``.
+        or ``n_params − 1`` equals ``lower`` / ``upper``. It is not modified.
     n_params:
         Number of basis coefficients, ``basis.order + 1``.
 
@@ -1580,11 +1642,8 @@ def _parameter_pins(config: OptimizerConfig, n_params: int) -> dict[int, float]:
         ``{index: value}`` into the full ``[θ_b | β | γ]`` vector; empty when
         nothing is pinned.
     """
-    pins = dict(config.fixed_params or {})
-    if config.lower is not None:
-        pins[0] = config.lower
-    if config.upper is not None:
-        pins[n_params - 1] = config.upper
+    pins = _user_pins(config, n_params)
+    pins.update(_squeezed_coefficients(pins, n_params))
     return pins
 
 
@@ -2096,6 +2155,17 @@ def _optimize(
     n_params = basis.order + 1
     total_params = n_params + (X.shape[1] if X is not None else 0) + q_s
     _validate_parameter_pins(config, n_params, total_params)
+    # ADR 0010 Decision 9: a squeezed coefficient is fixed. It joins the
+    # local config's ``fixed_params``, so every solver path pins it, as it
+    # pins the user's; the caller's config is untouched.
+    squeezed = _squeezed_coefficients(_user_pins(config, n_params), n_params)
+    if squeezed:
+        config = replace(
+            config,
+            fixed_params=dict(
+                sorted({**(config.fixed_params or {}), **squeezed}.items())
+            ),
+        )
     nonneg_lower = base_distribution == "exponential"
 
     rng = _search_rng(config)

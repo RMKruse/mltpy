@@ -218,41 +218,6 @@ class _ProfileInnerFailure(Exception):
         super().__init__(diagnostic)
 
 
-def _squeezed_pins(pins: dict[int, float], n_params: int) -> dict[int, float]:
-    """The free basis coefficients that monotonicity forces onto a pin value.
-
-    Monotonicity orders the basis coefficients,
-    :math:`\\theta_0 \\le \\dots \\le \\theta_{p-1}`.  A free basis coefficient
-    :math:`\\theta_k` between two fixed basis coefficients of equal value
-    (:math:`l < k < r`, :math:`c_l = c_r = c`) satisfies
-    :math:`c \\le \\theta_k \\le c`, so :math:`\\theta_k = c` on the whole
-    feasible set.  Pinning it is an exact presolve.  Left as inequality rows,
-    its two monotonicity rows restrict to :math:`e_k` and :math:`-e_k` on the
-    free coordinates, a rank-deficient active Jacobian that the gate reports
-    ``inconclusive`` (issue #233).
-
-    Parameters
-    ----------
-    pins:
-        ``{index: value}`` of the fixed coefficients, monotone on the basis
-        block (:func:`~mltpy.optimizer._validate_parameter_pins`).
-    n_params:
-        Number of basis coefficients, ``basis.order + 1``.
-
-    Returns
-    -------
-    dict[int, float]
-        The forced coefficients, none of them in ``pins``; empty when no two
-        fixed basis coefficients with a free one between them are equal.
-    """
-    basis_pins = sorted(i for i in pins if i < n_params)
-    forced: dict[int, float] = {}
-    for left, right in zip(basis_pins, basis_pins[1:], strict=False):
-        if right - left > 1 and pins[left] == pins[right]:
-            forced.update(dict.fromkeys(range(left + 1, right), float(pins[left])))
-    return forced
-
-
 # ---------------------------------------------------------------------------
 # Valid predict targets
 # ---------------------------------------------------------------------------
@@ -747,15 +712,18 @@ class ConditionalTransformationModel:
         """Number of free parameters in the fitted model: ``len(theta_)``
         (Bernstein, shift and scaling coefficients) minus the fixed
         coefficients set through ``OptimizerConfig.lower``, ``upper`` or
-        ``fixed_params`` (ADR 0010), as R's ``logLik`` df.  The monotonicity
-        constraint ``D @ theta_b >= 0`` is an inequality and does not reduce
-        the parameter count.  ``None`` before :meth:`fit`."""
+        ``fixed_params`` (ADR 0010), as R's ``logLik`` df, and those squeezed
+        between two equal ones (Decision 9, where R counts them).  The
+        monotonicity constraint ``D @ theta_b >= 0`` is an inequality and
+        does not reduce the parameter count.  ``None`` before :meth:`fit`."""
 
         self._fixed_idx_: NDArray[np.intp] | None = None
         """Sorted indices into :attr:`theta_` of the fixed coefficients: the
         ones ``optimize()`` pinned through ``lower`` (0), ``upper``
-        (``order``) and the ``fixed_params`` keys, snapshot at :meth:`fit`
-        (ADR 0010).  Empty when nothing is pinned, and always empty for an
+        (``order``) and the ``fixed_params`` keys, and the free basis
+        coefficients squeezed between two of them of equal value, snapshot
+        at :meth:`fit` (ADR 0010, Decision 9).  Empty when nothing is
+        pinned, and always empty for an
         :class:`~mltpy.basis.InteractionBasis`, whose path pins nothing.
         ``None`` before :meth:`fit`."""
 
@@ -2046,7 +2014,8 @@ class ConditionalTransformationModel:
         estimator.
 
         A *fixed coefficient*, one set through ``OptimizerConfig.lower``,
-        ``upper`` or ``fixed_params``, is not estimated: the covariance
+        ``upper`` or ``fixed_params`` or squeezed by monotonicity between two
+        equal ones (Decision 9), is not estimated: the covariance
         conditions on it in every ``regularize`` mode, and its row and
         column are exactly zero (ADR 0010).  Each mode below then acts on
         the free block of ``H``; see Notes.
@@ -2877,7 +2846,8 @@ class ConditionalTransformationModel:
           property.
 
         **Fixed coefficients** (ADR 0010).  A coefficient set through
-        ``OptimizerConfig.lower``, ``upper`` or ``fixed_params`` is not
+        ``OptimizerConfig.lower``, ``upper`` or ``fixed_params``, or squeezed
+        by monotonicity between two equal ones (Decision 9), is not
         estimated, so its row is ``[nan, nan]`` for both types, with an
         explicit ``parm`` and with ``parm=None``, as R's ``confint`` gives
         ``NA NA``.  No refit runs for it and it emits no warning of its own;
@@ -3075,10 +3045,11 @@ class ConditionalTransformationModel:
         (``lower``, ``upper`` and the user's ``fixed_params``; ADR 0010,
         Decision 6).  Free basis coefficients that these pins squeeze between
         two equal fixed values, as at ``v`` equal to a fixed neighbour's
-        value, are pinned to that value too (:func:`_squeezed_pins`, an exact
-        presolve).  The refit is warm-started from :attr:`theta_` with entry
-        ``j`` set to ``v``.  The inner ``ConvergenceWarning`` is suppressed;
-        the refit's own gate decides instead.
+        value, are pinned to that value too by the refit's :func:`optimize`
+        (ADR 0010, Decision 9; an exact presolve).  The refit is
+        warm-started from :attr:`theta_` with entry ``j`` set to ``v``.  The
+        inner ``ConvergenceWarning`` is suppressed; the refit's own gate
+        decides instead.
 
         Parameters
         ----------
@@ -3127,19 +3098,9 @@ class ConditionalTransformationModel:
         # own; ``lower`` / ``upper`` carry over through ``replace``.
         fixed_params = dict(base_config.fixed_params or {})
         fixed_params[int(j)] = float(v)
-        if not isinstance(self.basis, InteractionBasis):
-            # At a fixed neighbour's value (the bracket's bound) the pin can
-            # squeeze free coefficients between two equal fixed ones; they
-            # are pinned too, which leaves the feasible set unchanged.
-            n_params = self.basis.order + 1
-            fixed_params.update(
-                _squeezed_pins(
-                    _parameter_pins(
-                        replace(base_config, fixed_params=fixed_params), n_params
-                    ),
-                    n_params,
-                )
-            )
+        # At a fixed neighbour's value (the bracket's bound) the pin can
+        # squeeze free coefficients between two equal fixed ones; the refit's
+        # optimize() pins them (ADR 0010 Decision 9).
         # Refits are local warm starts with no exploration (#184 decision 10).
         pinned_config = replace(
             base_config,
@@ -3763,7 +3724,9 @@ class ConditionalTransformationModel:
         length of ``theta_`` less the fixed coefficients (``OptimizerConfig``
         ``lower``, ``upper`` or ``fixed_params``; ADR 0010) — matching R's
         ``AIC()``, which takes ``k`` from ``logLik(fit)``'s df, the number
-        of coefficients not fixed through ``mlt(fixed=)``.
+        of coefficients not fixed through ``mlt(fixed=)``.  A coefficient
+        squeezed between two equal fixed ones is fixed too (ADR 0010,
+        Decision 9); R counts it unless it is written into ``fixed=``.
 
         Examples
         --------
