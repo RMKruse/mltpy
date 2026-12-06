@@ -166,10 +166,14 @@ class OptimizerConfig:
         :func:`~mltpy.constraints.build_constraint_matrices` for auglag.
         θ[0] is then a *fixed coefficient* (ADR 0010): it is not estimated,
         so it has zero covariance, a ``[nan, nan]`` interval and no degree
-        of freedom.
+        of freedom. An :class:`~mltpy.basis.InteractionBasis` fit raises
+        :class:`NotImplementedError` before fitting, on every solver, as
+        for ``fixed_params``: pinning entries of ``vec_C(Θ)`` needs its own
+        design decision.
     upper:
         If not ``None``, fixes ``θ[n_params−1] = upper`` analogously, and
-        makes it a fixed coefficient.
+        makes it a fixed coefficient. Not supported with an
+        :class:`~mltpy.basis.InteractionBasis` (see ``lower``).
     polish:
         If ``True`` (default), polish every auglag attempt, inside the
         attempt, by Newton's method on its active set (ADR 0008): the
@@ -215,7 +219,8 @@ class OptimizerConfig:
           matrix sliced to the free columns.  The pin therefore holds to
           machine precision regardless of solver tolerance.  ``constraint_C_eq``
           is ``None`` on this path (no equality row exists).
-        * :class:`~mltpy.basis.InteractionBasis` is not yet supported —
+        * :class:`~mltpy.basis.InteractionBasis` is not yet supported on
+          any solver, nor are ``lower`` / ``upper`` —
           generalising to ``vec_C(Θ)`` indices needs an explicit ADR
           decision and raises :class:`NotImplementedError`.
 
@@ -2013,7 +2018,8 @@ def _optimize(
     ValueError
         If ``theta_start`` does not have ``total_params`` finite entries.
     NotImplementedError
-        If ``theta_start`` is given with an
+        If ``theta_start``, ``config.fixed_params``, ``config.lower`` or
+        ``config.upper`` is given with an
         :class:`~mltpy.basis.InteractionBasis`.
     """
     # Fail fast for unsupported base distributions before entering scipy.
@@ -2045,6 +2051,21 @@ def _optimize(
             raise NotImplementedError(
                 "fixed_params= is not supported with InteractionBasis "
                 "(auglag shift-basis path only in this release)."
+            )
+        if config.lower is not None or config.upper is not None:
+            # Issue #244 — lower / upper pin θ[0] and θ[-1] of the shift
+            # layout; on vec_C(Θ) those are single entries of Θ's boundary
+            # rows, so they share the deferral of fixed_params (issue #85)
+            # instead of being silently ignored.
+            given = [
+                f"{name}={value!r}"
+                for name, value in (("lower", config.lower), ("upper", config.upper))
+                if value is not None
+            ]
+            raise NotImplementedError(
+                "lower= and upper= are not supported with InteractionBasis "
+                f"(expected None for both, got {', '.join(given)}); pinning "
+                "coefficients of vec_C(Θ) needs its own design decision."
             )
         if theta_start is not None:
             raise NotImplementedError(

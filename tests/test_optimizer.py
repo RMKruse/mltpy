@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import warnings
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1510,6 +1511,54 @@ class TestFixedParamsAuglag:
         cfg = OptimizerConfig(solver="auglag", fixed_params={0: 0.0})
         with pytest.raises(NotImplementedError, match="fixed_params"):
             optimize(basis, y, X=X, config=cfg)
+
+    @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+    @pytest.mark.parametrize(
+        ("pins", "named"),
+        [
+            ({"lower": -5.0}, "got lower=-5.0)"),
+            ({"upper": 5.0}, "got upper=5.0)"),
+            ({"lower": -5.0, "upper": 5.0}, "got lower=-5.0, upper=5.0)"),
+        ],
+        ids=["lower", "upper", "both"],
+    )
+    def test_lower_upper_rejected_with_interaction_basis(self, solver, pins, named):
+        """Issue #244: ``lower`` / ``upper`` on an InteractionBasis raise before
+        fitting, as ``fixed_params`` does, rather than being silently ignored.
+        Pinning on vec_C(Θ) stays deferred (issue #85)."""
+        from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
+
+        rng = np.random.default_rng(0)
+        n = 40
+        y = rng.uniform(0.05, 0.95, n)
+        X = rng.integers(0, 2, size=(n, 1)).astype(float)
+        basis = InteractionBasis(
+            BernsteinBasis(order=2, support=(0.0, 1.0)),
+            OneHotBasis(K=2),
+        )
+        cfg = OptimizerConfig(solver=solver, **pins)
+        with pytest.raises(NotImplementedError, match=re.escape(named)):
+            optimize(basis, y, X=X, config=cfg)
+
+    def test_model_fit_rejects_lower_with_interaction_basis(self):
+        """The issue's witness: a model fit with ``lower`` on an
+        InteractionBasis raises instead of returning the unpinned fit."""
+        from mltpy import ConditionalTransformationModel
+        from mltpy.basis import BernsteinBasis, InteractionBasis
+
+        rng = np.random.default_rng(0)
+        x = rng.uniform(size=200)
+        y = rng.normal(size=200) + x
+        sup = (float(y.min() - 0.1), float(y.max() + 0.1))
+        basis = InteractionBasis(
+            BernsteinBasis(order=3, support=sup),
+            BernsteinBasis(order=1, support=(0.0, 1.0)),
+        )
+        model = ConditionalTransformationModel(
+            basis, optimizer_config=OptimizerConfig(lower=-5.0)
+        )
+        with pytest.raises(NotImplementedError, match="lower="):
+            model.fit(y, X=x[:, None])
 
 
 # ---------------------------------------------------------------------------

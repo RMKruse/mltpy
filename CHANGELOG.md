@@ -337,6 +337,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   now they skip their iterations, and their messages and diagnostics change.
   (#243)
 
+- `lower` and `upper` on an `InteractionBasis` fit raise
+  `NotImplementedError` before fitting, on every solver, as `fixed_params`
+  already did. They were silently ignored: the fit came back unpinned, and
+  the model reported no fixed coefficients. Pinning entries of `vec_C(Θ)`
+  stays deferred to its own design decision (#85). Fits without `lower` or
+  `upper` are unchanged. (#244)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence
