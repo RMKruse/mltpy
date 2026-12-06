@@ -152,3 +152,57 @@ so it raises before any refit wherever R refuses the Hessian, although a
 likelihood-ratio interval does not need a positive definite Hessian.
 
 Evidence: `research/vcov-indefinite-hessian/`.
+
+## Amendment (2026-12-06, [#251](https://github.com/RMKruse/mltpy/issues/251)) — the refusal lives in `vcov()`
+
+Until now `vcov()` returned a matrix with negative diagonal entries, and
+`standard_errors()` was the only output that refused it. Every other consumer
+used the matrix: `sandwich_vcov()`, `sandwich_se()`, `wald_test()` of both
+types and `confband()`. R `mlt` 1.8.4 refuses in all of them, because its
+`vcov.mlt` stops with "Hessian is not invertible" and `bread.mlt` is
+`vcov(x) * nrow(x$data)`. At the two verified witnesses above where R
+refuses, mltpy returned (code `7bd0622`, `research/sandwich-refusal/`):
+
+- finite sandwich SEs and sandwich Wald tests. `B M B` is positive
+  semidefinite for any symmetric `B`, so it hides the indefinite Hessian;
+- information Wald statistics W < 0 with p = 1 (W = −65.6 on the truncated
+  θ₄, −1411 on the scaled vertex's θ₆). A quadratic form in a covariance
+  cannot be negative;
+- zero-width confidence bands, because `confband()` clips `Var(η)` to 0.
+
+7. **A sandwich with an indefinite bread is refused.** HC0's `B M B` is the
+   delta-method variance of the linearisation θ̂ − θ* ≈ −H⁻¹ Σ sᵢ. That
+   expansion assumes an interior maximum with a positive definite `H`, and
+   so does its misspecified-model form, where `A = E[H]` is positive definite
+   at the pseudo-true value. At a vertex held by active rows, the estimator's
+   limit is a projection onto a cone; at an indefinite `H` the expansion
+   points toward a saddle. `B M B` then has no inferential meaning, and
+   keeping it as a documented divergence was rejected.
+8. **`vcov()` refuses, in every `regularize` mode, by R's rule:** any strictly
+   negative diagonal entry of the whole returned matrix, after the Decision
+   1–4 sequence and ADR 0010's embedding. There is no eigenvalue test (R
+   returns an indefinite matrix with a positive diagonal, and so does mltpy),
+   no per-consumer subset (a positive entry of an indefinite inverse means
+   nothing either), and no tolerance. Exactly zero fixed rows pass. Every
+   consumer inherits the refusal through the one private path, with
+   Decision 6's verified and unverified messages unchanged. `hessian_` stays
+   available for diagnosis, as `Hessian()` is in R. `sandwich_se()` keeps its
+   rounding message for a bread that passes.
+
+**Considered and rejected:** keeping `vcov()` returning and refusing in each
+consumer through a checked bread. That leaves `vcov()` as the one output
+returning what R refuses, and it lets a future consumer forget the check,
+which is how `confband()` and the information Wald test came to accept an
+indefinite matrix.
+
+**Sequencing.** On 29 of 160 unconditional exponential default fits, the
+bordered active-set form (which R never builds) gives θ₀, whose exact
+variance is 0 because the active support row pins it, a variance of about
+−4e-17. Under Decision 8, `vcov()` would refuse there although R refuses
+none of these fits. Implementation
+([vcov() refuses where R's vcov.mlt refuses, and every consumer inherits it](https://github.com/RMKruse/mltpy/issues/253))
+is therefore blocked by
+[How should the bordered active-set covariance report a variance that is exactly zero?](https://github.com/RMKruse/mltpy/issues/252).
+The profile-seed limitation above is unchanged.
+
+Evidence: `research/sandwich-refusal/`.

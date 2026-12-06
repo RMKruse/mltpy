@@ -158,3 +158,11 @@ confidence interval. It is distinct from a coefficient held on its boundary by
 an active monotonicity row, which is still estimated, and from the value a
 profile refit pins, which is the profile's own hypothesis.
 _Avoid_: Bound, constrained coefficient
+
+**Refused covariance**:
+A covariance matrix with a strictly negative diagonal entry, the case in which
+R `mlt` stops with "Hessian is not invertible". No inference is computed from
+it: no standard errors, sandwich, Wald test, Wald interval or confidence band.
+It is a statement about the matrix, not about the fit, which may still be
+verified.
+_Avoid_: Negative variance, indefinite vcov
