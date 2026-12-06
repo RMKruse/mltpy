@@ -86,7 +86,8 @@ negative. On the witness it reports SE ≈ 447 for every coefficient.
 - **Open:** on unconditional exponential auglag fits the active support row
   removes the flat direction, and the pinned θ₀'s variance comes out as
   rounding noise either side of zero, so `standard_errors()` can raise
-  "negative diagonal entries". This predates the ADR.
+  "negative diagonal entries". This predates the ADR. Resolved by the #252
+  amendment below.
 
 ## Amendment (2026-12-06, [#240](https://github.com/RMKruse/mltpy/issues/240)) — verified fits with an indefinite or singular Hessian
 
@@ -206,3 +207,72 @@ is therefore blocked by
 The profile-seed limitation above is unchanged.
 
 Evidence: `research/sandwich-refusal/`.
+
+## Amendment (2026-12-06, [#252](https://github.com/RMKruse/mltpy/issues/252)) — the bordered form in factored evaluation
+
+Decided with RMKruse on 2026-12-06. The question was how the bordered
+active-set form should report a variance that is exactly zero, so that
+Decision 8's rule `any(diag < 0)` never refuses a value that only rounding
+pushed below zero.
+
+When an active row determines a coordinate (θ₀ through the exponential
+support row, or θ₁ through θ₀ and a tied difference row), that coordinate's
+variance is exactly 0. `inv(K)[:n, :n]` returns it as rounding noise on either
+side of zero: on 29 of the 160 unconditional exponential fits of
+`research/sandwich-refusal/exp_rounding.py` it is negative, at worst −4.0e-17.
+
+**The identity.** Let `K = [[H, A_aᵀ], [A_a, 0]]` pass R's `solve()` test
+(Decision 1). Then `A_a` has full row rank and `ZᵀHZ` is non-singular, with `Z`
+an orthonormal basis of the null space of `A_a`. Write `V` for the top-left
+block of `K⁻¹` and `U` for its off-diagonal block. From `A_a V = 0`,
+`V = Z S Zᵀ` for a symmetric `S`. Multiplying `H V + A_aᵀ Uᵀ = I` by `Zᵀ` on
+the left and by `Z` on the right gives `ZᵀHZ · S = I`. Hence
+
+    V = Z (ZᵀHZ)⁻¹ Zᵀ
+
+whenever the bordered form applies at all.
+
+9. **The bordered form is evaluated in factored form.** Where `K` passes R's
+   test and `ZᵀHZ = C Cᵀ` is positive definite, `V = F Fᵀ` with `F = Z C⁻ᵀ`.
+   `Z` is taken from the full QR factorization of `A_aᵀ`, which needs no rank
+   tolerance because `K` has already passed. Every diagonal entry is a sum
+   of squares and cannot be negative in floating point, so a variance that is
+   exactly zero is reported as zero or a non-negative rounding residue. This
+   applies in both `"active"` and `"auglag"`, which share the bordered form.
+   The selection is unchanged: the same test on `K` decides whether the
+   bordered form is used, and Decisions 1–4 keep their order. For `K`, this
+   amends Decision 1's last sentence: an accepted `K` is no longer inverted
+   as before, but its block is the same matrix.
+10. **An indefinite reduced Hessian keeps `inv(K)`.** Where `K` passes but
+    `ZᵀHZ` is not positive definite, the block is still `inv(K)[:n, :n]`,
+    bitwise as today. A negative diagonal entry there comes from negative
+    curvature along the active set, not from rounding, and Decision 8 refuses
+    it.
+
+R's rule keeps no tolerance. The only matrix mltpy builds and R does not now
+has a diagonal that keeps the true sign.
+
+**Considered and rejected:**
+- *Substituting singleton-determined coordinates* as ADR 0010 substitutes
+  pins: exact zeros and bitwise unchanged elsewhere, but it catches only
+  coordinates held by chains of single-coefficient rows, needs structural
+  detection, and its coefficients are easily confused with fixed coefficients
+  (a coefficient held by an active row is still estimated).
+- *A tolerance on R's rule* or *clipping the diagonal*: rejected under the #251
+  amendment and the CLAUDE.md principles.
+- *This is not the null-space covariance rejected in the #240 amendment.*
+  That one is a new estimator for dependent active rows, where `K` is singular
+  and R's ridge applies. Here `K` is non-singular and the matrix is the same.
+
+Evidence (`research/sandwich-refusal/factored.*`, code `61896a0`): on all 160
+fits the bordered form applies, and the reduced Hessian is positive definite.
+The factored form gives 0 negative diagonals (`inv(K)`: 29), differs from
+`inv(K)` by at most 6.7e-15 relative, and gives θ₀ a variance between 0 and
+2.4e-31. At the #240 witnesses nothing moves. The shallow truncated point
+refuses through `inv(H)` under `"active"`. Its `"auglag"` bordered form has a
+positive definite reduced Hessian and stays positive. Both exponential
+vertices have dependent active rows, so `K` is singular and the ridge applies.
+Implementation:
+[The bordered active-set covariance is evaluated in factored form](https://github.com/RMKruse/mltpy/issues/254),
+which unblocks
+[vcov() refuses where R's vcov.mlt refuses, and every consumer inherits it](https://github.com/RMKruse/mltpy/issues/253).
