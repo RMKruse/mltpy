@@ -129,6 +129,24 @@ convention rather than an estimate. `regularize="auglag"` remains the opt-in
 active-set form. Its docstring's claim that it mirrors R's `vcov.mlt` is
 corrected: R has no such branch, and the tested Coxph match is empirical.
 
+**Implementation record (2026-12-06, [#249](https://github.com/RMKruse/mltpy/issues/249)).**
+Decision 6 is implemented with two refinements. First, the message says that
+active constraints hold θ̂ only when the final certificate has an active
+inequality row at some activity threshold. A verified point with none passes
+first-order gates only, which cannot tell it from a saddle point, and its
+message says so. Second, R is cited by its rule: `vcov.mlt` stops with
+"Hessian is not invertible" whenever the inverse has a negative diagonal
+entry. That holds in every `regularize` mode, whereas "this Hessian" would be
+wrong where mltpy's bordered active-set form differs from R's matrix.
+`sandwich_se()` splits on the verdict too. Its `B M B` is positive
+semidefinite in exact arithmetic, so on a verified fit the message attributes
+a negative entry to rounding in the bread. The R fixture `trunc_vcov_*`
+(`reference/generate_reference.R`) records R's θ̂, `Hessian()` and `vcov()`
+on the truncated witness, and R's refusal at the shallow point. R's auglag
+stops 4e-5 (relative) short, at a point 1e-7 infeasible on the tied
+coefficients, so covariance parity at `rtol=1e-6` is tested at R's θ̂, where
+it holds to 3e-14.
+
 **Left open:** profile `confint()` seeds its bracket from the standard errors,
 so it raises before any refit wherever R refuses the Hessian, although a
 likelihood-ratio interval does not need a positive definite Hessian.

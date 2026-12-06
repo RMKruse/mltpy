@@ -3897,3 +3897,68 @@ writeLines(sprintf("%.17g", c(as.numeric(ll_sq), attr(ll_sq, "df"),
            con = .squeezed_path("loglik"))
 cat(sprintf("squeezed ref: logLik %.10f, df %d, AIC %.7f\n",
             as.numeric(ll_sq), as.integer(attr(ll_sq, "df")), AIC(fit_sq)))
+
+# ---------------------------------------------------------------------------
+# Truncated vcov witness (issues #240, #249; ADR 0014 amendment)
+# ---------------------------------------------------------------------------
+# R mlt 1.8.4's vcov.mlt is solve(H), then the ridge H + 1e-6 I and
+# H + 2e-6 I; it stops with "Hessian is not invertible" when all three are
+# refused or the inverse has a negative diagonal entry. It has no active-set
+# branch, and mltpy's default vcov() follows the same sequence.
+#
+# Data: features_27_s1 from #240, 100 responses drawn with NumPy and written
+# by reference/write_trunc_vcov_data.py, two-sided truncation at
+# (0.01, 0.99), offset 0.3, Bernstein order 4 on support (0, 1), Normal.
+#   fit     - R's own fit: the lower basin, Hessian positive definite. All
+#             three mltpy solvers verify the same point.
+#   shallow - mltpy's verified auglag point from the linear start (input
+#             trunc_vcov_shallow_mltpy_theta.txt, NLL/n -0.3027). Its Hessian
+#             is indefinite, and R refuses its vcov().
+#
+# Writes (17 significant digits):
+#   trunc_vcov_fit_theta.txt       - coef(fit)
+#   trunc_vcov_fit_hessian.txt     - Hessian(fit), 5 x 5
+#   trunc_vcov_fit_vcov.txt        - vcov(fit), 5 x 5
+#   trunc_vcov_fit_loglik.txt      - logLik(fit)
+#   trunc_vcov_shallow_hessian.txt - Hessian at the shallow point, 5 x 5
+#   trunc_vcov_shallow_loglik.txt  - logLik at the shallow point
+#   trunc_vcov_shallow_refusal.txt - the message R's vcov() stops with there
+.trunc_vcov_path <- function(stem) {
+  file.path(out_dir, sprintf("trunc_vcov_%s.txt", stem))
+}
+y_tv <- scan(.trunc_vcov_path("y"), quiet = TRUE)
+n_tv <- length(y_tv)
+stopifnot(n_tv == 100L)
+d_tv <- data.frame(y = y_tv)
+d_tv$y <- R(y_tv, tleft = rep(0.01, n_tv), tright = rep(0.99, n_tv))
+m_tv <- ctm(Bernstein_basis(numeric_var("y", support = c(0, 1)), order = 4,
+                            ui = "increasing"), todistr = "Normal")
+off_tv <- rep(0.3, n_tv)
+fit_tv <- mlt(m_tv, data = d_tv, offset = off_tv)
+stopifnot(fit_tv$convergence == 0)
+H_tv <- Hessian(fit_tv)
+V_tv <- vcov(fit_tv)
+stopifnot(all(eigen(H_tv, symmetric = TRUE)$values > 0),
+          isTRUE(all.equal(solve(H_tv), V_tv, tolerance = 0)))
+writeLines(sprintf("%.17g", coef(fit_tv)), con = .trunc_vcov_path("fit_theta"))
+.write_rows17(H_tv, .trunc_vcov_path("fit_hessian"))
+.write_rows17(V_tv, .trunc_vcov_path("fit_vcov"))
+writeLines(sprintf("%.17g", as.numeric(logLik(fit_tv))),
+           con = .trunc_vcov_path("fit_loglik"))
+theta_sh_tv <- scan(.trunc_vcov_path("shallow_mltpy_theta"), quiet = TRUE)
+fit_sh_tv <- mlt(m_tv, data = d_tv, offset = off_tv, dofit = FALSE,
+                 theta = setNames(theta_sh_tv, names(coef(fit_tv))))
+H_sh_tv <- Hessian(fit_sh_tv)
+V_sh_tv <- try(vcov(fit_sh_tv), silent = TRUE)
+stopifnot(inherits(V_sh_tv, "try-error"),
+          any(eigen(H_sh_tv, symmetric = TRUE)$values < 0))
+refusal_tv <- conditionMessage(attr(V_sh_tv, "condition"))
+stopifnot(identical(refusal_tv, "Hessian is not invertible"))
+.write_rows17(H_sh_tv, .trunc_vcov_path("shallow_hessian"))
+writeLines(sprintf("%.17g", as.numeric(logLik(fit_sh_tv))),
+           con = .trunc_vcov_path("shallow_loglik"))
+writeLines(refusal_tv, con = .trunc_vcov_path("shallow_refusal"))
+cat(sprintf("trunc_vcov ref: theta %s, vcov diag %s; shallow: %s\n",
+            paste(format(coef(fit_tv), digits = 8), collapse = " "),
+            paste(format(diag(V_tv), digits = 8), collapse = " "),
+            refusal_tv))

@@ -15,8 +15,13 @@ and the updated `_TramModel.summary`) against:
 from __future__ import annotations
 
 import copy
+import dataclasses
+import functools
+import importlib.util
 import pathlib
 import re
+import warnings
+from typing import Any
 
 import numpy as np
 import pytest
@@ -26,7 +31,9 @@ from mltpy import (
     MLT,
     CensoredData,
     CensoringType,
+    ConvergenceWarning,
     NotFittedError,
+    OptimizerConfig,
     WaldTestResult,
     hessian,
     negative_log_likelihood,
@@ -1189,3 +1196,308 @@ class TestSingularHessianFollowsR:
             warnings.simplefilter("error", UserWarning)
             V = model.vcov()
         np.testing.assert_array_equal(V, np.linalg.inv(model.hessian_))
+
+
+# ---------------------------------------------------------------------------
+# Verified fits follow R's vcov.mlt (ADR 0014 amendment, #240 / #249)
+# ---------------------------------------------------------------------------
+
+SOLVERS = ["auglag", "slsqp", "trust-constr"]
+R_REFUSAL = "Hessian is not invertible"
+OLD_NON_PD = (
+    "vcov() contains negative diagonal entries — the Hessian matrix is not "
+    "positive definite.  The model may not be identified or the optimisation "
+    "may have stalled at a saddle point."
+)
+TRUNC_OFFSET = np.full(100, 0.3)
+
+
+def _load_trunc_writer() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "write_trunc_vcov_data", REF_DIR / "write_trunc_vcov_data.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _trunc_ref(stem: str) -> np.ndarray:
+    path = REF_DIR / f"trunc_vcov_{stem}.txt"
+    if not path.exists():
+        pytest.skip(f"{path.name} missing; run reference/generate_reference.R")
+    return np.loadtxt(path, dtype=np.float64)
+
+
+def _trunc_refusal() -> str:
+    path = REF_DIR / "trunc_vcov_shallow_refusal.txt"
+    if not path.exists():
+        pytest.skip(f"{path.name} missing; run reference/generate_reference.R")
+    return path.read_text().strip()
+
+
+@functools.cache
+def _trunc_data() -> CensoredData:
+    writer = _load_trunc_writer()
+    y = _trunc_ref("y")
+    np.testing.assert_array_equal(writer.draw(), y)
+    return writer.censored(y)
+
+
+@functools.cache
+def _trunc_fit(solver: str) -> MLT:
+    """The default fit of the truncated witness; shared, never mutated."""
+    model = MLT(
+        order=4,
+        support=(0.0, 1.0),
+        optimizer_config=OptimizerConfig(solver=solver, random_state=0),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return model.fit(_trunc_data(), offset=TRUNC_OFFSET)
+
+
+@functools.cache
+def _trunc_shallow_fit() -> MLT:
+    """auglag from the linear start: the verified shallow basin."""
+    _trunc_data()
+    return _load_trunc_writer().shallow_fit(_trunc_ref("y"))
+
+
+@functools.cache
+def _exp_vertex_fit(solver: str, scaled: bool) -> MLT:
+    """The exponential vertex witness of #240: n = 1000, order 6, offset 0.2,
+    every support row active; with one normal scale covariate the Hessian is
+    indefinite."""
+    n = 1000
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(n, 2))
+    Xs = rng.normal(size=(n, 1))
+    y = rng.exponential(scale=np.exp(-0.3 * X[:, 0] + 0.2 * X[:, 1]))
+    model = MLT(
+        order=6,
+        support=(0.0, float(y.max()) * 1.01),
+        base_distribution="exponential",
+        scaling=Xs if scaled else None,
+        optimizer_config=OptimizerConfig(solver=solver, random_state=0),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return model.fit(y, X, offset=np.full(n, 0.2))
+
+
+def _unverified_copy(model: MLT) -> MLT:
+    """Copy of ``model`` whose final certificate is ``inconclusive``."""
+    out = copy.copy(model)
+    out.result_ = dataclasses.replace(
+        model.result_,
+        converged=False,
+        verification={"verdict": "inconclusive", "reason": "rank"},
+    )
+    return out
+
+
+def _non_pd_error(call: Any) -> tuple[str, list[warnings.WarningMessage]]:
+    """The RuntimeError text of ``call`` and the ConvergenceWarnings it emits."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(RuntimeError) as excinfo:
+            call()
+    return str(excinfo.value), [
+        w for w in caught if issubclass(w.category, ConvergenceWarning)
+    ]
+
+
+def _min_diag(model: MLT, regularize: str) -> float:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return float(np.min(np.diag(model._vcov(regularize))))
+
+
+def _assert_verified_message(
+    text: str, model: MLT, regularize: str, refusal: str = R_REFUSAL
+) -> None:
+    assert text.startswith(f"vcov(regularize={regularize!r}) has negative diagonal")
+    assert f"(minimum {_min_diag(model, regularize):.6g})" in text
+    assert "the Hessian at theta_ is not positive definite" in text
+    assert "Expected a positive definite Hessian" in text
+    assert "theta_ is a verified constrained optimum" in text
+    assert "held there by its active constraints rather than by curvature" in text
+    assert f'R mlt::vcov.mlt refuses such a Hessian too: it stops with "{refusal}"' in (
+        text
+    )
+    assert "saddle" not in text
+    assert "unverified" not in text
+
+
+class TestTruncatedWitnessFollowsR:
+    """``features_27_s1`` (#240): all three solvers verify R's lower basin,
+    whose Hessian is positive definite, and ``vcov()`` is R's ``vcov()``.
+
+    R's auglag stops 4e-5 (relative) short and leaves the three tied
+    coefficients 1e-7 apart and out of order, an infeasible point whose
+    log-likelihood is 8.6e-8 above the feasible optimum. Covariance parity is
+    therefore checked at R's θ̂, and each fit's own ``vcov()`` against R's to
+    the width of R's stopping error.
+    """
+
+    def test_shallow_input_is_the_current_fit(self) -> None:
+        """The R input θ is what the linear-start auglag fit returns today."""
+        model = _trunc_shallow_fit()
+        assert model.result_ is not None and model.result_.converged
+        np.testing.assert_allclose(
+            model.theta_, _trunc_ref("shallow_mltpy_theta"), rtol=1e-9, atol=1e-12
+        )
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_fit_reaches_R_basin(self, solver: str) -> None:
+        model = _trunc_fit(solver)
+        assert model.result_ is not None and model.result_.converged
+        assert np.all(np.linalg.eigvalsh(model.hessian_) > 0)
+        ll = -negative_log_likelihood(
+            model.theta_, model.basis, _trunc_data(), offset=TRUNC_OFFSET
+        )
+        np.testing.assert_allclose(ll, float(_trunc_ref("fit_loglik")), rtol=1e-6)
+        np.testing.assert_allclose(
+            model.theta_, _trunc_ref("fit_theta"), rtol=1e-4, atol=1e-5
+        )
+
+    def test_hessian_at_R_theta_matches_R(self) -> None:
+        H = hessian(
+            _trunc_ref("fit_theta"),
+            _trunc_fit("auglag").basis,
+            _trunc_data(),
+            offset=TRUNC_OFFSET,
+        )
+        np.testing.assert_allclose(H, _trunc_ref("fit_hessian"), rtol=1e-6, atol=1e-10)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_vcov_at_R_theta_matches_R(self, solver: str) -> None:
+        """The fitted model moved to R's θ̂, with mltpy's Hessian there."""
+        theta_r = _trunc_ref("fit_theta")
+        model = copy.copy(_trunc_fit(solver))
+        model.theta_ = theta_r.copy()
+        model.hessian_ = hessian(
+            theta_r, model.basis, _trunc_data(), offset=TRUNC_OFFSET
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            V = model.vcov()
+        np.testing.assert_allclose(V, _trunc_ref("fit_vcov"), rtol=1e-6, atol=1e-10)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_fitted_vcov_matches_R_to_its_stopping_error(self, solver: str) -> None:
+        """The fit's own vcov() is inv(H) at its θ̂, within 3e-6 of R's."""
+        model = _trunc_fit(solver)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            V = model.vcov()
+        np.testing.assert_array_equal(V, np.linalg.inv(model.hessian_))
+        np.testing.assert_allclose(V, _trunc_ref("fit_vcov"), rtol=1e-5, atol=1e-10)
+
+    def test_shallow_hessian_matches_R(self) -> None:
+        model = _trunc_shallow_fit()
+        np.testing.assert_allclose(
+            model.hessian_, _trunc_ref("shallow_hessian"), rtol=1e-6, atol=1e-10
+        )
+        ll = -negative_log_likelihood(
+            model.theta_, model.basis, _trunc_data(), offset=TRUNC_OFFSET
+        )
+        np.testing.assert_allclose(ll, float(_trunc_ref("shallow_loglik")), rtol=1e-6)
+        assert np.min(np.linalg.eigvalsh(model.hessian_)) < 0
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda m: m.standard_errors(),
+            lambda m: m.confint(),
+            lambda m: m.confint(type="profile", parm=[0]),
+        ],
+        ids=["standard_errors", "confint", "confint_profile"],
+    )
+    def test_shallow_point_raises_verified_message(self, call: Any) -> None:
+        """R refuses this Hessian ("Hessian is not invertible"); mltpy raises
+        the verified-fit message, from standard errors, Wald intervals and
+        the profile bracket seed alike, and warns nothing."""
+        refusal = _trunc_refusal()
+        assert refusal == R_REFUSAL
+        model = _trunc_shallow_fit()
+        text, caught = _non_pd_error(lambda: call(model))
+        _assert_verified_message(text, model, "active", refusal)
+        assert caught == []
+
+
+class TestVerifiedNonPositiveDefiniteError:
+    """The negative-diagonal refusal says what happened (ADR 0014,
+    Decision 6): on a verified fit it cites R; unverified fits keep the old
+    text with their verdict."""
+
+    @pytest.mark.parametrize("regularize", ["active", "auglag"])
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_scaled_exponential_vertex(self, solver: str, regularize: str) -> None:
+        """Verified under MFCQ since ADR 0015; R refuses its vcov()."""
+        model = _exp_vertex_fit(solver, scaled=True)
+        assert model.result_ is not None and model.result_.converged
+        text, caught = _non_pd_error(
+            lambda: model.standard_errors(regularize=regularize)
+        )
+        _assert_verified_message(text, model, regularize)
+        assert caught == []
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_unverified_keeps_old_text(self, solver: str) -> None:
+        model = _unverified_copy(_exp_vertex_fit(solver, scaled=True))
+        text, _ = _non_pd_error(model.standard_errors)
+        assert text == (
+            OLD_NON_PD + "  theta_ is an unverified fit (verdict 'inconclusive': "
+            "rank), so it need not be a maximum."
+        )
+
+    def test_verified_without_active_rows_keeps_saddle_caveat(self) -> None:
+        """With no active constraint the first-order gates cannot exclude a
+        saddle point, so the message does not claim one holds θ̂."""
+        model = copy.copy(_trunc_shallow_fit())
+        evidence = dict(model.result_.verification)
+        evidence["per_threshold"] = {
+            key: {**gate, "active": np.array([], dtype=np.intp)}
+            for key, gate in evidence["per_threshold"].items()
+        }
+        model.result_ = dataclasses.replace(model.result_, verification=evidence)
+        text, _ = _non_pd_error(model.standard_errors)
+        assert "not positive definite" in text
+        assert f'"{R_REFUSAL}"' in text
+        assert "with no active constraint" in text
+        assert "cannot rule out a saddle point" in text
+        assert "held there" not in text
+
+    @pytest.mark.parametrize("verified", [True, False])
+    def test_sandwich_se_splits_on_verdict(self, verified: bool) -> None:
+        """B M B is positive semidefinite in exact arithmetic; a negative
+        diagonal entry names the verdict as standard_errors() does."""
+        base = _trunc_fit("auglag")
+        model = copy.copy(base) if verified else _unverified_copy(base)
+        bad = np.diag([1.0, -2e-17, 1.0, 1.0, 1.0])
+        model._sandwich_vcov = lambda regularize: bad  # type: ignore[method-assign]
+        text, _ = _non_pd_error(lambda: model.sandwich_se(regularize="auglag"))
+        assert text.startswith(
+            "sandwich_vcov(regularize='auglag') contains negative diagonal "
+            "entries (minimum -2e-17)"
+        )
+        if verified:
+            assert "theta_ is a verified fit" in text
+            assert "positive semidefinite in exact arithmetic" in text
+            assert "unverified" not in text
+        else:
+            assert (
+                "theta_ is an unverified fit (verdict 'inconclusive': rank), so it "
+                "need not be a maximum." in text
+            )
+            assert "verified fit" not in text.replace("unverified fit", "")
+
+    def test_unscaled_exponential_vertex_still_returns_R_ridge(self) -> None:
+        """Positive semidefinite H: R's ridge, standard errors returned."""
+        model = _exp_vertex_fit("trust-constr", scaled=False)
+        assert model.result_ is not None and model.result_.converged
+        with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
+            se = model.standard_errors()
+        assert np.all(np.isfinite(se))

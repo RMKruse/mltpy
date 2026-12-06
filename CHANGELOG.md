@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **The negative-diagonal refusal on a verified fit cites R** (ADR 0014
+  amendment). `standard_errors()`, Wald `confint()` and the profile bracket
+  seed raised "…may not be identified or the optimisation may have stalled at
+  a saddle point" whenever `vcov()` had a negative diagonal entry, even at a
+  verified constrained optimum. On a verified fit the `RuntimeError` now gives
+  the minimum diagonal entry and `regularize`, says that `theta_` is held by
+  its active constraints rather than by curvature, and that R
+  `mlt::vcov.mlt` refuses such a Hessian too ("Hessian is not invertible").
+  A verified fit with no active constraint keeps the saddle-point caveat.
+  Unverified fits keep the old text. `sandwich_se()`'s message gains the
+  same verified/unverified split. The `regularize="auglag"` docstring no
+  longer claims to mirror R `vcov.mlt`, which has no constrained branch; the
+  scaled-baseline Coxph match is stated as empirical. No returned covariance
+  changes. New R fixture `trunc_vcov_*` for the truncated witness of #240:
+  all three solvers verify R's basin, and `vcov()` at R's θ̂ is R's
+  `vcov()`. At the shallow verified point R refuses the Hessian too. (#249)
+
 - **auglag falls back to trust-constr on walled exponential fits** (ADR 0016).
   An exponential fit with interval-censored or left-censored rows can stall
   auglag at its start: at high Bernstein order the interval likelihood is

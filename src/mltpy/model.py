@@ -2043,16 +2043,17 @@ class ConditionalTransformationModel:
             * ``'auglag'`` — *always* return the active-set-constrained
               covariance when active monotonicity rows exist, rather than
               waiting for bare inversion to fail.  This is the ρ→∞ limit of
-              the penalty form ``(H + ρ·A_aᵀA_a)⁻¹`` and mirrors R
-              ``mlt::vcov.mlt`` on the constrained branches that bare
-              ``inv(H)`` misses (notably the scaled-baseline Coxph path, where
-              bare ``inv(H)`` diverges from R's ``vcov(as.mlt(fit))`` by ~37×
-              on the binding rows while the constrained form matches at
-              ``rtol≈1e-4``).  Unlike the earlier penalty implementation it
-              does not depend on the optimiser's final penalty ``ρ`` (which
-              the augmented-Lagrangian now freezes once feasible).  Falls back
-              to bare ``H``, then R's ridge, when no constraint binds, auglag
-              data are unavailable or the bordered matrix is singular.
+              the penalty form ``(H + ρ·A_aᵀA_a)⁻¹``.  R ``mlt::vcov.mlt``
+              has no such branch: it is ``solve(H)``, then R's ridge (ADR
+              0014).  The match with R is empirical: on the tested
+              scaled-baseline Coxph fit, bare ``inv(H)`` differs from R's
+              ``vcov(as.mlt(fit))`` by ~37× on the binding rows while this
+              form matches at ``rtol≈1e-4``.  Unlike the earlier penalty
+              implementation it does not depend on the optimiser's final
+              penalty ``ρ`` (which the augmented-Lagrangian now freezes once
+              feasible).  Falls back to bare ``H``, then R's ridge, when no
+              constraint binds, auglag data are unavailable or the bordered
+              matrix is singular.
               Opt-in because it inflates standard errors along tied rows and
               consequently widens ``confint`` / ``confband`` outputs in cases
               where mltpy's bare ``inv(H)`` already matches R.
@@ -2489,9 +2490,13 @@ class ConditionalTransformationModel:
         RuntimeError
             Propagated from :meth:`vcov` if the Hessian is singular and
             ``regularize=None``, or if ``vcov()`` has negative diagonal
-            entries (the Hessian is not positive definite). On an unverified
-            fit the latter message names the verdict and reason of its final
-            certificate.
+            entries (the Hessian is not positive definite). On a verified
+            fit the latter message gives the minimum diagonal entry and
+            ``regularize``, states that :attr:`theta_` is held by its active
+            constraints rather than by curvature, and that R
+            ``mlt::vcov.mlt`` refuses such a Hessian too ("Hessian is not
+            invertible"; ADR 0014). On an unverified fit it names the
+            verdict and reason of its final certificate.
 
         Warns
         -----
@@ -2508,6 +2513,10 @@ class ConditionalTransformationModel:
         """:meth:`standard_errors` without the unverified-fit warning."""
         diag = np.diag(self._vcov(regularize))
         if np.any(diag < 0):
+            if self._is_verified():
+                raise RuntimeError(
+                    self._verified_non_pd_message(regularize, float(np.min(diag)))
+                )
             msg = (
                 "vcov() contains negative diagonal entries — the Hessian "
                 "matrix is not positive definite.  The model may not be "
@@ -2522,6 +2531,54 @@ class ConditionalTransformationModel:
                 )
             raise RuntimeError(msg)
         return cast(NDArray[np.float64], np.sqrt(diag))
+
+    def _is_verified(self) -> bool:
+        """Whether :attr:`theta_` passed the library gate (``converged``)."""
+        return self.result_ is not None and self.result_.converged
+
+    def _has_active_constraints(self) -> bool:
+        """Whether the final certificate finds an active inequality row.
+
+        Reads the gate's active set at each activity threshold (ADR 0015);
+        a certificate without one, such as a fully pinned point, has none.
+        """
+        evidence = None if self.result_ is None else self.result_.verification
+        if not evidence:
+            return False
+        per_threshold = evidence.get("per_threshold") or {}
+        return any(
+            np.size(gate.get("active", ())) > 0 for gate in per_threshold.values()
+        )
+
+    def _verified_non_pd_message(self, regularize: str | None, minimum: float) -> str:
+        """The negative-diagonal refusal on a verified fit (ADR 0014, Decision 6).
+
+        R ``mlt::vcov.mlt`` stops with "Hessian is not invertible" whenever the
+        inverse has a negative diagonal entry. With active rows the verified
+        point is held by them, not by curvature; without one the first-order
+        gates cannot exclude a saddle point, and the message says so.
+        """
+        msg = (
+            f"vcov(regularize={regularize!r}) has negative diagonal entries "
+            f"(minimum {minimum:.6g}): the Hessian at theta_ is not positive "
+            "definite, so theta_ has no standard errors. Expected a positive "
+            "definite Hessian. "
+        )
+        if self._has_active_constraints():
+            msg += (
+                "theta_ is a verified constrained optimum, held there by its "
+                "active constraints rather than by curvature. "
+            )
+        else:
+            msg += (
+                "theta_ passes the first-order gates (verdict 'verified') with "
+                "no active constraint, so they cannot rule out a saddle point. "
+            )
+        return msg + (
+            "R mlt::vcov.mlt refuses such a Hessian too: it stops with "
+            '"Hessian is not invertible" when the inverse has a negative '
+            "diagonal entry."
+        )
 
     def sandwich_vcov(self, regularize: str | None = "active") -> NDArray[np.float64]:
         """Sandwich (robust) variance–covariance matrix of :attr:`theta_`.
@@ -2602,7 +2659,11 @@ class ConditionalTransformationModel:
             If called before :meth:`fit`.
         RuntimeError
             Propagated from :meth:`sandwich_vcov` on singular Hessians, or if
-            the sandwich variance matrix has negative diagonal entries.
+            the sandwich variance matrix has negative diagonal entries. That
+            matrix is positive semidefinite in exact arithmetic, so on a
+            verified fit the message attributes them to rounding in the
+            bread; on an unverified fit it names the verdict and reason of
+            its final certificate.
 
         Warns
         -----
@@ -2615,10 +2676,27 @@ class ConditionalTransformationModel:
         self._warn_if_unverified("sandwich_se")
         diag = np.diag(self._sandwich_vcov(regularize))
         if np.any(diag < 0):
-            raise RuntimeError(
-                "sandwich_vcov() contains negative diagonal entries — the "
-                "sandwich matrix is not positive definite."
+            msg = (
+                f"sandwich_vcov(regularize={regularize!r}) contains negative "
+                f"diagonal entries (minimum {float(np.min(diag)):.6g}) — the "
+                "sandwich matrix is not positive semidefinite. Expected "
+                "nonnegative variances."
             )
+            if self._is_verified():
+                msg += (
+                    "  theta_ is a verified fit. B M B is positive semidefinite "
+                    "in exact arithmetic for the symmetric bread B = "
+                    f"vcov(regularize={regularize!r}), so these entries are "
+                    "rounding error from an ill-conditioned bread."
+                )
+            else:
+                detail = self._unverified_detail()
+                if detail is not None:
+                    msg += (
+                        f"  theta_ is an unverified fit ({detail}), so it need "
+                        "not be a maximum."
+                    )
+            raise RuntimeError(msg)
         return cast(NDArray[np.float64], np.sqrt(diag))
 
     def wald_test(

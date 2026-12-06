@@ -285,15 +285,18 @@ def test_witness_non_pd_error_names_verdict(rejected_witness: MLT, call: Any) ->
     assert len([w for w in caught if w.category is ConvergenceWarning]) == 1
 
 
-def test_verified_non_pd_error_is_unchanged(witness: SimpleWitness) -> None:
+def test_verified_non_pd_error_cites_r(witness: SimpleWitness) -> None:
     """The polished auglag witness verifies a constrained basin whose Hessian
-    is indefinite: the error keeps its old text and nothing warns."""
+    is indefinite: the error says so and cites R's refusal instead of
+    suggesting a saddle point (ADR 0014, Decision 6), and nothing warns."""
     model = witness.fit(solver="auglag")
     assert model.result_.converged
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        with pytest.raises(RuntimeError, match="saddle point.$"):
+        with pytest.raises(RuntimeError, match="verified constrained optimum") as exc:
             model.standard_errors()
+    assert "saddle" not in str(exc.value)
+    assert '"Hessian is not invertible"' in str(exc.value)
     assert [w for w in caught if w.category is ConvergenceWarning] == []
 
 
