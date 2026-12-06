@@ -429,12 +429,17 @@ def tied() -> BoxCox:
 
 
 class TestUnpinnedFitsUnchanged:
-    """Fits without fixed coefficients keep the earlier covariance exactly."""
+    """Fits without fixed coefficients keep the earlier covariance: bitwise
+    for the bare inverse, to rounding for the bordered form (ADR 0014,
+    Decision 9)."""
 
     def test_active_mode_is_bare_inverse(self, tied):
         np.testing.assert_array_equal(tied.vcov(), np.linalg.inv(tied.hessian_))
 
     def test_auglag_mode_is_full_bordered_inverse(self, tied):
+        """The same matrix as the full bordered inverse.  Since ADR 0014's
+        #252 amendment (Decision 9) it is evaluated in factored form, so the
+        match is to rounding, not bitwise."""
         W = float(tied.n_obs_)
         active = tied.result_.mu_ineq / W > tied._ACTIVE_CONSTRAINT_TOL
         assert np.any(active)
@@ -444,8 +449,12 @@ class TestUnpinnedFitsUnchanged:
         K[:n, :n] = tied.hessian_
         K[:n, n:] = A.T
         K[n:, :n] = A
-        np.testing.assert_array_equal(
-            tied.vcov(regularize="auglag"), np.linalg.inv(K)[:n, :n]
+        expected = np.linalg.inv(K)[:n, :n]
+        np.testing.assert_allclose(
+            tied.vcov(regularize="auglag"),
+            expected,
+            rtol=1e-12,
+            atol=1e-13 * np.abs(expected).max(),
         )
 
     def test_degrees_of_freedom(self, tied):

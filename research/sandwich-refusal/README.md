@@ -17,3 +17,15 @@ Code `7bd0622`, `.venv` Python, run from the repository root.
   entry below zero, at worst −4.0e-17: the variance of θ₀, which the active
   support row pins and whose exact value is 0. Under R's rule
   `any(diag < 0)` these fits would be refused although R refuses none of them.
+
+## The implemented factored form (#254)
+
+Run on the #254 implementation (parent `4506389`).
+
+- `implemented.py` → `implemented.out`: the same 160 fits. Against the
+  earlier evaluation `inv(K)[:n, :n]` on the same active rows, `vcov()` has
+  no negative diagonal entry in `"active"` or `"auglag"` (`inv(K)`: 29 fits
+  in each), differs by at most 6.7e-15 relative, and gives θ₀ a variance
+  between 0 and 2.4e-31, the numbers of the #252 prototype `factored.py`.
+  `exp_rounding.py` rerun on the same code reports 0 negative-diagonal fits
+  in both modes.

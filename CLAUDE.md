@@ -166,7 +166,10 @@ __init__.py     sole public surface
   1-norm reciprocal condition number below machine epsilon), not only when
   `np.linalg.inv` raises. A singular Hessian gets the active-set form if that
   is not singular, else R `vcov.mlt`'s ridge `H + 1e-6·I`, then `2e-6·I`,
-  with R's warning; never a pseudoinverse (ADR 0014).
+  with R's warning; never a pseudoinverse (ADR 0014). An accepted bordered
+  matrix `K` is evaluated as `F Fᵀ`, `F = Z C⁻ᵀ` (`Z` the null space of the
+  active rows from a full QR, `ZᵀHZ = C Cᵀ`), so a zero variance never rounds
+  negative; an indefinite `ZᵀHZ` keeps `inv(K)[:n, :n]`.
 - **Fixed coefficients** (set by `lower`, `upper` or `fixed_params`, plus
   any basis coefficient squeezed between two equal ones, Decision 9;
   `optimizer._parameter_pins` is the single source) are not estimated

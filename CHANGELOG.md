@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **The bordered active-set covariance cannot round a zero variance
+  negative** (ADR 0014, #252 amendment). Where `vcov()` uses the bordered
+  form, a coordinate held by its active rows (θ₀ under the exponential
+  support row) has variance exactly 0. `inv(K)[:n, :n]` returned it as
+  rounding noise, negative (down to −4.0e-17) on 29 of 160 unconditional
+  exponential fits. The block is now evaluated as `Z (ZᵀHZ)⁻¹ Zᵀ` in
+  factored form `F Fᵀ`, whose diagonal is a sum of squares; it is the same
+  matrix (6.7e-15 relative on those fits). An indefinite reduced Hessian
+  keeps `inv(K)[:n, :n]` bitwise. Which form applies is unchanged, in
+  `"active"` and `"auglag"`. (#254)
+
 - **Empty input raises `ValueError`.** `optimize()` with zero observations
   raised `ZeroDivisionError` from the solver weights `1/n` on every solver,
   shift and `InteractionBasis` alike. With every coefficient pinned it

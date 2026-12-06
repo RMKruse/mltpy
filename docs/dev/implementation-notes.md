@@ -467,6 +467,18 @@ sets the variance along the flat direction, about `1/(p·λ)` per coefficient
 (SE 447 for p = 5), as in R. The pseudoinverse is no longer used. Profile
 brackets on such fits are seeded from the ridge SE.
 
+**The bordered form in factored evaluation (ADR 0014, #252 / #254).** Where
+`K = [[H, A_aᵀ], [A_a, 0]]` passes R's test, `_bordered_vcov` returns its
+top-left block as `Z (ZᵀHZ)⁻¹ Zᵀ`, with `Z` the last `n − m` columns of the
+full QR factorization of `A_aᵀ`. If `ZᵀHZ = C Cᵀ` (Cholesky) it returns
+`F Fᵀ`, `F = Z C⁻ᵀ` by a triangular solve; otherwise `inv(K)[:n, :n]`. The
+matrix is the same; only the rounding changes. A coordinate the active rows
+determine, such as θ₀ under the exponential support row, has variance 0,
+which `inv(K)` returned at about −4e-17 on 29 of the 160 fits of
+`research/sandwich-refusal/exp_rounding.py`; the factored diagonal is a sum of
+squares and cannot go negative. Selection is unchanged in `"active"` and
+`"auglag"`, and ADR 0010's free block goes through the same function.
+
 **Fixed coefficients (ADR 0010, #231).** A coefficient set through
 `OptimizerConfig.lower` (θ[0]), `upper` (θ[order]) or `fixed_params` is fixed:
 not estimated. `fit()` snapshots the indices `optimize()` pins

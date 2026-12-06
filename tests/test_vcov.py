@@ -1501,3 +1501,204 @@ class TestVerifiedNonPositiveDefiniteError:
         with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
             se = model.standard_errors()
         assert np.all(np.isfinite(se))
+
+
+# ---------------------------------------------------------------------------
+# The bordered active-set form in factored evaluation (ADR 0014, #252 / #254)
+# ---------------------------------------------------------------------------
+#
+# Where K = [[H, A_aᵀ], [A_a, 0]] passes R's solve() test, its top-left inverse
+# block is V = Z (ZᵀHZ)⁻¹ Zᵀ (Z an orthonormal null-space basis of A_a).  With
+# ZᵀHZ positive definite it is evaluated as F Fᵀ, so a variance that is
+# exactly zero cannot round negative; an indefinite ZᵀHZ keeps inv(K)[:n, :n].
+
+
+def _bordered_inverse(H: np.ndarray, A: np.ndarray) -> np.ndarray:
+    """The earlier evaluation: the top-left block of ``inv(K)``."""
+    n, m = H.shape[0], A.shape[0]
+    K = np.zeros((n + m, n + m))
+    K[:n, :n] = H
+    K[:n, n:] = A.T
+    K[n:, :n] = A
+    return np.linalg.inv(K)[:n, :n]
+
+
+def _active_rows(model: MLT) -> np.ndarray:
+    assert model._A_ineq_ is not None and model.result_ is not None
+    assert model.result_.mu_ineq is not None and model.n_obs_ is not None
+    W = float(model.n_obs_)
+    A = model._A_ineq_[model.result_.mu_ineq / W > model._ACTIVE_CONSTRAINT_TOL]
+    return A[np.any(A != 0.0, axis=1)]
+
+
+# The draw order of research/sandwich-refusal/exp_rounding.py: one generator
+# per seed, drawn for (n, order) in this order.
+_EXP_ROUNDING_DRAWS = ((50, 3), (50, 6), (200, 3), (200, 6))
+
+
+@functools.cache
+def _exp_rounding_fit(seed: int, n: int, order: int, pin_top: bool = False) -> MLT:
+    """One unconditional exponential default fit of the #251 rounding corpus;
+    with ``pin_top``, refitted with θ[order] fixed at its unpinned estimate."""
+    rng = np.random.default_rng(seed)
+    for n_draw, order_draw in _EXP_ROUNDING_DRAWS:
+        y = rng.exponential(1.0, n_draw)
+        if (n_draw, order_draw) == (n, order):
+            break
+    config = OptimizerConfig(random_state=0)
+    if pin_top:
+        top = float(_exp_rounding_fit(seed, n, order).theta_[order])
+        config = OptimizerConfig(random_state=0, fixed_params={order: top})
+    model = MLT(
+        order=order,
+        base_distribution="exponential",
+        support=(0.0, float(y.max())),
+        optimizer_config=config,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return model.fit(y)
+
+
+class TestFactoredBorderedForm:
+    """``_bordered_vcov`` against the bordered inverse it evaluates."""
+
+    @staticmethod
+    def _problem(
+        n: int, m: int, scale: float, seed: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        rng = np.random.default_rng(seed)
+        Q, _ = np.linalg.qr(rng.normal(size=(n, n)))
+        H = scale * (Q * rng.uniform(0.5, 5.0, n)) @ Q.T
+        return H, rng.normal(size=(m, n))
+
+    @pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
+    @pytest.mark.parametrize(("n", "m"), [(2, 1), (4, 1), (6, 3), (8, 5), (9, 8)])
+    def test_identity_on_positive_definite_reduced_hessian(
+        self, n: int, m: int, scale: float
+    ) -> None:
+        from mltpy.model import _bordered_vcov
+
+        H, A = self._problem(n, m, scale, seed=10 * n + m)
+        V = _bordered_vcov(H, A)
+        assert V is not None
+        expected = _bordered_inverse(H, A)
+        np.testing.assert_allclose(
+            V, expected, rtol=1e-12, atol=1e-13 * np.abs(expected).max()
+        )
+        assert np.all(np.diag(V) >= 0.0)
+        np.testing.assert_array_equal(V, V.T)
+
+    @pytest.mark.parametrize("scale", [1e-3, 1.0, 1e3])
+    def test_singular_hessian_held_by_its_row(self, scale: float) -> None:
+        """``H`` flat along θ₀, which a single row holds (the exponential
+        support row): ``K`` passes, θ₀'s variance is exactly zero."""
+        rng = np.random.default_rng(3)
+        B = rng.normal(size=(4, 4))
+        H = np.zeros((5, 5))
+        H[1:, 1:] = scale * (B @ B.T + 4.0 * np.eye(4))
+        A = np.eye(5)[[0]]
+        V = _bordered_vcov_or_fail(H, A)
+        expected = _bordered_inverse(H, A)
+        np.testing.assert_allclose(
+            V, expected, rtol=1e-12, atol=1e-13 * np.abs(expected).max()
+        )
+        assert np.all(V[0] == 0.0) and np.all(V[:, 0] == 0.0)
+        np.testing.assert_allclose(V[1:, 1:], np.linalg.inv(H[1:, 1:]), rtol=1e-12)
+
+    def test_rows_holding_every_coordinate_give_zero(self) -> None:
+        """``m = n`` independent rows leave no free direction: ``V = 0``."""
+        H, A = self._problem(4, 4, 1.0, seed=7)
+        V = _bordered_vcov_or_fail(H, A)
+        np.testing.assert_array_equal(V, np.zeros((4, 4)))
+        np.testing.assert_allclose(_bordered_inverse(H, A), V, atol=1e-14)
+
+    def test_indefinite_reduced_hessian_is_bitwise_inverse(self) -> None:
+        """``K`` non-singular, ``ZᵀHZ`` indefinite: ``inv(K)[:n, :n]``, bitwise,
+        with the negative variance that ADR 0014's Decision 8 refuses."""
+        from mltpy.model import _bordered_vcov
+
+        H = np.diag([1.0, -1.0, 2.0])
+        H[0, 2] = H[2, 0] = 0.3
+        A = np.array([[1.0, 0.5, 0.0]])
+        V = _bordered_vcov(H, A)
+        assert V is not None
+        np.testing.assert_array_equal(V, _bordered_inverse(H, A))
+        assert np.min(np.diag(V)) < 0.0
+
+    def test_dependent_rows_are_refused(self) -> None:
+        """A ``K`` that R's ``solve()`` refuses gives ``None`` (R's ridge)."""
+        from mltpy.model import _bordered_vcov
+
+        H, _ = self._problem(4, 1, 1.0, seed=2)
+        A = np.array([[1.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]])
+        assert _bordered_vcov(H, A) is None
+
+
+def _bordered_vcov_or_fail(H: np.ndarray, A: np.ndarray) -> np.ndarray:
+    from mltpy.model import _bordered_vcov
+
+    V = _bordered_vcov(H, A)
+    assert V is not None
+    return V
+
+
+class TestExponentialZeroVariance:
+    """The #251 rounding witnesses: θ₀ (and θ₁ where a tied row holds it
+    through θ₀) has exactly zero variance, which ``inv(K)`` returned at about
+    −4e-17.  The factored form keeps the diagonal non-negative."""
+
+    WITNESSES = [
+        pytest.param(5, 50, 6, 3, id="seed5-three-rows"),
+        pytest.param(11, 50, 6, 3, id="seed11-worst"),
+        pytest.param(22, 50, 6, 3, id="seed22-tied-theta1"),
+        pytest.param(7, 200, 3, 1, id="seed7-lone-theta0"),
+    ]
+
+    @pytest.mark.parametrize("regularize", ["active", "auglag"])
+    @pytest.mark.parametrize(("seed", "n", "order", "rows"), WITNESSES)
+    def test_diagonal_is_non_negative(
+        self, seed: int, n: int, order: int, rows: int, regularize: str
+    ) -> None:
+        model = _exp_rounding_fit(seed, n, order)
+        A = _active_rows(model)
+        assert A.shape[0] == rows
+        assert model.hessian_ is not None
+        expected = _bordered_inverse(model.hessian_, A)
+        assert np.min(np.diag(expected)) < 0.0, "the witness rounds negative"
+        V = model._vcov(regularize)
+        assert np.all(np.diag(V) >= 0.0)
+        np.testing.assert_allclose(
+            V, expected, rtol=1e-10, atol=1e-13 * np.abs(expected).max()
+        )
+
+    def test_tied_row_holds_theta1(self) -> None:
+        """Seed 22: the rows θ₀ ≥ 0 and θ₁ − θ₀ ≥ 0 hold θ₁ too."""
+        model = _exp_rounding_fit(22, 50, 6)
+        V = model._vcov("active")
+        assert 0.0 <= V[0, 0] < 1e-28 and 0.0 <= V[1, 1] < 1e-28
+
+    def test_fixed_coefficient_free_block(self) -> None:
+        """Seed 35 (n = 50, order 6) with θ₆ fixed: the fixed row and column
+        are exactly zero (ADR 0010), and the free block, where ``inv(K)``
+        rounds θ₀'s variance negative, takes the factored form.  Only
+        ``'auglag'`` borders here: the free block of ``H`` is invertible, so
+        ``'active'`` returns its bare inverse."""
+        regularize = "auglag"
+        model = _exp_rounding_fit(35, 50, 6, pin_top=True)
+        assert model.result_ is not None and model.result_.converged
+        assert model.hessian_ is not None
+        free = np.arange(6)
+        A = _active_rows(model)[:, free]
+        A = A[np.any(A != 0.0, axis=1)]
+        expected = _bordered_inverse(model.hessian_[np.ix_(free, free)], A)
+        assert np.min(np.diag(expected)) < 0.0, "the witness rounds negative"
+        V = model._vcov(regularize)
+        assert np.all(V[6] == 0.0) and np.all(V[:, 6] == 0.0)
+        assert np.all(np.diag(V) >= 0.0)
+        np.testing.assert_allclose(
+            V[np.ix_(free, free)],
+            expected,
+            rtol=1e-10,
+            atol=1e-13 * np.abs(expected).max(),
+        )

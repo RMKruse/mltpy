@@ -276,3 +276,19 @@ Implementation:
 [The bordered active-set covariance is evaluated in factored form](https://github.com/RMKruse/mltpy/issues/254),
 which unblocks
 [vcov() refuses where R's vcov.mlt refuses, and every consumer inherits it](https://github.com/RMKruse/mltpy/issues/253).
+
+**Implementation record (2026-12-06, [#254](https://github.com/RMKruse/mltpy/issues/254)).**
+Decisions 9 and 10 are implemented in `model._bordered_vcov`, which both
+modes and ADR 0010's free block reach through `_constrained_vcov_active`;
+the selection, the active rows, the zero-row drop and the test on the
+congruent `K` are unchanged. `Z` comes from `scipy.linalg.qr(A_aᵀ,
+mode="full")`, `C` from `np.linalg.cholesky(ZᵀHZ)`, and `Fᵀ` from a lower
+triangular solve. With `m = n` independent active rows `Z` is empty and the
+block is exactly zero. On the 160 fits the implementation reproduces the
+prototype: no negative diagonal in either mode (`inv(K)`: 29), at most
+6.7e-15 relative from `inv(K)`, θ₀'s variance in [0, 2.4e-31]
+(`research/sandwich-refusal/implemented.*`). A pinned witness (seed 35,
+n = 50, order 6, θ₆ fixed) rounds negative under `inv(K)` on the free block
+and is non-negative now. One existing test asserted the unpinned `"auglag"`
+block bitwise equal to `inv(K)[:n, :n]`; Decision 9 changes that evaluation
+on purpose, so it now asserts the same matrix to rounding.

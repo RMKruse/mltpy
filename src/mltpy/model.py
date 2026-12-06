@@ -26,7 +26,7 @@ from typing import Literal, cast
 import numpy as np
 from numpy.typing import NDArray
 from scipy.interpolate import CubicSpline
-from scipy.linalg import lapack
+from scipy.linalg import lapack, qr, solve_triangular
 from scipy.optimize import brentq
 from scipy.special import comb, log_ndtr
 from scipy.stats import chi2, norm
@@ -149,6 +149,77 @@ def _vcov_mlt_ridge(H: NDArray[np.float64]) -> NDArray[np.float64]:
         "fallback of R mlt::vcov.mlt. Expected a Hessian that is invertible "
         "after a small ridge."
     )
+
+
+def _bordered_vcov(
+    H: NDArray[np.float64], A_active: NDArray[np.float64]
+) -> NDArray[np.float64] | None:
+    """Top-left ``n × n`` block of the inverse of the bordered KKT matrix.
+
+    With ``K = [[H, A_aᵀ], [A_a, 0]]`` (``H`` of size ``n``, ``m`` active rows
+    ``A_a``), returns the block ``V`` of ``K⁻¹``, or ``None`` when R's
+    ``solve()`` test refuses ``K`` (ADR 0014, Decision 1).  The block is
+    evaluated in factored form (ADR 0014, Decisions 9 and 10).
+
+    Parameters
+    ----------
+    H:
+        Symmetric ``(n, n)`` Hessian, or its free block (ADR 0010).
+    A_active:
+        ``(m, n)`` active constraint rows, each with a non-zero entry.
+
+    Returns
+    -------
+    NDArray[np.float64] or None
+        ``V`` of shape ``(n, n)``, or ``None`` when ``K`` is singular.
+
+    Notes
+    -----
+    The test runs on the congruent ``D·K·D = [[H/s, A_aᵀ], [A_a, 0]]`` with
+    ``D = diag(s^(-1/2)·I_n, s^(1/2)·I_m)`` and ``s = ‖H‖₁``: it is singular
+    exactly when ``K`` is, and the weight scale of ``H`` cancels (#201).
+
+    Where ``K`` passes, ``A_a`` has full row rank and ``ZᵀHZ`` is
+    non-singular, ``Z`` an orthonormal basis of the null space of ``A_a``.
+    With ``U`` the off-diagonal block of ``K⁻¹``, ``A_a V = 0`` gives
+    ``V = Z S Zᵀ`` for a symmetric ``S``, and ``Zᵀ(H V + A_aᵀ Uᵀ)Z = ZᵀZ``
+    gives ``ZᵀHZ · S = I``, so
+
+    .. math::
+        V = Z\\,(Z^\\top H Z)^{-1} Z^\\top .
+
+    ``Z`` is the last ``n − m`` columns of the full QR factorization of
+    ``A_aᵀ``; no rank tolerance is needed because ``K`` has passed.  If
+    ``ZᵀHZ = C Cᵀ`` is positive definite (its Cholesky factorization
+    succeeds), ``V = F Fᵀ`` with ``F = Z C⁻ᵀ`` from a triangular solve.  Every
+    diagonal entry is then a sum of squares, so a variance that is exactly
+    zero (a coordinate the active rows determine, such as θ₀ under the
+    exponential support row) cannot round negative.  If ``ZᵀHZ`` is not
+    positive definite, ``V`` is ``inv(K)[:n, :n]``: a negative diagonal entry
+    there is negative curvature along the active set, not rounding.
+    """
+    n = H.shape[0]
+    m = A_active.shape[0]
+    K = np.zeros((n + m, n + m), dtype=np.float64)
+    K[:n, :n] = H
+    K[:n, n:] = A_active.T
+    K[n:, :n] = A_active
+    s = float(np.linalg.norm(H, 1))
+    K_test = K.copy()
+    if s > 0.0:
+        K_test[:n, :n] = H / s
+    if _solve_rcond(K_test) < _MACHINE_EPS:
+        return None
+    Q, _R = qr(A_active.T, mode="full")
+    Z = Q[:, m:]
+    try:
+        C = np.linalg.cholesky(Z.T @ H @ Z)
+    except np.linalg.LinAlgError:
+        # ADR 0014, Decision 10: an indefinite reduced Hessian keeps inv(K).
+        V: NDArray[np.float64] = np.linalg.inv(K)[:n, :n]
+        return V
+    F = solve_triangular(C, Z.T, lower=True).T
+    return cast(NDArray[np.float64], F @ F.T)
 
 
 # ---------------------------------------------------------------------------
@@ -2113,6 +2184,25 @@ class ConditionalTransformationModel:
         ``1/(p·λ)`` per coefficient for a flat direction ``1/√p``), exactly as
         in R.
 
+        **Bordered active-set form.**  Where the bordered matrix ``K`` passes
+        R's ``solve()`` test, its top-left block is
+
+        .. math::
+            [K^{-1}]_{1:n,\\,1:n} = Z\\,(Z^\\top H Z)^{-1} Z^\\top,
+
+        ``Z`` an orthonormal basis of the null space of ``A_a``: the bottom
+        block row of ``K K⁻¹ = I`` puts the block's columns in that null
+        space, so the block is ``Z S Zᵀ``, and the top block row, multiplied
+        by ``Zᵀ`` on the left and ``Z`` on the right, gives ``ZᵀHZ · S = I``
+        (ADR 0014, #252 amendment).
+        When ``ZᵀHZ = C Cᵀ`` is positive definite the block is evaluated as
+        ``F Fᵀ`` with ``F = Z C⁻ᵀ``, whose diagonal is a sum of squares: a
+        coordinate the active rows determine (θ₀ under the exponential
+        support row) gets a variance of zero or a non-negative rounding
+        residue, never a negative one.  When ``ZᵀHZ`` is not positive
+        definite the block is ``inv(K)[:n, :n]``.  Which form applies is
+        decided as above; the factored evaluation changes only the rounding.
+
         **Fixed coefficients** (ADR 0010).  With ``P`` the columns of the
         identity at the free coordinates,
 
@@ -2241,6 +2331,18 @@ class ConditionalTransformationModel:
         being driven very large, which is no longer the case now that the
         augmented-Lagrangian freezes ρ once feasible.
 
+        Where ``K`` passes R's ``solve()`` test, its block is
+
+        .. math::
+            [K^{-1}]_{1:n,\\,1:n} = Z\\,(Z^\\top H Z)^{-1} Z^\\top,
+
+        with ``Z`` an orthonormal basis of the null space of ``A_a`` (proof in
+        :func:`_bordered_vcov` and ADR 0014, #252 amendment).  It is evaluated
+        in that factored form: ``F Fᵀ`` with ``F = Z C⁻ᵀ`` when
+        ``ZᵀHZ = C Cᵀ`` is positive definite, so a variance that is exactly
+        zero (θ₀ held by the exponential support row) cannot round negative;
+        ``inv(K)[:n, :n]`` when ``ZᵀHZ`` is not positive definite.
+
         Returns ``None`` when the auglag active-set metadata is unavailable
         (SLSQP / trust-constr fits), no constraint binds, or R's ``solve()``
         test refuses the bordered matrix (a singular direction of ``H`` that
@@ -2268,25 +2370,11 @@ class ConditionalTransformationModel:
         A_active = A_active[np.any(A_active != 0.0, axis=1)]
         if A_active.shape[0] == 0:
             return None
-        n = H.shape[0]
-        m = A_active.shape[0]
-        K = np.zeros((n + m, n + m), dtype=np.float64)
-        K[:n, :n] = H
-        K[:n, n:] = A_active.T
-        K[n:, :n] = A_active
         # ADR 0014: a K that R's solve() test refuses leaves a singular
         # direction the active rows do not remove; the caller then uses R's
-        # ridge.  The test runs on the congruent D·K·D = [[H/s, A_aᵀ], [A_a, 0]]
-        # with D = diag(s^(-1/2)·I_n, s^(1/2)·I_m), s = ‖H‖₁: it is singular
-        # exactly when K is, and the weight scale of H cancels (#201).
-        s = float(np.linalg.norm(H, 1))
-        K_test = K.copy()
-        if s > 0.0:
-            K_test[:n, :n] = H / s
-        if _solve_rcond(K_test) < _MACHINE_EPS:
-            return None
-        V: NDArray[np.float64] = np.linalg.inv(K)[:n, :n]
-        return V
+        # ridge.  Where K passes, its block is evaluated in factored form
+        # (Decisions 9 and 10).
+        return _bordered_vcov(H, A_active)
 
     def estfun(self) -> NDArray[np.float64]:
         """Per-observation score contributions, ``(n, p+q)``.
