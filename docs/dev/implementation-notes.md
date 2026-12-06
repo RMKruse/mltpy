@@ -182,8 +182,8 @@ as an equality row, although the SciPy route eliminates the pins, and the
 scaled support rows as the nonlinear block. The polished θ maps back to the
 free vector, so the pins hold exactly. `_shift_polish_problem` builds this
 problem for auglag and trust-constr alike; the interaction path builds it once
-in `_optimize_interaction` with the finite-difference Hessian. Only a
-converged polish proposes a candidate, and `_polish_competes` (the rule
+in `_optimize_interaction` with the closed-form `_hessian_interaction` (#118).
+Only a converged polish proposes a candidate, and `_polish_competes` (the rule
 `_accept_auglag_polish` also uses) ranks it against the raw point with ADR
 0008's allowance `W·(price + 1e-12)`. An accepted polish keeps the raw status
 and success, and its message names both stages. When the polish proposes no
@@ -317,7 +317,7 @@ profile refits. It works on the θ-coordinate problem: every row of the fit's
 the increment solve carries as bounds. Its objective is `F` itself, which
 raises `InfeasibleParameterError` outside the domain; it never sees the
 solver's recovery penalty. The Hessian is `_hessian_from_dist` (shift) or the
-finite-difference interaction Hessian, both on `F`. Only a converged polish is
+closed-form `_hessian_interaction`, both on `F`. Only a converged polish is
 offered. `_accept_auglag_polish` compares it with the attempt's raw point using
 the restart ranking, allowing its NLL to exceed auglag's by `W·(price + 1e-12)`
 within a class. A raw point that cannot be scored ranks as unusable, so a usable
@@ -356,9 +356,11 @@ a negligible barrier nothing centres SciPy's slacks, which start at
 which no frozen #210 start loses feasibility; it has no derivation. Exponential
 interval censoring retains BFGS because Newton steps at its `h(lower) = 0`
 support kink can stall at the initial θ. Interaction trust-constr also retains
-BFGS; its Hessian is finite-difference. On designs with exponential support
-rows it keeps BFGS even after P3, because an exact Hessian there makes the
-Newton iterates leave the support (ADR 0012, Decision 4). The decision and
+BFGS. The closed-form interaction Hessian (#118) serves the active-set polish
+and `vcov()`, not trust-constr. On designs with exponential support rows an
+exact Hessian makes the Newton iterates leave the support (ADR 0012, Decision
+4); on the other interaction designs #118 left trust-constr on BFGS without
+measuring an exact-Hessian route. The decision and
 before/after sweep are in `research/trust-constr-hessian/README.md`.
 An attempt starting at an undefined NLL also retains BFGS and its original
 barrier options, so the finite objective penalty can recover from, for example,
@@ -664,8 +666,9 @@ at fit.
   Decision 5).
 - **Parameter layout:** `theta_ = [vec_C(Θ) | γ]` with no β block. `Theta_`
   reshapes the leading `p·q` block and `gamma_` returns the trailing γ block.
-- **γ standard errors** come from the finite-difference
-  `_hessian_interaction_fd`.
+- **γ standard errors** come from the closed-form observed information
+  `_hessian_interaction` over `[vec_C(Θ) | γ]` (#118; ADR 0003, #127
+  amendment). `_hessian_interaction_fd` is a test reference only.
 - **Lifted guards:** the guards in `MLT.__init__`, `optimize()`, the two
   likelihood dispatchers, `hessian` and `score_matrix` no longer block this path.
 - **R parity:** the `stram_bs_bs_normal_*` fixture is wired into

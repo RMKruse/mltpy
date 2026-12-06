@@ -152,7 +152,11 @@ __init__.py     sole public surface
 - **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is
-  experimental.
+  experimental. Its observed information is closed form over
+  `[vec_C(Θ) | γ]` (`_hessian_interaction`, #118): the eager `hessian_`, the
+  active-set polish and `vcov()` use it; `_hessian_interaction_fd` is a test
+  reference only. On the Laplace kink `h = 0` it takes `ψ' = ψ = 0`, as the
+  shift path does (R's `.mlt_hessian_exact` puts `c = -1` there).
 - **Truncated fits** (a positive-weight row with a finite truncation bound)
   default to a K = 5 search with seed 0; all other fits default to K = 1
   (ADR 0007). Exploration starts use a spawned stream, so failure retries

@@ -3133,7 +3133,7 @@ class _InteractionDesign:
     Neither depends on θ.  The interaction likelihood kernels take this object
     instead of ``(y, basis, X)`` so that an optimiser can build both matrices
     once per fit (:meth:`build`) and reuse them for every objective, gradient
-    and finite-difference Hessian evaluation (issue #147), rather than
+    and Hessian evaluation (issue #147), rather than
     rebuilding ``2·n·p·q`` floats per evaluation.  The one-shot public entry
     points (:func:`log_likelihood`, :func:`hessian`, :func:`score_matrix`)
     build one per call.  Holders should drop it when the fit ends; it is never
@@ -3696,6 +3696,95 @@ def negative_log_likelihood(
     )
 
 
+def _hessian_interaction(
+    kron: _InteractionDesign,
+    theta: NDArray[np.float64],
+    dist: DistOps,
+    weights: NDArray[np.float64] | None = None,
+    offset: NDArray[np.float64] | None = None,
+    scaling: NDArray[np.float64] | None = None,
+) -> NDArray[np.float64]:
+    """Closed-form Hessian of -ℓ for InteractionBasis models on exact data.
+
+    Notes
+    -----
+    For row ``i`` let ``A_i = a(y_i) ⊗ b(x_i)`` and ``D_i = a'(y_i) ⊗ b(x_i)``
+    (``kron.design`` and ``kron.d_design``), ``t = vec_C(Θ)``, ``g = A·t``,
+    ``g' = D·t``, ``f = exp(0.5·x_s·γ)`` (``f = 1`` unscaled) and
+    ``h = g·f + offset``.  The row's NLL is
+    ``-log f_Z(h) - log g' - 0.5·x_s·γ``.  ``h`` is linear in ``t``, so with
+    ``c = -ψ'(h)`` and ``r = -ψ(h)`` (``ψ = d log f_Z/dh``) each
+    positive-weight row adds ``w_i`` times::
+
+        [t t]:  c f² A Aᵀ + D Dᵀ / g'²
+        [t γ]:  0.5 · f · (c g f + r) · A x_sᵀ
+        [γ γ]:  0.25 · g · f · (c g f + r) · x_s x_sᵀ
+
+    ``f`` cancels in ``log h' = log g' + 0.5·x_s·γ``, whose γ part is linear
+    and adds no curvature.  These are the shift path's ``h_0·f`` blocks
+    (:func:`_hess_none`, ADR 0002 Decision 4) with the design in place of
+    ``B`` and no ``β`` block (ADR 0003, #127 amendment).  The offset enters
+    ``c`` and ``r`` through ``h`` but not the chain factors, which use ``g``.
+
+    Laplace has no classical Hessian on the kink ``h = 0``.  As on the shift
+    path, ``c = 0`` there (the almost-everywhere value) and ``r = sign(0) = 0``
+    (the gradient's subgradient), so value, gradient and Hessian describe
+    the same parameters.  R's ``.mlt_hessian_exact`` puts ``c = -1`` on the
+    kink; the two agree off a null set.
+
+    Raises
+    ------
+    InfeasibleParameterError
+        If ``h`` is non-finite, ``g' ≤ 0`` at a positive-weight row (where
+        ``log g'`` is undefined), or any entry of the Hessian is non-finite.
+    """
+    design, d_design = kron.design, kron.d_design  # (n, p*q)
+    if weights is not None and np.any(weights == 0):
+        active = weights > 0
+        design, d_design = design[active], d_design[active]
+        _, weights, offset, scaling = _slice_optional(
+            active, None, weights, offset, scaling
+        )
+    pq = design.shape[1]
+    theta_T, f = _interaction_baseline_factor(theta, pq, scaling)
+    g = design @ theta_T
+    gp = d_design @ theta_T
+    h = g if f is None else g * f
+    if offset is not None:
+        h = h + offset
+    _check_finite_result(h, "transformation h")
+    if not np.all(gp > 0):
+        raise InfeasibleParameterError(
+            "hessian() expected theta with ∂h/∂y > 0 at every positive-weight "
+            f"observation; got min ∂h/∂y = {np.min(gp)}.  {_INFEASIBLE_CAUSES}"
+        )
+
+    w_chain = -_d2_logpdf(h, dist)  # c = -ψ'(h)
+    if weights is not None:
+        w_chain = weights * w_chain
+    A_chain = design if f is None else design * f[:, None]
+    H_T = _assemble_hessian(A_chain, w_chain, None, pq, 0)
+    inv_gp2 = 1.0 / (gp * gp)
+    if weights is not None:
+        inv_gp2 = weights * inv_gp2
+    H_T += (d_design * inv_gp2[:, None]).T @ d_design
+
+    if f is None or scaling is None:
+        H = H_T
+    else:
+        q_s = scaling.shape[1]
+        H = np.zeros((pq + q_s, pq + q_s), dtype=np.float64)
+        H[:pq, :pq] = H_T
+        r = _neg_score(h, dist)  # ∂NLL/∂h = -ψ(h)
+        if weights is not None:
+            r = weights * r
+        _add_scaled_gamma_blocks_h(
+            H, design, None, scaling, f, g, w_chain, r, pq, 0, q_s
+        )
+    _check_finite_result(H, "hessian()")
+    return H
+
+
 def _hessian_interaction_fd(
     kron: _InteractionDesign,
     theta: NDArray[np.float64],
@@ -3707,10 +3796,10 @@ def _hessian_interaction_fd(
 ) -> NDArray[np.float64]:
     """Finite-difference Hessian of NLL for InteractionBasis models.
 
-    On the scaled path ``theta = [vec_C(Θ) | γ]`` and the observed
-    information spans both blocks (ADR 0003 Decision 4) — the same
-    finite-difference Hessian, simply over a longer parameter vector.  All
-    ``2·m·(m+1)`` likelihood evaluations share the prebuilt designs ``kron``.
+    Test reference only (#118): production uses the closed form
+    :func:`_hessian_interaction`.  Central differences of the scalar NLL over
+    ``theta = [vec_C(Θ) | γ]``; all ``2·m·(m+1)`` likelihood evaluations share
+    the prebuilt designs ``kron``.
 
     Raises
     ------
@@ -3788,9 +3877,38 @@ def hessian(
     Raises
     ------
     InfeasibleParameterError
-        If any entry of the Hessian is non-finite.
+        If any entry of the Hessian is non-finite, or, for an
+        :class:`~mltpy.basis.InteractionBasis`, if ``∂h/∂y ≤ 0`` at a
+        positive-weight observation.
     ValueError
         If ``base_distribution`` is not supported.
+
+    Notes
+    -----
+    Every path is closed form.  For an
+    :class:`~mltpy.basis.InteractionBasis` on exact data, with design rows
+    ``A_i = a(y_i) ⊗ b(x_i)``, ``D_i = a'(y_i) ⊗ b(x_i)``,
+    ``g = A·vec_C(Θ)``, ``g' = D·vec_C(Θ)``, ``f = exp(0.5·x_s·γ)`` and
+    ``h = g·f + offset``, each row adds ``w_i`` times
+    ``c f² A Aᵀ + D Dᵀ/g'²`` to the ``Θ`` block, where ``c = -ψ'(h)`` and
+    ``ψ = d log f_Z/dh``.  Scaled fits add
+    ``0.5·f·(c g f - ψ)·A x_sᵀ`` and ``0.25·g·f·(c g f - ψ)·x_s x_sᵀ``.
+    At the Laplace kink ``h = 0`` the almost-everywhere values
+    ``ψ' = 0`` and ``ψ = 0`` are used, as on the shift path.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from mltpy import InteractionBasis, hessian
+    >>> from mltpy.basis import BernsteinBasis
+    >>> ib = InteractionBasis(
+    ...     y_basis=BernsteinBasis(order=2, support=(0.0, 1.0)),
+    ...     x_basis=BernsteinBasis(order=1, support=(0.0, 1.0)),
+    ... )
+    >>> theta = np.array([-1.0, -1.0, 0.0, 0.0, 1.0, 1.0])
+    >>> H = hessian(theta, ib, np.array([0.2, 0.5, 0.8]), X=np.array([0.1, 0.4, 0.9]))
+    >>> H.shape
+    (6, 6)
     """
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
@@ -3830,7 +3948,7 @@ def _hessian_from_dist(
     if isinstance(basis, InteractionBasis):
         if X is None:
             raise ValueError("InteractionBasis requires X for hessian computation.")
-        return _hessian_interaction_fd(
+        return _hessian_interaction(
             _InteractionDesign.build(basis, y, X, weights),
             theta,
             dist=dist,

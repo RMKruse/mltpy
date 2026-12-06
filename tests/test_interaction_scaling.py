@@ -15,6 +15,7 @@ import pathlib
 import warnings
 from collections.abc import Callable
 
+import _likelihood_oracle as O
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
@@ -474,7 +475,7 @@ def _fit_stram_fixture(
 
 
 # ---------------------------------------------------------------------------
-# γ uncertainty on the scaled-interaction path — issue #105 (ADR 0003 Dec. 4)
+# γ uncertainty on the scaled-interaction path — issues #105 and #118
 # ---------------------------------------------------------------------------
 
 
@@ -579,9 +580,9 @@ class TestScaledInteractionVcov:
 class TestScaledInteractionDerivatives:
     @pytest.mark.parametrize("q_s", [1, 2])
     def test_hessian_matches_jacobian_of_analytic_gradient(self, q_s: int) -> None:
-        """The finite-difference interaction Hessian threads ``scaling`` into
-        its NLL closure: it matches the central-difference Jacobian of the
-        *analytic* gradient, including the γ rows and the Θ–γ cross-block."""
+        """The closed-form interaction Hessian (#118) matches the
+        central-difference Jacobian of the *analytic* gradient, including the
+        γ rows and the Θ–γ cross-block."""
         ib, y, X, _ = _scaled_interaction_problem(n=60, seed=9)
         x_s = np.random.default_rng(3).normal(size=(y.size, q_s))
         theta = _feasible_scaled_theta(ib, np.linspace(0.4, -0.3, q_s))
@@ -691,20 +692,27 @@ class TestScaledInteractionSummary:
         assert "Scaling coefficients:" not in s
 
 
-class TestStramGammaVcovRParity:
-    """R-parity ratchet for γ's covariance on the stram path — issue #105.
+class TestStramGammaVcovOracle:
+    """γ's covariance on the stram fixture against the independent oracle.
 
-    ``stram_bs_bs_normal_gamma_vcov.txt`` is R's ``vcov(fit)`` restricted to
-    the scaling coefficients (``reference/generate_reference.R``).  R's
-    ``vcov.mlt`` is ``solve(Hessian)`` and ignores the fixture's one active
-    monotonicity row, as does mltpy's default ``inv(H)``; mltpy's Hessian is
-    finite-difference on this path (ADR 0003 Decision 4), hence rtol=1e-4 —
-    the bound the shift-path vcov parity tests also use.  Materialised in #125.
+    R is not a reference for the scaled Hessian or ``vcov()``: R
+    ``Hessian()`` runs ``optimHess`` at the fitted parameters and its scaled
+    ``vcov`` is not even symmetric (ADR 0003, #127 amendment; R1 in #183).
+    The reference is the inverse of the oracle's observed information at
+    mltpy's own θ (``tests/_likelihood_oracle.py``, package P3 finding (v)).
+    The fixture's MLE has one active monotonicity row; the default
+    ``vcov()`` is the bare ``inv(H)`` there because ``H`` is not singular.
     """
 
-    def test_gamma_vcov_matches_r(self) -> None:
-        model, (V_gamma_R,) = _fit_stram_fixture("gamma_vcov")
-        # Single scaling column, so the γγ block is 1×1.
-        assert_allclose(
-            model.vcov()[-1:, -1:], V_gamma_R.reshape(1, 1), rtol=1e-4, atol=1e-8
+    def test_gamma_vcov_matches_oracle(self) -> None:
+        model, (y, x, x_s, support) = _fit_stram_fixture(
+            "y_train", "x_train", "x_s_train", "y_support"
         )
+        a, ad = O.bernstein(y, 2, (float(support[0]), float(support[1])))
+        bx = O.bernstein(x, 2, (0.0, 1.0))[0]
+        d = O.InteractionDesign("normal", a, ad, bx, Xs=x_s.reshape(-1, 1))
+        # The oracle's F is the mean NLL: the observed information is W · ∇²F.
+        V_oracle = np.linalg.inv(d.W * O.hess_cs_richardson(d.F, model.theta_))
+        V = model.vcov()
+        assert_allclose(V[-1:, -1:], V_oracle[-1:, -1:], rtol=1e-6, atol=1e-10)
+        assert_allclose(V, V_oracle, rtol=1e-6, atol=1e-10)

@@ -2721,8 +2721,6 @@ cat(sprintf("profile_ci_baseline: p=%d rows written\n",
 #   *_y_support.txt  — "a b" on one line
 #   *_theta.txt      — full coef(fit): [vec(Θ) (mlt order) | γ], length p*q+q_s
 #   *_gamma.txt      — scale coefficients only, length q_s
-#   *_gamma_vcov.txt — γ block of vcov(fit), (q_s, q_s) flattened row-major
-#                      (issue #105: Wald SEs for γ on the interaction path)
 #   *_loglik.txt     — scalar logLik
 #
 # Active constraint and precision (issue #125): unlike the sibling stram blocks
@@ -2782,10 +2780,8 @@ ll_st    <- as.numeric(logLik(fit_st))
 # identifiable by the scaling-basis column name(s).
 scl_names_st <- colnames(model.matrix(b_s_st, data = df_st))
 gamma_st <- theta_st[scl_names_st]
-# γγ block of the inverse observed information.  vcov.mlt is solve(Hessian)
-# and ignores the active monotonicity row — the same quantity mltpy's default
-# vcov() returns as inv(H) from the finite-difference interaction Hessian.
-gamma_vcov_st <- vcov(fit_st)[scl_names_st, scl_names_st, drop = FALSE]
+# No γ vcov fixture: R's scaled Hessian/vcov is not a reference (#127
+# amendment to ADR 0003); mltpy's is checked against the independent oracle.
 
 writeLines(format(y_st, digits = 15),
            con = file.path(out_dir, "stram_bs_bs_normal_y_train.txt"))
@@ -2799,8 +2795,6 @@ writeLines(format(theta_st, digits = 15),
            con = file.path(out_dir, "stram_bs_bs_normal_theta.txt"))
 writeLines(format(as.numeric(gamma_st), digits = 15),
            con = file.path(out_dir, "stram_bs_bs_normal_gamma.txt"))
-writeLines(format(flatten_row_major(gamma_vcov_st), digits = 15),
-           con = file.path(out_dir, "stram_bs_bs_normal_gamma_vcov.txt"))
 writeLines(format(ll_st, digits = 15),
            con = file.path(out_dir, "stram_bs_bs_normal_loglik.txt"))
 
@@ -3962,3 +3956,79 @@ cat(sprintf("trunc_vcov ref: theta %s, vcov diag %s; shallow: %s\n",
             paste(format(coef(fit_tv), digits = 8), collapse = " "),
             paste(format(diag(V_tv), digits = 8), collapse = " "),
             refusal_tv))
+
+# ---------------------------------------------------------------------------
+# Interacting CTM observed information and vcov — issue #118
+#
+# Unscaled Bernstein-y (order 3, p = 4) x Bernstein-x (order 2, q = 3) fits,
+# so p != q and a wrong coefficient reshape cannot pass by symmetry. For each
+# base distribution, and once with observation weights (three of them zero),
+# writes R's raw observed information Hessian(fit) (mlt:::.mlt_hessian_exact,
+# analytic) and vcov(fit) = solve(Hessian(fit)), both at R's fitted theta.
+#
+# Every vector and matrix is written in mltpy's C order: R names the
+# coefficients "Bs<i>(y):Bs<j>(x)" with the y index i fastest, so the R
+# position of mltpy's vec_C(Theta)[i * q + j] is j * p + i (0-based).
+#
+#   interaction_hessian_{y,x,weights,support}.txt — shared inputs
+#   interaction_hessian_<label>_theta.txt   — coef(fit), C order
+#   interaction_hessian_<label>_loglik.txt  — logLik(fit)
+#   interaction_hessian_<label>_hessian.txt — Hessian(fit), C order
+#   interaction_hessian_<label>_vcov.txt    — vcov(fit), C order
+#
+# Labels: normal, logistic, min_extreme_value (unit weights) and
+# normal_weighted (the weights file).
+# ---------------------------------------------------------------------------
+
+.ih_path <- function(stem) {
+  file.path(out_dir, sprintf("interaction_hessian_%s.txt", stem))
+}
+set.seed(20261206)
+n_ih <- 250L
+p_ih <- 4L
+q_ih <- 3L
+x_ih <- runif(n_ih, 0, 1)
+y_ih <- 0.5 + 1.0 * x_ih + rnorm(n_ih, sd = 0.5 + 0.4 * x_ih)
+sup_ih <- c(min(y_ih) - 0.2, max(y_ih) + 0.2)
+w_ih <- round(runif(n_ih, 0.5, 2.5), 2)
+w_ih[c(5L, 50L, 150L)] <- 0
+b_y_ih <- Bernstein_basis(numeric_var("y", support = sup_ih),
+                          order = p_ih - 1L, ui = "increasing")
+b_x_ih <- Bernstein_basis(numeric_var("x", support = c(0, 1)),
+                          order = q_ih - 1L)
+d_ih <- data.frame(y = y_ih, x = x_ih)
+# R position (1-based) of each mltpy C-order coefficient.
+perm_ih <- as.vector(t(matrix(seq_len(p_ih * q_ih), p_ih, q_ih)))
+
+writeLines(sprintf("%.17g", y_ih), con = .ih_path("y"))
+writeLines(sprintf("%.17g", x_ih), con = .ih_path("x"))
+writeLines(sprintf("%.17g", w_ih), con = .ih_path("weights"))
+writeLines(paste(sprintf("%.17g", sup_ih), collapse = " "),
+           con = .ih_path("support"))
+
+.write_interaction_hessian <- function(todistr, label, weights = NULL) {
+  m_ih <- ctm(response = b_y_ih, interacting = b_x_ih, todistr = todistr)
+  fit_ih <- if (is.null(weights)) {
+    mlt(m_ih, data = d_ih)
+  } else {
+    mlt(m_ih, data = d_ih, weights = weights)
+  }
+  stopifnot(fit_ih$convergence == 0)
+  H_ih <- Hessian(fit_ih)
+  V_ih <- vcov(fit_ih)
+  stopifnot(all(eigen(H_ih, symmetric = TRUE)$values > 0),
+            isTRUE(all.equal(solve(H_ih), V_ih, tolerance = 0)))
+  writeLines(sprintf("%.17g", coef(fit_ih)[perm_ih]),
+             con = .ih_path(sprintf("%s_theta", label)))
+  writeLines(sprintf("%.17g", as.numeric(logLik(fit_ih))),
+             con = .ih_path(sprintf("%s_loglik", label)))
+  .write_rows17(H_ih[perm_ih, perm_ih], .ih_path(sprintf("%s_hessian", label)))
+  .write_rows17(V_ih[perm_ih, perm_ih], .ih_path(sprintf("%s_vcov", label)))
+  cat(sprintf("interaction_hessian %-17s ref: ll=%.6f, cond(H)=%.3g\n",
+              label, as.numeric(logLik(fit_ih)), kappa(H_ih, exact = TRUE)))
+}
+
+.write_interaction_hessian("Normal", "normal")
+.write_interaction_hessian("Logistic", "logistic")
+.write_interaction_hessian("MinExtrVal", "min_extreme_value")
+.write_interaction_hessian("Normal", "normal_weighted", weights = w_ih)

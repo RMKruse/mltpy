@@ -61,7 +61,7 @@ from mltpy.likelihood import (
     InfeasibleParameterError,
     _get_dist,
     _hessian_from_dist,
-    _hessian_interaction_fd,
+    _hessian_interaction,
     _interaction_nll,
     _interaction_nll_and_grad,
     _InteractionDesign,
@@ -3091,7 +3091,7 @@ def _optimize_interaction(
         return np.concatenate([Theta_try.ravel(), theta_seed[pq:]])
 
     def hess(theta: NDArray[np.float64]) -> NDArray[np.float64]:
-        return _hessian_interaction_fd(
+        return _hessian_interaction(
             kron, theta, dist, weights=obj_weights, offset=offset, scaling=scaling
         )
 
@@ -3104,7 +3104,7 @@ def _optimize_interaction(
 
     # ADR 0008's polish problem: auglag polishes every attempt, trust-constr
     # the attempts of support-row designs (ADR 0012). The Hessian is the
-    # finite-difference one until P3 (#118).
+    # closed-form observed information (#118).
     polish_problem = PolishProblem(
         fun=polish_fun, hess=hess, A=cm.A_ineq, b=cm.b_ineq, C=cm.C_eq, d=cm.d_eq
     )
