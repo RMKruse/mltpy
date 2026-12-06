@@ -98,8 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     feasible candidate" on up to 8 of 8 seeds, now fit from one attempt at
     auglag's log-likelihood. Of 96 small exponential interaction designs,
     single attempts are accepted on 91 instead of 76, and all 96 with
-    retries instead of 87. The library still reports these all-active fits
-    `inconclusive` on rank until MFCQ is adopted in the gate (#247). (#238)
+    retries instead of 87. The library reported these all-active fits
+    `inconclusive` on rank until it adopted MFCQ in the gate (#247, below).
+    (#238)
 
 - **Truncated fits with exact responses start from R's data-driven start**
   (ADR 0013). This is an intentional default change with no deprecation
@@ -131,6 +132,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     to 1.22× slower, and peak memory grows by at most 1.3 MiB at
     n = 10,000. Evidence is in `research/truncated-data-driven-start/`.
     (#239)
+
+- **Fits with linearly dependent active rows can now report
+  `converged=True`** (ADR 0015). This is a deliberate change in status
+  reporting. The library gate used to call a point `inconclusive` as soon as
+  its active Jacobian lost full rank, before fitting any multipliers. That
+  covered every exponential fit whose MLE puts all support rows on their
+  bound, and 62 of 133 scaled exponential fits. Where the rank veto fires, the
+  gate now applies the Mangasarian–Fromovitz constraint qualification. The
+  point is `verified` when the residual gates pass at all three activity
+  thresholds, the equality and pin rows are independent, and the LP margin
+  t* is at least 1e-3 at each threshold. Full-rank points take the old path
+  and are bitwise unchanged. `verification["constraint_qualification"]`
+  records `"LICQ"` or `"MFCQ"`, with `t_star` per threshold on the MFCQ path.
+  A rank-deficient point that fails MFCQ stays `inconclusive`, and its reason
+  names what failed. Exponential ordinal cutpoints
+  (`Polr(distribution="exponential")`) and Laplace kinks keep the rank veto.
+  Such fits now:
+  - stop at their first verified attempt and rank as verified;
+  - pass the profile-refit gate;
+  - no longer warn as unverified fits. ADR 0014's ridge warning still applies
+    to their covariance.
+
+  Across the test suite, 216 points move from `inconclusive` to `verified`,
+  and none leaves `verified`. The test checker's independent MFCQ certificate
+  accepts every one. The four nonzero-offset exponential interval designs
+  (auglag and SLSQP), the 62 scaled fits and the 36 sparse support-row cells
+  now report `converged=True`. Failure retries no longer run on these fits:
+  - unscaled constant-offset auglag fits take 0.82 s instead of 2.97 s at
+    n = 10⁴, and 9.1 s instead of 62.9 s at n = 10⁵;
+  - the n = 10⁵ trust-constr shift fit takes 26.5 s instead of 89 s.
+
+  The gate costs one LP per distinct active set, about 0.03 s at 10⁴ active
+  rows and 0.2 s at 10⁵. (#247)
 
 - **Truncated fits now run a five-start search by default** (ADR 0007). This
   is an intentional default change with no deprecation period: a deprecation
@@ -464,9 +498,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   tolerance. At n = 10,000 these fits exceeded 4 GiB without returning a point;
   they now stay under 175 MiB and 11 s, and an n = 100,000 shift fit under
   780 MiB. Their all-active support optima pass the test checker's MFCQ
-  certificate (unscaled ones also its convex KKT certificate) but are still
+  certificate (unscaled ones also its convex KKT certificate). They were
   reported `converged=False`, inconclusive on rank, until the library gate
-  applies MFCQ (ADR 0015). (#210)
+  applied MFCQ (ADR 0015, #247). (#210)
 
 - All three fit backends and auglag's Newton-CG polish now minimise
   `F = NLL / sum(weights)` (`NLL / n` without weights), including shift,

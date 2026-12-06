@@ -187,10 +187,40 @@ inequality multiplier part <= `1e-8`, stationarity infinity norm <= `1e-6`
 and the **sum** of absolute multiplier/slack products <= `1e-6`. Multipliers
 are independently refitted by BVLS at slack thresholds `1e-8`, `1e-7`, `1e-6`,
 with free equality multipliers and nonnegative inequality multipliers.
-The active Jacobian must have full column rank under the audit's rank tolerance
-and its 10x/0.1x perturbations at every threshold. Dependent rows, an unstable
-rank, failed refits or mixed threshold verdicts are inconclusive. Rank is
-checked before BVLS to avoid fitting thousands of dependent support multipliers.
+Failed refits and mixed threshold verdicts are inconclusive.
+
+A point is verified only under a **constraint qualification** at every
+threshold, recorded as `verification["constraint_qualification"]` (ADR 0015):
+
+- **LICQ.** The active Jacobian `[Cᵀ | J_activeᵀ]` has full column rank under
+  the audit's rank tolerance and its 10x/0.1x perturbations. Rank is checked
+  before BVLS, threshold by threshold; this path is unchanged since before
+  ADR 0015, apart from the recorded `"LICQ"`.
+- **MFCQ**, only where LICQ fails at some threshold (`_verify_mfcq`). The
+  residual gates are refitted at all three thresholds, over every active row,
+  and must pass at each; the equality and pin rows must have full rank; and
+  the margin `t* = max{t : a_i·d ≥ t on the active canonical rows, C d = 0,
+  −1 ≤ d ≤ 1}` must be at least `_MFCQ_FLOOR` = 1e-3 at each threshold. The
+  LP (HiGHS, feasibility tolerances 1e-10) runs in the null space of `C`, once
+  per distinct active set; t* is recomputed from its direction. A failed LP,
+  dependent equality rows, a small margin or a residual failure leaves the
+  point `inconclusive` (never `rejected`), with every failure in the reason.
+  The record adds `t_star` per threshold, and per-threshold `ranks`, `t_star`
+  and `lp_status`; ranks are diagnostics.
+
+The MFCQ path is open to every objective smooth on its feasible set (ADR 0011's
+class). `_verify_point(smooth_class=False)` keeps the rank veto for
+exponential ordinal cutpoints (`Polr(distribution="exponential")`), whose
+support rows do not keep them off the h = 0 kink; a Laplace kink point keeps
+it too, and its `unverified:` override wins anyway. The floor, LP and row
+normalisation are the library's own: they equal the test checker's values
+(`MFCQ_FLOOR`, `LP_OPTIONS`) but are not shared, so the test-side certificate
+stays independent. The composition mirrors the checker's `accept` minus the
+convex certificate, so a library-verified point is one the checker accepts
+whenever library and oracle derivatives agree. A verified point under MFCQ
+ends the failure retries, ranks as verified, counts towards
+`CompetingSolutionsWarning`, passes the profile-refit gate and gets no #229
+warning; no consumer distinguishes the two qualifications.
 
 **Constant rows (ADR 0010 Decision 7, #232).** A constraint row whose
 non-zeros all fall on fixed coefficients (`optimizer._parameter_pins`) takes
@@ -330,10 +360,14 @@ an isolated worker under an external RSS monitor. At `19f04f9` the 36 n = 10,000
 memory-limit cells stay under 170 MiB and 9 s, and the test checker accepts
 every returned point (convex KKT and MFCQ certificates). The scaled n = 10,000
 probe stays under 174 MiB and returns an MFCQ-certified point. An n = 100,000
-shift fit stays under 780 MiB. The library gate still calls these all-active
-points inconclusive on rank and reports `converged=False` until it applies MFCQ
-(ADR 0015, #247), so every failure retry runs: the n = 100,000 fit takes four
-attempts of about 22 s each.
+shift fit stays under 780 MiB. Until the library gate applied MFCQ (ADR 0015,
+#247) it called these all-active points inconclusive on rank and reported
+`converged=False`, so every failure retry ran: the n = 100,000 fit took four
+attempts of about 22 s each (89 s, at the harness's 90 s kill). Since #247 the
+library verifies all 36 cells and the scaled probe under MFCQ; the
+n = 100,000 fit returns after one attempt in 26.5 s at 818 MiB, and the
+interaction cells with `max_restarts=3` take 2.9 s instead of 8.4–9.4 s
+(`research/mfcq-library-gate/`).
 
 Auglag can report `converged=False` on degenerate active sets even when θ
 matches R to many decimals. The stall exit requires projected stationarity and
@@ -787,8 +821,9 @@ Limitations:
 - Interval or left censoring, truncation, scaling and other bases stay out of
   class until each has its own convexity proof.
 
-Library reporting is unchanged: `_convergence.verify`, `converged`, warnings,
-restart ranking and profile refits see neither certificate (#227).
+The library gate does not issue the convex KKT certificate (ADR 0015); it
+applies its own MFCQ qualification, coded independently of the MFCQ certificate
+below (see the library gate under Solver dispatch).
 
 Calibration lives in `tests/test_solver_checker.py`:
 
@@ -892,8 +927,9 @@ acceptance of those fits:
   cell by cell (all 36 certified since ADR 0012);
 - the 62 all-active scaled exponential fits of
   `research/degenerate-support-mle/structure/breadth.json`: all 62 certified,
-  as saved and as refitted on current code, while the library still reports
-  `converged=False`.
+  as saved and as refitted on current code. Until ADR 0015 (#247) the library
+  reported them `converged=False`; refitted since, all 62 are
+  `converged=True` under MFCQ (`research/mfcq-library-gate/`).
 
 **Limitations.** First-order only: it claims no local or global minimum, and
 establishes no objective-gap bound (ADR 0011, Decision 5). Like the convex

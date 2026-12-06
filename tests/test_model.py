@@ -1533,8 +1533,8 @@ class TestExponentialWithCovariates:
         100+ stacked active inequalities inflate the auglag KKT-stationarity
         residual to ~1e-2 even at the true optimum — a numerical artefact of
         PHR on this kind of degenerate active set, not a real divergence.
-        Neither solver can establish convergence with dependent active rows.
-        Keep fitted-value parity separate from that inconclusive certificate.
+        The active rows are dependent, so LICQ fails; since ADR 0015 the gate
+        verifies both points under MFCQ (they were inconclusive on rank before).
         """
         from mltpy.optimizer import OptimizerConfig
 
@@ -1546,9 +1546,9 @@ class TestExponentialWithCovariates:
         )
         slsqp_model.fit(y, X=X)
         for fitted in (model, slsqp_model):
-            assert not fitted.result_.converged
-            assert fitted.result_.verification["verdict"] == "inconclusive"
-            assert "rank" in fitted.result_.verification["reason"]
+            assert fitted.result_.converged
+            assert fitted.result_.verification["verdict"] == "verified"
+            assert fitted.result_.verification["constraint_qualification"] == "MFCQ"
         assert slsqp_model.result_.raw_success
         np.testing.assert_allclose(
             model.result_.log_likelihood,

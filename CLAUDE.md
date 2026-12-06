@@ -116,6 +116,13 @@ __init__.py     sole public surface
 - **Quantiles:** found by bisection. The bracket is the ends of θ_b (shift) or
   h(a, x), h(b, x) per row (interaction). `simulate()` clips the uniform draws
   to `(1e-10, 1 − 1e-10)`.
+- **Library gate** (`_convergence.verify`): `verified` needs the residual
+  gates and a constraint qualification at every activity threshold: LICQ
+  (full-rank active Jacobian, checked first and unchanged) or, only where it
+  fails, MFCQ (independent equality and pin rows, LP margin t* ≥ 1e-3). A
+  rank-deficient point without MFCQ is `inconclusive`. Exponential ordinal
+  cutpoints and Laplace kinks keep the rank veto. The floor and LP are the
+  library's own, never shared with `tests/_solver_checker.py` (ADR 0015).
 - **auglag** (the default solver): a stall above the absolute projected
   stationarity/gap tolerance is nonconvergence (ADR 0006). Fitted-value parity
   alone does not establish convergence.

@@ -1454,8 +1454,8 @@ class TestActiveSetPolish:
     def test_audit_feasibility_fits_pass_the_gate(self, case, restarts):
         """The ten #174 finding-6 fits pass the 1e-8 primal gate.
 
-        The exponential fit has 204 active rows of rank 7: the gate cannot
-        certify a rank-deficient active set, so it stays inconclusive.
+        The exponential fit has 204 active rows of rank 7. It was inconclusive
+        on rank until ADR 0015; the gate now verifies it under MFCQ.
         """
         cases = _audit_family_cases()
         support = cases.pop("_support")["support"]
@@ -1466,11 +1466,13 @@ class TestActiveSetPolish:
         )
         assert result.verification is not None
         assert result.verification["primal_violation"] <= 1e-8
+        assert result.converged
+        assert result.verification["constraint_qualification"] == (
+            "MFCQ" if case == "exponential_exact" else "LICQ"
+        )
         if case == "exponential_exact":
-            assert result.verification["verdict"] == "inconclusive"
-            assert "rank" in result.verification["reason"]
-        else:
-            assert result.converged
+            # An MFCQ-verified attempt ends the failure retries.
+            assert result.n_restarts == 0
 
     @pytest.mark.parametrize("exc", [np.linalg.LinAlgError, InfeasibleParameterError])
     def test_polish_failure_keeps_the_auglag_point(self, exc, monkeypatch):
@@ -2131,9 +2133,9 @@ def test_interaction_barrier_bias_case_is_reported_truthfully() -> None:
 
     Interaction trust-constr runs on BFGS and so takes no small initial barrier
     (the shift path pairs it with the exact Hessian; on BFGS it leaves support
-    rows infeasible here). Its dependent support rows make the gate
-    inconclusive, so the fit must not claim convergence, yet the estimate must
-    agree with SLSQP's.
+    rows infeasible here). Its support rows are dependent; the gate called it
+    inconclusive on rank until ADR 0015 and now verifies it under MFCQ. The
+    estimate must agree with SLSQP's.
     """
     rng = np.random.default_rng(3)
     x = rng.uniform(0.0, 0.4, 200)
@@ -2152,8 +2154,9 @@ def test_interaction_barrier_bias_case_is_reported_truthfully() -> None:
     }
     result = fits["trust-constr"]
     assert result.verification is not None
-    assert result.verification["verdict"] == "inconclusive"
-    assert not result.converged
+    assert result.verification["verdict"] == "verified"
+    assert result.verification["constraint_qualification"] == "MFCQ"
+    assert result.converged
     np.testing.assert_allclose(
         result.log_likelihood, fits["slsqp"].log_likelihood, rtol=1e-10
     )

@@ -44,7 +44,7 @@ from mltpy._convergence import (
     verify,
 )
 from mltpy._polish import PolishProblem, active_set_polish
-from mltpy.basis import BernsteinBasis, InteractionBasis
+from mltpy.basis import BernsteinBasis, InteractionBasis, OrdinalBasis
 from mltpy.constraints import (
     ConstraintMatrices,
     MonotonicityConstraint,
@@ -643,9 +643,16 @@ class OptimizationResult:
         auglag.
     verification:
         Final certificate: verdict (``verified``, ``rejected``, ``inconclusive``),
-        reason, raw/normalised row residuals and, when regular, multipliers and
-        residuals at all three activity thresholds. This checks the library
-        likelihood; independent model calibration lives in the test suite.
+        reason, raw/normalised row residuals and, once the multipliers are
+        fitted, multipliers and residuals at all three activity thresholds.
+        ``verified`` needs the residual gates and a constraint qualification
+        at every threshold, recorded as ``constraint_qualification``:
+        ``"LICQ"`` (full-rank active Jacobian) or, where that fails,
+        ``"MFCQ"`` (independent equality and pin rows and an LP margin
+        ``t* ≥ 1e-3``, with ``t_star`` per threshold; ADR 0015). It is
+        ``None`` on a rank-deficient point where MFCQ fails too. This checks
+        the library likelihood; independent model calibration lives in the
+        test suite.
     search:
         :class:`SearchDiagnostics` for the exploration starts: the start set,
         each start's outcome and original NLL, and the gap between the
@@ -681,11 +688,25 @@ def _verify_point(
     weight_sum: float,
     *,
     nonsmooth: bool = False,
+    smooth_class: bool = True,
 ) -> Verification:
-    """Verify a candidate in the original model coordinates and likelihood."""
+    """Verify a candidate in the original model coordinates and likelihood.
+
+    ``smooth_class=False`` marks an objective that may not be smooth on its
+    feasible set (exponential ordinal cutpoints); such a fit keeps the gate's
+    rank veto (ADR 0015, Decision 4). A ``nonsmooth`` point (a Laplace kink)
+    is outside the class too, and its override below wins in any case.
+    """
     try:
         value, grad = objective(theta)
-        evidence = verify(theta, value, grad / weight_sum, cm, anchor)
+        evidence = verify(
+            theta,
+            value,
+            grad / weight_sum,
+            cm,
+            anchor,
+            mfcq=smooth_class and not nonsmooth,
+        )
     except (InfeasibleParameterError, FloatingPointError, LinAlgError) as exc:
         evidence = {
             "verdict": "rejected",
@@ -2297,6 +2318,11 @@ def _optimize(
             nonsmooth=base_distribution == "laplace"
             and not laplace_differentiable(
                 t, basis, y, X, weights, offset, scaling, pins
+            ),
+            # Exponential ordinal cutpoints have no support row keeping them
+            # off the h = 0 kink (ADR 0015, Decision 4).
+            smooth_class=not (
+                base_distribution == "exponential" and isinstance(basis, OrdinalBasis)
             ),
         )
 

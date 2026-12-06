@@ -573,12 +573,20 @@ def test_frozen_audit_points_obey_current_gate(frozen_attempts, monkeypatch):
         ),
         **kwargs,
     )
-    # The current rank/activity gate is stricter than the historical audit.
-    expected = {"160_offset_+0.5": 0, "160_offset_-0.5": 2, "weights_global_1e+08": 1}
+    # The exponential points have dependent active support rows. Before ADR 0015
+    # the gate called every attempt inconclusive on rank and kept the cheapest
+    # (attempts 0 and 2); under MFCQ it verifies the attempt the historical
+    # audit accepted, which ends the failure retries. The weighted case's
+    # point is still unverified.
+    expected = {"160_offset_+0.5": 2, "160_offset_-0.5": 0, "weights_global_1e+08": 1}
     assert_array_equal(
         result.theta, record["attempts"][expected[record["case"]]]["theta"]
     )
-    assert not result.converged
+    exponential = record["case"].startswith("160_offset")
+    assert result.converged == exponential
+    if exponential:
+        assert result.verification["constraint_qualification"] == "MFCQ"
+        assert result.n_restarts == expected[record["case"]]
     assert result.verification["primal_violation"] <= 1e-8
 
 
@@ -591,27 +599,21 @@ def test_trust_constr_attempt_verified_by_its_polish_ends_failure_retries(
     A support-row design (exponential, one covariate): every raw trust-constr
     point has a failed raw status. The polish runs whatever that status, and
     the gate verifies its point, so no failure retry and no SLSQP refinement
-    runs. (Exponential shift MLEs put every support row on the floor, so the
-    real gate reports them inconclusive on rank until MFCQ is adopted, #247;
-    the gate is therefore told to verify exactly the polished point.)
+    runs. Exponential shift MLEs put every support row on the floor; the real
+    gate verifies the polished point under MFCQ (ADR 0015).
     """
     rng = np.random.default_rng(5)
     y = rng.uniform(0.05, 0.95, 40)
     X = rng.uniform(-0.5, 0.5, (40, 1))
     basis = BernsteinBasis(2, (0.0, 1.0))
     kwargs = dict(offset=np.full(40, 0.5), base_distribution="exponential")
-    target = opt.optimize(
+    reference = opt.optimize(
         basis, y, X, config=opt.OptimizerConfig(random_state=0), **kwargs
-    ).theta
+    )
+    assert reference.verification["constraint_qualification"] == "MFCQ"
+    target = reference.theta
     raw = target + 1e-3 * np.array([0.0, 1.0, 2.0, 0.0])
     methods, polished = [], []
-    real_verify = opt.verify
-
-    def verify(theta, *args):
-        out = real_verify(theta, *args)
-        if np.array_equal(theta, target):
-            return {**out, "verdict": "verified", "reason": "test: polished point"}
-        return out
 
     def run(fun, x0, **kw):
         methods.append(kw["method"])
@@ -625,7 +627,6 @@ def test_trust_constr_attempt_verified_by_its_polish_ends_failure_retries(
         polished.append(theta0.copy())
         return _polish_stub(target)
 
-    monkeypatch.setattr(opt, "verify", verify)
     monkeypatch.setattr(opt, "minimize", run)
     monkeypatch.setattr(opt, "active_set_polish", polish_stub)
     result = opt.optimize(

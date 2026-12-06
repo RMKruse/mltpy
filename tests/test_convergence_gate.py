@@ -1,7 +1,10 @@
 """Production verification agrees with the independent calibrated test checker."""
 
+import contextlib
 import hashlib
 import json
+import warnings
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -55,8 +58,256 @@ def test_calibrated_quadratic(weight, constant, point):
 
 @pytest.mark.parametrize("perturb", [0.0, 1e-13])
 def test_dependent_or_sensitive_rank_stays_inconclusive(perturb):
+    # (1, 0) is not stationary: ∇F = (1, -2) has no nonnegative combination of
+    # the duplicate rows, so the residual gates fail and MFCQ cannot verify.
     prob = replace(quadratic(), A=np.array([[1.0, 0.0], [1.0, perturb]]), b=np.ones(2))
-    assert production(prob, np.array([1.0, 0.0]))["verdict"] == "inconclusive"
+    out = production(prob, np.array([1.0, 0.0]))
+    assert out["verdict"] == "inconclusive"
+    assert "first-order gates fail at tau = 1e-08, 1e-07, 1e-06" in out["reason"]
+    assert out["constraint_qualification"] == "MFCQ"
+
+
+# ---------------------------------------------------------------------------
+# ADR 0015: MFCQ in the library gate
+# ---------------------------------------------------------------------------
+
+
+def _mfcq_problem(A, b, C=None, d=None, n=2):
+    """The calibrated quadratic min ½‖θ − (0, 2, …)‖² under the given rows."""
+    target = np.r_[0.0, 2.0, np.zeros(n - 2)]
+
+    def objective(t):
+        delta = t - target
+        return 0.5 * float(delta @ delta), delta
+
+    # Written separately so a broken library callback cannot change the oracle.
+    def oracle(t):
+        return 0.5 * float(np.sum((t - target) ** 2)), t - target
+
+    return replace(
+        quadratic(),
+        f_lib=objective,
+        f_ind=oracle,
+        anchor=np.zeros(n),
+        definition=S.Quadratic(np.eye(n)),
+        A=np.asarray(A, float),
+        b=np.asarray(b, float),
+        C=np.zeros((0, n)) if C is None else np.asarray(C, float),
+        d=np.zeros(0) if d is None else np.asarray(d, float),
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,point,t_star",
+    [
+        # Duplicate rows at the minimiser (1, 2); each normalised row is (1, 0).
+        ([[1.0, 0.0], [1.0, 0.0]], [1.0, 2.0], 1.0),
+        # A rank-sensitive pair; both rows still point the same way.
+        ([[1.0, 0.0], [1.0, 1e-13]], [1.0, 2.0], 1.0),
+        # Three rows through one vertex in the plane, normalised to (1, 0),
+        # (⅓, ⅓) and (½, −½): d = (1, ⅕) balances the last two at t* = 0.4.
+        ([[1.0, 0.0], [1.0, 1.0], [1.0, -1.0]], [1.0, 2.0], 0.4),
+    ],
+)
+def test_dependent_rows_at_a_kkt_point_are_verified_under_mfcq(rows, point, t_star):
+    rows = np.array(rows)
+    point = np.array(point)
+    prob = _mfcq_problem(rows, rows @ point)
+    out = production(prob, point)
+    assert out["verdict"] == "verified", out["reason"]
+    assert out["constraint_qualification"] == "MFCQ"
+    assert out["reason"].endswith("under MFCQ (rank-deficient active Jacobian)")
+    assert set(out["t_star"]) == {"1e-08", "1e-07", "1e-06"}
+    for tau, row in out["per_threshold"].items():
+        assert row["lp_status"] == 0
+        assert row["t_star"] == out["t_star"][tau] >= 1e-3
+        assert min(row["ranks"]) < row["active"].size  # deficient or sensitive
+        assert row["pass"]
+    if t_star is not None:
+        assert_allclose(list(out["t_star"].values()), t_star, rtol=1e-9)
+    # The test checker's MFCQ certificate agrees, and its t* is the library's.
+    cert = S.certify_mfcq(prob, point)
+    assert cert["verdict"] == "certified", cert
+    assert_allclose(
+        [cert["t_star"][tau] for tau in out["t_star"]],
+        list(out["t_star"].values()),
+        rtol=1e-9,
+    )
+
+
+def test_mfcq_runs_in_the_null_space_of_equality_and_pin_rows():
+    # θ₂ is pinned; duplicate rows on θ₀ are active; the LP's d keeps θ₂ fixed.
+    rows = np.array([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 0.0, 1.0]])
+    point = np.array([1.0, 2.0, 0.0])
+    prob = _mfcq_problem(rows, rows @ point, C=[[0.0, 0.0, 1.0]], d=[0.0], n=3)
+    out = production(prob, point)
+    assert out["verdict"] == "verified", out["reason"]
+    assert out["constraint_qualification"] == "MFCQ"
+    assert out["equality_ranks"] == [1, 1, 1]
+    cert = S.certify_mfcq(prob, point)
+    assert cert["verdict"] == "certified"
+    assert_allclose(
+        list(out["t_star"].values()), list(cert["t_star"].values()), rtol=1e-9
+    )
+
+
+@pytest.mark.parametrize(
+    "A,C,point,reason",
+    [
+        # Two opposing rows pin θ₀ = 1 from both sides: t* = 0. This is the
+        # shape of the squeezed coefficient (#245), now a fixed coefficient.
+        (
+            [[1.0, 0.0], [-1.0, 0.0]],
+            None,
+            [1.0, 2.0],
+            "MFCQ margin t* < 0.001 at tau = 1e-08, 1e-07, 1e-06",
+        ),
+        # Dependent equality rows; the inequality rows alone would qualify.
+        (
+            [[1.0, 0.0], [1.0, 0.0]],
+            [[0.0, 1.0], [0.0, 2.0]],
+            [1.0, 2.0],
+            "equality and pin rows are linearly dependent",
+        ),
+        # Duplicate rows at a non-stationary point: the residuals fail.
+        (
+            [[1.0, 0.0], [1.0, 0.0]],
+            None,
+            [1.0, 0.0],
+            "first-order gates fail at tau = 1e-08, 1e-07, 1e-06",
+        ),
+    ],
+)
+def test_rank_deficient_points_without_mfcq_stay_inconclusive(A, C, point, reason):
+    A, point = np.array(A), np.array(point)
+    C = None if C is None else np.array(C)
+    prob = _mfcq_problem(A, A @ point, C, None if C is None else C @ point)
+    out = production(prob, point)
+    assert out["verdict"] == "inconclusive"
+    assert out["reason"].startswith(
+        "rank-deficient active Jacobian; not verified under MFCQ: "
+    )
+    assert reason in out["reason"]
+    # The test checker does not certify these either.
+    assert S.certify_mfcq(prob, point)["verdict"] == "not certified"
+
+
+def test_full_rank_point_with_a_small_margin_stays_licq():
+    # A singleton row 1e-6·θ ≥ -1e-12, active at θ = -1e-6, with multiplier 1e6:
+    # t* = 1e-6 is below the MFCQ floor, but the rank is full, so LICQ decides.
+    cm = ConstraintMatrices(
+        np.array([[1e-6]]), np.array([-1e-12]), np.zeros((0, 1)), np.zeros(0)
+    )
+    out = gate.verify(np.array([-1e-6]), 0.0, np.ones(1), cm, np.zeros(1))
+    assert out["verdict"] == "verified"
+    assert out["constraint_qualification"] == "LICQ"
+    assert out["reason"] == "all first-order gates pass"
+    assert "t_star" not in out
+    assert_allclose(out["per_threshold"]["1e-06"]["mu_ineq"], [1e6], rtol=1e-9)
+
+
+def test_mfcq_false_keeps_the_rank_veto_record():
+    rows = np.array([[1.0, 0.0], [1.0, 0.0]])
+    prob = _mfcq_problem(rows, np.ones(2))
+    value, grad = prob.f_lib(np.array([1.0, 2.0]))
+    cm = ConstraintMatrices(prob.A, prob.b, prob.C, prob.d)
+    out = gate.verify(np.array([1.0, 2.0]), value, grad, cm, prob.anchor, mfcq=False)
+    assert out["verdict"] == "inconclusive"
+    assert out["reason"] == "rank-deficient or rank-sensitive active Jacobian"
+    assert out["activity_threshold"] == 1e-8
+    assert out["ranks"] == [1, 1, 1]
+    assert "constraint_qualification" not in out and "per_threshold" not in out
+
+
+@pytest.mark.parametrize("status,x", [(2, None), (0, [np.nan, 0.0, 1.0])])
+def test_failed_mfcq_lp_is_inconclusive(monkeypatch, status, x):
+    monkeypatch.setattr(
+        gate,
+        "linprog",
+        lambda *a, **k: OptimizeResult(
+            status=status, x=None if x is None else np.array(x)
+        ),
+    )
+    rows = np.array([[1.0, 0.0], [1.0, 0.0]])
+    out = production(_mfcq_problem(rows, np.ones(2)), np.array([1.0, 2.0]))
+    assert out["verdict"] == "inconclusive"
+    assert "MFCQ LP failed at tau = 1e-08, 1e-07, 1e-06" in out["reason"]
+    assert out["constraint_qualification"] is None
+    assert all(row["lp_status"] == status for row in out["per_threshold"].values())
+
+
+@pytest.mark.parametrize("slack,expected_lps", [(0.0, 1), (5e-8, 2)])
+def test_one_mfcq_lp_per_distinct_active_set(monkeypatch, slack, expected_lps):
+    # The third row's normalised slack is active at 1e-7 and 1e-6 only when
+    # slack = 5e-8: two distinct active sets, so two LPs.
+    calls = []
+    real = gate.linprog
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gate, "linprog", counting)
+    rows = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    point = np.array([1.0, 2.0])
+    b = rows @ point - [0.0, 0.0, 2 * slack]  # the third row's scale is 2
+    out = production(_mfcq_problem(rows, b), point)
+    assert out["verdict"] == "verified"
+    assert len(calls) == expected_lps
+
+
+def test_empty_active_set_with_dependent_equalities_is_inconclusive():
+    # No inequality rows: the rank deficiency is in C alone, t* = inf.
+    C = np.array([[1.0, 0.0], [2.0, 0.0]])
+    prob = _mfcq_problem(np.zeros((0, 2)), np.zeros(0), C, C @ [0.0, 2.0])
+    out = production(prob, np.array([0.0, 2.0]))
+    assert out["verdict"] == "inconclusive"
+    assert out["reason"].endswith("equality and pin rows are linearly dependent")
+    assert all(t == np.inf for t in out["t_star"].values())
+
+
+def test_verify_point_keeps_laplace_kink_and_class_exclusions():
+    rows = np.array([[1.0, 0.0], [1.0, 0.0]])
+    prob = _mfcq_problem(rows, np.ones(2))
+    cm = ConstraintMatrices(prob.A, prob.b, prob.C, prob.d)
+    point = np.array([1.0, 2.0])
+    assert (
+        opt._verify_point(point, prob.f_lib, cm, prob.anchor, 1.0)["verdict"]
+        == "verified"
+    )
+    kink = opt._verify_point(point, prob.f_lib, cm, prob.anchor, 1.0, nonsmooth=True)
+    assert kink["verdict"] == "inconclusive"
+    assert kink["reason"].startswith("unverified: Laplace exact-row kink")
+    assert "constraint_qualification" not in kink
+    out = opt._verify_point(point, prob.f_lib, cm, prob.anchor, 1.0, smooth_class=False)
+    assert out["reason"] == "rank-deficient or rank-sensitive active Jacobian"
+
+
+def test_rank_deficient_exponential_polr_fit_stays_inconclusive(monkeypatch):
+    # Level 0 is empty, so θ₀ sits on its support floor and the duplicate
+    # support rows of level-1 observations are all active. Exponential
+    # ordinal cutpoints are outside ADR 0015's class: the rank veto stays.
+    from mltpy import Polr
+
+    seen = []
+    real = opt.verify
+
+    def spy(*args, **kwargs):
+        seen.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(opt, "verify", spy)
+    rng = np.random.default_rng(0)
+    y = rng.integers(1, 4, 60)
+    X = rng.normal(size=(60, 1))
+    with pytest.warns(ConvergenceWarning):
+        Polr(distribution="exponential", levels=[0, 1, 2, 3]).fit(y, X=X)
+    args, kwargs = seen[-1]
+    assert kwargs == {"mfcq": False}
+    last = real(*args, **kwargs)
+    assert last["reason"] == "rank-deficient or rank-sensitive active Jacobian"
+    # The class, not the margin, is what keeps it inconclusive.
+    assert real(*args, mfcq=True)["constraint_qualification"] == "MFCQ"
 
 
 @pytest.mark.parametrize("equality", [False, True])
@@ -409,11 +660,19 @@ def test_real_paths_match_independent_gate(solver, path):
         **kwargs,
     )
     out = S.accept(prob, result.theta)
-    expected, convex = out["strict"], out["convex"]
-    assert result.converged == (expected["verdict"] == "accepted"), (
+    expected, convex, mfcq = out["strict"], out["convex"], out["mfcq"]
+    # ADR 0015: the library gate verifies under LICQ (the strict verdict) or
+    # MFCQ (the MFCQ certificate); the convex KKT certificate stays test-only.
+    library_cq = {"accepted": "LICQ"}.get(expected["verdict"]) or (
+        "MFCQ" if mfcq["verdict"] == "certified" else None
+    )
+    assert result.converged == (library_cq is not None), (
         result.verification,
         expected,
+        mfcq,
     )
+    if library_cq is not None:
+        assert result.verification["constraint_qualification"] == library_cq
     # ADR 0009: only unscaled exponential exact/right paths are convex; strict
     # acceptance of an in-class point implies the certificate.
     in_class = path in ("exponential_shift", "exponential_interaction")
@@ -422,7 +681,6 @@ def test_real_paths_match_independent_gate(solver, path):
         assert convex["verdict"] == "certified", convex
     # ADR 0011: every path is smooth on its feasible set, and strict acceptance
     # (full rank, so LICQ) implies the MFCQ certificate.
-    mfcq = out["mfcq"]
     assert mfcq["verdict"] != "out of class", mfcq
     if expected["verdict"] == "accepted":
         assert mfcq["verdict"] == "certified", mfcq
@@ -784,3 +1042,115 @@ def test_laplace_kink_fit_warns_with_raw_reason(monkeypatch):
     assert KINK in text
     assert model.result_.raw_success
     assert not model.result_.converged
+
+
+# ---------------------------------------------------------------------------
+# ADR 0015 witnesses: real fits with dependent active rows
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def warnings_as_errors(category: type[Warning]) -> Iterator[None]:
+    """Raise on ``category``, overriding the suite's ConvergenceWarning filter."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", category)
+        yield
+
+
+def _constant_offset_fit(n=1000, **config):
+    """#227's vertex design: offset 0.2 puts every support row on its bound."""
+    from mltpy import MLT
+
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(n, 2))
+    rng.normal(size=(n, 1))  # the scaled variant's column; keeps the draws aligned
+    y = rng.exponential(scale=np.exp(-0.3 * X[:, 0] + 0.2 * X[:, 1]))
+    model = MLT(
+        order=6,
+        support=(0.0, float(y.max()) * 1.01),
+        base_distribution="exponential",
+        optimizer_config=opt.OptimizerConfig(random_state=0, **config),
+    )
+    return model.fit(y, X, offset=np.full(n, 0.2))
+
+
+def test_constant_offset_vertex_fit_is_verified_under_mfcq(recwarn):
+    model = _constant_offset_fit()
+    result = model.result_
+    assert not [w for w in recwarn if issubclass(w.category, ConvergenceWarning)]
+    assert result.converged and result.n_restarts == 0
+    v = result.verification
+    assert v["constraint_qualification"] == "MFCQ"
+    # Every support row (and so more rows than coefficients) is active.
+    active = v["per_threshold"]["1e-07"]["active"]
+    assert active.size > model.theta_.size
+    assert min(v["t_star"].values()) == pytest.approx(0.16, abs=0.01)
+    # It ranks as verified among candidates.
+    nll = -result.log_likelihood
+    assert opt._candidate_rank(nll, v) == (0, nll)
+
+
+def test_inference_on_an_mfcq_verified_fit_is_not_unverified():
+    model = _constant_offset_fit()
+    with pytest.warns(UserWarning) as record:
+        model.vcov()
+        model.confint()
+    # Only ADR 0014's ridge warning: no #229 unverified-fit warning.
+    assert record and all(
+        not issubclass(w.category, ConvergenceWarning) for w in record
+    )
+    assert all("not invertible" in str(w.message) for w in record)
+
+
+def test_profile_refits_at_an_mfcq_vertex_pass_the_refit_gate(monkeypatch):
+    # brentq starts at the anchor v = β̂_j = 0, whose pinned refit is the
+    # all-active vertex again: only MFCQ lets that refit pass the gate.
+    model = _constant_offset_fit()
+    p = model.theta_.size
+    seen = []
+    real = opt.verify
+
+    def spy(*args, **kwargs):
+        out = real(*args, **kwargs)
+        seen.append(out.get("constraint_qualification"))
+        return out
+
+    monkeypatch.setattr(opt, "verify", spy)
+    with warnings_as_errors(ConvergenceWarning):
+        ci = model.confint(parm=[p - 2, p - 1], type="profile")
+    assert np.isfinite(ci).all()
+    assert np.all(ci[:, 0] < model.theta_[-2:]) and np.all(model.theta_[-2:] < ci[:, 1])
+    assert "MFCQ" in seen
+
+
+@pytest.mark.parametrize("solver", ["auglag", "slsqp"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "coverage_interval_shift_False_offset_-0.2",
+        "coverage_interval_shift_False_offset_+0.2",
+        "coverage_interval_shift_True_offset_-0.2",
+        "coverage_interval_shift_True_offset_+0.2",
+    ],
+)
+def test_nonzero_offset_interval_designs_are_verified_under_mfcq(case, solver):
+    """ADR 0011, Decision 7's four designs report ``converged=True`` (ADR 0015)."""
+    from test_solver_checker import exp_offset_harness, exp_offset_problems
+
+    harness = exp_offset_harness()
+    design, prob = exp_offset_problems()[case]
+    kwargs = harness.fit_kwargs(design)
+    model = ConditionalTransformationModel(
+        design["basis"],
+        censoring=CensoringType.INTERVAL,
+        optimizer_config=opt.OptimizerConfig(solver=solver, random_state=0),
+        base_distribution="exponential",
+        scaling=kwargs["scaling"],
+    )
+    with warnings_as_errors(ConvergenceWarning):
+        model.fit(design["y"], X=design["X"], offset=design["offset"])
+    result = model.result_
+    assert result.converged and result.n_restarts == 0
+    assert result.verification["constraint_qualification"] == "MFCQ"
+    # The test checker certifies the same point.
+    assert S.certify_mfcq(prob, result.theta)["verdict"] == "certified"

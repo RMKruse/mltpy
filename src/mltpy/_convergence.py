@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.optimize import lsq_linear
+from scipy.optimize import linprog, lsq_linear
 
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.constraints import ConstraintMatrices
@@ -132,14 +132,223 @@ def primal_violation(
     return float(max(np.max(-g, initial=0.0), np.max(np.abs(eq), initial=0.0)))
 
 
+_THRESHOLDS = (1e-8, 1e-7, 1e-6)
+# ADR 0015: the library's own MFCQ margin floor and LP tolerances. They equal
+# the test checker's values (ADR 0011) but are deliberately not shared with it.
+_MFCQ_FLOOR = 1e-3
+_LP_OPTIONS = {
+    "primal_feasibility_tolerance": 1e-10,
+    "dual_feasibility_tolerance": 1e-10,
+}
+
+
+def _ranks(M: NDArray[np.float64]) -> list[int]:
+    """Numerical ranks of ``M`` at the gate's three singular-value cut-offs."""
+    sv = np.linalg.svd(M, compute_uv=False)
+    tol = 100 * np.finfo(float).eps * max(M.shape) * sv.max(initial=0.0)
+    return [int(np.sum(sv > tol * factor)) for factor in (1, 10, 0.1)]
+
+
+def _residuals(
+    M: NDArray[np.float64],
+    gradient: NDArray[np.float64],
+    n_eq: int,
+    g: NDArray[np.float64],
+    active: NDArray[np.bool_],
+) -> Verification:
+    """BVLS multipliers and the first-order residual gates at one threshold."""
+    z = np.zeros(M.shape[1])
+    if M.shape[1]:
+        lower = np.r_[np.full(n_eq, -np.inf), np.zeros(int(active.sum()))]
+        sol = lsq_linear(M, gradient, bounds=(lower, np.inf), method="bvls", tol=1e-14)
+        if not sol.success or not np.isfinite(sol.x).all():
+            raise RuntimeError("BVLS multiplier refit failed")
+        z = sol.x
+    mu = z[n_eq:]
+    stationarity = float(np.max(np.abs(gradient - M @ z)))
+    dual = float(np.max(-mu, initial=0.0))
+    comp = float(np.abs(mu * g[active]).sum())
+    return {
+        "stationarity": stationarity,
+        "dual_violation": dual,
+        "complementarity": comp,
+        "active": np.flatnonzero(active),
+        "lambda_eq": z[:n_eq],
+        "mu_ineq": mu,
+        "pass": stationarity <= 1e-6 and dual <= 1e-8 and comp <= 1e-6,
+    }
+
+
+def _mfcq_margin(
+    J_active: NDArray[np.float64], Z: NDArray[np.float64], identity: bool
+) -> tuple[float, int | None]:
+    """``(t*, LP status)`` for the active rows over directions ``d = Z u``.
+
+    t* = max{t : J_active d ≥ t, −1 ≤ d ≤ 1}. The margin is recomputed from
+    the LP's direction, scaled back into the box, so it never exceeds what
+    that direction attains. A failed LP (a nonzero status or a nonfinite
+    solution) gives ``(nan, status)``; no LP is solved for an empty active
+    set (``inf``) or a zero-dimensional null space (``0``).
+    """
+    n, k = Z.shape
+    m = J_active.shape[0]
+    if not m:
+        return float(np.inf), None
+    if not k:  # the equality rows fix every coordinate, so d = 0
+        return 0.0, None
+    # Variables (u, t): maximise t subject to t − (J Z u)_i ≤ 0.
+    A_ub = np.hstack([-(J_active @ Z), np.ones((m, 1))])
+    b_ub = np.zeros(m)
+    bounds: list[tuple[float | None, float | None]]
+    if identity:
+        bounds = [(-1.0, 1.0)] * k + [(None, None)]
+    else:
+        box = np.hstack([np.vstack([Z, -Z]), np.zeros((2 * n, 1))])
+        A_ub = np.vstack([A_ub, box])
+        b_ub = np.r_[b_ub, np.ones(2 * n)]
+        bounds = [(None, None)] * (k + 1)
+    res = linprog(
+        np.r_[np.zeros(k), -1.0],
+        A_ub=A_ub,
+        b_ub=b_ub,
+        bounds=bounds,
+        method="highs",
+        options=_LP_OPTIONS,
+    )
+    if res.status != 0 or res.x is None or not np.isfinite(res.x).all():
+        return float(np.nan), int(res.status)
+    d = Z @ res.x[:k]
+    d = d / max(1.0, float(np.max(np.abs(d))))
+    return float(np.min(J_active @ d)), 0
+
+
+def _verify_mfcq(
+    rec: Verification,
+    gradient: NDArray[np.float64],
+    g: NDArray[np.float64],
+    J: NDArray[np.float64],
+    C: NDArray[np.float64],
+) -> Verification:
+    """The rank-deficient branch of :func:`verify` (ADR 0015).
+
+    Verified when the residual gates pass and MFCQ holds at every threshold:
+    independent equality rows and an LP margin t* ≥ ``_MFCQ_FLOOR``. Anything
+    else is ``inconclusive``, with every failure named in the reason.
+    """
+    n_eq = C.shape[0]
+    eq_ranks = _ranks(C.T) if n_eq else [0, 0, 0]
+    independent = all(rank == n_eq for rank in eq_ranks)
+    if n_eq:
+        Z = np.linalg.svd(C)[2][eq_ranks[0] :].T
+    else:
+        Z = np.eye(C.shape[1])
+    margins: dict[bytes, tuple[float, int | None]] = {}
+    per: dict[str, Verification] = {}
+    try:
+        for tau in _THRESHOLDS:
+            active = g <= tau
+            M = np.hstack([C.T, J[active].T])
+            key = active.tobytes()
+            if key not in margins:  # one LP per distinct active set
+                margins[key] = _mfcq_margin(J[active], Z, identity=not n_eq)
+            t_star, lp_status = margins[key]
+            per[f"{tau:g}"] = {
+                **_residuals(M, gradient, n_eq, g, active),
+                "ranks": _ranks(M),
+                "t_star": t_star,
+                "lp_status": lp_status,
+            }
+    except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
+        return {
+            **rec,
+            "verdict": "inconclusive",
+            "reason": f"multiplier check failed: {exc}",
+        }
+    failures = []
+    failed = [tau for tau, row in per.items() if not row["pass"]]
+    if failed:
+        failures.append(f"first-order gates fail at tau = {', '.join(failed)}")
+    if not independent:
+        failures.append("equality and pin rows are linearly dependent")
+    # t* is NaN only when the LP failed (an empty active set gives inf).
+    lp_failed = [tau for tau, row in per.items() if np.isnan(row["t_star"])]
+    if lp_failed:
+        failures.append(f"MFCQ LP failed at tau = {', '.join(lp_failed)}")
+    low = [
+        tau
+        for tau, row in per.items()
+        if tau not in lp_failed and not row["t_star"] >= _MFCQ_FLOOR
+    ]
+    if low:
+        failures.append(f"MFCQ margin t* < {_MFCQ_FLOOR:g} at tau = {', '.join(low)}")
+    mfcq = independent and not lp_failed and not low
+    return {
+        **rec,
+        "per_threshold": per,
+        "equality_ranks": eq_ranks,
+        "t_star": {tau: row["t_star"] for tau, row in per.items()},
+        "constraint_qualification": "MFCQ" if mfcq else None,
+        "verdict": "inconclusive" if failures else "verified",
+        "reason": (
+            "rank-deficient active Jacobian; not verified under MFCQ: "
+            + "; ".join(failures)
+            if failures
+            else "all first-order gates pass under MFCQ (rank-deficient active "
+            "Jacobian)"
+        ),
+    }
+
+
 def verify(
     theta: NDArray[np.float64],
     value: float,
     gradient: NDArray[np.float64],
     cm: ConstraintMatrices,
     anchor: NDArray[np.float64],
+    *,
+    mfcq: bool = True,
 ) -> Verification:
-    """Check F-scale derivatives in canonical coordinates, without projection."""
+    """Check F-scale derivatives in canonical coordinates, without projection.
+
+    Parameters
+    ----------
+    theta, value, gradient:
+        The point, its original NLL and that NLL's gradient on the F scale.
+    cm:
+        The constraint rows the solvers saw, pins included as equality rows.
+    anchor:
+        Point at which nonlinear rows are normalised.
+    mfcq:
+        Whether the objective is smooth on its feasible set (ADR 0011's
+        class), so that MFCQ may stand in for a rank-deficient active
+        Jacobian. ``False`` keeps the rank veto.
+
+    Returns
+    -------
+    Verification
+        ``verdict`` is ``verified`` when the residual gates pass at every
+        activity threshold τ ∈ {1e-8, 1e-7, 1e-6} and a constraint
+        qualification holds at every τ, recorded as
+        ``constraint_qualification``:
+
+        - ``"LICQ"``: the active Jacobian ``[Cᵀ | J_activeᵀ]`` has full
+          column rank;
+        - ``"MFCQ"`` (only where LICQ fails): the equality and pin rows have
+          full rank and t* ≥ 1e-3, with ``t_star`` per τ recorded.
+
+    Notes
+    -----
+    With canonical rows ``g(θ) ≥ 0`` (‖a_i‖₁ ≤ 1) and ``C θ = d``, MFCQ's
+    margin is the linear programme
+
+        t* = max{t : a_i·d ≥ t for active i, C d = 0, −1 ≤ d ≤ 1}.
+
+    t* > 0 makes KKT necessary at a local minimum and bounds every
+    stationary multiplier vector, Σμ ≤ (‖∇F‖₁ + ‖r‖₁)/t*, so the residual
+    gates keep their meaning when active rows are dependent (ADR 0011,
+    ADR 0015). A rank-deficient point that does not qualify is
+    ``inconclusive``, never ``rejected``.
+    """
     if not np.isfinite(theta).all() or not np.isfinite(value):
         return {"verdict": "rejected", "reason": "nonfinite parameters or original NLL"}
     try:
@@ -166,15 +375,15 @@ def verify(
 
     per: dict[str, Verification] = {}
     try:
-        for tau in (1e-8, 1e-7, 1e-6):
+        for tau in _THRESHOLDS:
             active = g <= tau
             M = np.hstack([C.T, J[active].T])
-            sv = np.linalg.svd(M, compute_uv=False)
-            tol = 100 * np.finfo(float).eps * max(M.shape) * sv.max(initial=0.0)
-            ranks = [int(np.sum(sv > tol * factor)) for factor in (1, 10, 0.1)]
-            # Rank must be conclusive before BVLS; avoid fitting n multipliers
-            # to p equations on large, dependent support-row active sets.
+            ranks = _ranks(M)
+            # The LICQ path needs a conclusive rank before BVLS; a dependent
+            # active set goes to MFCQ, which may fit n multipliers to p equations.
             if any(rank != M.shape[1] for rank in ranks):
+                if mfcq:
+                    return _verify_mfcq(rec, gradient, g, J, C)
                 return {
                     **rec,
                     "verdict": "inconclusive",
@@ -182,28 +391,7 @@ def verify(
                     "activity_threshold": tau,
                     "ranks": ranks,
                 }
-            z = np.zeros(M.shape[1])
-            if M.shape[1]:
-                lower = np.r_[np.full(C.shape[0], -np.inf), np.zeros(int(active.sum()))]
-                sol = lsq_linear(
-                    M, gradient, bounds=(lower, np.inf), method="bvls", tol=1e-14
-                )
-                if not sol.success or not np.isfinite(sol.x).all():
-                    raise RuntimeError("BVLS multiplier refit failed")
-                z = sol.x
-            mu = z[C.shape[0] :]
-            stationarity = float(np.max(np.abs(gradient - M @ z)))
-            dual = float(np.max(-mu, initial=0.0))
-            comp = float(np.abs(mu * g[active]).sum())
-            per[f"{tau:g}"] = {
-                "stationarity": stationarity,
-                "dual_violation": dual,
-                "complementarity": comp,
-                "active": np.flatnonzero(active),
-                "lambda_eq": z[: C.shape[0]],
-                "mu_ineq": mu,
-                "pass": stationarity <= 1e-6 and dual <= 1e-8 and comp <= 1e-6,
-            }
+            per[f"{tau:g}"] = _residuals(M, gradient, C.shape[0], g, active)
     except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
         return {
             **rec,
@@ -217,6 +405,7 @@ def verify(
     return {
         **rec,
         "per_threshold": per,
+        "constraint_qualification": "LICQ",
         "verdict": verdict,
         "reason": {
             "verified": "all first-order gates pass",
