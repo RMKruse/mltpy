@@ -278,8 +278,11 @@ def test_pins_hold_exactly(data):
     linear = linear_start(5, data.X, lower=-3.0)
     assert not np.allclose(start, linear)
     assert perturbed[0][0] == 0.0
+    # #246: the pinned linear start [-3, -2.75, 0.25, -2.25, -2] is not
+    # monotone, so it is projected: θ_b sorted and clipped to the pin
+    # envelope, which lifts θ3 and θ4 onto the pin at θ2.
     expected_linear = linear.copy()
-    expected_linear[[2, 5]] = [0.25, 0.2]
+    expected_linear[[2, 3, 4, 5]] = [0.25, 0.25, 0.25, 0.2]
     assert_array_equal(perturbed[0][1], expected_linear)
     for _, s in perturbed[1:]:
         assert s[0] == -3.0 and s[2] == 0.25 and s[5] == 0.2

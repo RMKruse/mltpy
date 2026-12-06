@@ -730,11 +730,6 @@ def _neighbour_fit(design: str, solver: str) -> MLT:
     return model.fit(y)
 
 
-# The trust-constr *fit* of the interior design warns from SciPy's BFGS: its
-# default linear start is not monotone once θ2 is pinned at -0.51, and only a
-# ``theta_start`` is projected (#242). The fit still verifies, and the profile
-# calls below fail on any warning.
-@pytest.mark.filterwarnings("ignore:delta_grad == 0.0:UserWarning")
 class TestProfileEndpointAtFixedNeighbour:
     @pytest.mark.parametrize("case", NEIGHBOUR_CASES, ids=str)
     @pytest.mark.parametrize("solver", SOLVERS)

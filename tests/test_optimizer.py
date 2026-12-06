@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import warnings
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -169,6 +170,33 @@ class TestOptimizeInputValidation:
 # Private warm start (issue #207): profile refits start from the MLE
 # ---------------------------------------------------------------------------
 
+REF_DIR = Path(__file__).parent.parent / "reference"
+
+# #246: pinned designs whose pins make the linear start non-monotone, with
+# auglag's log-likelihood from that unprojected start at 280d6ac.
+PINNED_DESIGNS: dict[str, float] = {
+    "normal20": -24.82854818641632,
+    "lognormal": -182.9472626809833,
+    "lognormal_tie": -182.98408842690756,
+}
+
+
+def _pinned_design(
+    design: str,
+) -> tuple[BernsteinBasis, np.ndarray, dict[int, float]]:
+    if design == "normal20":
+        y = np.random.default_rng(0).normal(size=20)
+        support = (float(y.min() - 0.1), float(y.max() + 0.1))
+        return make_basis(4, support), y, {2: -0.51}
+    # The lognormal data of the fixed-coefficient R fixtures (#231).
+    paths = [REF_DIR / f"fixed_coef_{stem}.txt" for stem in ("y", "support")]
+    if not all(path.exists() for path in paths):
+        pytest.skip("fixed_coef_*.txt missing; run reference/generate_reference.R")
+    y = np.loadtxt(paths[0], dtype=np.float64)
+    lo, hi = np.loadtxt(paths[1], dtype=np.float64)
+    pins = {2: 2.2965} if design == "lognormal" else {2: 2.3, 3: 2.3}
+    return make_basis(4, (float(lo), float(hi))), y, pins
+
 
 class TestThetaStart:
     @pytest.mark.parametrize(
@@ -310,6 +338,80 @@ class TestThetaStart:
                     pass  # unverified refits are fine; the warning is not
         assert hessians
         assert all(h is not None for h in hessians)
+
+    @pytest.mark.parametrize("design", list(PINNED_DESIGNS))
+    @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+    def test_infeasible_pinned_default_start_is_projected(
+        self, design, solver, monkeypatch
+    ):
+        """#246: pins that break the linear start's monotonicity send it
+        through the projection a given ``theta_start`` gets (#242), so
+        attempt 0 starts where an explicit ``theta_start`` would."""
+        import mltpy.optimizer as opt
+
+        basis, y, pins = _pinned_design(design)
+        config = OptimizerConfig(solver=solver, fixed_params=pins)
+        starts = []
+        real_restart_loop = opt._restart_loop
+
+        def spy(theta_init, *args, **kwargs):
+            starts.append(theta_init.copy())
+            return real_restart_loop(theta_init, *args, **kwargs)
+
+        monkeypatch.setattr(opt, "_restart_loop", spy)
+        _optimize(basis, y, config=config)
+        linear = _initial_theta(basis.order + 1, None)
+        pinned = linear.copy()
+        pinned[list(pins)] = list(pins.values())
+        assert np.any(np.diff(pinned) < 0.0)  # the design's premise
+        _optimize(basis, y, config=config, theta_start=linear)
+        np.testing.assert_array_equal(starts[0], starts[1])
+        for index, value in pins.items():
+            assert starts[0][index] == value
+        assert np.all(np.diff(starts[0]) >= 0.0)
+
+    @pytest.mark.parametrize("design", list(PINNED_DESIGNS))
+    def test_pinned_trust_constr_keeps_exact_hessian(self, design, monkeypatch):
+        """#246: every trust-constr attempt of a pinned fit runs on the exact
+        Hessian, and SciPy's BFGS never warns ``delta_grad == 0.0``."""
+        import mltpy.optimizer as opt
+
+        basis, y, pins = _pinned_design(design)
+        hessians = []
+        real_minimize = opt.minimize
+
+        def spy(*args, **kwargs):
+            if kwargs.get("method") == "trust-constr":
+                hessians.append(kwargs.get("hess"))
+            return real_minimize(*args, **kwargs)
+
+        monkeypatch.setattr(opt, "minimize", spy)
+        config = OptimizerConfig(solver="trust-constr", fixed_params=pins)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message="delta_grad == 0.0")
+            result = _optimize(basis, y, config=config)
+        assert result.converged
+        assert hessians
+        assert all(h is not None for h in hessians)
+
+    @pytest.mark.parametrize("design", list(PINNED_DESIGNS))
+    @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+    def test_pinned_fit_keeps_its_log_likelihood(self, design, solver):
+        """#246: the projected start moves no pinned fit off its optimum.
+        Reference: auglag's log-likelihood from the unprojected start at
+        ``280d6ac``."""
+        basis, y, pins = _pinned_design(design)
+        config = OptimizerConfig(solver=solver, fixed_params=pins)
+        result = _optimize(basis, y, config=config)
+        assert result.converged
+        for index, value in pins.items():
+            assert result.theta[index] == value
+        np.testing.assert_allclose(
+            result.log_likelihood,
+            PINNED_DESIGNS[design],
+            rtol=1e-6,
+            atol=1e-10,
+        )
 
     def test_public_optimize_equals_private_without_start(self):
         y = simple_data()

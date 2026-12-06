@@ -500,6 +500,12 @@ unchanged (#242). BFGS remains the recovery only where a projected start still
 has an undefined likelihood, for example when every coefficient collapses onto
 the pin.
 
+A fit's own default start gets the same projection. The linear start ignores
+`fixed_params`, so a pin outside its spacing made attempt 0 non-monotone, and
+trust-constr ran that attempt on BFGS (#246). A linear start that the pins
+leave feasible is used unchanged, and the verification anchor stays the
+unprojected linear start.
+
 A refit's likelihood is used only if it is finite and the refit is
 `converged=True` with a `verified` certificate. The gate includes the pin as an
 equality row: auglag carries it as a row and SciPy eliminates it, so on every

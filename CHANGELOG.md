@@ -357,6 +357,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stays deferred to its own design decision (#85). Fits without `lower` or
   `upper` are unchanged. (#244)
 
+- A fit's default start now goes through the same projection as a given
+  start when its pins make it infeasible. The linear start ignores
+  `fixed_params`, so a pin outside its spacing (θ2 = −0.51 against
+  `[0, 0.25, 0.5, 0.75, 1]`) gave attempt 0 a non-monotone start with an
+  undefined likelihood. trust-constr then ran that attempt on SciPy's BFGS
+  instead of the exact Hessian, sometimes warning `delta_grad == 0.0`.
+  Attempt 0 now starts where `theta_start` would put it. On the three
+  witnesses and a pinned truncated fit, every solver still verifies, with
+  log-likelihoods within 2.6e-13 (relative) of before and θ within 2e-6
+  (SLSQP) or 4e-8 (trust-constr). Fits whose default start is already
+  feasible are bit-identical (a 51-fit replay). (#246)
+
 - Restart selection prefers verified first-order convergence, then the lowest
   original NLL among finite, feasible attempts. Raw backend success and finite
   trial penalties cannot bypass the final checks. Only verified convergence

@@ -2067,7 +2067,8 @@ def _optimize(
     and failure retries perturb it, and no linear start is added (ADR 0013).
     A start that violates a constraint row once pinned is replaced by its
     pin-aware projection (:func:`_project_shift_start`, as for exploration
-    starts); a feasible one is used unchanged (#242). The verification
+    starts); a feasible one is used unchanged (#242). The same holds for the
+    linear start, which ignores ``fixed_params`` (#246). The verification
     anchor stays the default start, so certificates do not depend on where a
     fit started. Profile-likelihood refits use this to warm-start from the
     MLE.
@@ -2255,8 +2256,10 @@ def _optimize(
             return t
         return _project_shift_start(t, n_params, pins, cm)
 
-    if theta_start is not None:
-        theta_init = feasible_start(theta_init)
+    # #242 for a given start, #246 for the linear start, which ignores
+    # ``fixed_params``: a start the pins make infeasible is projected. The
+    # verification anchor stays the unprojected linear start.
+    theta_init = feasible_start(theta_init)
 
     def project(t: NDArray[np.float64]) -> NDArray[np.float64]:
         return _project_shift_start(t, n_params, pins, cm)
