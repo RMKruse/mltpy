@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import pathlib
 from dataclasses import dataclass, replace
+from typing import Literal
 
 import _likelihood_oracle as O
 import numpy as np
@@ -49,6 +50,7 @@ from mltpy.likelihood import (
 )
 
 type Arr = NDArray[np.float64]
+type SolverName = Literal["auglag", "trust-constr"]
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
 
@@ -460,8 +462,9 @@ class TestRReference:
         assert_allclose(H, r.hessian, rtol=1e-6, atol=1e-10)
         assert_allclose(np.linalg.inv(H), r.vcov, rtol=1e-6, atol=1e-10)
 
+    @pytest.mark.parametrize("solver", ["auglag", "trust-constr"])
     @pytest.mark.parametrize("label", R_LABELS)
-    def test_fitted_vcov_matches_r(self, label: str) -> None:
+    def test_fitted_vcov_matches_r(self, label: str, solver: SolverName) -> None:
         """``vcov()`` of mltpy's own fit against R ``vcov(fit)``.
 
         The fits end at different points: mltpy's log-likelihood is higher
@@ -478,7 +481,7 @@ class TestRReference:
         model = ConditionalTransformationModel(
             basis=r.ib,
             base_distribution=r.dist,
-            optimizer_config=OptimizerConfig(random_state=0),
+            optimizer_config=OptimizerConfig(solver=solver, random_state=0),
         )
         model.fit(r.y, r.x, weights=r.weights)
         assert_allclose(model.result_.log_likelihood, r.loglik, rtol=1e-6, atol=1e-10)

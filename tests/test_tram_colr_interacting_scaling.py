@@ -97,9 +97,11 @@ def _theta_r_mltpy_layout(logistic_ref: dict[str, np.ndarray]) -> np.ndarray:
     return np.concatenate([theta_r[: p * q].reshape(q, p).T.ravel(), theta_r[p * q :]])
 
 
-@pytest.fixture(scope="module")
-def logistic_fit(logistic_ref: dict[str, np.ndarray]) -> Colr:
-    """Default (auglag) fit on the R data.
+@pytest.fixture(scope="module", params=["auglag", "trust-constr"])
+def logistic_fit(
+    request: pytest.FixtureRequest, logistic_ref: dict[str, np.ndarray]
+) -> Colr:
+    """auglag (default) and trust-constr fits on the R data.
 
     The MLE is strictly interior, so every block — γ, Θ and the predictions
     built from them — meets the rtol=1e-6 R tolerance (unlike the
@@ -111,7 +113,7 @@ def logistic_fit(logistic_ref: dict[str, np.ndarray]) -> Colr:
         order=_ORDER_Y,
         interacting=_x_basis(),
         scaling=logistic_ref["x_s_train"].reshape(-1, 1),
-        optimizer_config=OptimizerConfig(random_state=0),
+        optimizer_config=OptimizerConfig(solver=request.param, random_state=0),
     )
     with pytest.warns(UserWarning, match="experimental"):
         model.fit(logistic_ref["y_train"], X=logistic_ref["x_train"])

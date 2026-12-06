@@ -14,6 +14,7 @@ from __future__ import annotations
 import pathlib
 import warnings
 from collections.abc import Callable
+from typing import Literal
 
 import _likelihood_oracle as O
 import numpy as np
@@ -35,6 +36,8 @@ from mltpy import (
 )
 from mltpy.basis import BernsteinBasis
 from mltpy.tram import _TramModel
+
+type SolverName = Literal["auglag", "trust-constr"]
 
 
 def _scaled_interaction_problem(
@@ -417,9 +420,10 @@ class TestStramRParity:
     mlt's projected ``spg`` optimiser rather than an unconstrained BFGS step.
     """
 
-    def test_gamma_and_loglik_match_r(self) -> None:
+    @pytest.mark.parametrize("solver", ["auglag", "trust-constr"])
+    def test_gamma_and_loglik_match_r(self, solver: SolverName) -> None:
         model, (gamma_R, ll_R, y, x, x_s) = _fit_stram_fixture(
-            "gamma", "loglik", "y_train", "x_train", "x_s_train"
+            "gamma", "loglik", "y_train", "x_train", "x_s_train", solver=solver
         )
         assert_allclose(model.gamma_, np.atleast_1d(gamma_R), rtol=1e-6, atol=1e-10)
         assert_allclose(
@@ -429,8 +433,9 @@ class TestStramRParity:
             model.score(y, X=x, X_scale=x_s), float(ll_R), rtol=1e-6, atol=1e-10
         )
 
-    def test_theta_matches_r(self) -> None:
-        model, (theta_R,) = _fit_stram_fixture("theta")
+    @pytest.mark.parametrize("solver", ["auglag", "trust-constr"])
+    def test_theta_matches_r(self, solver: SolverName) -> None:
+        model, (theta_R,) = _fit_stram_fixture("theta", solver=solver)
         p, q = model.Theta_.shape
         # mlt orders vec(Θ) with the y-basis index fastest (column-major on
         # the (p, q) matrix); the trailing entry is γ.
@@ -440,7 +445,7 @@ class TestStramRParity:
 
 
 def _fit_stram_fixture(
-    *extra: str,
+    *extra: str, solver: SolverName = "auglag"
 ) -> tuple[ConditionalTransformationModel, list[np.ndarray]]:
     """Fit mltpy on the ``stram_bs_bs_normal_*`` R fixture (single x_s column).
 
@@ -467,7 +472,7 @@ def _fit_stram_fixture(
         basis=ib,
         scaling=x_s.reshape(-1, 1),
         base_distribution="normal",
-        optimizer_config=OptimizerConfig(solver="auglag", random_state=0),
+        optimizer_config=OptimizerConfig(solver=solver, random_state=0),
     )
     with pytest.warns(UserWarning, match="experimental"):
         model.fit(y, X=x.reshape(-1, 1))

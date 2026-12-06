@@ -1,5 +1,6 @@
 """Only observation-wise exponential support rows select sparse trust-constr."""
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +92,20 @@ def _support_rows(solver: str, link: str, path: str) -> bool:
     )
 
 
+def _assert_exact_hessian(
+    fun: S.Objective, hess: Callable[[S.Arr], S.Arr] | None, x0: S.Arr
+) -> None:
+    """``hess`` is the Hessian of the objective ``fun`` that SciPy minimises."""
+    assert hess is not None
+    H = np.asarray(hess(x0))
+    eps = 1e-6
+    fd = np.column_stack(
+        [(fun(x0 + e)[1] - fun(x0 - e)[1]) / (2 * eps) for e in np.eye(len(x0)) * eps]
+    )
+    assert_allclose(H, H.T, rtol=0, atol=1e-12)
+    assert_allclose(H, fd, rtol=1e-6, atol=1e-6)
+
+
 @pytest.mark.parametrize("tol", [1e-8, 1e-12])
 @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
 @pytest.mark.parametrize("link", ["normal", "exponential"])
@@ -100,9 +115,11 @@ def test_constraint_routing(
 ) -> None:
     """Options and constraint representation of every SciPy route.
 
-    Exact-Hessian trust-constr attempts (every shift path here) start at the
-    fixed initial barrier 1e-6 whatever ``tol`` (ADR 0012, Decision 1);
-    interaction trust-constr runs on BFGS and takes SciPy's default.
+    Exact-Hessian trust-constr attempts start at the fixed initial barrier
+    1e-6 whatever ``tol`` (ADR 0012, Decision 1). They are every shift path
+    here and, since ADR 0012 Decision 5, every interaction path without
+    support rows, whose ``hess`` is the closed form on F's mean-weight scale.
+    Interaction support-row designs run on BFGS with SciPy's default barrier.
     """
     sparse = _support_rows(solver, link, path)
     calls = []
@@ -114,8 +131,8 @@ def test_constraint_routing(
         expected = {"maxiter": 1000, "ftol" if solver == "slsqp" else "gtol": tol}
         if solver == "trust-constr":
             expected["xtol"] = tol
-        if solver == "trust-constr" and not path.startswith("interaction"):
-            assert kwargs["hess"] is not None
+        if solver == "trust-constr" and not (path.startswith("interaction") and sparse):
+            _assert_exact_hessian(fun, kwargs["hess"], x0)
             expected["initial_barrier_parameter"] = 1e-6
         elif solver == "trust-constr":
             assert kwargs.get("hess") is None
@@ -149,6 +166,49 @@ def test_constraint_routing(
     monkeypatch.setattr(opt, "minimize", inspect)
     _routing_fit(path, link, solver, tol=tol)
     assert len(calls) == 1
+
+
+@pytest.mark.filterwarnings("ignore:overflow encountered in exp:RuntimeWarning")
+@pytest.mark.parametrize("case", ["laplace", "undefined start"])
+def test_interaction_trust_constr_keeps_bfgs(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interaction trust-constr routes that stay on BFGS (ADR 0012, Decision 5).
+
+    Laplace fits keep BFGS: with ψ' = 0 off and on the kink, Newton's model
+    has no curvature in h. An attempt whose start NLL is undefined keeps
+    BFGS with SciPy's default options, as on the shift path; here the
+    minimum extreme value log-density overflows at the linear start.
+    """
+    seen: list[dict[str, Any]] = []
+
+    # SciPy's heterogeneous kwargs include callbacks, constraints and options.
+    def inspect(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
+        seen.append(kwargs)
+        return OptimizeResult(x=x0, success=True, status=1, nit=0, message="test")
+
+    monkeypatch.setattr(opt, "minimize", inspect)
+    if case == "laplace":
+        _routing_fit("interaction", "laplace", "trust-constr")
+    else:
+        # The injected endpoint is the undefined start, never a fit.
+        with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
+            opt.optimize(
+                InteractionBasis(
+                    BernsteinBasis(2, (0.0, 1.0)), BernsteinBasis(1, (-0.5, 0.5))
+                ),
+                np.linspace(0.1, 0.9, 6),
+                X=np.linspace(-0.5, 0.5, 6)[:, None],
+                offset=np.full(6, 800.0),
+                base_distribution="min_extreme_value",
+                config=opt.OptimizerConfig(
+                    solver="trust-constr", tol=1e-8, max_restarts=0, polish=False
+                ),
+            )
+    assert len(seen) == 1
+    assert seen[0]["method"] == "trust-constr"
+    assert seen[0].get("hess") is None
+    assert seen[0]["options"] == {"maxiter": 1000, "gtol": 1e-8, "xtol": 1e-8}
 
 
 @pytest.mark.parametrize("polish_outcome", ["accepted", "declined"])

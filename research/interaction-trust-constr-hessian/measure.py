@@ -9,10 +9,14 @@ on F's mean-weight scale that the eager ``hessian_`` and the polish use) and
 the shift path, an attempt whose start NLL is undefined keeps BFGS. Nothing
 else changes: SLSQP refinement, restarts, verification and ranking are the
 library's own. Route ``auglag`` is the default solver, as an F reference.
+Route ``library`` (#256) is trust-constr with no patch: on the implementation,
+the library's own routing, compared by ``compare_library.py`` with ``hess``
+(smooth bases) and ``bfgs`` (Laplace) of the measurement run.
 
 Run from the repository root (or a worktree with PYTHONPATH=<worktree>/src):
 
     VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 python measure.py --out results/grid.jsonl
+    VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 python measure.py --routes library --out results/library.jsonl
 """
 
 from __future__ import annotations
@@ -109,7 +113,7 @@ def _minimize(fun: Any, x0: Any, *args: Any, **kw: Any) -> Any:
     prob = CTX["problem"]
     if prob is None or method != "trust-constr":
         return _orig_minimize(fun, x0, *args, **kw)
-    rec: dict[str, Any] = {"event": "trust-constr", "hess": False}
+    rec: dict[str, Any] = {"event": "trust-constr", "hess": kw.get("hess") is not None}
     if ROUTE["name"] == "hess" and not CTX["nonneg"]:
         try:
             prob.fun(np.asarray(x0, dtype=np.float64))
@@ -358,6 +362,7 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--cells", default="all", help="comma list of oy:ox:n or 'all'")
     ap.add_argument("--dists", default=",".join(DISTS))
+    ap.add_argument("--routes", default="bfgs,hess,auglag", help="also: library (#256)")
     args = ap.parse_args()
     cells = (
         CELLS
@@ -369,7 +374,8 @@ def main() -> None:
     with out.open("a") as fh:
         fh.write(json.dumps({"env": env_info()}) + "\n")
         # Process warm-up, not recorded.
-        fit_one(case_data(3, 1, 250, False, False), "normal", "bfgs")
+        routes = args.routes.split(",")
+        fit_one(case_data(3, 1, 250, False, False), "normal", routes[0])
         for oy, ox, n in cells:
             for scaled in (False, True):
                 for weighted in (False, True):
@@ -379,7 +385,7 @@ def main() -> None:
                             "oy": oy, "ox": ox, "n": n, "m": (oy + 1) * (ox + 1),
                             "scaled": scaled, "weighted": weighted, "dist": dist,
                         }
-                        for route in ("bfgs", "hess", "auglag"):
+                        for route in routes:
                             rec = {**key, **fit_one(d, dist, route)}
                             fh.write(json.dumps(rec, default=str) + "\n")
                             fh.flush()

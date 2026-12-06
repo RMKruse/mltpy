@@ -3177,6 +3177,9 @@ def _optimize_interaction(
             nonneg_lower=nonneg_lower,
             verification_fn=verification,
             search=search,
+            # ADR 0012, Decision 5: ψ' = 0 off and on the kink gives Newton
+            # no curvature in h, so Laplace fits keep BFGS.
+            exact_hessian=dist.name != "laplace",
         )
 
     result.verification = verification(result.theta)
@@ -3282,6 +3285,7 @@ def _interaction_scipy(
     nonneg_lower: bool = False,
     verification_fn: Callable[[NDArray[np.float64]], Verification],
     search: _Search | None = None,
+    exact_hessian: bool = False,
 ) -> OptimizationResult:
     """SLSQP / trust-constr path for the interaction basis.
 
@@ -3290,6 +3294,12 @@ def _interaction_scipy(
     (Kronecker monotonicity, plus the exponential support rows whose
     right-hand side is ``−offset``) — SLSQP via a ``type='ineq'`` dict and
     trust-constr via a :class:`scipy.optimize.LinearConstraint`.
+
+    With ``exact_hessian`` (every base but Laplace), trust-constr attempts on
+    designs without support rows pass ``polish_problem.hess``, the closed-form
+    observed information on F's mean-weight scale, and start at the fixed
+    barrier ``_TRUST_CONSTR_BARRIER`` (ADR 0012, Decision 5). An attempt
+    whose start NLL is undefined keeps BFGS with SciPy's default options.
 
     trust-constr attempts on designs with exponential support rows get the
     active-set polish (``polish_problem``, ADR 0012) first, and the SLSQP
@@ -3322,22 +3332,38 @@ def _interaction_scipy(
             ]
 
     options = _scipy_options(config, sparse_jacobian=sparse_jacobian)
-    # No ``initial_barrier_parameter``: as on the shift path, the fixed barrier
-    # goes only with trust-constr's exact Hessian, and this path runs on BFGS.
-    # With BFGS a small barrier leaves exponential support rows infeasible
-    # (#204: NLL 183.5 instead of 3.2 on the audit's offset case). SciPy's
-    # default barrier leaves the support rows barrier-biased instead, which the
-    # active-set polish removes (ADR 0012). An exact Hessian here makes the
-    # Newton iterates leave the support, so support-row designs keep BFGS.
+    # As on the shift path, the fixed barrier goes only with trust-constr's
+    # exact Hessian (ADR 0012). Support-row designs keep BFGS and SciPy's
+    # default barrier: an exact Hessian makes the Newton iterates leave the
+    # support, and with BFGS a small barrier leaves the support rows
+    # infeasible (#204: NLL 183.5 instead of 3.2 on the audit's offset case).
+    # SciPy's default barrier leaves them barrier-biased instead, which the
+    # active-set polish removes. Laplace keeps BFGS too (Decision 5).
+    hess: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None
+    if config.solver == "trust-constr" and exact_hessian and not nonneg_lower:
+        hess = polish_problem.hess
+        options["initial_barrier_parameter"] = _TRUST_CONSTR_BARRIER
 
     def run(theta: NDArray[np.float64]) -> Any:
+        hess_try, options_try = hess, options
+        if hess_try is not None:
+            try:
+                true_nll(theta)
+            except InfeasibleParameterError:
+                # The finite penalty lets BFGS recover from an undefined NLL;
+                # the closed-form Hessian is undefined at this start too.
+                hess_try, options_try = (
+                    None,
+                    _scipy_options(config, sparse_jacobian=sparse_jacobian),
+                )
         result = minimize(
             obj,
             theta,
             method=config.solver,
             jac=True,
+            hess=hess_try,
             constraints=constraints,
-            options=options,
+            options=options_try,
         )
         if sparse_jacobian and config.polish:
             refined = _polish_scipy_attempt(

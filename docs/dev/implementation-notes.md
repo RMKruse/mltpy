@@ -302,11 +302,12 @@ updated estimates `λ − ρh(θ)` and `max(0, μ − ρg(θ))` that the residua
 stationarity term certifies. Those estimates are what the result reports.
 Inner `success=False` is counted, not fatal. An inner `LinAlgError` stops the
 run with its own message, and `_restart_loop` then sees an ordinary
-unconverged attempt. Interaction trust-constr runs on BFGS, so it takes no
-`initial_barrier_parameter`. The shift path sets it only alongside the exact
-Hessian; on BFGS a small barrier left the audit's exponential offset case
-infeasible. SciPy's default barrier leaves interaction support rows
-barrier-biased instead, which the active-set polish removes (ADR 0012).
+unconverged attempt. Both paths set `initial_barrier_parameter` only alongside
+trust-constr's exact Hessian. Interaction support-row designs run on BFGS, so
+they take SciPy's default barrier; on BFGS a small barrier left the audit's
+exponential offset case infeasible. SciPy's default barrier leaves interaction
+support rows barrier-biased instead, which the active-set polish removes
+(ADR 0012).
 
 The active-set polish (`mltpy._polish`, ADR 0008) runs inside every auglag
 attempt (#228), in the run function that `_restart_loop` calls (`run_attempt`
@@ -355,16 +356,25 @@ a negligible barrier nothing centres SciPy's slacks, which start at
 `F`'s domain and end with status 4. 1e-6 is the smallest tested barrier at
 which no frozen #210 start loses feasibility; it has no derivation. Exponential
 interval censoring retains BFGS because Newton steps at its `h(lower) = 0`
-support kink can stall at the initial θ. Interaction trust-constr also retains
-BFGS. The closed-form interaction Hessian (#118) serves the active-set polish
-and `vcov()`, not trust-constr. On designs with exponential support rows an
-exact Hessian makes the Newton iterates leave the support (ADR 0012, Decision
-4); on the other interaction designs #118 left trust-constr on BFGS without
-measuring an exact-Hessian route. The decision and
-before/after sweep are in `research/trust-constr-hessian/README.md`.
-An attempt starting at an undefined NLL also retains BFGS and its original
-barrier options, so the finite objective penalty can recover from, for example,
-a fixed parameter making the initial derivative zero.
+support kink can stall at the initial θ. The decision and before/after sweep
+are in `research/trust-constr-hessian/README.md`.
+
+Interaction trust-constr on a design without exponential support rows receives
+the closed-form `_hessian_interaction` (#118) as its objective Hessian, the
+same callable the active-set polish uses (`polish_problem.hess`, on `F`'s
+mean-weight scale), with the same fixed barrier (ADR 0012, Decision 5). On
+160 smooth-base configurations it matched BFGS on every verdict but one, which
+it won, agreed in verified `F` to 1.4e-10 and ran 1.9–3.5× faster
+(`research/interaction-trust-constr-hessian/`). Two interaction routes retain
+BFGS. On designs with exponential support rows an exact Hessian makes the
+Newton iterates leave the support (ADR 0012, Decision 4). On Laplace the
+closed form puts ψ' = 0 off and on the kink, so Newton's model has no
+curvature in `h`, and that route landed at a clearly worse `F`
+(`_optimize_interaction` passes `exact_hessian=False`).
+
+On both paths an attempt starting at an undefined NLL also retains BFGS and its
+original barrier options, so the finite objective penalty can recover from, for
+example, a fixed parameter making the initial derivative zero.
 
 When observation-wise exponential support rows are present, trust-constr uses
 CSR Jacobians for every constraint block and pins

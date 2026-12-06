@@ -140,9 +140,11 @@ __init__.py     sole public surface
   point competes under `_candidate_rank`, a tie keeps auglag's, and
   `OptimizationResult.solver` names the winner (ADR 0016).
 - **trust-constr barrier:** every attempt with the exact objective Hessian
-  starts at `initial_barrier_parameter = 1e-6` on `F`, whatever `tol`; BFGS
-  attempts (exponential interval censoring, interaction, an undefined start
-  NLL) keep SciPy's default (ADR 0012).
+  starts at `initial_barrier_parameter = 1e-6` on `F`, whatever `tol`. That
+  includes interaction fits without support rows, on `_hessian_interaction`.
+  BFGS attempts (exponential interval censoring, interaction support-row
+  designs, interaction Laplace, an undefined start NLL) keep SciPy's default
+  (ADR 0012).
 - **trust-constr polish:** fits with observation-wise exponential support
   rows polish each attempt whose point is usable, whatever its raw status,
   with the auglag polish on full θ (pins as equality rows) and its candidate
@@ -154,7 +156,8 @@ __init__.py     sole public surface
 - **`InteractionBasis`** supports exact data only; combined with scaling it is
   experimental. Its observed information is closed form over
   `[vec_C(Θ) | γ]` (`_hessian_interaction`, #118): the eager `hessian_`, the
-  active-set polish and `vcov()` use it; `_hessian_interaction_fd` is a test
+  active-set polish, trust-constr (no support rows, not Laplace) and `vcov()`
+  use it; `_hessian_interaction_fd` is a test
   reference only. On the Laplace kink `h = 0` it takes `ψ' = ψ = 0`, as the
   shift path does (R's `.mlt_hessian_exact` puts `c = -1` there).
 - **Truncated fits** (a positive-weight row with a finite truncation bound)

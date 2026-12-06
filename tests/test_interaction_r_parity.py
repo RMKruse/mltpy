@@ -41,6 +41,8 @@ from mltpy import (
 from mltpy.basis import BernsteinBasis
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
+# trust-constr runs on the closed-form Hessian here (ADR 0012, Decision 5).
+PARITY_SOLVERS = ["auglag", "trust-constr"]
 
 
 def _load_interaction_reference(label: str) -> dict[str, np.ndarray]:
@@ -113,20 +115,22 @@ def _fit_mltpy(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("solver", PARITY_SOLVERS)
 @pytest.mark.parametrize("label", ["normal", "logistic"])
-def test_theta_matches_R(label: str) -> None:
+def test_theta_matches_R(label: str, solver: str) -> None:
     data = _load_interaction_reference(label)
-    model = _fit_mltpy(label, data)
+    model = _fit_mltpy(label, data, solver=solver)
     p, q = 3, 3
     Theta_R = _theta_R_to_Theta(data["theta_R"], p, q)
     assert model.Theta_ is not None
     np.testing.assert_allclose(model.Theta_, Theta_R, rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize("solver", PARITY_SOLVERS)
 @pytest.mark.parametrize("label", ["normal", "logistic"])
-def test_loglik_matches_R(label: str) -> None:
+def test_loglik_matches_R(label: str, solver: str) -> None:
     data = _load_interaction_reference(label)
-    model = _fit_mltpy(label, data)
+    model = _fit_mltpy(label, data, solver=solver)
     # Compute log-likelihood from the fitted model: ll = Σ log(density(y_i | x_i))
     log_pdf = np.log(
         model.predict(data["y_train"], X_new=data["x_train"][:, None], what="density")
@@ -140,10 +144,11 @@ def test_loglik_matches_R(label: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("solver", PARITY_SOLVERS)
 @pytest.mark.parametrize("label", ["normal", "logistic"])
-def test_cdf_pdf_matches_R(label: str) -> None:
+def test_cdf_pdf_matches_R(label: str, solver: str) -> None:
     data = _load_interaction_reference(label)
-    model = _fit_mltpy(label, data)
+    model = _fit_mltpy(label, data, solver=solver)
 
     # R's expand.grid(y = y_grid, x = x_grid) yields rows with y varying
     # fastest: (y1, x1), (y2, x1), ..., (y_m, x1), (y1, x2), ...

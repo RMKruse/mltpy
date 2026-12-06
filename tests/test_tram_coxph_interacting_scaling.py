@@ -119,16 +119,24 @@ def mev_fits(mev_ref: dict[str, np.ndarray]) -> dict[str, Coxph]:
 
 
 class TestRParity:
+    @pytest.mark.parametrize("solver", list(_SOLVER_THETA_RTOL))
     def test_gamma_matches_r(
-        self, mev_fits: dict[str, Coxph], mev_ref: dict[str, np.ndarray]
+        self,
+        mev_fits: dict[str, Coxph],
+        mev_ref: dict[str, np.ndarray],
+        solver: str,
     ) -> None:
         gamma_r = np.atleast_1d(mev_ref["gamma"])
-        assert_allclose(mev_fits["auglag"].gamma_, gamma_r, rtol=1e-6, atol=1e-10)
+        assert_allclose(mev_fits[solver].gamma_, gamma_r, rtol=1e-6, atol=1e-10)
 
+    @pytest.mark.parametrize("solver", list(_SOLVER_THETA_RTOL))
     def test_loglik_matches_r(
-        self, mev_fits: dict[str, Coxph], mev_ref: dict[str, np.ndarray]
+        self,
+        mev_fits: dict[str, Coxph],
+        mev_ref: dict[str, np.ndarray],
+        solver: str,
     ) -> None:
-        result = mev_fits["auglag"].result_
+        result = mev_fits[solver].result_
         assert result is not None
         assert_allclose(
             result.log_likelihood, float(mev_ref["loglik"]), rtol=1e-6, atol=1e-10
