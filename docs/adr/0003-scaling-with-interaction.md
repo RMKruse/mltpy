@@ -219,6 +219,9 @@ information is already the accepted accuracy/effort trade-off for
 interaction models. Extending that same finite-difference Hessian to cover
 the appended `γ` columns is the path-consistent choice and needs **no**
 analytic `γ`-block derivation.
+*(Superseded: the finite-difference Hessian fails the independent oracle in
+the `γ` blocks, and the observed information becomes analytical. See the
+#127 amendment.)*
 
 Wald SEs on the interaction + scaling path inherit the same boundary
 caveat documented for all monotone-Bernstein models: when a `Θ` column sits
@@ -270,6 +273,8 @@ analogue). Following ADR 0002 Decision 5, the fixture writes the **raw**
 magnitude-aligned with R's), and the Python test asserts
 `np.allclose(model.gamma_, r.gamma)` plus a log-likelihood match. There is
 no `β` block to negate on the interaction path.
+*(Amended: R is not a reference for the scaled Hessian, `vcov()` or
+`confband()`. See the #127 amendment.)*
 
 **Secondary — internal consistency.** Three checks, none of which depend on
 R:
@@ -354,3 +359,67 @@ interaction models.
   (mltpy's `InteractionBasis` has never carried one; adding it would
   resurrect the `scale_shift` FALSE/TRUE distinction).
 - `scaling=` on `Polr` (unchanged from ADR 0002).
+
+---
+
+## Amendment (2026-12-06, [#127](https://github.com/RMKruse/mltpy/issues/127)) — analytical observed information and scaled inference
+
+Decisions 1–3, 5, 7 and 8 are unchanged. Decision 4 is superseded and
+Decision 6 is amended. Scaled interaction fits get the same `residuals()`
+and `confband()` coverage as unscaled ones.
+
+**Decision 4, superseded.** The observed information on the interaction
+path is computed in closed form over the whole `θ = [vec_C(Θ) | γ]`,
+including the `Θγ` and `γγ` blocks. This holds for every base distribution
+the path accepts (Decision 5 still rejects the exponential base).
+`_hessian_interaction_fd` remains only as a test reference. Reasons:
+
+- The finite-difference Hessian fails the independent oracle in the `γ`
+  blocks, not only in `ΘΘ`: `Θγ` fails 1,435 of 2,230 records and `γγ`
+  269 of 2,230, with ratios up to 82 at tail points
+  ([#183](https://github.com/RMKruse/mltpy/issues/183#issuecomment-6613617813),
+  finding F7). Scaled `vcov()` already ships on it.
+- Scoping the γ blocks out would leave two options. Either a known-failing
+  finite difference stays in production (CLAUDE.md allows finite
+  differences only as a test reference), or scaled `vcov()` raises, which
+  removes working functionality.
+- No new mathematics is needed. With `g = design · vec(Θ)` and
+  `f = exp(0.5 · x_s · γ)`, the scaled interaction `h = g · f` has the
+  shift-scaling structure `h_0 · f` of ADR 0002 Decision 4 (an analytic
+  `γ`-block Hessian) with `B` replaced by the design and no `β` block. The
+  normal-link closed form matches the oracle to 6.2e-13 (#183).
+
+**Decision 6, amended for scaled models.** R stays the primary reference for
+`γ`, the log-likelihood and score residuals. It is not a reference for:
+
+- **the Hessian and `vcov()`.** R `Hessian()` evaluates `optimHess` at the
+  fitted parameters and ignores `parm` (limitation R1 in #183). On the
+  probe below, R's scaled `vcov` is not even symmetric. The independent oracle
+  (`tests/_likelihood_oracle.py`) is the reference, at weight multipliers
+  1, 1e4 and 1e8. The existing `γ`-vcov parity test moves to it (finding
+  (v) of package P3,
+  [#176](https://github.com/RMKruse/mltpy/issues/176#issuecomment-6618225674)).
+  R stays the `vcov()` reference for unscaled interaction models.
+- **`confband()`.** R `confband()` refuses scaled stratified models (`'vcov'
+  is not a symmetric matrix`), and R `predict()` errors on them. Scaled
+  bands are checked internally: the estimate against mltpy's `predict()` and
+  a hand-computed `h = g · f`, and the pointwise SE against a
+  finite-difference Jacobian of `η(θ)`. The survivor band must also bracket
+  the prediction.
+
+R `residuals()` is a valid same-parameter reference on scaled models. It
+returns `−ψ` at the final scaled `h`, which an `estfun` identity confirms to
+1e-15. At the MLE these residuals do not sum to zero (about −2.07 on the
+probe, against −1.8e-4 unscaled), because the artificial intercept is added
+outside the scale factor. The zero-sum check therefore applies to unscaled
+fits only.
+
+**`confband()` propagates `γ`.** On scaled fits, the Jacobian of `η` gains
+the `γ` columns and `confband()` takes `X_scale`, exactly as on the shift
+path. A band that ignored `γ` would understate its width.
+
+Probe (R 4.6.1, mlt 1.8.4, tram 1.4.7):
+`research/scaled-interaction-scope/probe_stram.R`. Implementation:
+[Analytical Hessian for the InteractionBasis exact-data path](https://github.com/RMKruse/mltpy/issues/118),
+[residuals() on InteractionBasis models](https://github.com/RMKruse/mltpy/issues/119),
+[confband() on InteractionBasis models](https://github.com/RMKruse/mltpy/issues/121).
