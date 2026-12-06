@@ -105,9 +105,9 @@ Evaluated at mltpy's θ̂ on the ticket's witnesses (code `9488313`):
 | Witness | mltpy `vcov()` (`"active"`) | R `vcov()` |
 |---|---|---|
 | Truncated `features_27_s1`, as fit today: all three solvers verify θ̂ = (−4.164, −0.185 ×3, 4.411), and R's own fit lands at the same point; H positive definite | `inv(H)`, variances 1.259, 2.945, 4.470, 4.164, 2.642 | identical |
-| The same data at the ticket's shallow point (NLL/n −0.3027; H eigenvalues −16.5 and −2.41) | negative diagonal; `standard_errors()` raises | refuses |
+| The same data at the ticket's shallow point (NLL/n −0.3027; H eigenvalues −16.5 and −2.41) | negative diagonal; `standard_errors()` raises (since #253: `vcov()` refuses, see the #251 implementation record) | refuses |
 | Exponential, unscaled, every support row active | ridge: variance 142857 per basis coefficient, 1e6 per β | identical |
-| Exponential, scaled (H minimum eigenvalue −0.080) | ridge with negative diagonal; `standard_errors()` raises | refuses |
+| Exponential, scaled (H minimum eigenvalue −0.080) | ridge with negative diagonal; `standard_errors()` raises (since #253: `vcov()` refuses, see the #251 implementation record) | refuses |
 
 R's own fits of both exponential designs end at logLik −Inf.
 
@@ -207,6 +207,31 @@ is therefore blocked by
 The profile-seed limitation above is unchanged.
 
 Evidence: `research/sandwich-refusal/`.
+
+**Implementation record (2026-12-06, [#253](https://github.com/RMKruse/mltpy/issues/253)).**
+Decisions 7 and 8 are implemented in `model._vcov`, which builds the matrix
+through `_vcov_matrix` (the Decision 1–4 sequence, the #252 factored form and
+ADR 0010's embedding, unchanged) and raises if any diagonal entry is strictly
+negative. Every consumer goes through `_vcov`: `standard_errors()`, Wald
+`confint()`, the profile bracket seed, the tram and `Polr` `summary()`
+tables (which already printed their placeholder), `sandwich_vcov()`,
+`sandwich_se()`, `wald_test()` of both types and `confband()`. Decision 6's
+verified message and the unverified message moved from `_standard_errors`
+into the shared check, with their text unchanged, so the table rows above
+whose mltpy column reads "`standard_errors()` raises" now read "`vcov()`
+refuses". `confband()` no longer clips `Var(η)` at 0: no fit in the suite
+and no band in the #252 corpus (800 calls, 160 fits, every `what`) rounds
+`J V Jᵀ` below zero, so the clip has no case left. Mode by mode, the
+witnesses refuse where mltpy's matrix is R's: the shallow truncated point
+under `"active"` and `None` (`inv(H)`), while its `"auglag"` bordered form,
+which R never builds, is positive and returned; the scaled exponential
+vertex under `"active"` and `"auglag"` on all three solvers (R's ridge),
+while `None` keeps its singular-Hessian error. Every matrix `vcov()` returns
+is the one it returned before, and on the 160 fits of
+`research/sandwich-refusal/refusal_corpus.py` neither `"active"` nor
+`"auglag"` refuses. No existing test asserted a returned negative diagonal
+through `vcov()`; the test helper that reads the refused minimum now reads
+`_vcov_matrix`.
 
 ## Amendment (2026-12-06, [#252](https://github.com/RMKruse/mltpy/issues/252)) — the bordered form in factored evaluation
 

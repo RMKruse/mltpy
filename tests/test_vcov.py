@@ -1308,14 +1308,15 @@ def _non_pd_error(call: Any) -> tuple[str, list[warnings.WarningMessage]]:
     ]
 
 
-def _min_diag(model: MLT, regularize: str) -> float:
+def _min_diag(model: MLT, regularize: str | None) -> float:
+    """The minimum diagonal entry of the matrix ``vcov()`` refuses."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        return float(np.min(np.diag(model._vcov(regularize))))
+        return float(np.min(np.diag(model._vcov_matrix(regularize))))
 
 
 def _assert_verified_message(
-    text: str, model: MLT, regularize: str, refusal: str = R_REFUSAL
+    text: str, model: MLT, regularize: str | None, refusal: str = R_REFUSAL
 ) -> None:
     assert text.startswith(f"vcov(regularize={regularize!r}) has negative diagonal")
     assert f"(minimum {_min_diag(model, regularize):.6g})" in text
@@ -1501,6 +1502,156 @@ class TestVerifiedNonPositiveDefiniteError:
         with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
             se = model.standard_errors()
         assert np.all(np.isfinite(se))
+
+
+# ---------------------------------------------------------------------------
+# vcov() refuses where R's vcov.mlt refuses; every consumer inherits it
+# (ADR 0014, Decision 8, #251 / #253)
+# ---------------------------------------------------------------------------
+
+
+def _unit_row(model: MLT, j: int) -> np.ndarray:
+    R = np.zeros((1, model.theta_.size))
+    R[0, j] = 1.0
+    return R
+
+
+def _band(model: MLT) -> np.ndarray:
+    """``confband()`` on the witness's own covariate profile."""
+    lo, hi = model.basis.support
+    grid = np.linspace(lo, hi, 7)[1:-1]
+    if model.scaling is None:
+        return model.confband(grid, offset=np.full(grid.size, 0.3))
+    q_d = model.theta_.size - model.basis.order - 1 - model.scaling.shape[1]
+    return model.confband(
+        grid,
+        X=np.zeros(q_d),
+        X_scale=np.zeros(model.scaling.shape[1]),
+        offset=np.full(grid.size, 0.2),
+    )
+
+
+# Each consumer of the covariance, as a call on (model, regularize).
+_WITH_REGULARIZE: dict[str, Any] = {
+    "vcov": lambda m, r: m.vcov(regularize=r),
+    "se": lambda m, r: m.standard_errors(regularize=r),
+    "sandwich_vcov": lambda m, r: m.sandwich_vcov(regularize=r),
+    "sandwich_se": lambda m, r: m.sandwich_se(regularize=r),
+    "wald_information": lambda m, r: m.wald_test(_unit_row(m, 0), regularize=r),
+    "wald_sandwich": lambda m, r: m.wald_test(
+        _unit_row(m, 0), vcov="sandwich", regularize=r
+    ),
+}
+# Consumers without a ``regularize`` argument, which use "active".
+_ACTIVE_ONLY: dict[str, Any] = {
+    "confint_wald": lambda m, r: m.confint(),
+    "profile": lambda m, r: m.confint(type="profile", parm=[0]),
+    "confband": lambda m, r: _band(m),
+}
+
+
+def _consumer_cases(modes: tuple[str | None, ...]) -> list[Any]:
+    """``(call, regularize)`` for every consumer and mode it accepts."""
+    cases = [
+        pytest.param(call, mode, id=f"{name}-{mode}")
+        for name, call in _WITH_REGULARIZE.items()
+        for mode in modes
+    ]
+    return cases + [
+        pytest.param(call, "active", id=f"{name}-active")
+        for name, call in _ACTIVE_ONLY.items()
+    ]
+
+
+CONSUMERS = _consumer_cases(("active",))
+
+
+class TestConsumersInheritRefusal:
+    """At the two verified witnesses where R ``vcov.mlt`` stops with "Hessian
+    is not invertible", ``vcov()`` and every consumer raise the verified
+    message; before #253 the sandwich, the Wald tests and ``confband()``
+    returned values there (``research/sandwich-refusal/consumers.out``)."""
+
+    @pytest.mark.parametrize(("call", "regularize"), _consumer_cases(("active", None)))
+    def test_shallow_truncated_point(self, call: Any, regularize: str | None) -> None:
+        """R refuses (``trunc_vcov_shallow_refusal.txt``). Under ``"active"``
+        and ``None`` mltpy's matrix is R's ``solve(H)``, which has a negative
+        diagonal entry. ``"auglag"`` builds the bordered form instead, which
+        R never builds, and is positive here (#252)."""
+        assert _trunc_refusal() == R_REFUSAL
+        model = _trunc_shallow_fit()
+        assert model.result_ is not None and model.result_.converged
+        text, caught = _non_pd_error(lambda: call(model, regularize))
+        _assert_verified_message(text, model, regularize)
+        assert caught == []
+
+    def test_shallow_auglag_form_is_returned(self) -> None:
+        model = _trunc_shallow_fit()
+        V = model.vcov(regularize="auglag")
+        assert np.all(np.diag(V) > 0.0)
+        assert np.all(np.isfinite(model.sandwich_se(regularize="auglag")))
+
+    @pytest.mark.parametrize(
+        ("call", "regularize"), _consumer_cases(("active", "auglag"))
+    )
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_scaled_exponential_vertex(
+        self, solver: str, call: Any, regularize: str
+    ) -> None:
+        """R refuses; under MFCQ all three solvers verify the vertex."""
+        model = _exp_vertex_fit(solver, scaled=True)
+        assert model.result_ is not None and model.result_.converged
+        text, caught = _non_pd_error(lambda: call(model, regularize))
+        _assert_verified_message(text, model, regularize)
+        assert caught == []
+
+    @pytest.mark.filterwarnings("ignore:Hessian is not invertible:UserWarning")
+    @pytest.mark.parametrize("vcov", ["information", "sandwich"])
+    @pytest.mark.parametrize(
+        "witness",
+        [
+            pytest.param(lambda: _trunc_shallow_fit(), id="trunc-shallow"),
+            pytest.param(lambda: _exp_vertex_fit("auglag", True), id="exp-scaled"),
+        ],
+    )
+    def test_no_wald_statistic_on_any_coordinate(self, witness: Any, vcov: Any) -> None:
+        """The information Wald test returned W < 0 (−65.6 on the truncated
+        θ₄, −1411 on the scaled vertex's θ₆); now no coordinate is tested."""
+        model = witness()
+        for j in range(model.theta_.size):
+            with pytest.raises(RuntimeError, match="has negative diagonal entries"):
+                model.wald_test(_unit_row(model, j), vcov=vcov)
+
+    @pytest.mark.parametrize(("call", "regularize"), CONSUMERS)
+    def test_unverified_message_and_one_warning(
+        self, call: Any, regularize: str
+    ) -> None:
+        """Every consumer names the verdict, after its one ConvergenceWarning."""
+        model = _unverified_copy(_exp_vertex_fit("trust-constr", scaled=True))
+        text, caught = _non_pd_error(lambda: call(model, regularize))
+        assert text == (
+            OLD_NON_PD + "  theta_ is an unverified fit (verdict 'inconclusive': "
+            "rank), so it need not be a maximum."
+        )
+        assert len(caught) == 1
+
+    @pytest.mark.parametrize("regularize", ["active", "auglag"])
+    @pytest.mark.parametrize(
+        ("seed", "n", "order"), [(5, 50, 6), (11, 50, 6), (22, 50, 6), (7, 200, 3)]
+    )
+    def test_zero_variance_witnesses_are_not_refused(
+        self, seed: int, n: int, order: int, regularize: str
+    ) -> None:
+        """The #252 witnesses, where ``inv(K)`` rounded θ₀'s zero variance
+        negative, pass R's rule; their bands keep a non-negative variance."""
+        model = _exp_rounding_fit(seed, n, order)
+        se = model.standard_errors(regularize=regularize)
+        assert np.all(se >= 0.0)
+        assert np.all(np.isfinite(model.sandwich_se(regularize=regularize)))
+        grid = np.linspace(0.0, float(model.basis.support[1]), 51)
+        band = model.confband(grid, what="trafo")
+        assert np.all(np.isfinite(band))
+        assert np.all(band[:, 1] <= band[:, 0]) and np.all(band[:, 0] <= band[:, 2])
 
 
 # ---------------------------------------------------------------------------

@@ -29,3 +29,20 @@ Run on the #254 implementation (parent `4506389`).
   between 0 and 2.4e-31, the numbers of the #252 prototype `factored.py`.
   `exp_rounding.py` rerun on the same code reports 0 negative-diagonal fits
   in both modes.
+
+## The refusal in `vcov()` (#253)
+
+Run on the #253 implementation (parent `b840f42`).
+
+- `refusal_corpus.py` → `refusal_corpus.out`: the same 160 fits. Public
+  `vcov()` returns in `"active"` and `"auglag"` on all 160 (no refusal);
+  `None` raises its existing singular-Hessian error on all 160, as before.
+  `sandwich_se()` returns on all 160; `wald_test(np.eye(p))` raises "R V Rᵀ
+  is singular" where θ₀'s variance is 0, as before. `confband()` without the
+  `Var(η)` clip gives no non-finite band in 800 calls (every `what`, 201 grid
+  points), and the smallest `trafo` variance is exactly 0 (at y = 0, where
+  `B(0) = e₀`). During development the same run with an assertion on
+  `Var(η) < 0` inside `confband()`, and the full test suite, never fired.
+- `consumers.py` reads the matrix through `_vcov`, which now raises at both
+  witnesses; its findings are the regression tests in
+  `tests/test_vcov.py::TestConsumersInheritRefusal`.

@@ -138,8 +138,9 @@ def _vcov_mlt_ridge(H: NDArray[np.float64]) -> NDArray[np.float64]:
                 "along the singular direction are set by this ridge, not by "
                 "the data.",
                 UserWarning,
-                # _vcov_mlt_ridge ← _vcov_of ← _vcov ← vcov ← caller
-                stacklevel=5,
+                # _vcov_mlt_ridge ← _vcov_of ← _vcov_matrix ← _vcov ← vcov
+                # ← caller
+                stacklevel=6,
             )
             return cast(NDArray[np.float64], np.linalg.inv(H_ridge))
     raise RuntimeError(
@@ -2150,15 +2151,21 @@ class ConditionalTransformationModel:
         RuntimeError
             If the (free block of the) Hessian is singular and
             ``regularize=None``; if R's ridge fallback is singular at both
-            steps ("Hessian is not invertible"); or if ``hessian_`` is
-            unexpectedly missing after fitting.
+            steps ("Hessian is not invertible"); if ``hessian_`` is
+            unexpectedly missing after fitting; or, in every ``regularize``
+            mode, if the matrix has a strictly negative diagonal entry, where
+            R ``mlt::vcov.mlt`` stops with "Hessian is not invertible" (see
+            Notes). On a verified fit the message gives the minimum diagonal
+            entry and ``regularize`` and cites R; on an unverified fit it
+            names the verdict and reason of its final certificate. Inspect
+            :attr:`hessian_` to diagnose the refusal.
 
         Warns
         -----
         ConvergenceWarning
             Once per call on an unverified fit (``result_.converged`` is
             ``False``), naming the verdict and reason of its final
-            certificate. The returned matrix is unchanged.
+            certificate, before any refusal. A returned matrix is unchanged.
         UserWarning
             "Hessian is not invertible, an approximation is used" when R's
             ridge fallback is returned.
@@ -2218,13 +2225,41 @@ class ConditionalTransformationModel:
         ``mlt``'s ``vcov()`` with ``fixed =``, which covers the free
         coefficients only; the zero rows keep the shape aligned with
         :attr:`theta_`, an intentional difference from R.
+
+        **R's refusal** (ADR 0014, Decision 8).  After the sequence above and
+        the embedding of fixed coefficients, ``vcov()`` raises if any diagonal
+        entry of the whole matrix is strictly negative, as R
+        ``mlt::vcov.mlt`` stops with "Hessian is not invertible".  There is
+        no tolerance and no eigenvalue test: like R, an indefinite matrix with
+        a non-negative diagonal is returned.  The exactly zero rows of fixed
+        coefficients pass.  :meth:`standard_errors`, :meth:`confint`,
+        :meth:`sandwich_vcov`, :meth:`sandwich_se`, :meth:`wald_test` and
+        :meth:`confband` all build on this matrix and inherit the refusal;
+        :attr:`hessian_` stays available, as ``Hessian()`` does in R.
         """
         self._check_is_fitted()
         self._warn_if_unverified("vcov")
         return self._vcov(regularize)
 
     def _vcov(self, regularize: str | None) -> NDArray[np.float64]:
-        """:meth:`vcov` without the unverified-fit warning, for internal callers."""
+        """:meth:`vcov` without the unverified-fit warning, for internal callers.
+
+        The single path every covariance consumer takes, so each inherits R's
+        refusal (ADR 0014, Decision 8): a strictly negative diagonal entry
+        anywhere in the returned matrix raises ``RuntimeError``.
+        """
+        V = self._vcov_matrix(regularize)
+        diag = np.diag(V)
+        if np.any(diag < 0.0):
+            raise RuntimeError(self._non_pd_message(regularize, float(np.min(diag))))
+        return V
+
+    def _vcov_matrix(self, regularize: str | None) -> NDArray[np.float64]:
+        """The ADR 0014 sequence and ADR 0010 embedding, before R's refusal.
+
+        Only :meth:`_vcov` calls this; every consumer goes through
+        :meth:`_vcov` so that none can skip the refusal.
+        """
         self._check_is_fitted()
         if self.hessian_ is None:
             raise RuntimeError(
@@ -2581,8 +2616,8 @@ class ConditionalTransformationModel:
             If called before :meth:`fit`.
         RuntimeError
             Propagated from :meth:`vcov` if the Hessian is singular and
-            ``regularize=None``, or if ``vcov()`` has negative diagonal
-            entries (the Hessian is not positive definite). On a verified
+            ``regularize=None``, or where :meth:`vcov` refuses a negative
+            diagonal entry (R's rule, ADR 0014, Decision 8). On a verified
             fit the latter message gives the minimum diagonal entry and
             ``regularize``, states that :attr:`theta_` is held by its active
             constraints rather than by curvature, and that R
@@ -2602,27 +2637,12 @@ class ConditionalTransformationModel:
         return self._standard_errors(regularize)
 
     def _standard_errors(self, regularize: str | None) -> NDArray[np.float64]:
-        """:meth:`standard_errors` without the unverified-fit warning."""
-        diag = np.diag(self._vcov(regularize))
-        if np.any(diag < 0):
-            if self._is_verified():
-                raise RuntimeError(
-                    self._verified_non_pd_message(regularize, float(np.min(diag)))
-                )
-            msg = (
-                "vcov() contains negative diagonal entries — the Hessian "
-                "matrix is not positive definite.  The model may not be "
-                "identified or the optimisation may have stalled at a "
-                "saddle point."
-            )
-            detail = self._unverified_detail()
-            if detail is not None:
-                msg += (
-                    f"  theta_ is an unverified fit ({detail}), so it need not "
-                    "be a maximum."
-                )
-            raise RuntimeError(msg)
-        return cast(NDArray[np.float64], np.sqrt(diag))
+        """:meth:`standard_errors` without the unverified-fit warning.
+
+        :meth:`_vcov` has refused any negative diagonal entry, so the square
+        root is real.
+        """
+        return cast(NDArray[np.float64], np.sqrt(np.diag(self._vcov(regularize))))
 
     def _is_verified(self) -> bool:
         """Whether :attr:`theta_` passed the library gate (``converged``)."""
@@ -2641,6 +2661,28 @@ class ConditionalTransformationModel:
         return any(
             np.size(gate.get("active", ())) > 0 for gate in per_threshold.values()
         )
+
+    def _non_pd_message(self, regularize: str | None, minimum: float) -> str:
+        """R's refusal of a covariance with a negative diagonal entry.
+
+        Verified fits get :meth:`_verified_non_pd_message` (ADR 0014, Decision
+        6); any other fit names the verdict and reason of its certificate.
+        """
+        if self._is_verified():
+            return self._verified_non_pd_message(regularize, minimum)
+        msg = (
+            "vcov() contains negative diagonal entries — the Hessian "
+            "matrix is not positive definite.  The model may not be "
+            "identified or the optimisation may have stalled at a "
+            "saddle point."
+        )
+        detail = self._unverified_detail()
+        if detail is not None:
+            msg += (
+                f"  theta_ is an unverified fit ({detail}), so it need not "
+                "be a maximum."
+            )
+        return msg
 
     def _verified_non_pd_message(self, regularize: str | None, minimum: float) -> str:
         """The negative-diagonal refusal on a verified fit (ADR 0014, Decision 6).
@@ -2708,7 +2750,10 @@ class ConditionalTransformationModel:
         ValueError
             If *regularize* is not ``'active'`` or ``None``.
         RuntimeError
-            If the Hessian is singular and ``regularize=None``.
+            If the Hessian is singular and ``regularize=None``, or where
+            :meth:`vcov` refuses the bread for a negative diagonal entry
+            (R's rule, ADR 0014, Decision 8), with :meth:`vcov`'s message.
+            R refuses there too: ``bread.mlt`` is ``vcov()`` times ``n``.
 
         Warns
         -----
@@ -2750,8 +2795,11 @@ class ConditionalTransformationModel:
         NotFittedError
             If called before :meth:`fit`.
         RuntimeError
-            Propagated from :meth:`sandwich_vcov` on singular Hessians, or if
-            the sandwich variance matrix has negative diagonal entries. That
+            Propagated from :meth:`sandwich_vcov` on singular Hessians or
+            where :meth:`vcov` refuses the bread for a negative diagonal
+            entry (R's rule, ADR 0014, Decision 8), with :meth:`vcov`'s
+            message; or if the sandwich variance matrix of a bread that
+            passes has negative diagonal entries. That
             matrix is positive semidefinite in exact arithmetic, so on a
             verified fit the message attributes them to rounding in the
             bread; on an unverified fit it names the verdict and reason of
@@ -2854,7 +2902,9 @@ class ConditionalTransformationModel:
             the message names the row and those coefficients.
         RuntimeError
             If ``R V R^T`` is singular (the restriction is degenerate or
-            collinear).
+            collinear), or where :meth:`vcov` refuses ``V`` (or the bread of
+            the sandwich) for a negative diagonal entry (R's rule, ADR 0014,
+            Decision 8), with :meth:`vcov`'s message.
 
         Warns
         -----
@@ -3069,7 +3119,10 @@ class ConditionalTransformationModel:
             outside ``[0, len(theta_))``, or ``type`` is not one of
             ``{"wald", "profile"}``.
         RuntimeError
-            Propagated from :meth:`vcov` on singular Hessians (Wald), or
+            Propagated from :meth:`vcov` on singular Hessians or where it
+            refuses a negative diagonal entry (R's rule, ADR 0014, Decision
+            8), for Wald intervals and for the profile bracket seed alike,
+            before any refit; or
             from the profile-CI bracket search / inner-fit failure when
             an explicit ``parm`` was provided (profile).  Under
             ``parm=None`` the same failures become
@@ -3638,8 +3691,9 @@ class ConditionalTransformationModel:
             or the shape/presence of ``X`` / ``X_scale`` is inconsistent
             with the fitted model.
         RuntimeError
-            Propagated from :meth:`vcov` on singular Hessians, or if the
-            fitted basis violates monotonicity at a grid point
+            Propagated from :meth:`vcov` on singular Hessians or where it
+            refuses a negative diagonal entry (R's rule, ADR 0014, Decision
+            8), or if the fitted basis violates monotonicity at a grid point
             (``h'(y) ≤ 0``), which would make the ``density``/``hazard``
             linear predictor ill-defined.
 
@@ -3836,9 +3890,10 @@ class ConditionalTransformationModel:
             else:  # hazard
                 eta = _log_tail_weight(h, dist, survival=True) + np.log(hp)
 
-        # Var(η_i) = J_i · V · J_i^T, vectorised across grid points.
+        # Var(η_i) = J_i · V · J_i^T, vectorised across grid points.  Not
+        # clipped: V has passed R's rule in _vcov (ADR 0014, Decision 8), and
+        # no fit in the suite or the #252 corpus rounds J V Jᵀ below zero.
         var_eta = np.einsum("ij,jk,ik->i", J, V, J)
-        var_eta = np.maximum(var_eta, 0.0)
         se_eta = np.sqrt(var_eta)
 
         z = float(norm.ppf(0.5 * (1.0 + level)))

@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **`vcov()` refuses where R's `vcov.mlt` refuses, and every consumer
+  inherits it** (ADR 0014, Decision 8). `vcov()` returned a matrix with a
+  negative diagonal entry, and only `standard_errors()` (with Wald
+  `confint()` and the profile seed) refused it. At the two verified points
+  where R stops with "Hessian is not invertible" (the shallow truncated
+  point, the scaled exponential vertex), `sandwich_vcov()`, `sandwich_se()`
+  and the sandwich Wald test returned finite values, the information Wald
+  test returned W < 0 with p = 1 (−65.6, −1411), and `confband()` returned
+  zero-width bands. `vcov()` now raises `RuntimeError` in every
+  `regularize` mode when any diagonal entry of the returned matrix is
+  strictly negative, with no tolerance; `sandwich_vcov()`, `sandwich_se()`,
+  `wald_test()` of both types and `confband()` raise with it, with the
+  existing verified and unverified messages. `confband()` no longer clips
+  `Var(η)` at 0. Every matrix `vcov()` returns is unchanged, and none of the
+  160 unconditional exponential fits of the #252 corpus is refused. A
+  matrix with a negative diagonal is still reachable as `hessian_`. (#253)
+
 - **The bordered active-set covariance cannot round a zero variance
   negative** (ADR 0014, #252 amendment). Where `vcov()` uses the bordered
   form, a coordinate held by its active rows (θ₀ under the exponential

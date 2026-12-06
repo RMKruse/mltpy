@@ -169,7 +169,13 @@ __init__.py     sole public surface
   with R's warning; never a pseudoinverse (ADR 0014). An accepted bordered
   matrix `K` is evaluated as `F Fᵀ`, `F = Z C⁻ᵀ` (`Z` the null space of the
   active rows from a full QR, `ZᵀHZ = C Cᵀ`), so a zero variance never rounds
-  negative; an indefinite `ZᵀHZ` keeps `inv(K)[:n, :n]`.
+  negative; an indefinite `ZᵀHZ` keeps `inv(K)[:n, :n]`. `vcov()` then
+  refuses (`RuntimeError`), in every `regularize` mode, any strictly
+  negative diagonal entry of the returned matrix, as R `vcov.mlt` does: no
+  tolerance, no eigenvalue test, fixed rows (exactly 0) pass. The check
+  lives in `_vcov`, which every consumer (SEs, Wald and profile seed,
+  sandwich, `wald_test`, `confband`) goes through; no library code reads
+  `_vcov_matrix` directly.
 - **Fixed coefficients** (set by `lower`, `upper` or `fixed_params`, plus
   any basis coefficient squeezed between two equal ones, Decision 9;
   `optimizer._parameter_pins` is the single source) are not estimated
