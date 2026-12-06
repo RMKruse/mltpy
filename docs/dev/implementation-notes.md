@@ -49,7 +49,28 @@ Only verified convergence ends failure retries early. Raw success, including an
 inconclusive rank or Laplace-kink certificate, consumes the remaining attempts.
 The budgets are unchanged. If none verifies, the best finite, feasible point is
 returned with `converged=False`; if none is usable, `RuntimeError` names the
-attempt count and last failure. There is no fallback fitted solution.
+attempt count and last failure. There is no fallback fitted solution. The
+raise is the private subclass `_NoUsableCandidate`, so the solver fallback
+below can catch it without catching any other `RuntimeError`.
+
+**auglag's trust-constr fallback** (ADR 0016, #248). An auglag fit on the
+shift path with a *walled row* (`_walled_fit`: exponential base, not an
+`OrdinalBasis`, and a positive-weight interval-censored or left-censored row)
+falls back to trust-constr when its whole restart loop has no verified
+candidate or no usable one, unless `OptimizerConfig.solver_fallback=False`.
+Such a row's likelihood is `−inf` (R's `pexp`, #164) or undefined once
+`h(u|x) ≤ 0`, which at high order lies only about 1e-4 (in `h`) past the
+support rows of the linear start. PHR keeps the rows soft, so the first trial
+of the inner L-BFGS-B lands there and its line search stalls at the start
+(`nit=0`, `ABNORMAL`). `_optimize` then calls itself with
+`solver="trust-constr", solver_fallback=False` on the resolved config: the
+fallback is the direct trust-constr fit, bit for bit under an integer seed.
+`_solver_fallback` ranks the two points with `_candidate_rank` (a tie keeps
+auglag's) and sets `OptimizationResult.solver`, `search` (auglag's records),
+`fallback_search` (trust-constr's) and a `solver_message` that names both.
+Every other fit sets `solver = config.solver` (`None` when every coefficient
+is fixed) and is otherwise unchanged. Profile refits go through `_optimize`
+and get the same rule.
 
 Exploration starts (#208, contract: decisions 3–8 of #184) are drawn before the
 solver path runs, in `_optimize` (shift) and `_optimize_interaction`, from a
@@ -656,7 +677,10 @@ both-finite block (likelihood, gradient, Hessian, scores, truncation), so no
 kernel changes. Within `1e-7` of the boundary the weight keeps its
 feasible-side value. Without that, SLSQP iterates sitting on an active support
 row to round-off saw the kink at `h_l = 0` and stopped early. Exact rows,
-right-censored rows and `DistOps` keep the `−h` extension.
+right-censored rows and `DistOps` keep the `−h` extension. The `−inf` value
+is a wall just past the support rows that auglag's inner L-BFGS-B cannot
+cross back from; walled auglag fits that end unverified fall back to
+trust-constr (ADR 0016, see Solver dispatch).
 
 ### Shift basis, no scaling (#160)
 

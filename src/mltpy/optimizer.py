@@ -263,6 +263,19 @@ class OptimizerConfig:
         ``1`` reproduces the single-start fit exactly. ``"auto"`` (default)
         is ``5`` for truncated fits and ``1`` otherwise. A fit is truncated
         when some row with positive weight has a finite truncation bound.
+    solver_fallback:
+        If ``True`` (default), an auglag fit with a walled row falls back to
+        trust-constr when auglag's whole search (exploration starts and
+        failure retries) yields no verified candidate (ADR 0016). A walled row
+        is a positive-weight interval-censored or left-censored row of an
+        exponential fit on the shift basis (not an
+        :class:`~mltpy.basis.OrdinalBasis`): its likelihood is ``−inf`` or
+        undefined just past the support rows, where auglag's inner solver can
+        stall at its start. The fallback is the fit ``solver="trust-constr"``
+        would run with this config, and its point competes with auglag's
+        under the restart ranking. :attr:`OptimizationResult.solver` names
+        the solver of the returned point. ``False`` measures auglag alone.
+        Other solvers and fits ignore it.
 
     Notes
     -----
@@ -305,6 +318,7 @@ class OptimizerConfig:
     polish: bool = True
     fixed_params: dict[int, float] | None = None
     search_budget: int | Literal["auto"] = "auto"
+    solver_fallback: bool = True
 
 
 StartStatus = Literal["verified", "unverified", "unusable", "failed", "not run"]
@@ -657,7 +671,18 @@ class OptimizationResult:
         :class:`SearchDiagnostics` for the exploration starts: the start set,
         each start's outcome and original NLL, and the gap between the
         best-known solution and the runner-up. Together with ``random_seed``
-        it replays the search.
+        it replays the search. After a solver fallback these are still the
+        configured solver's (auglag's) starts.
+    solver:
+        The solver that produced ``theta``: ``config.solver``, or
+        ``"trust-constr"`` when the solver fallback of ADR 0016 supplied the
+        returned point. The solver-specific fields above (``n_iter``,
+        ``n_restarts``, ``raw_status``, the auglag multipliers, …) are that
+        solver's. ``None`` when every coefficient is fixed and no solver ran.
+    fallback_search:
+        :class:`SearchDiagnostics` of the trust-constr fallback's starts
+        (ADR 0016) when it ran, whichever solver's point was returned;
+        ``None`` when it did not run.
     """
 
     theta: NDArray[np.float64]
@@ -678,6 +703,8 @@ class OptimizationResult:
     raw_status: int | None = None
     verification: Verification | None = field(default=None, repr=False)
     search: SearchDiagnostics | None = field(default=None, repr=False)
+    solver: Literal["auglag", "slsqp", "trust-constr"] | None = None
+    fallback_search: SearchDiagnostics | None = field(default=None, repr=False)
 
 
 def _verify_point(
@@ -723,6 +750,15 @@ def _verify_point(
             ),
         }
     return evidence
+
+
+class _NoUsableCandidate(RuntimeError):
+    """A search ended without a usable candidate (see :func:`_restart_loop`).
+
+    A ``RuntimeError``, as before, so callers that catch the explicit failure
+    still do; the subclass lets the solver fallback of ADR 0016 catch it
+    without catching any other ``RuntimeError``.
+    """
 
 
 def _candidate_rank(nll: float, evidence: Verification) -> tuple[int, float]:
@@ -1460,6 +1496,46 @@ def _validate_search_budget(budget: object) -> None:
         )
 
 
+def _validate_solver_fallback(value: object) -> None:
+    """Require a ``bool`` for ``OptimizerConfig.solver_fallback``.
+
+    Raises
+    ------
+    TypeError
+        If ``value`` is not a ``bool`` (``numpy.bool_`` included).
+    """
+    if not isinstance(value, bool | np.bool_):
+        raise TypeError(
+            "OptimizerConfig.solver_fallback must be a bool (True or False); "
+            f"got {type(value).__name__} {value!r}."
+        )
+
+
+def _walled_fit(
+    basis: object,
+    y: NDArray[np.float64] | CensoredData,
+    weights: NDArray[np.float64] | None,
+    base_distribution: str,
+) -> bool:
+    """Whether a shift-path fit has a walled row (ADR 0016, Decision 2).
+
+    A walled row is a positive-weight both-finite interval-censored or
+    left-censored row of an exponential fit. Its likelihood is ``−inf``
+    (``log F(h_u)`` with ``F(h) = 0`` for ``h ≤ 0``, R's ``pexp``) or
+    undefined once ``h(u|x) ≤ 0``, which can lie just past the support rows
+    ``h(a|x_i) ≥ −offset_i``; exact and right-censored rows extend smoothly
+    there. :class:`~mltpy.basis.OrdinalBasis` fits are excluded.
+    """
+    if base_distribution != "exponential" or isinstance(basis, OrdinalBasis):
+        return False
+    if not isinstance(y, CensoredData):
+        return False
+    walled = y.is_interval_censored_mask | y.is_left_censored_mask
+    if weights is not None:
+        walled &= np.asarray(weights) > 0.0
+    return bool(walled.any())
+
+
 def _validate_random_state(random_state: object) -> None:
     """Reject strings other than ``"auto"`` for ``random_state``.
 
@@ -1906,7 +1982,7 @@ def _restart_loop(
         attempted = budget - sum(r[2] == "not run" for r in search.records)
         not_run = budget - attempted
         skipped = f" ({not_run} exploration starts not run)" if not_run else ""
-        raise RuntimeError(
+        raise _NoUsableCandidate(
             f"{label}: no finite, feasible candidate after "
             f"{attempted + n_restarts_used} optimisation attempts{skipped}. "
             f"Last failure: {last_failure}"
@@ -1970,6 +2046,68 @@ def _evaluate_all_fixed(
         verification=evidence,
         search=search.diagnostics(),
     )
+
+
+def _solver_fallback(
+    auglag: OptimizationResult | None,
+    auglag_error: _NoUsableCandidate | None,
+    auglag_search: SearchDiagnostics,
+    run_fallback: Callable[[], OptimizationResult],
+) -> OptimizationResult:
+    """Run the trust-constr fallback of ADR 0016 and select the returned point.
+
+    ``auglag`` is auglag's finalised, unverified result, or ``None`` when its
+    search had no usable candidate (``auglag_error``). The fallback's result
+    competes with it under :func:`_candidate_rank`: a better rank wins, and a
+    tie keeps auglag's point. The winner's diagnostics are returned with
+    ``search`` set to auglag's search, ``fallback_search`` to the fallback's,
+    ``solver`` to the winner and a ``solver_message`` naming both solvers.
+
+    Raises
+    ------
+    RuntimeError
+        If neither auglag nor the fallback has a usable candidate; chained
+        from the fallback's failure.
+    """
+    try:
+        fallback = run_fallback()
+    except _NoUsableCandidate as exc:
+        if auglag is None:
+            raise RuntimeError(
+                "optimizer.py: no usable candidate from auglag or from its "
+                f"trust-constr fallback (ADR 0016). auglag: {auglag_error} "
+                f"trust-constr: {exc}"
+            ) from exc
+        auglag.solver_message = (
+            f"{auglag.solver_message} The trust-constr fallback (ADR 0016) found "
+            f"no usable candidate: {exc}"
+        )
+        return auglag
+
+    if auglag is None:
+        why = f"no usable candidate: {auglag_error}"
+    else:
+        evidence = auglag.verification or {}
+        why = f"{evidence.get('verdict')}: {auglag.solver_message}"
+        rank_auglag = _candidate_rank(-auglag.log_likelihood, evidence)
+        rank_fallback = _candidate_rank(
+            -fallback.log_likelihood, fallback.verification or {}
+        )
+        if not rank_fallback < rank_auglag:
+            auglag.fallback_search = fallback.search
+            auglag.solver_message = (
+                f"{auglag.solver_message} The trust-constr fallback (ADR 0016) "
+                f"did not do better: {fallback.solver_message}"
+            )
+            return auglag
+    fallback.fallback_search = fallback.search
+    fallback.search = auglag_search
+    fallback.solver = "trust-constr"
+    fallback.solver_message = (
+        f"auglag found no verified candidate ({why}); trust-constr fallback "
+        f"(ADR 0016): {fallback.solver_message}"
+    )
+    return fallback
 
 
 def optimize(
@@ -2112,6 +2250,7 @@ def _optimize(
         config = OptimizerConfig()
     _validate_search_budget(config.search_budget)
     _validate_random_state(config.random_state)
+    _validate_solver_fallback(config.solver_fallback)
     # ADR 0007: a truncated fit searches K = 5 starts with a fixed seed.
     config, random_seed = _resolve_search(config, _is_truncated_fit(y, weights))
 
@@ -2164,6 +2303,7 @@ def _optimize(
             nonneg_lower=base_distribution == "exponential",
         )
         result.random_seed = random_seed
+        result.solver = config.solver
         return result
 
     # ADR 0005 Decision 2 — under scaling the exponential support rule
@@ -2361,25 +2501,70 @@ def _optimize(
     )
 
     if config.solver == "auglag":
-        result = _optimize_auglag(
-            basis=basis,
-            y=y,
-            X=X,
-            censoring=censoring,
-            config=config,
-            dist=dist,
-            base_distribution=base_distribution,
-            weights=weights,
-            offset=offset,
-            n_params=n_params,
-            total_params=total_params,
-            nonneg_lower=nonneg_lower,
-            support_floor=support_floor,
-            rng=rng,
-            theta_init=theta_init,
-            scaling=scaling,
-            verification_fn=verification,
-            search=search,
+        # ADR 0016: a walled fit whose auglag search verifies nothing, or
+        # yields no usable candidate, falls back to trust-constr.
+        fallback = config.solver_fallback and _walled_fit(
+            basis, y, weights, base_distribution
+        )
+
+        def trust_constr_fit() -> OptimizationResult:
+            # The fit solver="trust-constr" runs with this resolved config:
+            # same start, K, seed and failure retries (Decision 3).
+            return _optimize(
+                basis,
+                y,
+                X,
+                censoring,
+                replace(config, solver="trust-constr", solver_fallback=False),
+                base_distribution,
+                weights,
+                offset,
+                scaling,
+                theta_start=theta_start,
+            )
+
+        try:
+            result = _optimize_auglag(
+                basis=basis,
+                y=y,
+                X=X,
+                censoring=censoring,
+                config=config,
+                dist=dist,
+                base_distribution=base_distribution,
+                weights=weights,
+                offset=offset,
+                n_params=n_params,
+                total_params=total_params,
+                nonneg_lower=nonneg_lower,
+                support_floor=support_floor,
+                rng=rng,
+                theta_init=theta_init,
+                scaling=scaling,
+                verification_fn=verification,
+                search=search,
+            )
+        except _NoUsableCandidate as exc:
+            if not fallback:
+                raise
+            return _solver_fallback(
+                None,
+                exc,
+                search.diagnostics(),
+                trust_constr_fit,
+            )
+        result.random_seed = random_seed
+        result.verification = verification(result.theta)
+        result.converged = result.verification["verdict"] == "verified"
+        result.search = search.diagnostics()
+        result.solver = "auglag"
+        if not fallback or result.converged:
+            return result
+        return _solver_fallback(
+            result,
+            None,
+            result.search,
+            trust_constr_fit,
         )
     else:
         result = _optimize_scipy(
@@ -2409,6 +2594,7 @@ def _optimize(
     result.verification = verification(result.theta)
     result.converged = result.verification["verdict"] == "verified"
     result.search = search.diagnostics()
+    result.solver = config.solver
     return result
 
 

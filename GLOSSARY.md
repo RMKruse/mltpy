@@ -57,6 +57,15 @@ selected; a finite trial penalty never makes a point usable. When a fit has no
 usable candidate it fails explicitly rather than returning a fallback.
 _Avoid_: Valid fallback
 
+**Solver fallback**:
+A second solver run after the configured solver's whole search yields no
+verified candidate. Its candidate competes with the first solver's under the
+usual ranking. Today only auglag has one: trust-constr, on exponential
+shift-path fits with a walled row (a positive-weight interval or
+left-censored row, whose likelihood ends just past the support rows). A
+solver fallback is a whole fit by another solver, never a fallback point.
+_Avoid_: Fallback (alone), solver switch
+
 **Unverified fit**:
 A returned fit without verified first-order convergence: its final certificate
 is rejected or inconclusive, but it is a usable candidate. A fit with no usable

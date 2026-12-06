@@ -60,6 +60,7 @@ observations. The methodology is described in Hothorn, Kneib & Bühlmann
    adr/0013-truncated-data-driven-start
    adr/0014-singular-hessian-r-ridge
    adr/0015-mfcq-library-gate
+   adr/0016-trust-constr-fallback-walled-exponential
 
 .. toctree::
    :maxdepth: 1

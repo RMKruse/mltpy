@@ -917,7 +917,10 @@ and 2.3·10⁻⁶ relative short, outside `rtol = 1e-6`, so none of the 6 was a
 usable fit before or after. Exact and right-censored data on the same designs converge.
 The kink of every `(0, t_1]` row coincides with its support row, and PHR's
 inner L-BFGS-B crosses it; the scale-only box does not. This is left to a
-follow-up.
+follow-up. *(#248: the same wall stalls auglag at its start on high-order
+interval designs. [ADR 0016](0016-trust-constr-fallback-walled-exponential.md)
+answers it with a trust-constr fallback for walled auglag fits that end
+unverified; the `pexp` value is unchanged.)*
 
 **Validation.** `tests/test_exponential_interval_support.py`:
 

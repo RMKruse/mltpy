@@ -1183,7 +1183,9 @@ def test_profile_no_usable_candidate_raises_under_explicit_parm(
         model.confint(level=0.95, type="profile", parm=[1])
     assert NO_CANDIDATE in str(excinfo.value)
     cause = excinfo.value.__cause__
-    assert type(cause) is RuntimeError
+    # The optimiser's explicit failure: a RuntimeError (its private
+    # _NoUsableCandidate subclass on the restart-loop path, ADR 0016).
+    assert isinstance(cause, RuntimeError)
     assert NO_CANDIDATE in str(cause)
 
 
@@ -1199,7 +1201,7 @@ def test_profile_loglik_at_chains_optimiser_runtime_error(monkeypatch):
         model._profile_loglik_at(1, v)
     assert excinfo.value.j == 1
     original = excinfo.value.__cause__
-    assert type(original) is RuntimeError
+    assert isinstance(original, RuntimeError)
     assert NO_CANDIDATE in str(original)
     assert str(original) in excinfo.value.diagnostic
     assert f"theta[1]={v:.6g}" in excinfo.value.diagnostic

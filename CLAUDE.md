@@ -132,6 +132,13 @@ __init__.py     sole public surface
   a candidate, which competes with the attempt's raw point under the restart
   ranking. That candidate is what the failure-retry stop test, the ranking and
   the search records judge; nothing is polished after selection.
+- **auglag solver fallback:** an auglag fit on the shift path with a walled
+  row (exponential base, not `OrdinalBasis`, a positive-weight interval or
+  left-censored row) whose search yields no verified candidate, or no
+  usable one, falls back to trust-constr, unless `solver_fallback=False`.
+  The fallback is the direct trust-constr fit on the resolved config; its
+  point competes under `_candidate_rank`, a tie keeps auglag's, and
+  `OptimizationResult.solver` names the winner (ADR 0016).
 - **trust-constr barrier:** every attempt with the exact objective Hessian
   starts at `initial_barrier_parameter = 1e-6` on `F`, whatever `tol`; BFGS
   attempts (exponential interval censoring, interaction, an undefined start
@@ -180,13 +187,14 @@ __init__.py     sole public surface
 
 ## Where the detail lives
 
-- `docs/adr/0001`–`0015`: interaction basis, scaling, scaling × interaction,
+- `docs/adr/0001`–`0016`: interaction basis, scaling, scaling × interaction,
   auglag stall, exponential support rule, objective translation invariance,
   truncated search default, auglag active-set polish, convex KKT certificate
   for test-side acceptance, fixed-coefficient inference, MFCQ certificate for
   test-side acceptance, trust-constr initial barrier and active-set polish,
   data-driven start for truncated fits, singular Hessians and R's ridge, MFCQ
-  in the library gate.
+  in the library gate, trust-constr fallback for walled exponential auglag
+  fits.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API, the exponential per-path map and
   test-side acceptance (strict verdict, convex KKT certificate and MFCQ

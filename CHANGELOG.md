@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **auglag falls back to trust-constr on walled exponential fits** (ADR 0016).
+  An exponential fit with interval-censored or left-censored rows can stall
+  auglag at its start: at high Bernstein order the interval likelihood is
+  `−inf` (R's `pexp`) only about 1e-4 (in `h`) past the support rows, and the
+  first trial of auglag's inner L-BFGS-B lands there. On 24 of the 432
+  designs of #211's grid (orders 10 and 20), auglag returned `converged=False`
+  up to 1.12 mean NLL above the MLE. When such a fit's auglag search yields no
+  verified candidate, or no usable one, `optimize()` now runs the fit
+  `solver="trust-constr"` would run with the same config, and the better point
+  under the restart ranking is returned. All 24 designs are now verified at
+  trust-constr's point (bit for bit, under an integer seed), in at most 9.1 s.
+  The other 408 designs, and every fit in the test suite, never run the
+  fallback; their results are unchanged. New fields:
+  `OptimizerConfig.solver_fallback` (default `True`; `False` measures auglag
+  alone), `OptimizationResult.solver` (the solver of the returned point,
+  `None` when every coefficient is fixed) and
+  `OptimizationResult.fallback_search` (trust-constr's search records). The
+  message names both solvers; no new warning. Profile refits follow the same
+  rule. (#248)
+
 - **auglag fits are polished on their active set** (ADR 0008). The old polish
   ran trust-ncg only on interior fits and stopped at SciPy's `gtol = 1e-4`.
   Every auglag fit is now polished by null-space Newton on its active rows: the
