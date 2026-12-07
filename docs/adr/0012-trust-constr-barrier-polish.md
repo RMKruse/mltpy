@@ -336,6 +336,49 @@ verified at auglag's F.
 
 **Implementation:** [trust-constr fits without support rows get the active-set polish where the SLSQP refinement does not run](https://github.com/RMKruse/mltpy/issues/263).
 
+**Implementation record (2026-12-07, [#263](https://github.com/RMKruse/mltpy/issues/263)).**
+Decision 6 is implemented as measured in `rule_c.patch`.
+
+- **Code.**
+  - `_refinement_skips(result, constraints, config)` is the SLSQP
+    refinement's skip rule: `polish` off, a raw failure, no `max_iter`
+    budget left, or more than 1000 constraint rows. `_scipy_polish` and
+    both polish triggers use it, so they cannot drift apart.
+  - `_optimize_scipy` builds the polish problem for every trust-constr fit.
+    `_run` polishes an attempt when it has support rows (`sparse_jacobian`)
+    or when `_refinement_skips` holds. `run` in `_interaction_scipy` follows
+    the same rule.
+  - Everything else is unchanged: SLSQP-solver fits, auglag, support-row
+    fits, the barrier and Hessian routing, restarts, the gate and the
+    ranking.
+- **Rerun** (`research/trust-constr-polish-widening/`, at `c2b711d` plus
+  this change, `rerun_compare.py`).
+  - The corpus (302 designs), the grid (192 configurations) and the witness
+    (8 seeds) reproduce `results/*_rule_c.jsonl` in every recorded field but
+    wall-clock time: θ, F, the library verdict, per-attempt events and the
+    checker record.
+  - For the 6 contract probes, the traceback is compared from its innermost
+    library frame, because each tree sat in a different directory.
+  - `results/rerun_*_impl.txt`.
+- **Tests.**
+  - The witness (seed 20261031) verifies on trust-constr at `random_state=0`,
+    checker-accepted, at auglag's log-likelihood to `rtol=1e-10`
+    (`test_maxiter_attempts_are_polished_to_auglag_likelihood`). On the
+    parent commit it is `rejected`.
+  - `test_polish_runs_where_the_refinement_does_not` covers every SciPy
+    routing design: normal, Laplace and exponential; both solvers; a
+    successful, `maxiter` or budget-exhausted attempt; and an accepted or
+    declined polish. 92 of its 360 cases fail on the parent, exactly the
+    trust-constr cases without support rows on a skipped attempt.
+  - `test_refinement_skips_above_1000_rows` pins the row cap.
+- **Suite verdicts** (`suite_verdicts.py`, parent against change):
+  - 7,511 passed and 36 skipped, with no R-parity tolerance changed. On the
+    parent, exactly the 94 new tests fail.
+  - Apart from the new witness test, no library or checker verdict moves.
+    The two Hypothesis tests whose example counts differ stay all
+    `verified`.
+  - `results/suite_*_impl*.txt`.
+
 ## Amendment (2026-12-07, [#259](https://github.com/RMKruse/mltpy/issues/259)) — Laplace shift fits keep the exact Hessian
 
 Decided with RMKruse on 2026-12-07. Decision 5 put Laplace interaction fits on

@@ -194,6 +194,19 @@ polish can stall, where a fresh SLSQP solve on at most 1000 rows still
 converges. Above 1000 rows the fallback is skipped as before, which is where
 the polish matters.
 
+trust-constr fits without support rows, shift or interaction and Laplace
+included, run the same polish on exactly the attempts the SLSQP refinement
+does not refine (ADR 0012, Decision 6): a raw failure such as `maxiter`, no
+`max_iter` budget left, or more than 1000 constraint rows.
+`_refinement_skips` is that predicate, shared with `_scipy_polish` so the two
+cannot drift apart. `_optimize_scipy` therefore builds the polish problem for
+every trust-constr fit. An attempt the refinement does refine is not
+polished, because the refinement already finishes the point there and the
+polish would only add its Hessian and Newton steps (×1.8–2.1 median cost on
+shift fits at n = 10⁴, #258). When the polish proposes no accepted candidate,
+`_scipy_polish` still runs but returns the raw point. On #255's witness every
+attempt stops on `maxiter`, so the polish is what verifies the fit.
+
 For every attempt and polish, `_convergence.py` verifies the
 actual returned point independently of backend status. It recomputes the
 original, unpenalised NLL and analytical gradient, using `gradient / W` for

@@ -1,0 +1,23 @@
+('after', 'chk', 'accepted') 346
+('after', 'chk', 'inconclusive') 228
+('after', 'chk', 'rejected') 104
+('after', 'lib', 'inconclusive') 132
+('after', 'lib', 'rejected') 2412
+('after', 'lib', 'verified') 27947
+('before', 'chk', 'accepted') 345
+('before', 'chk', 'inconclusive') 228
+('before', 'chk', 'rejected') 104
+('before', 'lib', 'inconclusive') 132
+('before', 'lib', 'rejected') 2416
+('before', 'lib', 'verified') 27950
+
+3 tests whose verdict multiset differs:
+- tests/test_model.py::test_cdf_is_monotone_hypothesis (call)
+    before {('lib', 'verified'): 68}
+    after  {('lib', 'verified'): 64}
+- tests/test_optimizer_interaction_trust_constr.py::test_maxiter_attempts_are_polished_to_auglag_likelihood (call)
+    before {('lib', 'rejected'): 5, ('lib', 'verified'): 4}
+    after  {('lib', 'rejected'): 1, ('lib', 'verified'): 7, ('chk', 'accepted'): 1}
+- tests/test_tram.py::test_boxcox_fitted_transformation_monotone (call)
+    before {('lib', 'verified'): 60}
+    after  {('lib', 'verified'): 58}

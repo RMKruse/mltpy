@@ -150,7 +150,11 @@ __init__.py     sole public surface
   with the auglag polish on full θ (pins as equality rows) and its candidate
   rule. When it proposes no accepted candidate, the SLSQP refinement
   (≤ 1000 rows) is the fallback; every other SciPy fit keeps that
-  refinement. Interaction support-row designs stay on BFGS (ADR 0012).
+  refinement. trust-constr fits without support rows (Laplace included)
+  also get the polish, but only on attempts the refinement skips: a raw
+  failure, no `max_iter` budget left, or more than 1000 rows
+  (`_refinement_skips`, shared with `_scipy_polish`). Interaction
+  support-row designs stay on BFGS (ADR 0012).
 - **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is

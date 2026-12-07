@@ -152,7 +152,9 @@ The method, the candidate rule and its allowance are unchanged. As amended on
 2026-12-01 (#238, ADR 0012's amendment), the polish runs first there and the
 SLSQP refinement remains its fallback when the polish proposes no accepted
 candidate. The candidate rule is one function, `_polish_competes`, for both
-solvers.
+solvers. Since ADR 0012's Decision 6 (2026-12-07, #258), trust-constr fits
+without support rows also get the polish, on the attempts the SLSQP
+refinement does not refine.
 
 ## Amendment (2026-11-22, [#228](https://github.com/RMKruse/mltpy/issues/228))
 

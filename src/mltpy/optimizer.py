@@ -205,7 +205,11 @@ class OptimizerConfig:
         budget. Accept only a finite, feasible result with non-increasing
         original NLL. Iterations include rejected refinements; messages
         retain both solver stages on acceptance. Fits with more than 1000
-        constraint rows skip the dense refinement.
+        constraint rows skip the dense refinement. On trust-constr fits
+        without support rows, an attempt this refinement skips (a raw
+        failure such as ``maxiter``, no budget left, or more than 1000
+        rows) gets the active-set polish instead, under the same candidate
+        rule; an attempt it refines is not polished (ADR 0012, Decision 6).
     fixed_params:
         Optional ``{index: value}`` mapping that pins arbitrary entries of
         the full parameter vector ``[theta_b | beta | gamma]`` at the given
@@ -1027,21 +1031,20 @@ def _scipy_options(
     return options
 
 
-def _scipy_polish(
-    result: Any,
-    obj: Callable[[NDArray[np.float64]], Any],
-    true_nll: Callable[[NDArray[np.float64]], float],
-    constraints: Any,
-    config: OptimizerConfig,
-    jac: bool | None,
-    verification_fn: Callable[[NDArray[np.float64]], Verification],
-) -> Any:
-    """SLSQP refinement within the original attempt's remaining budget."""
+def _refinement_skips(result: Any, constraints: Any, config: OptimizerConfig) -> bool:
+    """Whether :func:`_scipy_polish` leaves this attempt unrefined.
+
+    The SLSQP refinement skips an attempt when ``config.polish`` is off, on
+    a raw failure (such as ``maxiter``), when no ``max_iter`` budget is
+    left, and above 1000 constraint rows. This is the single source for
+    that rule: on trust-constr fits without support rows the active-set
+    polish runs on exactly these attempts (ADR 0012, Decision 6), so the
+    two cannot drift apart.
+    """
     if not (config.polish and result.success):
-        return result
-    remaining = config.max_iter - int(result.nit)
-    if remaining <= 0:
-        return result
+        return True
+    if config.max_iter - int(result.nit) <= 0:
+        return True
     # shortcut: cap dense polishing at 1000 rows; use sparse polishing above that.
     n_rows = sum(
         np.size(c["fun"](result.x))
@@ -1051,8 +1054,25 @@ def _scipy_polish(
         else np.size(c.fun(result.x))
         for c in constraints
     )
-    if n_rows > 1000:
+    return bool(n_rows > 1000)
+
+
+def _scipy_polish(
+    result: Any,
+    obj: Callable[[NDArray[np.float64]], Any],
+    true_nll: Callable[[NDArray[np.float64]], float],
+    constraints: Any,
+    config: OptimizerConfig,
+    jac: bool | None,
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
+) -> Any:
+    """SLSQP refinement within the original attempt's remaining budget.
+
+    Returns ``result`` unrefined wherever :func:`_refinement_skips` holds.
+    """
+    if _refinement_skips(result, constraints, config):
         return result
+    remaining = config.max_iter - int(result.nit)
     try:
         before = true_nll(result.x)
         if not np.isfinite(before):
@@ -1151,7 +1171,10 @@ def _polish_scipy_attempt(
     When it proposes no accepted candidate it returns ``result`` itself, and
     the caller falls back to the SLSQP refinement (ADR 0012, amended): from a
     point whose rows all sit well off their boundary the local Newton polish
-    can stall where a fresh SLSQP solve still converges.
+    can stall where a fresh SLSQP solve still converges. On trust-constr
+    fits without support rows the callers run it only on the attempts
+    :func:`_refinement_skips` names (Decision 6), where that fallback
+    returns the raw point.
 
     ``problem`` is ADR 0008's polish problem in full-θ coordinates, with
     ``fixed_params`` pins (which the SciPy route eliminates) as equality rows;
@@ -3112,9 +3135,13 @@ def _optimize_scipy(
             options=options_try,
         )
         refined = result
-        if polish_problem is not None:
+        if polish_problem is not None and (
+            sparse_jacobian or _refinement_skips(result, constraints_used, config)
+        ):
             # ADR 0012: support-row trust-constr attempts get the active-set
-            # polish first, on full θ with the pins as equality rows.
+            # polish first, on full θ with the pins as equality rows. Without
+            # support rows it runs only where the SLSQP refinement would not
+            # refine the attempt (Decision 6).
             refined = _polish_scipy_attempt(
                 result,
                 polish_problem,
@@ -3127,8 +3154,10 @@ def _optimize_scipy(
             )
         if refined is not result:
             return refined
-        # Every other fit, and a support-row attempt whose polish proposed no
-        # accepted candidate (ADR 0012, amended), gets the SLSQP refinement.
+        # Every other attempt, and one whose polish proposed no accepted
+        # candidate (ADR 0012, amended), gets the SLSQP refinement; on an
+        # attempt the polish ran on without support rows it returns the raw
+        # point.
         return _scipy_polish(
             result,
             obj_used,
@@ -3156,11 +3185,12 @@ def _optimize_scipy(
         # Inverse of ``_full_theta`` on the free coordinates.
         return theta if free_idx is None else theta[free_idx]
 
+    # ADR 0012: every trust-constr fit may polish (Decisions 2 and 6).
     polish_problem = (
         _shift_polish_problem(
             basis, y, X, censoring, dist, obj_weights, offset, scaling, cm
         )
-        if sparse_jacobian and config.polish
+        if solver == "trust-constr" and config.polish
         else None
     )
 
@@ -3359,8 +3389,9 @@ def _optimize_interaction(
         return float(value), np.asarray(grad, dtype=np.float64)
 
     # ADR 0008's polish problem: auglag polishes every attempt, trust-constr
-    # the attempts of support-row designs (ADR 0012). The Hessian is the
-    # closed-form observed information (#118).
+    # every attempt of a support-row design and, without support rows, the
+    # attempts the SLSQP refinement does not refine (ADR 0012, Decision 6).
+    # The Hessian is the closed-form observed information (#118).
     polish_problem = PolishProblem(
         fun=polish_fun, hess=hess, A=cm.A_ineq, b=cm.b_ineq, C=cm.C_eq, d=cm.d_eq
     )
@@ -3559,7 +3590,10 @@ def _interaction_scipy(
 
     trust-constr attempts on designs with exponential support rows get the
     active-set polish (``polish_problem``, ADR 0012) first, and the SLSQP
-    refinement only when the polish proposes no accepted candidate;
+    refinement only when the polish proposes no accepted candidate. On
+    designs without support rows the polish runs only on the attempts the
+    SLSQP refinement does not refine (:func:`_refinement_skips`: a raw
+    failure, no ``max_iter`` budget left, more than 1000 rows; Decision 6).
     ``obj_scale`` is the total weight ``W`` of the polish's allowance.
     """
     A_ineq = cm.A_ineq
@@ -3621,7 +3655,13 @@ def _interaction_scipy(
             constraints=constraints,
             options=options_try,
         )
-        if sparse_jacobian and config.polish:
+        if (
+            config.solver == "trust-constr"
+            and config.polish
+            and (sparse_jacobian or _refinement_skips(result, constraints, config))
+        ):
+            # Support-row attempts polish first; without support rows the
+            # polish runs only where the refinement would not (Decision 6).
             refined = _polish_scipy_attempt(
                 result,
                 polish_problem,
@@ -3632,8 +3672,10 @@ def _interaction_scipy(
             )
             if refined is not result:
                 return refined
-        # Every other fit, and a support-row attempt whose polish proposed no
-        # accepted candidate (ADR 0012, amended), gets the SLSQP refinement.
+        # Every other attempt, and one whose polish proposed no accepted
+        # candidate (ADR 0012, amended), gets the SLSQP refinement; on an
+        # attempt the polish ran on without support rows it returns the raw
+        # point.
         return _scipy_polish(
             result, obj, true_nll, constraints, config, True, verification_fn
         )

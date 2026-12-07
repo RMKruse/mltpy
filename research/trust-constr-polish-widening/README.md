@@ -122,6 +122,26 @@ Decided with RMKruse on 2026-12-07: rule (c), with Laplace inside the rule.
 This is ADR 0012's third amendment, and "SLSQP refinement" is added to
 `GLOSSARY.md`.
 
+## Implementation rerun (#263)
+
+The implementation (`_refinement_skips`, on `c2b711d`) was rerun with the
+same commands and the same environment. `rerun_compare.py` pairs each record
+with its `results/*_rule_c.jsonl` record. It checks every field but
+`time_s`; contract-probe tracebacks are compared from their innermost library
+frame.
+
+- **Corpus, grid and witness**: 0 differences out of 302, 192 and 16
+  records (`results/rerun_*_impl.txt`; raw records in `results/*_impl.jsonl`).
+- **Suite**: 7,511 passed and 36 skipped (`results/suite_impl.txt`). On the
+  parent, exactly the 94 new tests fail (`results/suite_impl_parent.txt`).
+- **Verdicts**: no library or checker verdict moves outside the new witness
+  test (`results/suite_verdicts_impl.txt`). The two Hypothesis tests whose
+  example counts differ are run-to-run noise.
+
+```sh
+python research/trust-constr-polish-widening/rerun_compare.py results/corpus_rule_c.jsonl results/corpus_impl.jsonl
+```
+
 ## Reproduce
 
 From the repository root (in a worktree, `PYTHONPATH=<worktree>/src`). Build
@@ -144,6 +164,7 @@ python research/trust-constr-polish-widening/compare.py corpus results/corpus_ba
 | `corpus.py` | Shift corpus runner: library verdict, checker `accept`, per-attempt polish and refinement events, timing |
 | `witness.py` | #255 witness under 8 data seeds, trust-constr and auglag |
 | `compare.py` | The four criteria per scope (control, in scope, Laplace) |
+| `rerun_compare.py` | #263: implementation rerun against the rule (c) records, field by field |
 | `rule_a.patch`, `rule_c.patch` | The two measured rules against `43862f2` |
 | `results/*.jsonl` | Raw records per tree |
 | `results/compare_*.txt` | Criteria reports |

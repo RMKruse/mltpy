@@ -227,8 +227,9 @@ def test_refinement_routing(
     Support-row trust-constr attempts run the active-set polish first, on full
     θ with every pin as an equality row and the scaled support rows as the
     nonlinear block. Only when it proposes no accepted candidate does the
-    SLSQP refinement run. Every other route runs the SLSQP refinement and
-    never the active-set polish.
+    SLSQP refinement run. Every other route runs the SLSQP refinement on
+    this successful attempt and never the active-set polish (Decision 6
+    polishes only attempts the refinement skips; see the next test).
     """
     support = _support_rows(solver, link, path)
     methods: list[str] = []
@@ -259,6 +260,81 @@ def test_refinement_routing(
         assert (problem.nonlinear is not None) == path.startswith("scaled")
         pins = {int(np.flatnonzero(row)[0]) for row in problem.C}
         assert pins == ({0, 3} if path.endswith("pinned") else {0})
+
+
+@pytest.mark.parametrize("polish_outcome", ["accepted", "declined"])
+@pytest.mark.parametrize("exit_", ["success", "maxiter", "no budget"])
+@pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
+@pytest.mark.parametrize("link", ["normal", "laplace", "exponential"])
+@pytest.mark.parametrize("path", ROUTES)
+def test_polish_runs_where_the_refinement_does_not(
+    polish_outcome: str,
+    exit_: str,
+    solver: str,
+    link: str,
+    path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR 0012, Decision 6: the polish covers the attempts SLSQP skips.
+
+    On trust-constr fits without support rows (Laplace included) an attempt
+    is polished exactly when the SLSQP refinement would not refine it: a raw
+    failure (``maxiter``) or no ``max_iter`` budget left. A successful
+    attempt with budget left is refined and not polished. Support-row
+    attempts are polished whatever their exit, and SLSQP-solver attempts
+    never. The refinement runs only on a successful attempt with budget
+    left whose polish, if any, proposed no accepted candidate.
+    """
+    support = _support_rows(solver, link, path)
+    skips = exit_ != "success"
+    attempts: list[str] = []
+    refinements: list[str] = []
+    problems: list[Any] = []
+
+    def inspect(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
+        if kwargs["method"] == "slsqp" and attempts:
+            refinements.append("slsqp")
+        else:
+            attempts.append(kwargs["method"])
+        return OptimizeResult(
+            x=x0.copy(),
+            success=exit_ != "maxiter",
+            status=0 if exit_ == "maxiter" else 1,
+            nit=1000 if skips else 0,
+            message="routing test",
+        )
+
+    def polish(result: OptimizeResult, problem: Any, **kwargs: Any) -> Any:
+        problems.append(problem)
+        if polish_outcome == "declined":
+            return result
+        return OptimizeResult({**result, "message": "polished"})
+
+    monkeypatch.setattr(opt, "minimize", inspect)
+    monkeypatch.setattr(opt, "_polish_scipy_attempt", polish)
+    _routing_fit(path, link, solver, polish=True)
+    assert set(attempts) == {solver}
+    polished = solver == "trust-constr" and (support or skips)
+    assert len(problems) == (len(attempts) if polished else 0)
+    refined = not skips and not (polished and polish_outcome == "accepted")
+    assert len(refinements) == (len(attempts) if refined else 0)
+    if polished and not path.startswith("interaction"):
+        pins = {int(np.flatnonzero(row)[0]) for row in problems[0].C}
+        assert pins == ({0, 3} if path.endswith("pinned") else {0})
+
+
+def test_refinement_skips_above_1000_rows() -> None:
+    """The row cap of the SLSQP refinement, shared with the polish trigger."""
+    config = opt.OptimizerConfig()
+    result = OptimizeResult(x=np.zeros(2), success=True, nit=0)
+    rows = [
+        LinearConstraint(np.ones((600, 2)), lb=0.0),
+        {"type": "ineq", "fun": lambda t: np.zeros(400)},
+    ]
+    assert not opt._refinement_skips(result, rows, config)
+    rows.append(LinearConstraint(np.ones((1, 2)), lb=0.0))
+    assert opt._refinement_skips(result, rows, config)
+    assert opt._refinement_skips(result, [], opt.OptimizerConfig(polish=False))
 
 
 def test_sparse_options_survive_undefined_start(
