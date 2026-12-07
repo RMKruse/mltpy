@@ -136,7 +136,9 @@ A Laplace fit with at least one positive-weight exact row, so its likelihood
 has `|h|` kinks and its point can lie on `h = 0`, where no first-order check
 applies. Censored and truncated Laplace terms are continuously differentiable,
 so a censored-only Laplace fit is not a kink fit. A kink fit is judged by its
-objective against other routes, not by verification alone.
+objective against other routes, not by verification alone: a verified point
+can be a smooth stationary point above a lower point on the kink, even one the
+same search found (ADR 0008, amendment of 2026-12-07).
 _Avoid_: Laplace fit (when meaning only those with exact rows), nonsmooth fit
 
 **Inconclusive solution validity**:

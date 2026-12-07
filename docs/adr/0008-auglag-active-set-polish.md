@@ -206,3 +206,39 @@ change:
 The truncated witness of the Consequences section, whose usable start lies in
 a nearly flat valley, still offers no polish from that start. At the K = 5
 default, other starts now verify the shallow basin.
+
+## Amendment (2026-12-07, [#267](https://github.com/RMKruse/mltpy/issues/267)) — the ranking on Laplace kink fits
+
+Decided with RMKruse. The restart ranking and the candidate rule
+(`_candidate_rank`, `_polish_competes`) stay as they are on *Laplace kink
+fits* (`GLOSSARY.md`): every `verified` candidate ranks above every finite,
+feasible, unverified one, and F decides within a class. No code changes.
+
+**Evidence** (`research/laplace-kink-ranking/`, at `16beb92`; #265's 154 kink
+designs, all three solvers at library defaults, every ranked candidate logged).
+This run is discovery evidence only.
+
+- On 32 truncated kink fits (auglag 6, SLSQP 10, trust-constr 16), the
+  returned point is `verified` while the same search held a feasible point
+  5.7e-4 to 0.14 per unit weight lower. It never happens on the 105
+  untruncated designs, scaled or not.
+- Of the 30 lower points captured, 25 lie on the kink: 1–3 positive-weight
+  exact rows within 1e-8 of `h = 0`. Every returned point is at least 0.32
+  from it.
+- The library calls 29 of the 32 lower points `rejected`:
+  `laplace_differentiable` sees a kink only within summation roundoff, so a
+  point at `|h| ≈ 1e-11` fails the smooth gate.
+
+**Why not rank by F first.** On those 32 fits the ranking would return a point
+the library calls `rejected` instead of a verified one. A kink point never ends
+the failure retries, so the stop test would still run them all. The defect is
+that a kink point has no first-order certificate. A nonsmooth (Clarke
+stationarity) certificate would let such a point verify, and the unchanged
+ranking would then compare it by F against the smooth verified point. That
+certificate starts test-side, as ADR 0009 and 0011 did: [Can a
+Clarke-stationarity certificate accept Laplace kink
+points?](https://github.com/RMKruse/mltpy/issues/268). It also settles the
+`rejected` label on near-kink points.
+
+**Consequence.** Until then, a truncated kink fit can return a verified point
+above a lower kink point it already found, on every solver, with no warning.
