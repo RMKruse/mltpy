@@ -4032,3 +4032,43 @@ writeLines(paste(sprintf("%.17g", sup_ih), collapse = " "),
 .write_interaction_hessian("Logistic", "logistic")
 .write_interaction_hessian("MinExtrVal", "min_extreme_value")
 .write_interaction_hessian("Normal", "normal_weighted", weights = w_ih)
+
+# ---------------------------------------------------------------------------
+# Forced coefficients (issue #262, ADR 0010 Decision 10): mlt(fixed=)
+# ---------------------------------------------------------------------------
+# On an exponential fit the support row h(a) >= 0 is theta_b[0] >= 0. With
+# Bs2(y) = 0 fixed, monotonicity gives theta_b[0] <= 0 too, so the pin forces
+# Bs1(y) = 0. mltpy treats it as a fixed coefficient and pins it, so the fit
+# with fixed_params={1: 0.0} is the fit with Bs1(y) = Bs2(y) = 0, df 2. That
+# written-out fit is the reference. R's .Exponential() carries no support
+# row (see the exponential block above); with Bs1 and Bs2 written out the
+# remaining monotonicity row Bs3(y) >= 0 keeps h >= 0.
+#
+# Data: the #257 support-floor witness, 40 exponential(1) draws from NumPy
+# (seed 0), written by reference/write_forced_coef_data.py. Bernstein order 3
+# on support (0, max(y) + 0.1), Exponential.
+#
+# Writes (17 significant digits):
+#   forced_coef_theta.txt  - coef(fit), all 4 coefficients
+#   forced_coef_loglik.txt - logLik, its df and AIC, one per line
+.forced_coef_path <- function(stem) {
+  file.path(out_dir, sprintf("forced_coef_%s.txt", stem))
+}
+y_fo <- scan(.forced_coef_path("y"), quiet = TRUE)
+stopifnot(length(y_fo) == 40L)
+b_fo <- Bernstein_basis(numeric_var("y", support = c(0, max(y_fo) + 0.1)),
+                        order = 3, ui = "increasing")
+m_fo <- ctm(b_fo, todistr = "Exponential")
+fit_fo <- mlt(m_fo, data = data.frame(y = y_fo),
+              fixed = c("Bs1(y)" = 0, "Bs2(y)" = 0),
+              optim = mltoptim(abstol = 1e-12, reltol = 1e-12))
+ll_fo <- logLik(fit_fo)
+stopifnot(fit_fo$convergence == 0, attr(ll_fo, "df") == 2L,
+          all(coef(fit_fo)[3:4] > 0))
+writeLines(sprintf("%.17g", coef(fit_fo)), con = .forced_coef_path("theta"))
+writeLines(sprintf("%.17g", c(as.numeric(ll_fo), attr(ll_fo, "df"),
+                              AIC(fit_fo))),
+           con = .forced_coef_path("loglik"))
+cat(sprintf("forced_coef ref: theta %s, logLik %.10f, df %d, AIC %.7f\n",
+            paste(format(coef(fit_fo), digits = 10), collapse = " "),
+            as.numeric(ll_fo), as.integer(attr(ll_fo, "df")), AIC(fit_fo)))

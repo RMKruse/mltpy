@@ -62,6 +62,9 @@ from mltpy.optimizer import (
     _DISTINCT_OBJECTIVE_TOL,
     OptimizationResult,
     OptimizerConfig,
+    _feasible_ranges,
+    _linear_support_rows,
+    _LinearRows,
     _optimize,
     _parameter_pins,
     optimize,
@@ -1180,7 +1183,15 @@ class ConditionalTransformationModel:
         if self.optimizer_config is None or isinstance(self.basis, InteractionBasis):
             fixed: list[int] = []
         else:
-            fixed = sorted(_parameter_pins(self.optimizer_config, self.basis.order + 1))
+            # Decision 10: on a fit with linear support rows the pins can
+            # force further coefficients, as optimize() derived them.
+            fixed = sorted(
+                _parameter_pins(
+                    self.optimizer_config,
+                    self.basis.order + 1,
+                    self._linear_rows(X_clean, offset_clean, int(result.theta.size)),
+                )
+            )
         self._fixed_idx_ = np.array(fixed, dtype=np.intp)
         self.n_free_params_ = int(result.theta.size) - len(fixed)
 
@@ -3066,8 +3077,10 @@ class ConditionalTransformationModel:
           property.
 
         **Fixed coefficients** (ADR 0010).  A coefficient set through
-        ``OptimizerConfig.lower``, ``upper`` or ``fixed_params``, or squeezed
-        by monotonicity between two equal ones (Decision 9), is not
+        ``OptimizerConfig.lower``, ``upper`` or ``fixed_params``, squeezed
+        by monotonicity between two equal ones (Decision 9), or forced onto
+        one value by the pins and the exponential support rows (Decision
+        10), is not
         estimated, so its row is ``[nan, nan]`` for both types, with an
         explicit ``parm`` and with ``parm=None``, as R's ``confint`` gives
         ``NA NA``.  No refit runs for it and it emits no warning of its own;
@@ -3084,10 +3097,29 @@ class ConditionalTransformationModel:
         :math:`c`, and :math:`c` is the endpoint when
         :math:`2(\\hat\\ell - \\ell_p(c))` is still below the critical value,
         or without a refit when :math:`\\hat\\theta_j = c`, as for a
-        coefficient tied to a fixed one.  This emits no warning.  Other
-        single-coefficient bounds, such as the exponential support floor on
-        :math:`\\theta_0`, are not bracket ends: a refit past one is an
-        inner-fit failure.
+        coefficient tied to a fixed one.  This emits no warning.
+
+        On an exponential fit with linear support rows the bracket ends are
+        instead the ends of the coefficient's *feasible range*, its minimum
+        and maximum over monotonicity and the support rows with the fixed
+        coefficients held, found by HiGHS LP (Decision 11).  The support
+        floor of :math:`\\theta_0` and every basis coefficient above it is
+        such an end, under the same rule, so these intervals can end
+        exactly at the floor.  On the exponential base :math:`\\ell_p` is
+        linear in :math:`\\theta_0`, so with :math:`\\hat\\theta_0` on the
+        floor its interval is :math:`[\\text{floor},
+        \\chi^2_{1,1-\\alpha}/(2W)]`, :math:`W` the total weight.  When
+        :math:`\\hat\\theta_j` lies past an end by at most
+        :math:`10^{-8}\\max(1, |c|)` the search starts from the end; further
+        out the side facing it is an inner-fit failure.  A zero standard
+        error, as the active-set covariance gives a coefficient held on its
+        bound, seeds the far side with :math:`10^{-4}\\max(1,
+        |\\hat\\theta_j|)`.  If the refit at an end fails, as where the pins
+        force every coefficient onto a point with no finite likelihood, the
+        end is not an endpoint and the search bisects inward for the sign
+        change.  The nonlinear scaled support rows contribute no end.  R
+        gives no reference: ``tram``'s ``profile.tram`` profiles only
+        ``coef(tram)``.
 
         Parameters
         ----------
@@ -3210,6 +3242,12 @@ class ConditionalTransformationModel:
     # gate stay below about 5e-5, while refits pinned near theta_ on the R
     # parity fixtures exceed the MLE by at most ~2e-10 per observation.
     _PROFILE_BETTER_TOL: float = 1e-4
+    # ADR 0010 Decision 11: θ̂_j past an end of its range by at most this,
+    # relative to max(1, |end|), starts the profile from the end (the gate's
+    # feasibility tolerance); a zero SE seeds the far side with this step,
+    # relative to max(1, |θ̂_j|).
+    _PROFILE_END_TOL: float = 1e-8
+    _PROFILE_ZERO_SE_STEP: float = 1e-4
 
     def _profile_base_config(self) -> OptimizerConfig:
         """The configuration profile refits copy: the fit's, or the default."""
@@ -3217,10 +3255,52 @@ class ConditionalTransformationModel:
             return self.optimizer_config
         return OptimizerConfig()
 
-    def _profile_bounds(self, j: int) -> tuple[float | None, float | None]:
-        """The range of ``theta_[j]`` that fixed basis coefficients leave.
+    def _linear_rows(
+        self,
+        X: NDArray[np.float64] | None,
+        offset: NDArray[np.float64] | None,
+        total_params: int,
+    ) -> _LinearRows | None:
+        """The fit's linear rows ``A θ ≥ b`` when it has linear support rows.
 
-        Monotonicity orders the basis coefficients,
+        Monotonicity and the linear exponential support rows on the training
+        ``X`` / ``offset``, as :func:`~mltpy.optimizer.optimize` builds them
+        (:func:`~mltpy.optimizer._linear_support_rows`); ``None`` for an
+        :class:`~mltpy.basis.InteractionBasis`, a base other than
+        exponential, or nonlinear scaled support rows.
+        """
+        if isinstance(self.basis, InteractionBasis):
+            return None
+        return _linear_support_rows(
+            self.basis.order + 1,
+            total_params,
+            nonneg_lower=self.base_distribution == "exponential",
+            X=X,
+            offset=offset,
+            q_s=self.scaling.shape[1] if self.scaling is not None else 0,
+            X_scale=self.scaling,
+        )
+
+    def _profile_rows(self) -> _LinearRows | None:
+        """:meth:`_linear_rows` on the cached training data."""
+        if self.theta_ is None:
+            return None
+        return self._linear_rows(
+            self._X_train_, self._offset_train_, int(self.theta_.size)
+        )
+
+    def _profile_bounds(self, j: int) -> tuple[float | None, float | None]:
+        """The ends of ``theta_[j]``'s feasible range that bound its profile.
+
+        On a fit with linear exponential support rows (ADR 0010, Decision
+        11) this is the *feasible range* of θ_j: its minimum and maximum over
+        the monotonicity and linear support rows with the fixed coefficients
+        held, each found by HiGHS LP
+        (:func:`~mltpy.optimizer._feasible_ranges`). That includes the
+        support floor of θ0 and every basis coefficient above it.
+
+        On every other fit only fixed basis coefficients bound it (Decision
+        6). Monotonicity orders the basis coefficients,
         :math:`\\theta_0 \\le \\dots \\le \\theta_{p-1}`, so a fixed basis
         coefficient :math:`c_l` left of a free :math:`\\theta_j` (index
         :math:`l < j`) gives :math:`\\theta_j \\ge c_l`, and one right of it
@@ -3229,9 +3309,7 @@ class ConditionalTransformationModel:
         :math:`[c_l, c_r]` is feasible for the monotonicity rows (set the
         free coefficients between them to :math:`v`), and none outside it.
         Shift and scaling coefficients, and an
-        :class:`~mltpy.basis.InteractionBasis`, have no such bound.  Other
-        single-coefficient bounds, such as the exponential support floor on
-        θ0, are not included.
+        :class:`~mltpy.basis.InteractionBasis`, have no such bound.
 
         Parameters
         ----------
@@ -3241,14 +3319,21 @@ class ConditionalTransformationModel:
         Returns
         -------
         tuple[float | None, float | None]
-            ``(c_l, c_r)``, each ``None`` when that side has no fixed basis
-            coefficient.  The values come from
-            :func:`~mltpy.optimizer._parameter_pins`, the pins the refits
-            carry.
+            ``(lower, upper)``, each ``None`` where that side is unbounded.
+            The pins are those of :func:`~mltpy.optimizer._parameter_pins`,
+            the pins the refits carry.
         """
         if isinstance(self.basis, InteractionBasis):
             return None, None
         n_params = self.basis.order + 1
+        rows = self._profile_rows()
+        if rows is not None:
+            pins = _parameter_pins(self._profile_base_config(), n_params, rows)
+            lo, hi = _feasible_ranges(pins, rows, [int(j)])[int(j)]
+            return (
+                float(lo) if np.isfinite(lo) else None,
+                float(hi) if np.isfinite(hi) else None,
+            )
         if j >= n_params:
             return None, None
         pins = _parameter_pins(self._profile_base_config(), n_params)
@@ -3435,10 +3520,17 @@ class ConditionalTransformationModel:
         widest multiplier raises :class:`RuntimeError` naming the
         parameter and the largest ``|f|`` value observed.
 
-        The roots are sought inside the parameter space: a fixed basis
-        neighbour ``c`` bounds the bracket on its side
-        (:meth:`_profile_bounds`), and ``c`` is that side's endpoint when
-        ``f(c) ≤ 0`` or ``θ̂_j`` already lies on it (ADR 0010, Decision 6).
+        The roots are sought inside the parameter space: an end ``c`` of
+        the coefficient's range (:meth:`_profile_bounds`: a fixed basis
+        neighbour, or on fits with linear support rows an end of its
+        feasible range) bounds the bracket on its side, and ``c`` is that
+        side's endpoint when ``f(c) ≤ 0`` or ``θ̂_j`` already lies on it
+        (ADR 0010, Decisions 6 and 11).  When ``θ̂_j`` lies past an end by at
+        most ``1e-8·max(1, |c|)`` the search starts from the end; on a
+        feasible range, further out the side facing it is an inner-fit
+        failure.  A zero SE is allowed only with ``θ̂_j`` on an end (within
+        that tolerance): the far side is then seeded with
+        ``1e-4·max(1, |θ̂_j|)``.
 
         Parameters
         ----------
@@ -3462,12 +3554,29 @@ class ConditionalTransformationModel:
         ll_hat = float(self.result_.log_likelihood)
         crit = float(chi2.ppf(level, df=1))
 
+        feasible_range = self._profile_rows() is not None
         out = np.empty((idx.size, 2), dtype=np.float64)
         for row, raw_j in enumerate(idx):
             j = int(raw_j)
             th = float(theta_hat[j])
             s = float(se[j])
-            if not np.isfinite(s) or s <= 0.0:
+            lower_bound, upper_bound = self._profile_bounds(j)
+            # ADR 0010 Decision 11: θ̂_j past an end by rounding starts from
+            # the end; with a zero SE, θ̂_j within the same tolerance inside
+            # it counts as on it.
+            anchor = th
+            outside: dict[str, float] = {}
+            for side, bound in (("lower", lower_bound), ("upper", upper_bound)):
+                if bound is None:
+                    continue
+                past = bound - th if side == "lower" else th - bound
+                tol = self._PROFILE_END_TOL * max(1.0, abs(bound))
+                if 0.0 < past <= tol or (s == 0.0 and abs(past) <= tol):
+                    anchor = bound
+                elif past > tol and feasible_range:
+                    outside[side] = past
+            on_end = anchor in (lower_bound, upper_bound)
+            if not np.isfinite(s) or s < 0.0 or (s == 0.0 and not on_end):
                 raise RuntimeError(
                     f"Profile-CI requires a finite, positive Wald SE to "
                     f"seed the bracket search; se[{j}] = {s!r}. The "
@@ -3475,29 +3584,38 @@ class ConditionalTransformationModel:
                     f"confint(type='wald') with regularize='active' "
                     f"first to diagnose."
                 )
+            step = s if s > 0.0 else self._PROFILE_ZERO_SE_STEP * max(1.0, abs(th))
 
             def f(v: float, _j: int = j) -> float:
                 return 2.0 * (ll_hat - self._profile_loglik_at(_j, v)) - crit
 
-            lower_bound, upper_bound = self._profile_bounds(j)
-            out[row, 0] = self._profile_root(
-                f,
-                anchor=th,
-                step=s,
-                j=j,
-                side="lower",
-                strict=strict,
-                bound=lower_bound,
-            )
-            out[row, 1] = self._profile_root(
-                f,
-                anchor=th,
-                step=s,
-                j=j,
-                side="upper",
-                strict=strict,
-                bound=upper_bound,
-            )
+            for col, side, bound in (
+                (0, "lower", lower_bound),
+                (1, "upper", upper_bound),
+            ):
+                if side in outside:
+                    out[row, col] = self._handle_inner_failure(
+                        _ProfileInnerFailure(
+                            j=j,
+                            diagnostic=(
+                                f"theta_hat[{j}]={th:.6g} lies "
+                                f"{outside[side]:.3g} past the {side} end "
+                                f"{bound!r} of its feasible range"
+                            ),
+                        ),
+                        side=cast("Literal['lower', 'upper']", side),
+                        strict=strict,
+                    )
+                    continue
+                out[row, col] = self._profile_root(
+                    f,
+                    anchor=anchor,
+                    step=step,
+                    j=j,
+                    side=cast("Literal['lower', 'upper']", side),
+                    strict=strict,
+                    bound=bound,
+                )
         return out
 
     def _profile_root(
@@ -3514,14 +3632,19 @@ class ConditionalTransformationModel:
         """Adaptive bracket then ``brentq`` for one side of one parameter.
 
         Returns the root ``v`` such that ``f(v) ≈ 0``.  ``bound`` is the
-        end of the parameter space on this side (a fixed basis neighbour,
-        :meth:`_profile_bounds`), or ``None``.  A bracket endpoint past it
-        is moved onto it; if ``f(bound) ≤ 0`` there, ``bound`` is returned,
-        since the likelihood-ratio set ends at the parameter space.  When
+        end of the parameter space on this side (:meth:`_profile_bounds`),
+        or ``None``.  A bracket endpoint past it is moved onto it; if
+        ``f(bound) ≤ 0`` there, ``bound`` is returned, since the
+        likelihood-ratio set ends at the parameter space.  If the refit at
+        ``bound`` fails, as where the pins force every coefficient onto a
+        point with no finite likelihood, ``bound`` is not an endpoint: the
+        remaining steps bisect between the last point with ``f ≤ 0`` and
+        ``bound`` until ``f > 0``, and ``brentq`` runs on that bracket; a
+        failure at a bisection point is an inner-fit failure.  When
         ``anchor`` already lies on ``bound`` (or past it by rounding),
         ``bound`` is returned without evaluating ``f``.  None of these
-        warns.  If no sign change is observed within the widest bracket
-        multiplier the behaviour splits on ``strict``:
+        warns.  If no sign change is observed within the bracket budget the
+        behaviour splits on ``strict``:
 
         * ``strict=True`` (caller passed ``parm=[j]``) — raise
           :class:`RuntimeError` with the largest ``|f|`` observed and the
@@ -3540,25 +3663,40 @@ class ConditionalTransformationModel:
         best_abs_f = -np.inf
         endpoint = anchor
         widest_mult = 0.0
+        # The last bracket point with f ≤ 0, and whether the refit at the
+        # bound failed, so the search bisects between that point and it.
+        inner = anchor
+        retreating = False
         for k in range(1, self._PROFILE_BRACKET_MAX_DOUBLINGS + 1):
-            mult = self._PROFILE_BRACKET_INIT * (2.0 ** (k - 1))
-            widest_mult = mult
-            endpoint = anchor + sign * mult * step
             at_bound = False
-            if bound is not None and sign * (endpoint - bound) >= 0.0:
-                endpoint, at_bound = float(bound), True
+            if retreating and bound is not None:
+                endpoint = 0.5 * (inner + float(bound))
+            else:
+                mult = self._PROFILE_BRACKET_INIT * (2.0 ** (k - 1))
+                widest_mult = mult
+                endpoint = anchor + sign * mult * step
+                if bound is not None and sign * (endpoint - bound) >= 0.0:
+                    endpoint, at_bound = float(bound), True
             try:
                 f_end = f(endpoint)
             except _ProfileInnerFailure as exc:
+                if at_bound:
+                    # #262: the refit at the end failed, as where it forces
+                    # every coefficient onto a point with no finite
+                    # likelihood. The end is not an endpoint; the search
+                    # bisects inward for a sign change instead.
+                    retreating = True
+                    continue
                 return self._handle_inner_failure(exc, side=side, strict=strict)
             if abs(f_end) > best_abs_f:
                 best_abs_f = abs(f_end)
             if f_end > 0.0:
                 break
             if at_bound:
-                # The likelihood ratio at the fixed neighbour is still below
+                # The likelihood ratio at the end of the range is still below
                 # the critical value: the interval ends at the bound.
                 return endpoint
+            inner = endpoint
         else:
             msg = (
                 f"Profile-CI bracket search for parameter {j} on the "

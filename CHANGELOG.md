@@ -8,6 +8,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **Coefficients the pins force onto the support floor are fixed** (ADR
+  0010, Decision 10). On an exponential fit with linear support rows and at
+  least one pin, a basis or shift coefficient whose feasible range (two
+  HiGHS LPs over monotonicity, the support rows and the pins) is at most
+  `1e-8·max(1, |c|)` wide is a fixed coefficient, pinned to `c` on every
+  solver: its right fixed neighbour's value for a basis coefficient, the
+  range's midpoint for β. γ is never forced. `fixed_params={1: 0.0}` on an
+  unconditional exponential fit forces θ0 = 0; `lower=0.0` with covariates
+  of both signs and no offset forces β = 0. These fits were `inconclusive`
+  on every solver (no interior, so MFCQ fails); they now verify, with
+  fewer degrees of freedom, and match R's `mlt(fixed=)` with the forced
+  coefficients written out (ℓ −69.3967, df 2). A row only a forced pin
+  makes constant is checked at the gate's tolerance 1e-8, not exactly.
+  The pin set now depends on the data. Fits without linear support rows,
+  or without a pin, run no LP and are unchanged bit for bit. The LP costs
+  0.2 s at n = 10⁴ and 2.2 s at 10⁵ per derivation, which a pinned fit
+  runs twice. (#262)
+
+- **Profile intervals end at the feasible range** (ADR 0010, Decision 11).
+  On fits with linear exponential support rows the profile bracket of each
+  coefficient stops at the ends of its feasible range, including the
+  support floor of θ0 and every basis coefficient above it; an end is the
+  endpoint when the likelihood ratio there is below χ²₁. On the n = 40
+  support-floor witness `confint(type="profile")` returned `nan` with a
+  warning on every lower side on slsqp and trust-constr (the ridge SE of
+  500 overshot the floor), and raised on auglag (θ0's SE is exactly 0).
+  Every interval is now finite on all three solvers, and θ0's is
+  `[0, χ²₁/(2W)]`. θ̂_j past an end by at most `1e-8·max(1, |c|)` starts the
+  search from the end (this also fixes a `ValueError` escaping `confint()`
+  when slsqp left θ̂_j one ulp past a fixed neighbour); further out, that
+  side is an inner-fit failure. A zero SE on an end seeds the far side with
+  `1e-4·max(1, |θ̂_j|)`. A failed refit at an end, as where the pins force
+  every coefficient onto a point with no finite likelihood, makes the
+  search bisect inward instead of returning `nan`. R gives no reference.
+  (#262)
+
 - **`vcov()` refuses where R's `vcov.mlt` refuses, and every consumer
   inherits it** (ADR 0014, Decision 8). `vcov()` returned a matrix with a
   negative diagonal entry, and only `standard_errors()` (with Wald

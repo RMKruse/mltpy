@@ -1275,3 +1275,319 @@ class TestSqueezedCoefficient:
         assert result.verification["verdict"] == "verified"
         assert np.all(result.theta[1:4] == 0.5)
         assert np.isfinite(result.theta[5])
+
+
+# ---------------------------------------------------------------------------
+# Forced coefficients (issue #262, ADR 0010 Decision 10)
+# ---------------------------------------------------------------------------
+# On an exponential fit the support row is θ0 ≥ −offset_i (with covariates
+# θ0 + x_i·β ≥ −offset_i). With θ1 pinned at the floor 0, monotonicity
+# gives θ0 ≤ 0 as well, so the pin forces θ0 = 0. A forced coefficient is a
+# fixed coefficient.
+
+
+def _forced_ref_path(name: str) -> pathlib.Path:
+    path = REF_DIR / f"forced_coef_{name}.txt"
+    if not path.exists():
+        pytest.skip(f"{path.name} missing; run reference/generate_reference.R")
+    return path
+
+
+def _load_forced_writer() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "write_forced_coef_data", REF_DIR / "write_forced_coef_data.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@functools.cache
+def _forced_y() -> np.ndarray:
+    return np.loadtxt(_forced_ref_path("y"), dtype=np.float64)
+
+
+@functools.cache
+def _forced(solver: str, written_out: bool = False) -> MLT:
+    """The #257 witness with θ1 pinned at the floor; must not be mutated."""
+    y = _forced_y()
+    pins = {0: 0.0, 1: 0.0} if written_out else {1: 0.0}
+    model = MLT(
+        order=3,
+        support=(0.0, float(y.max() + 0.1)),
+        base_distribution="exponential",
+        optimizer_config=OptimizerConfig(
+            solver=solver, fixed_params=pins, random_state=0
+        ),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        return model.fit(y)
+
+
+def _rows(
+    n_params: int,
+    *,
+    X: np.ndarray | None = None,
+    offset: np.ndarray | None = None,
+    q_s: int = 0,
+    X_scale: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    total = n_params + (0 if X is None else X.shape[1]) + q_s
+    rows = optimizer_module._linear_support_rows(
+        n_params,
+        total,
+        nonneg_lower=True,
+        X=X,
+        offset=offset,
+        q_s=q_s,
+        X_scale=X_scale,
+    )
+    assert rows is not None
+    return rows
+
+
+class TestLinearSupportRows:
+    def test_monotonicity_then_support_rows(self):
+        X = np.array([[1.0], [-2.0]])
+        A, b = _rows(3, X=X, offset=np.array([0.5, 0.0]))
+        np.testing.assert_array_equal(
+            A,
+            [
+                [-1.0, 1.0, 0.0, 0.0],
+                [0.0, -1.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0, -2.0],
+            ],
+        )
+        np.testing.assert_array_equal(b, [0.0, 0.0, -0.5, 0.0])
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            # Not exponential: no support rows.
+            dict(nonneg_lower=False, X=None, offset=None, q_s=0, X_scale=None),
+            # Scaled with a shift block: the nonlinear block (ADR 0005).
+            dict(
+                nonneg_lower=True,
+                X=np.array([[1.0]]),
+                offset=None,
+                q_s=1,
+                X_scale=np.array([[0.5]]),
+            ),
+        ],
+    )
+    def test_none_without_linear_support_rows(self, kwargs):
+        total = 3 + (0 if kwargs["X"] is None else 1) + kwargs["q_s"]
+        assert optimizer_module._linear_support_rows(3, total, **kwargs) is None
+
+    def test_scaled_without_shift_and_offset_is_linear(self):
+        """The collapse θ_b[0] ≥ 0 (ADR 0005 Decision 2): γ has a zero column."""
+        A, _ = _rows(3, q_s=1, X_scale=np.ones((2, 1)))
+        np.testing.assert_array_equal(A[-1], [1.0, 0.0, 0.0, 0.0])
+        np.testing.assert_array_equal(A[:, 3], 0.0)
+
+
+class TestFeasibleRanges:
+    def test_unconditional_floor(self):
+        """θ0 ≥ 0 and monotonicity: every basis coefficient lies in [0, ∞)."""
+        ranges = optimizer_module._feasible_ranges({}, _rows(4), [0, 1, 2, 3])
+        assert ranges == dict.fromkeys(range(4), (0.0, np.inf))
+
+    def test_pins_bound_from_both_sides(self):
+        ranges = optimizer_module._feasible_ranges({2: 1.5}, _rows(4), [0, 1, 3])
+        assert ranges == {0: (0.0, 1.5), 1: (0.0, 1.5), 3: (1.5, np.inf)}
+
+    def test_offset_moves_the_floor(self):
+        rows = _rows(3, offset=np.array([-0.25, 0.5]))
+        assert optimizer_module._feasible_ranges({}, rows, [0]) == {0: (0.25, np.inf)}
+
+    def test_shift_coefficient(self):
+        """θ0 ≤ θ1 = 1 and θ0 + 2β ≥ 0, θ0 − β ≥ 0 give β ∈ [−1/2, 1]."""
+        rows = _rows(2, X=np.array([[2.0], [-1.0]]))
+        lo, hi = optimizer_module._feasible_ranges({1: 1.0}, rows, [2])[2]
+        np.testing.assert_allclose([lo, hi], [-0.5, 1.0], rtol=1e-12)
+
+    def test_untouched_coefficient_is_unbounded(self):
+        """A zero covariate column (and γ) appears in no row."""
+        rows = _rows(2, X=np.array([[0.0], [0.0]]))
+        assert optimizer_module._feasible_ranges({}, rows, [2]) == {
+            2: (-np.inf, np.inf)
+        }
+
+    @pytest.mark.parametrize(
+        "pins",
+        [
+            {1: -1.0},  # θ0 ≥ 0 and θ0 ≤ −1: an infeasible LP.
+            {0: -1.0},  # A violated constant row (ConstantRowError later).
+        ],
+    )
+    def test_infeasible_pins_give_unknown_ranges(self, pins):
+        free = [j for j in range(3) if j not in pins]
+        ranges = optimizer_module._feasible_ranges(pins, _rows(3), free)
+        assert ranges == dict.fromkeys(free, (-np.inf, np.inf))
+
+    def test_empty_request(self):
+        assert optimizer_module._feasible_ranges({}, _rows(3), []) == {}
+
+
+class TestForcedPins:
+    """``_parameter_pins`` with the linear rows adds the forced coefficients."""
+
+    @pytest.mark.parametrize(
+        ("config", "expected"),
+        [
+            ({}, {}),
+            ({"fixed_params": {1: 0.0}}, {0: 0.0, 1: 0.0}),
+            ({"fixed_params": {2: 0.0}}, {0: 0.0, 1: 0.0, 2: 0.0}),
+            ({"upper": 0.0}, dict.fromkeys(range(4), 0.0)),
+            # A positive pin leaves θ0 the range [0, 1].
+            ({"fixed_params": {1: 1.0}}, {1: 1.0}),
+            # Within 1e-8·max(1, |c|) of the floor: forced onto c exactly.
+            ({"fixed_params": {1: 5e-9}}, {0: 5e-9, 1: 5e-9}),
+            ({"fixed_params": {1: 2e-8}}, {1: 2e-8}),
+            # θ0 pinned: nothing above it is bounded.
+            ({"lower": 0.0}, {0: 0.0}),
+        ],
+    )
+    def test_unconditional(self, config, expected):
+        pins = optimizer_module._parameter_pins(OptimizerConfig(**config), 4, _rows(4))
+        assert pins == expected
+        assert all(isinstance(v, float) for v in pins.values())
+
+    def test_without_rows_nothing_is_forced(self):
+        config = OptimizerConfig(fixed_params={1: 0.0})
+        assert optimizer_module._parameter_pins(config, 4) == {1: 0.0}
+
+    def test_beta_of_both_signs_is_forced_to_zero(self):
+        rows = _rows(3, X=np.array([[1.5], [-0.5], [2.0]]))
+        pins = optimizer_module._parameter_pins(OptimizerConfig(lower=0.0), 3, rows)
+        assert pins == {0: 0.0, 3: 0.0}
+
+    def test_beta_takes_the_lp_midpoint(self):
+        """θ0 = 0 with θ0 + β ≥ 1 and θ0 − β ≥ −1: β = 1, which is no pin
+        value."""
+        rows = _rows(3, X=np.array([[1.0], [-1.0]]), offset=np.array([-1.0, 1.0]))
+        pins = optimizer_module._parameter_pins(OptimizerConfig(lower=0.0), 3, rows)
+        assert pins.keys() == {0, 3}
+        np.testing.assert_allclose(pins[3], 1.0, rtol=0, atol=1e-12)
+
+    def test_beta_of_one_sign_is_not_forced(self):
+        rows = _rows(3, X=np.array([[1.0], [2.0]]))
+        pins = optimizer_module._parameter_pins(OptimizerConfig(lower=0.0), 3, rows)
+        assert pins == {0: 0.0}
+
+    def test_gamma_is_never_forced(self):
+        rows = _rows(4, q_s=1, X_scale=np.ones((3, 1)))
+        config = OptimizerConfig(fixed_params={1: 0.0})
+        assert optimizer_module._parameter_pins(config, 4, rows) == {0: 0.0, 1: 0.0}
+
+    def test_squeezed_coefficients_are_kept(self):
+        config = OptimizerConfig(fixed_params={1: 1.0, 3: 1.0})
+        assert optimizer_module._parameter_pins(config, 5, _rows(5)) == {
+            1: 1.0,
+            2: 1.0,
+            3: 1.0,
+        }
+
+    def test_no_lp_without_a_pin(self, monkeypatch):
+        def fail(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("the LP ran without a pin")
+
+        monkeypatch.setattr(optimizer_module, "linprog", fail)
+        assert optimizer_module._parameter_pins(OptimizerConfig(), 4, _rows(4)) == {}
+
+
+class TestForcedCoefficient:
+    def test_data_matches_the_writer(self):
+        np.testing.assert_array_equal(_forced_y(), _load_forced_writer().draw())
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_fit_is_verified(self, solver):
+        """Before #262 every solver reported ``inconclusive``: the rows
+        θ0 ≥ 0 and θ0 ≤ θ1 = 0 leave no interior, so MFCQ fails."""
+        m = _forced(solver)
+        assert m.result_.converged
+        assert m.result_.verification["verdict"] == "verified"
+        assert np.all(m.theta_[:2] == 0.0)
+        np.testing.assert_array_equal(m._fixed_idx_, [0, 1])
+        assert m.n_free_params_ == 2
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_matches_R(self, solver):
+        """R's ``mlt(fixed=)`` with Bs1(y) = Bs2(y) = 0 written out."""
+        ll_r, df_r, aic_r = np.loadtxt(_forced_ref_path("loglik"))
+        theta_r = np.loadtxt(_forced_ref_path("theta"))
+        m = _forced(solver)
+        np.testing.assert_allclose(
+            m.result_.log_likelihood, ll_r, rtol=1e-6, atol=1e-10
+        )
+        assert m.n_free_params_ == df_r == 2
+        np.testing.assert_allclose(m.aic(), aic_r, rtol=1e-6, atol=1e-10)
+        np.testing.assert_allclose(m.theta_, theta_r, rtol=1e-6, atol=1e-10)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_equals_the_written_out_fit(self, solver):
+        m, explicit = _forced(solver), _forced(solver, written_out=True)
+        np.testing.assert_allclose(m.theta_, explicit.theta_, rtol=1e-12, atol=0)
+        np.testing.assert_array_equal(m._fixed_idx_, explicit._fixed_idx_)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_user_config_keeps_what_the_user_wrote(self, solver):
+        assert _forced(solver).optimizer_config.fixed_params == {1: 0.0}
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_inference_conditions_on_it(self, solver, spy_optimize):
+        m = _forced(solver)
+        _assert_fixed_rows_zero(m.vcov(), (0, 1))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert np.all(np.isnan(m.confint(parm=[0], type="profile")))
+        assert spy_optimize == []
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_beta_forced_to_zero(self, solver):
+        """One covariate of both signs, offset 0, θ0 pinned at 0: the rows
+        θ0 + x_i·β ≥ 0 force β = 0."""
+        rng = np.random.default_rng(262)
+        x = rng.normal(size=(80, 1))
+        y = rng.exponential(size=80)
+        m = MLT(
+            order=3,
+            support=(0.0, float(y.max() + 0.1)),
+            base_distribution="exponential",
+            optimizer_config=OptimizerConfig(solver=solver, lower=0.0, random_state=0),
+        ).fit(y, x)
+        assert m.result_.verification["verdict"] == "verified"
+        np.testing.assert_array_equal(m._fixed_idx_, [0, 4])
+        assert m.theta_[0] == 0.0 and m.theta_[4] == 0.0
+        assert m.n_free_params_ == 3
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_forced_beta_off_a_pin_value(self, solver):
+        """β forced onto the LP midpoint 1: the rows it makes constant are
+        checked against the gate's tolerance, not exactly, and the fit has
+        the written-out fit's likelihood."""
+        rng = np.random.default_rng(2621)
+        n = 60
+        x = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)[:, None]
+        y = rng.exponential(size=n) + 0.1
+        basis = BernsteinBasis(order=3, support=(0.0, float(y.max() + 0.1)))
+        results = [
+            optimize(
+                basis,
+                y,
+                X=x,
+                config=OptimizerConfig(solver=solver, random_state=0, **pins),
+                base_distribution="exponential",
+                offset=-x[:, 0],
+            )
+            for pins in ({"lower": 0.0}, {"fixed_params": {0: 0.0, 4: 1.0}})
+        ]
+        forced, written = results
+        assert forced.verification["verdict"] == "verified"
+        np.testing.assert_allclose(forced.theta[4], 1.0, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(
+            forced.log_likelihood, written.log_likelihood, rtol=1e-9, atol=1e-10
+        )

@@ -6,7 +6,7 @@
 
 **Contract:** the resolution of [What should a profile interval be for a coefficient fixed by lower/upper?](https://github.com/RMKruse/mltpy/issues/223)
 
-**Implementation:** [Fixed coefficients are not estimated: pin-aware covariance, nan intervals and free-only degrees of freedom](https://github.com/RMKruse/mltpy/issues/231), [Constraint rows that touch only fixed coefficients are validated and dropped](https://github.com/RMKruse/mltpy/issues/232), [Profile intervals respect fixed coefficients](https://github.com/RMKruse/mltpy/issues/233)
+**Implementation:** [Fixed coefficients are not estimated: pin-aware covariance, nan intervals and free-only degrees of freedom](https://github.com/RMKruse/mltpy/issues/231), [Constraint rows that touch only fixed coefficients are validated and dropped](https://github.com/RMKruse/mltpy/issues/232), [Profile intervals respect fixed coefficients](https://github.com/RMKruse/mltpy/issues/233), [Coefficients forced onto the support floor are fixed, and profiles end at the feasible range](https://github.com/RMKruse/mltpy/issues/262)
 
 ## Context
 
@@ -222,3 +222,43 @@ so R offers no profile reference.
   the exponential support floor are finite on every solver, and they can
   end exactly at the floor, where χ²₁ calibration is only nominal, as at a
   fixed neighbour.
+
+## Implementation record (2026-12-07, [#262](https://github.com/RMKruse/mltpy/issues/262))
+
+Decisions 10 and 11 are implemented in `optimizer._linear_support_rows`,
+`_feasible_ranges`, `_forced_coefficients` and `_parameter_pins`, and in
+`_profile_bounds`, `_confint_profile` and `_profile_root`. Two cases the
+decisions left open were settled with RMKruse in the implementation session:
+
+- **A forced shift coefficient takes the range midpoint.** A basis
+  coefficient's range ends above at its nearest fixed basis neighbour,
+  because a support row has no non-zero on θ1, …, θ(p−1) and a positive one
+  on θ0. So "the value of the pin that bounds it" is exact there. A β forced
+  by support rows has no such pin: θ0 = 0 with rows `θ0 + β ≥ 1` and
+  `θ0 − β ≥ −1` forces β = 1. It is pinned to `(lo + hi)/2` from the LP. A
+  constant row with a non-zero on a forced pin is checked against the gate's
+  normalised tolerance, `(aᵀθ − b)/max(1, |b|, ‖a‖₁) ≥ −1e-8`, through the
+  builders' `forced=`. Rows constant under the user's pins keep Decision 7's
+  exact check.
+- **A failed refit at a range end bisects inward.** On the support-floor
+  witness slsqp's ridge SE of 500 clips θ3's first lower bracket point to the
+  end 0. Pinned there, θ3 forces every coefficient to 0, where h′ ≡ 0 and the
+  likelihood is −∞, so the refit raises. Decision 11's rule then has no
+  likelihood ratio to compare. The end is not an endpoint: the remaining
+  bracket steps bisect between the last point with f ≤ 0 and the end until
+  f > 0, and `brentq` runs on that bracket. A failure at a bisection point
+  is an inner-fit failure. Every endpoint still comes from a verified
+  refit. This applies at every range end, fixed neighbours included.
+
+The rounding rule of Decision 11 applies at every end, fixed neighbours
+included. It turns a `ValueError` that escaped `confint()` on a normal fit,
+where slsqp left θ̂1 one ulp past its fixed neighbour, into the interval the
+other solvers give. The "further out" inner-fit failure applies only to
+LP ranges; a fixed-neighbour end keeps Decision 6's behaviour.
+
+Evidence (`research/forced-coefficients/`): R's written-out `mlt(fixed=)`
+fit matches on all three solvers (`reference/forced_coef_*`); every witness
+interval is finite; 24 seeded fits without linear support rows or without
+pins replay bit for bit; no test-checker verdict and no pre-existing
+test's library verdict moves; the forced-set LPs cost 0.20 s at n = 10⁴
+and 2.15 s at 10⁵ per derivation.

@@ -25,6 +25,7 @@ from scipy.optimize import (
     LinearConstraint,
     NonlinearConstraint,
     OptimizeResult,
+    linprog,
     lsq_linear,
     minimize,
 )
@@ -243,6 +244,22 @@ class OptimizerConfig:
         pinned there on every solver and treated as fixed in inference,
         without a warning (ADR 0010, Decision 9). This config is not
         modified.
+
+        On an exponential fit with linear support rows
+        (``h(lower|x_i) ≥ −offset_i``, ADR 0005; unscaled, or scaled with
+        neither a shift block nor an offset) and at least one pin, a
+        coefficient that the pins, monotonicity and the support rows force
+        onto one value is fixed as well (ADR 0010, Decision 10). Its
+        *feasible range*, the minimum and maximum of θ_j over those rows
+        with the pins held, is found by HiGHS LP, two per free basis or
+        shift coefficient. A range at most ``1e-8·max(1, |c|)`` wide pins
+        the coefficient to ``c``: the nearest fixed basis neighbour to its
+        right for a basis coefficient, the range's midpoint for β. A
+        scaling coefficient γ is never forced. For example,
+        ``fixed_params={1: 0.0}`` forces θ[0] = 0 on an unconditional fit,
+        and ``lower=0.0`` with covariates of both signs and no offset forces
+        β = 0. The pin set then depends on the data, not only on this
+        config.
 
         Indices outside ``[0, total_params)`` raise :class:`ValueError`.
     search_budget:
@@ -1715,15 +1732,211 @@ def _squeezed_coefficients(pins: dict[int, float], n_params: int) -> dict[int, f
     return squeezed
 
 
-def _parameter_pins(config: OptimizerConfig, n_params: int) -> dict[int, float]:
+# ADR 0010 Decision 10: a coefficient whose feasible range is at most this
+# wide, relative to max(1, |c|), is forced onto c.
+_FORCED_RANGE_TOL = 1e-8
+# The library's own LP tolerances, as for the gate's MFCQ LP (ADR 0015).
+_RANGE_LP_OPTIONS = {
+    "primal_feasibility_tolerance": 1e-10,
+    "dual_feasibility_tolerance": 1e-10,
+}
+
+_LinearRows = tuple[NDArray[np.float64], NDArray[np.float64]]
+
+
+def _linear_support_rows(
+    n_params: int,
+    total_params: int,
+    *,
+    nonneg_lower: bool,
+    X: NDArray[np.float64] | None,
+    offset: NDArray[np.float64] | None,
+    q_s: int,
+    X_scale: NDArray[np.float64] | None,
+) -> _LinearRows | None:
+    """The linear rows ``A θ ≥ b`` of a fit with linear exponential support rows.
+
+    ``A`` stacks the padded monotonicity rows and the linear support rows
+    ``h(a|x_i) ≥ −offset_i`` (ADR 0005), as :func:`optimize` builds them,
+    before any pin is applied. These are the rows of the feasible-range LP
+    (ADR 0010, Decisions 10 and 11).
+
+    Parameters
+    ----------
+    n_params, total_params:
+        Basis and full parameter counts.
+    nonneg_lower:
+        ``True`` for the exponential base, the only one with support rows.
+    X, offset, q_s, X_scale:
+        As for :func:`~mltpy.constraints.build_constraint_matrices`.
+
+    Returns
+    -------
+    tuple or None
+        ``(A, b)``; ``None`` when the fit has no linear support rows: a base
+        other than exponential, or scaled support rows that are nonlinear in
+        γ (ADR 0005, Decision 2).
+    """
+    if not nonneg_lower:
+        return None
+    cm = build_constraint_matrices(
+        n_params,
+        total_params=total_params,
+        nonneg_lower=True,
+        X=X,
+        offset=offset,
+        q_s=q_s,
+        X_scale=X_scale,
+    )
+    if cm.nonlinear_ineq is not None or cm.A_ineq.shape[0] <= max(n_params - 1, 0):
+        return None
+    return cm.A_ineq, cm.b_ineq
+
+
+def _feasible_ranges(
+    pins: dict[int, float], rows: _LinearRows, indices: list[int]
+) -> dict[int, tuple[float, float]]:
+    """Feasible range of each free coefficient in ``indices`` (ADR 0010).
+
+    The *feasible range* of θ_j is ``[min θ_j, max θ_j]`` over
+    ``{θ : A θ ≥ b, θ_F = c_F}``, with ``F`` the pinned indices. With the
+    pins substituted, each end is a linear programme over the free
+    coordinates ``x``:
+
+        min / max  x_j   s.t.   A_free x ≥ b − A_F c_F,
+
+    solved by HiGHS. Rows that are zero on every free coordinate are
+    constant and are left out; identical rows are merged. Both steps leave
+    the feasible set unchanged.
+
+    Parameters
+    ----------
+    pins:
+        ``{index: value}`` of the fixed coefficients.
+    rows:
+        ``(A, b)`` from :func:`_linear_support_rows`.
+    indices:
+        Free coefficients whose range is wanted.
+
+    Returns
+    -------
+    dict[int, tuple[float, float]]
+        ``{j: (lo, hi)}``. An end is ``−inf`` / ``inf`` where the LP is
+        unbounded, and also where it is not solved to optimality
+        (infeasible pins, or a HiGHS failure): an understated range is never
+        wrong, since nothing is forced on it and a profile is not clipped.
+        A coefficient that no row touches, such as γ, has ``(−inf, inf)``.
+    """
+    A, b = rows
+    total = A.shape[1]
+    fixed = np.zeros(total, dtype=bool)
+    theta_c = np.zeros(total, dtype=np.float64)
+    if pins:
+        fixed[list(pins)] = True
+        theta_c[list(pins)] = list(pins.values())
+    A_free = A[:, ~fixed]
+    rhs = b - A @ theta_c
+    varying = np.any(A_free != 0.0, axis=1)
+    unknown = (-np.inf, np.inf)
+    if np.any(rhs[~varying] > 0.0):
+        # A constant row the pins break: no feasible point; the builders
+        # raise ConstantRowError for it (ADR 0010, Decision 7).
+        return dict.fromkeys(indices, unknown)
+    reduced = np.unique(np.column_stack([A_free[varying], rhs[varying]]), axis=0)
+    A_lp, b_lp = -reduced[:, :-1], -reduced[:, -1]
+    column = {int(k): i for i, k in enumerate(np.flatnonzero(~fixed))}
+    out: dict[int, tuple[float, float]] = {}
+    for j in indices:
+        i = column[j]
+        if not A_lp[:, i].any():
+            out[j] = unknown
+            continue
+        ends: list[float] = []
+        for sense in (1.0, -1.0):
+            cost = np.zeros(A_lp.shape[1], dtype=np.float64)
+            cost[i] = sense
+            res = linprog(
+                cost,
+                A_ub=A_lp,
+                b_ub=b_lp,
+                bounds=(None, None),
+                method="highs",
+                options=_RANGE_LP_OPTIONS,
+            )
+            ends.append(sense * float(res.fun) if res.status == 0 else -sense * np.inf)
+        out[j] = (ends[0], ends[1])
+    return out
+
+
+def _forced_coefficients(
+    pins: dict[int, float], rows: _LinearRows, n_params: int
+) -> dict[int, float]:
+    """The free coefficients the pins and support rows force onto one value.
+
+    ADR 0010, Decision 10: a free coefficient whose feasible range
+    (:func:`_feasible_ranges`) ``[lo, hi]`` satisfies
+    ``hi − lo ≤ 1e-8 · max(1, |c|)`` is a fixed coefficient, pinned to c.
+
+    * A basis coefficient θ_j is bounded above only through monotonicity,
+      since a support row has a positive entry on θ_0 and none on
+      θ_1, …, θ_{p−1}. So ``hi`` is its nearest fixed basis neighbour to
+      the right, ``c = c_r``, and c is exactly a pin value.
+    * Any other coefficient (a shift coefficient β) takes the midpoint
+      ``c = (lo + hi) / 2``. A row it makes constant is then checked against
+      the gate's feasibility tolerance (``forced=`` of the constraint
+      builders), not exactly.
+
+    γ, on which no linear row has a non-zero entry, is never forced.
+
+    Parameters
+    ----------
+    pins:
+        ``{index: value}`` of the user's and squeezed pins.
+    rows:
+        ``(A, b)`` from :func:`_linear_support_rows`.
+    n_params:
+        Number of basis coefficients.
+
+    Returns
+    -------
+    dict[int, float]
+        The forced coefficients, none of them in ``pins``; empty without a
+        pin (monotonicity leaves the top basis coefficient free above, so
+        nothing can be forced and no LP runs).
+    """
+    if not pins:
+        return {}
+    total = rows[0].shape[1]
+    ranges = _feasible_ranges(pins, rows, [j for j in range(total) if j not in pins])
+    forced: dict[int, float] = {}
+    for j, (lo, hi) in ranges.items():
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            continue
+        if j < n_params:
+            right = [i for i in pins if j < i < n_params]
+            if not right:
+                continue
+            c = float(pins[min(right)])
+        else:
+            c = 0.5 * (lo + hi)
+        if hi - lo <= _FORCED_RANGE_TOL * max(1.0, abs(c)):
+            forced[j] = c
+    return forced
+
+
+def _parameter_pins(
+    config: OptimizerConfig, n_params: int, rows: _LinearRows | None = None
+) -> dict[int, float]:
     """The coefficients :func:`optimize` pins on a non-interaction basis.
 
     These are the *fixed coefficients* of ADR 0010: ``fixed_params``, then
     ``lower`` on θ[0] and ``upper`` on θ[n_params − 1], then every free basis
     coefficient that monotonicity squeezes between two of them of equal value
-    (Decision 9, :func:`_squeezed_coefficients`). Inference conditions on
-    them (zero covariance, no interval, no degree of freedom). The
-    interaction path pins nothing.
+    (Decision 9, :func:`_squeezed_coefficients`), then, on a fit with linear
+    exponential support rows, every coefficient that the pins and those rows
+    force onto one value (Decision 10, :func:`_forced_coefficients`).
+    Inference conditions on them (zero covariance, no interval, no degree of
+    freedom). The interaction path pins nothing.
 
     Parameters
     ----------
@@ -1733,6 +1946,10 @@ def _parameter_pins(config: OptimizerConfig, n_params: int) -> dict[int, float]:
         or ``n_params − 1`` equals ``lower`` / ``upper``. It is not modified.
     n_params:
         Number of basis coefficients, ``basis.order + 1``.
+    rows:
+        ``(A, b)`` of the fit's linear rows (:func:`_linear_support_rows`),
+        or ``None`` (default) when it has no linear support rows; then no
+        coefficient is forced and the result depends on ``config`` alone.
 
     Returns
     -------
@@ -1742,6 +1959,8 @@ def _parameter_pins(config: OptimizerConfig, n_params: int) -> dict[int, float]:
     """
     pins = _user_pins(config, n_params)
     pins.update(_squeezed_coefficients(pins, n_params))
+    if rows is not None:
+        pins.update(_forced_coefficients(pins, rows, n_params))
     return pins
 
 
@@ -2333,6 +2552,36 @@ def _optimize(
             ),
         )
     nonneg_lower = base_distribution == "exponential"
+    # ADR 0010 Decision 10: on a fit with linear exponential support rows and
+    # a pin, a coefficient they force onto one value is fixed too. It joins
+    # the local config like a squeezed one; the fallback refit gets the
+    # config without it and derives the same set.
+    unforced_config = config
+    forced: dict[int, float] = {}
+    if config.fixed_params or config.lower is not None or config.upper is not None:
+        support_rows = _linear_support_rows(
+            n_params,
+            total_params,
+            nonneg_lower=nonneg_lower,
+            X=X,
+            offset=offset,
+            q_s=q_s,
+            X_scale=scaling,
+        )
+        if support_rows is not None:
+            pinned = _parameter_pins(config, n_params)
+            forced = {
+                k: v
+                for k, v in _parameter_pins(config, n_params, support_rows).items()
+                if k not in pinned
+            }
+    if forced:
+        config = replace(
+            config,
+            fixed_params=dict(
+                sorted({**(config.fixed_params or {}), **forced}.items())
+            ),
+        )
 
     rng = _search_rng(config)
 
@@ -2378,6 +2627,7 @@ def _optimize(
         q_s=q_s,
         X_scale=scaling if nonneg_lower else None,
         fixed=pins,
+        forced=forced,
     )
     if config.fixed_params:
         indices = list(config.fixed_params)
@@ -2519,7 +2769,7 @@ def _optimize(
                 y,
                 X,
                 censoring,
-                replace(config, solver="trust-constr", solver_fallback=False),
+                replace(unforced_config, solver="trust-constr", solver_fallback=False),
                 base_distribution,
                 weights,
                 offset,
@@ -2547,6 +2797,7 @@ def _optimize(
                 scaling=scaling,
                 verification_fn=verification,
                 search=search,
+                forced=frozenset(forced),
             )
         except _NoUsableCandidate as exc:
             if not fallback:
@@ -2592,6 +2843,7 @@ def _optimize(
             cm=cm,
             search=search,
             retry_start=feasible_start,
+            forced=frozenset(forced),
         )
 
     result.random_seed = random_seed
@@ -2624,6 +2876,7 @@ def _optimize_scipy(
     cm: ConstraintMatrices,
     search: _Search | None = None,
     retry_start: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None,
+    forced: frozenset[int] = frozenset(),
 ) -> OptimizationResult:
     """SLSQP / trust-constr optimisation path for the shift basis.
 
@@ -2635,7 +2888,9 @@ def _optimize_scipy(
     start whose re-applied pins break a row onto a feasible one (#242).
     ``cm`` holds the rows the gate judges in full-θ coordinates, with the
     ``fixed_params`` pins as equality rows; trust-constr's active-set polish
-    (ADR 0012) solves on them.
+    (ADR 0012) solves on them. ``forced`` names the pins that are forced
+    coefficients (ADR 0010, Decision 10), whose constant rows are checked
+    against the gate's tolerance.
     """
     # This path only ever runs for the two scipy solvers; narrow the type so
     # the overloaded ``build_constraints`` matches (auglag is dispatched away
@@ -2670,6 +2925,7 @@ def _optimize_scipy(
         X_scale=scaling if nonneg_lower else None,
         # ADR 0010 Decision 7: the row set the gate judges (_optimize).
         fixed=_parameter_pins(config, n_params),
+        forced=forced,
     )
 
     true_nll = _make_true_nll(basis, y, X, censoring, dist, weights, offset, scaling)
@@ -3708,13 +3964,16 @@ def _optimize_auglag(
     scaling: NDArray[np.float64] | None = None,
     verification_fn: Callable[[NDArray[np.float64]], Verification],
     search: _Search | None = None,
+    forced: frozenset[int] = frozenset(),
 ) -> OptimizationResult:
     """Augmented Lagrangian optimisation path (PHR).
 
     Mirrors the restart logic of the SLSQP path and reuses ``_make_objective``
     so ``InfeasibleParameterError`` handling is inherited.  The inner solver
     always uses gradients regardless of ``config.use_gradient`` because
-    L-BFGS-B requires them.
+    L-BFGS-B requires them. ``forced`` names the pins that are forced
+    coefficients (ADR 0010, Decision 10), whose constant rows are checked
+    against the gate's tolerance.
     """
     q_s = scaling.shape[1] if scaling is not None else 0
     pins = _parameter_pins(config, n_params)
@@ -3730,6 +3989,7 @@ def _optimize_auglag(
         q_s=q_s,
         X_scale=scaling if nonneg_lower else None,
         fixed=pins,
+        forced=forced,
     )
     # Monotonicity row k of the full set is the bound δ_{k+1} ≥ 0 of the
     # increment-coordinate solve below.  These are the rows that remain, in

@@ -1247,42 +1247,187 @@ def test_profile_interaction_model_still_raises_not_implemented(parm):
         model.confint(level=0.95, type="profile", parm=parm)
 
 
-@pytest.fixture(scope="module", params=["slsqp", "trust-constr"])
-def support_floor_witness(request):
-    """A natural #230 witness: an unconditional exponential fit whose θ̂₀ sits
-    on the support floor θ₀ ≥ 0.  Every lower-side pin of θ₀ is below the
-    floor, so no feasible point exists, for any positive bracket step.
-
-    Since #232 the pin makes the support row θ₀ ≥ 0 a violated constant row
-    (ADR 0010, Decision 7): the refit fails with ``ConstantRowError`` before
-    solver setup, where the solvers used to search and find no usable
-    candidate.  It is the same inner-fit failure; the optimiser's
-    ``RuntimeError`` path is exercised by ``_no_usable_candidate`` above.
-
-    The original Laplace witness (found at ``e28cd2b``) no longer reaches
-    this path: with R's ridge covariance (ADR 0014) its refits are rejected
-    by the gate instead.
-    """
+def _support_floor_fit(solver: str, X: np.ndarray | None = None) -> MLT:
     from mltpy import OptimizerConfig
 
     y = np.random.default_rng(0).exponential(size=40)
+    if X is not None:
+        y = np.random.default_rng(1).exponential(scale=np.where(X[:, 0] == 1, 0.5, 1.0))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         return MLT(
             order=3,
             support=(0.0, float(y.max() + 0.1)),
             base_distribution="exponential",
-            optimizer_config=OptimizerConfig(solver=request.param, random_state=0),
-        ).fit(y)
+            optimizer_config=OptimizerConfig(solver=solver, random_state=0),
+        ).fit(y, X)
+
+
+@pytest.fixture(scope="module", params=["auglag", "slsqp", "trust-constr"])
+def support_floor_witness(request):
+    """The #257 witness: an unconditional exponential fit (n = 40, order 3)
+    whose θ̂₀ sits on the support floor θ₀ ≥ 0, with a singular Hessian.
+
+    Before #262 a ridge SE of about 500 put the first lower bracket point
+    near −1500, past the floor that θ₀ ≥ 0 and monotonicity impose on every
+    basis coefficient: slsqp and trust-constr gave ``nan`` with a warning on
+    each lower side (θ₀'s refit raised ``ConstantRowError``), and auglag,
+    whose active-set SE for θ₀ is exactly 0, raised. Two tests pinned that
+    ``nan`` and that error; ADR 0010 Decision 11 replaces both on purpose.
+    """
+    return _support_floor_fit(request.param)
+
+
+@pytest.fixture(scope="module", params=["auglag", "slsqp", "trust-constr"])
+def binary_floor_witness(request):
+    """A conditional binary-x witness: both support rows θ₀ ≥ 0 and
+    θ₀ + β ≥ 0 are active at θ̂ = (0, …, β̂ = 0)."""
+    X = np.repeat([0.0, 1.0], 30)[:, None]
+    return _support_floor_fit(request.param, X)
+
+
+def _profile_quietly(model, **kwargs):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # R's ridge vcov
+        warnings.simplefilter("error", ConvergenceWarning)
+        return model.confint(level=0.95, type="profile", **kwargs)
+
+
+def test_profile_witness_theta0_interval_is_floor_to_analytic(support_floor_witness):
+    """ℓ_p is linear in θ₀ on the exponential base: shifting θ_b by v in
+    parallel keeps every h′ and lowers every h by v, so ℓ_p(v) = ℓ̂ − W·v and
+    the interval is [floor, χ²₁/(2W)] with W = 40."""
+    from scipy.stats import chi2
+
+    model = support_floor_witness
+    assert model.result_.verification["verdict"] == "verified"
+    assert abs(model.theta_[0]) < 1e-8
+    ci = _profile_quietly(model, parm=[0])
+    assert ci[0, 0] == 0.0
+    np.testing.assert_allclose(ci[0, 1], chi2.ppf(0.95, df=1) / 80, rtol=0, atol=1e-6)
+
+
+def test_profile_witness_every_basis_coefficient_is_finite(support_floor_witness):
+    """θ₁–θ₃ have finite lower sides inside [0, θ̂_j], with no warning."""
+    model = support_floor_witness
+    ci = _profile_quietly(model)
+    assert np.isfinite(ci).all()
+    assert np.all(ci[1:, 0] > 0.0)
+    assert np.all(ci[:, 0] <= model.theta_ + 1e-8)
+    assert np.all(ci[:, 1] >= model.theta_)
+
+
+def test_profile_witness_intervals_agree_across_solvers():
+    cis = [_profile_quietly(_support_floor_fit(s)) for s in ("auglag", "slsqp")]
+    np.testing.assert_allclose(cis[0], cis[1], rtol=0, atol=1e-5)
+
+
+def test_profile_witness_auglag_zero_se_seeds_the_far_side():
+    """auglag's active-set covariance holds θ₀ on the floor: its SE is
+    exactly 0, which the bracket search used to refuse."""
+    model = _support_floor_fit("auglag")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        se = model._standard_errors("active")
+    assert se[0] == 0.0
+    assert np.isfinite(_profile_quietly(model, parm=[0])).all()
+
+
+def test_profile_witness_bisects_inward_from_a_failed_end():
+    """slsqp's ridge SE clips θ₃'s first lower bracket point to the end 0.
+    Pinned there, θ₃ forces every coefficient to 0, where h′ ≡ 0 and the
+    likelihood is −∞, so that refit fails. The search bisects inward, and
+    the root satisfies the likelihood-ratio equation."""
+    from scipy.stats import chi2
+
+    model = _support_floor_fit("slsqp")
+    assert model._profile_bounds(3) == (0.0, None)
+    lo = _profile_quietly(model, parm=[3])[0, 0]
+    ll = model._profile_loglik_at(3, lo)
+    lr = 2.0 * (model.result_.log_likelihood - ll)
+    np.testing.assert_allclose(lr, chi2.ppf(0.95, df=1), rtol=1e-4)
+
+
+@pytest.mark.parametrize("parm", [[3], None])
+def test_profile_failure_at_every_bisection_point_is_an_inner_fit_failure(
+    monkeypatch, parm
+):
+    """If the refits inside the range fail too, the side is an inner-fit
+    failure: no endpoint is built from an unverified refit."""
+    from mltpy.model import _ProfileInnerFailure
+
+    model = _support_floor_fit("slsqp")
+    real = model._profile_loglik_at
+
+    def failing(j, v):
+        if j == 3 and v < model.theta_[3]:
+            raise _ProfileInnerFailure(j=j, diagnostic="injected")
+        return real(j, v)
+
+    monkeypatch.setattr(model, "_profile_loglik_at", failing)
+    if parm is not None:
+        with pytest.raises(RuntimeError, match="parameter 3 on the lower side"):
+            model.confint(level=0.95, type="profile", parm=parm)
+        return
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ci = model.confint(level=0.95, type="profile")
+    assert np.isnan(ci[3, 0])
+    assert any("parameter 3 on the lower side" in str(w.message) for w in caught)
+
+
+def test_profile_witness_rounding_past_the_floor_starts_from_it():
+    """slsqp returns θ̂₀ = −8.5e-17: past the floor by rounding, so θ₀'s
+    lower side is the floor and its upper side is searched from it."""
+    model = _support_floor_fit("slsqp")
+    assert -1e-8 <= model.theta_[0] < 0.0
+    ci = _profile_quietly(model, parm=[0])
+    assert ci[0, 0] == 0.0 and np.isfinite(ci[0, 1])
+
+
+@pytest.mark.parametrize("parm", [[0], None])
+def test_profile_theta_hat_far_past_the_floor_is_an_inner_fit_failure(parm):
+    """Further out than 1e-8, θ̂_j outside its feasible range is an inner-fit
+    failure on the side facing the end, without a refit. (The far side's
+    ``brentq`` evaluates the infeasible θ̂_j itself, so it fails too. slsqp's
+    ridge SE is used because auglag's SE for θ₀ is exactly 0, which off the
+    end is refused first.)"""
+    import copy
+
+    model = copy.copy(_support_floor_fit("slsqp"))
+    model.theta_ = model.theta_.copy()
+    model.theta_[0] = -1e-6
+    if parm is not None:
+        with pytest.raises(RuntimeError, match="past the lower end"):
+            model.confint(level=0.95, type="profile", parm=parm)
+        return
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ci = model.confint(level=0.95, type="profile")
+    assert np.isnan(ci[0, 0])
+    assert any("past the lower end" in str(w.message) for w in caught)
+
+
+def test_profile_binary_witness_is_finite(binary_floor_witness):
+    """Both support rows are active; every interval is finite, θ₀'s starts
+    at the floor, and β's range is unbounded (θ₀ is free)."""
+    model = binary_floor_witness
+    assert model.result_.verification["verdict"] == "verified"
+    assert model._profile_bounds(4) == (None, None)
+    ci = _profile_quietly(model)
+    assert np.isfinite(ci).all()
+    assert ci[0, 0] == 0.0
+    assert ci[4, 0] < 0.0 < ci[4, 1]
 
 
 @pytest.mark.filterwarnings("ignore:Hessian is not invertible:UserWarning")
-def test_profile_witness_explicit_parm_raises_inner_fit_failure(
-    support_floor_witness,
-):
-    model = support_floor_witness
-    assert model.result_.converged
-    assert abs(model.theta_[0]) < 1e-8
+def test_profile_pin_past_a_constant_row_is_an_inner_fit_failure(monkeypatch):
+    """A refit pinned below the floor breaks a row it fixes entirely
+    (``ConstantRowError``, ADR 0010 Decision 7); that stays an inner-fit
+    failure. The feasible range now keeps the bracket off such pins, so the
+    old bounds are restored here to reach it."""
+    model = _support_floor_fit("slsqp")
+    monkeypatch.setattr(model, "_profile_bounds", lambda j: (None, None))
     with pytest.raises(
         RuntimeError, match=r"inner-fit failure for parameter 0 on the lower side"
     ) as excinfo:
@@ -1291,21 +1436,3 @@ def test_profile_witness_explicit_parm_raises_inner_fit_failure(
     cause = excinfo.value.__cause__
     assert type(cause) is ConstantRowError
     assert "exponential support row 0" in str(cause)
-
-
-@pytest.mark.filterwarnings("ignore:Hessian is not invertible:UserWarning")
-def test_profile_witness_parm_none_warns_instead_of_raising(
-    support_floor_witness,
-):
-    model = support_floor_witness
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", ConvergenceWarning)
-        ci = model.confint(level=0.95, type="profile")
-    assert ci.shape == (model.theta_.size, 2)
-    texts = [str(w.message) for w in caught if w.category is ConvergenceWarning]
-    assert any(
-        "inner-fit failure for parameter 0 on the lower side" in t
-        and "exponential support row 0" in t
-        for t in texts
-    )
-    assert np.isnan(ci[0, 0])

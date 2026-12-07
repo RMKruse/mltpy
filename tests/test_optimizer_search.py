@@ -405,7 +405,12 @@ def test_every_start_is_feasible_and_perturbs_every_free_entry(solver, name, dat
 
 def test_infeasible_draws_are_reported_as_not_run():
     """With θ_b[0] pinned at 0 and covariates of both signs, the support rows
-    x_i·β ≥ 0 force β = 0, which no perturbed draw hits."""
+    x_i·β ≥ 0 force β = 0, which no perturbed draw hits.
+
+    Since #262 (ADR 0010 Decision 10) optimize() pins such a forced β, so
+    every draw is feasible. Forcing is switched off here to keep a design
+    whose draws are infeasible for the search bookkeeping under test.
+    """
     rng = np.random.default_rng(4)
     n = 30
     t = rng.exponential(1.0, n)
@@ -421,6 +426,7 @@ def test_infeasible_draws_are_reported_as_not_run():
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(opt, "_restart_loop", spy)
+        mp.setattr(opt, "_forced_coefficients", lambda *args: {})
         result = fit(
             dict(basis=basis, y=t, X=X, base_distribution="exponential"),
             solver="slsqp",

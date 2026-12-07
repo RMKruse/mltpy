@@ -280,11 +280,14 @@ def test_sparse_options_survive_undefined_start(
 
     monkeypatch.setattr(opt, "minimize", inspect)
     # The injected endpoint violates support and is no longer returned as a fit.
+    # Covariates of one sign leave θ0 and β free under the pin θ1 = 0; with
+    # x of both signs (and a zero) the pin would force θ0 = β = 0 (ADR 0010
+    # Decision 10, #262) and no solver would run.
     with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
         opt.optimize(
             BernsteinBasis(1, (0.0, 1.0)),
             np.array([0.2, 0.5, 0.8]),
-            X=np.array([[-1.0], [0.0], [1.0]]),
+            X=np.array([[1.0], [2.0], [3.0]]),
             base_distribution="exponential",
             config=opt.OptimizerConfig(
                 solver="trust-constr",

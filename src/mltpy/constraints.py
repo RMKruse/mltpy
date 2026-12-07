@@ -10,7 +10,7 @@ from numpy.typing import NDArray
 from scipy.optimize import LinearConstraint, NonlinearConstraint
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
     from mltpy.basis import InteractionBasis
 
@@ -1038,6 +1038,7 @@ def build_constraint_matrices(
     q_s: int = 0,
     X_scale: NDArray[np.float64] | None = None,
     fixed: Mapping[int, float] | None = None,
+    forced: Collection[int] = (),
 ) -> ConstraintMatrices:
     """Build constraint matrices for the augmented Lagrangian solver.
 
@@ -1105,6 +1106,13 @@ def build_constraint_matrices(
         indices are constant once the pins hold; each is checked at the fixed
         values and then dropped (see Notes).  ``None`` (default) keeps every
         row.  The equality rows of ``lower`` / ``upper`` are not affected.
+    forced:
+        Indices of ``fixed`` whose values a feasible-range LP determined
+        (the pins force them, ADR 0010 Decision 10). A constant row with a
+        non-zero on one of them is checked against the gate's normalised
+        feasibility tolerance ``1e-8`` instead of exactly (see Notes of
+        :func:`_drop_fixed_rows`). Empty (default) checks every constant
+        row exactly.
 
     Returns
     -------
@@ -1124,7 +1132,8 @@ def build_constraint_matrices(
     Raises
     ------
     TypeError
-        If ``q_s`` is not an integer, or an index of ``fixed`` is not.
+        If ``q_s`` is not an integer, or an index of ``fixed`` or
+        ``forced`` is not.
     ValueError
         If ``X`` has invalid shape, if ``X`` columns do not match
         ``total_params - n_params``, if ``nonneg_lower=True`` with ``X``
@@ -1134,7 +1143,8 @@ def build_constraint_matrices(
         nonlinear case, if ``X_scale`` is missing, does not have ``q_s``
         columns, or does not match the rows of ``X`` / ``offset`` (see
         :func:`build_scaled_support_constraint`); or if an index of ``fixed``
-        lies outside ``[0, total_params)`` or a value is not finite.
+        lies outside ``[0, total_params)`` or a value is not finite; or if
+        an index of ``forced`` is not a key of ``fixed``.
     ConstantRowError
         A :class:`ValueError`: a row that touches only ``fixed`` coefficients
         is violated at their values, so no feasible point exists.
@@ -1184,6 +1194,7 @@ def build_constraint_matrices(
         ),
         pins,
         total,
+        forced=_validate_forced(forced, pins),
     )
 
     b_ineq = np.zeros(D.shape[0], dtype=np.float64)
@@ -1338,6 +1349,40 @@ def _validate_fixed(fixed: Mapping[int, float] | None, total: int) -> dict[int, 
     return out
 
 
+# ADR 0010 Decision 10: the gate's normalised primal tolerance
+# (``_convergence.verify``), against which rows made constant by a forced
+# coefficient are checked.
+_FORCED_ROW_TOL = 1e-8
+
+
+def _validate_forced(
+    forced: Collection[int], fixed: Mapping[int, float]
+) -> frozenset[int]:
+    """Check the ``forced=`` indices of the builders; return them as a set.
+
+    Raises
+    ------
+    TypeError
+        If an index is not an integer.
+    ValueError
+        If an index is not a key of ``fixed``.
+    """
+    out: set[int] = set()
+    for index in forced:
+        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
+            raise TypeError(
+                "forced must hold integer parameter indices; got "
+                f"{index!r} of type {type(index).__name__}."
+            )
+        if int(index) not in fixed:
+            raise ValueError(
+                f"forced indices must be keys of fixed; got index {int(index)}, "
+                f"fixed keys {sorted(fixed)}."
+            )
+        out.add(int(index))
+    return frozenset(out)
+
+
 def fixed_only_rows(
     A: NDArray[np.float64], fixed: Mapping[int, float]
 ) -> NDArray[np.bool_]:
@@ -1412,6 +1457,8 @@ def _drop_fixed_rows(
     nonlinear: ScaledSupportConstraint | None,
     fixed: dict[int, float],
     total: int,
+    *,
+    forced: frozenset[int] = frozenset(),
 ) -> tuple[
     NDArray[np.float64],
     NDArray[np.float64] | None,
@@ -1441,7 +1488,11 @@ def _drop_fixed_rows(
     point exists. A scaled support row that is constant on that set
     (:func:`_fixed_only_support_rows`) equals ``g_i(θ_c)``: with ``c_0 = 0``
     its free γ entries multiply ``c_0``. The comparison is exact, as for the
-    monotonicity check among the pins.
+    monotonicity check among the pins, except on a linear row with a non-zero
+    on a ``forced`` coefficient (ADR 0010, Decision 10). Such a value comes
+    from a feasible-range LP, so the row is checked against the gate's
+    normalised feasibility tolerance: it holds when
+    ``(a_rᵀθ_c − b_r) / max(1, |b_r|, ‖a_r‖₁) ≥ −1e-8``.
     """
     if not fixed:
         return D, support_rows, support_rhs, nonlinear
@@ -1452,9 +1503,17 @@ def _drop_fixed_rows(
         A: NDArray[np.float64], b: NDArray[np.float64], kind: str
     ) -> NDArray[np.bool_]:
         constant = fixed_only_rows(A, fixed)
+        tolerant = np.any(A[:, sorted(forced)] != 0.0, axis=1)
         for r in np.flatnonzero(constant):
             value = float(A[r] @ theta_c)
-            if value < b[r]:
+            if tolerant[r]:
+                # ADR 0010 Decision 10: a forced value is exact only up to the
+                # gate's normalised feasibility tolerance.
+                scale = max(1.0, abs(float(b[r])), float(np.abs(A[r]).sum()))
+                violated = (value - b[r]) / scale < -_FORCED_ROW_TOL
+            else:
+                violated = value < b[r]
+            if violated:
                 raise _constant_row_error(
                     kind, int(r), _linear_row_text(A[r], b[r]), value, b[r]
                 )
@@ -1572,6 +1631,7 @@ def build_constraints(
     q_s: int = 0,
     X_scale: NDArray[np.float64] | None = None,
     fixed: Mapping[int, float] | None = None,
+    forced: Collection[int] = (),
 ) -> list[dict[str, Any]]: ...
 
 
@@ -1589,6 +1649,7 @@ def build_constraints(
     q_s: int = 0,
     X_scale: NDArray[np.float64] | None = None,
     fixed: Mapping[int, float] | None = None,
+    forced: Collection[int] = (),
 ) -> list[LinearConstraint | NonlinearConstraint]: ...
 
 
@@ -1605,6 +1666,7 @@ def build_constraints(
     q_s: int = 0,
     X_scale: NDArray[np.float64] | None = None,
     fixed: Mapping[int, float] | None = None,
+    forced: Collection[int] = (),
 ) -> list[dict[str, Any]] | list[LinearConstraint | NonlinearConstraint]:
     r"""Build all optimisation constraints for a Bernstein model.
 
@@ -1692,11 +1754,19 @@ def build_constraints(
         indices are checked at the fixed values and dropped, exactly as in
         :func:`build_constraint_matrices`; a block left with no rows is
         omitted from the list.  ``None`` (default) keeps every row.
+    forced:
+        Indices of ``fixed`` whose values a feasible-range LP determined
+        (the pins force them, ADR 0010 Decision 10). A constant row with a
+        non-zero on one of them is checked against the gate's normalised
+        feasibility tolerance ``1e-8`` instead of exactly (see Notes of
+        :func:`_drop_fixed_rows`). Empty (default) checks every constant
+        row exactly.
 
     Raises
     ------
     TypeError
-        If ``q_s`` is not an integer, or an index of ``fixed`` is not.
+        If ``q_s`` is not an integer, or an index of ``fixed`` or
+        ``forced`` is not.
     ValueError
         If ``X`` has invalid shape, if ``X`` columns do not match
         ``total_params - n_params``, if ``nonneg_lower=True`` with ``X``
@@ -1706,7 +1776,8 @@ def build_constraints(
         scaled nonlinear case, if ``X_scale`` is missing, does not have
         ``q_s`` columns, or does not match the rows of ``X`` / ``offset``;
         or if an index of ``fixed`` lies outside ``[0, total_params)`` or a
-        value is not finite.
+        value is not finite, or an index of ``forced`` is not a key of
+        ``fixed``.
     ConstantRowError
         A :class:`ValueError`: a row that touches only ``fixed`` coefficients
         is violated at their values.
@@ -1759,6 +1830,7 @@ def build_constraints(
         ),
         pins,
         total,
+        forced=_validate_forced(forced, pins),
     )
 
     if solver == "slsqp":

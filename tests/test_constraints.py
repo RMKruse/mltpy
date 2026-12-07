@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 from hypothesis import given, settings
@@ -924,6 +926,88 @@ class TestFixedRows:
             fixed_only_rows(A, {1: 0.0, 2: 0.0}), [False, True, True]
         )
         np.testing.assert_array_equal(fixed_only_rows(A, {}), [False, False, True])
+
+
+# ---------------------------------------------------------------------------
+# forced= — constant rows of forced coefficients (issue #262, ADR 0010
+# Decision 10)
+# ---------------------------------------------------------------------------
+
+
+def _forced_beta_kwargs(beta: float) -> dict[str, Any]:
+    """θ0 = 0 with rows θ0 + β ≥ 1 and θ0 − β ≥ −1, which force β = 1;
+    ``beta`` is the value β is pinned to."""
+    return dict(
+        total_params=4,
+        nonneg_lower=True,
+        X=np.array([[1.0], [-1.0]]),
+        offset=np.array([-1.0, 1.0]),
+        fixed={0: 0.0, 3: beta},
+    )
+
+
+class TestForcedRows:
+    """A row made constant by a forced coefficient holds up to the gate's
+    normalised feasibility tolerance 1e-8; every other constant row is
+    checked exactly."""
+
+    @pytest.mark.parametrize("beta", [1.0, 1.0 - 1e-12, 1.0 + 1e-12, 1.0 - 5e-9])
+    def test_forced_row_within_tolerance_is_dropped(self, beta):
+        cm = build_constraint_matrices(3, forced=[3], **_forced_beta_kwargs(beta))
+        D = MonotonicityConstraint(3).as_matrix()
+        np.testing.assert_array_equal(cm.A_ineq, np.hstack([D, np.zeros((2, 1))]))
+
+    @pytest.mark.parametrize("beta", [1.0 - 1e-12, 1.0 + 1e-12])
+    def test_without_forced_the_check_is_exact(self, beta):
+        with pytest.raises(ConstantRowError, match="exponential support row"):
+            build_constraint_matrices(3, **_forced_beta_kwargs(beta))
+
+    @pytest.mark.parametrize("beta", [1.0 - 1e-7, 1.0 + 1e-7])
+    def test_forced_row_beyond_tolerance_raises(self, beta):
+        """The normalisation is max(1, |b|, ‖a‖₁) = 2 for these rows."""
+        with pytest.raises(ConstantRowError, match="exponential support row"):
+            build_constraint_matrices(3, forced=[3], **_forced_beta_kwargs(beta))
+
+    def test_tolerance_is_normalised(self):
+        """Row θ0 + 10·β ≥ 10 with θ0 = 0: a violation of 1e-7 is 1e-7/11
+        normalised, inside the tolerance."""
+        kwargs = dict(
+            total_params=4,
+            nonneg_lower=True,
+            X=np.array([[10.0]]),
+            offset=np.array([-10.0]),
+            fixed={0: 0.0, 3: 1.0 - 1e-8},
+        )
+        cm = build_constraint_matrices(3, forced=[3], **kwargs)
+        assert cm.A_ineq.shape == (2, 4)
+        with pytest.raises(ConstantRowError):
+            build_constraint_matrices(3, **kwargs)
+
+    def test_rows_without_a_forced_coefficient_stay_exact(self):
+        """θ1 forced does not relax the support row on θ0 alone."""
+        with pytest.raises(ConstantRowError, match="exponential support row 0"):
+            build_constraint_matrices(
+                3, nonneg_lower=True, fixed={0: -1e-12, 1: 0.0}, forced=[1]
+            )
+
+    @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
+    def test_scipy_builder_takes_forced_too(self, solver):
+        kwargs = _forced_beta_kwargs(1.0 - 1e-12)
+        with pytest.raises(ConstantRowError):
+            build_constraints(3, solver=solver, **kwargs)
+        assert build_constraints(3, solver=solver, forced=[3], **kwargs)
+
+    @pytest.mark.parametrize(
+        ("forced", "error", "match"),
+        [
+            ([2], ValueError, r"forced indices must be keys of fixed; got index 2"),
+            ([1.0], TypeError, "integer parameter indices"),
+            ([True], TypeError, "integer parameter indices"),
+        ],
+    )
+    def test_invalid_forced(self, forced, error, match):
+        with pytest.raises(error, match=match):
+            build_constraint_matrices(4, fixed={1: 0.0}, forced=forced)
 
 
 # ---------------------------------------------------------------------------
