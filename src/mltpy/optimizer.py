@@ -41,6 +41,7 @@ from mltpy._auglag import (
 from mltpy._convergence import (
     Verification,
     laplace_differentiable,
+    laplace_near_kink,
     primal_violation,
     verify,
 )
@@ -737,6 +738,7 @@ def _verify_point(
     weight_sum: float,
     *,
     nonsmooth: bool = False,
+    near_kink: bool = False,
     smooth_class: bool = True,
 ) -> Verification:
     """Verify a candidate in the original model coordinates and likelihood.
@@ -745,6 +747,13 @@ def _verify_point(
     feasible set (exponential ordinal cutpoints); such a fit keeps the gate's
     rank veto (ADR 0015, Decision 4). A ``nonsmooth`` point (a Laplace kink)
     is outside the class too, and its override below wins in any case.
+
+    ``near_kink`` marks a point with a movable, positive-weight exact Laplace
+    row at ``|h| <= 1e-6``. There a smooth-gate ``rejected`` is reported as
+    ``inconclusive`` (unverified), because the gate's failure does not show
+    that the point fails the nonsmooth first-order conditions (ADR 0017,
+    Decision 6). Only that verdict moves: an infeasible point stays
+    ``rejected``, and ``verified`` and ``inconclusive`` are kept.
     """
     try:
         value, grad = objective(theta)
@@ -769,6 +778,20 @@ def _verify_point(
                 "unverified: Laplace exact-row kink or unresolved roundoff; "
                 "smooth gate inapplicable and no nonsmooth first-order check "
                 "is available"
+            ),
+        }
+    elif (
+        near_kink
+        and evidence["verdict"] == "rejected"
+        and evidence.get("primal_violation", np.inf) <= 1e-8
+    ):
+        evidence = {
+            **evidence,
+            "verdict": "inconclusive",
+            "reason": (
+                "unverified: Laplace exact-row kink; a positive-weight exact row "
+                "lies within 1e-6 of h = 0, where the failed smooth gates do not "
+                "apply and no nonsmooth first-order check is available"
             ),
         }
     return evidence
@@ -2736,6 +2759,8 @@ def _optimize(
             and not laplace_differentiable(
                 t, basis, y, X, weights, offset, scaling, pins
             ),
+            near_kink=base_distribution == "laplace"
+            and laplace_near_kink(t, basis, y, X, weights, offset, scaling, pins),
             # Exponential ordinal cutpoints have no support row keeping them
             # off the h = 0 kink (ADR 0015, Decision 4).
             smooth_class=not (
@@ -3434,6 +3459,8 @@ def _optimize_interaction(
             and not laplace_differentiable(
                 t, basis, y, X, weights, offset, scaling, {}
             ),
+            near_kink=dist.name == "laplace"
+            and laplace_near_kink(t, basis, y, X, weights, offset, scaling, {}),
         )
 
     if config.solver == "auglag":

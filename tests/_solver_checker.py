@@ -10,19 +10,25 @@ Acceptance certifies smooth first-order gates only, not full audit acceptance
 or a local/global minimum. Rank-deficient, activity-sensitive and nonsmooth
 certificates remain inconclusive. No mltpy or research imports are needed.
 
-Beside this strict ``check`` sit two certificates. Both apply the same gates
-minus only the rank veto, and both read their class from the problem
-definition; outside it they say ``out of class``, whatever the residuals.
+Beside this strict ``check`` sit three certificates. Each reads its class from
+the problem definition; outside it, it says ``out of class``, whatever the
+residuals.
 
 - The convex KKT certificate of ADR 0009 (``certify_convex``) applies only when
   the definition proves the objective convex with affine rows.
 - The MFCQ certificate of ADR 0011 (``certify_mfcq``) applies to any objective
   smooth on its feasible set, and also requires the Mangasarian–Fromovitz
   constraint qualification with a calibrated LP margin at every threshold.
+- The kink certificate of ADR 0017 (``certify_kink``) applies to Laplace
+  likelihoods and the analytic ``QuadraticKink`` at a point with kink rows
+  (exact rows within the activity threshold of h = 0). It checks Clarke
+  stationarity: the smooth part's gradient, kink rows with weights in
+  [−1, 1], and a constraint qualification on the constraint rows only.
 
-``accept`` records all three verdicts: a point is accepted when the strict
-verdict is ``accepted`` or either certificate's is ``certified``. No verdict
-bounds the objective gap, and none claims a local or global minimum.
+The first two apply the strict gates minus only the rank veto. ``accept``
+records all four verdicts: a point is accepted when the strict verdict is
+``accepted`` or any certificate's is ``certified``. No verdict bounds the
+objective gap, and none claims a local or global minimum.
 """
 
 from __future__ import annotations
@@ -70,13 +76,55 @@ class Quadratic:
     H: Arr
 
 
-# The independent definition of the problem the oracle evaluates. Both
+@dataclass(frozen=True)
+class QuadraticKink:
+    """Definition of an analytic kink objective, for calibration (ADR 0017).
+
+    The total objective is ``f(θ) = ½ θᵀHθ + gᵀθ + Σᵢ wᵢ |aᵢᵀθ − cᵢ|``, with
+    ``Problem.W`` its weight sum. Row i plays an exact Laplace row with
+    ``hᵢ = aᵢᵀθ − cᵢ``. The caller's oracle must evaluate this objective;
+    ``objective`` does, taking ``sign(0) = 0`` on the kink as the library does.
+    """
+
+    H: Arr
+    g: Arr
+    a: Arr
+    c: Arr
+    w: Arr
+
+    def __post_init__(self) -> None:
+        p = self.g.size
+        if self.g.ndim != 1 or self.H.shape != (p, p):
+            raise ValueError(
+                f"QuadraticKink needs H of shape (p, p) and g of shape (p,), "
+                f"received {self.H.shape} and {self.g.shape}"
+            )
+        m = self.c.size
+        if self.c.ndim != 1 or self.a.shape != (m, p) or self.w.shape != (m,):
+            raise ValueError(
+                f"QuadraticKink needs a of shape (m, {p}), c and w of shape (m,), "
+                f"received {self.a.shape}, {self.c.shape} and {self.w.shape}"
+            )
+
+    def objective(self, theta: Arr) -> tuple[float, Arr]:
+        """The total value and a gradient, with ``sign(0) = 0`` on the kink."""
+        h = self.a @ theta - self.c
+        value = 0.5 * theta @ self.H @ theta + self.g @ theta + self.w @ np.abs(h)
+        grad = self.H @ theta + self.g + self.a.T @ (self.w * np.sign(h))
+        return float(value), np.asarray(grad, dtype=np.float64)
+
+
+# The independent definition of the problem the oracle evaluates. The
 # certificates read their class from it, never from library state, and trust
 # the caller to attach the definition its oracle was built from.
-type Definition = O.Design | O.InteractionDesign | O.OrdinalDesign | Quadratic
+type Definition = (
+    O.Design | O.InteractionDesign | O.OrdinalDesign | Quadratic | QuadraticKink
+)
 
 
 def _n_coefficients(definition: Definition) -> int:
+    if isinstance(definition, QuadraticKink):
+        return int(definition.g.size)
     if isinstance(definition, Quadratic):
         H = definition.H
         if H.ndim != 2 or H.shape[0] != H.shape[1]:
@@ -327,6 +375,8 @@ def _structural_class(prob: Problem) -> list[str]:
     d = prob.definition
     if d is None:
         return [*reasons, "no problem definition"]
+    if isinstance(d, QuadraticKink):
+        return [*reasons, "analytic kink objective is nonsmooth"]
     if isinstance(d, Quadratic):
         H = d.H
         # Exact symmetry and no negative computed eigenvalue: no tolerance.
@@ -496,6 +546,20 @@ def _smooth_class(prob: Problem, theta: Arr) -> list[str]:
         if not np.isfinite(d.H).all():
             reasons.append("quadratic Hessian is not finite")
         return reasons
+    if isinstance(d, QuadraticKink):
+        if not np.isfinite(d.H).all():
+            reasons.append("quadratic Hessian is not finite")
+        if not (np.isfinite(d.w).all() and np.all(d.w >= 0)):
+            reasons.append("weights are not finite and nonnegative")
+        if np.isfinite(theta).all():
+            h = d.a[d.w > 0] @ theta - d.c[d.w > 0]
+            on_kink = int(np.sum(~(np.abs(h) > KINK_BAND)))
+            if on_kink:
+                reasons.append(
+                    f"{on_kink} positive-weight kink rows have |h| <= "
+                    f"{KINK_BAND:g}: on the h = 0 kink"
+                )
+        return reasons
     if isinstance(d, O.OrdinalDesign):
         w = np.ones(len(d.level)) if d.weights is None else np.asarray(d.weights)
     else:
@@ -657,20 +721,293 @@ def certify_mfcq(prob: Problem, theta: Arr) -> Record:
     return _mfcq_verdict(prob, theta, check(prob, theta))
 
 
-def accept(prob: Problem, theta: Arr) -> Record:
-    """All three verdicts at one point, and whether together they accept it.
+# ---------------------------------------------------------------------------
+# Kink certificate (ADR 0017)
+# ---------------------------------------------------------------------------
 
-    A point is accepted when the strict verdict is ``accepted``, the convex
-    KKT certificate's is ``certified`` or the MFCQ certificate's is
-    ``certified``.
+# A row's gradient is movable when its component in the null space of the
+# equality and pin rows exceeds this share of its largest entry. Pins project
+# a pinned coordinate out to rounding level (about 1e-16), far below it.
+MOVABLE_RTOL = 1e-10
+
+
+def _kink_rows(prob: Problem, theta: Arr) -> tuple[list[str], Record]:
+    """The kink certificate's class, and the row data it is judged on.
+
+    Returns out-of-class reasons (empty when in class) and, in class, every
+    positive-weight exact row's h, ∇h (complex step) and weight, whether the
+    row is movable, the weight sum, and the oracle's
+    ``∇F_smooth`` over *all* those rows, by ``grad_richardson`` (ADR 0017,
+    Decision 5).
+    """
+    d = prob.definition
+    if d is None:
+        return ["no problem definition"], {}
+    if isinstance(d, QuadraticKink):
+        w_all = d.w
+    elif isinstance(d, O.Design | O.InteractionDesign) and d.link == "laplace":
+        w_all = _weights(d)
+    else:
+        return ["not a Laplace likelihood or analytic kink objective"], {}
+    if not (np.isfinite(w_all).all() and np.all(w_all >= 0)):
+        return ["weights are not finite and nonnegative"], {}
+    if not np.isfinite(theta).all():
+        return [], {}
+    if isinstance(d, QuadraticKink):
+        rows = w_all > 0
+        h = d.a[rows] @ theta - d.c[rows]
+        Jh = d.a[rows]
+        Wd = prob.W
+    else:
+        rows = w_all > 0
+        if isinstance(d, O.Design):
+            rows &= np.isfinite(d.exact)
+        h = np.real(O.kink_h(d, theta, rows)).astype(np.float64)
+        Jh = O.kink_jacobian(d, theta, rows)
+        Wd = d.W
+    w = w_all[rows]
+    near = ~(np.abs(h) > max(SLACK_THRESHOLDS))  # a NaN h is not off the kink
+    if not near.any():
+        return [
+            f"no positive-weight exact row has |h| <= {max(SLACK_THRESHOLDS):g}"
+        ], {}
+    Cn = prob.C / prob.s_eq[:, None]
+    rank, _ = _full_column_rank(Cn.T)
+    Z = np.linalg.svd(Cn)[2][rank:].T if Cn.shape[0] else np.eye(theta.size)
+    scale = np.max(np.abs(Jh), axis=1, initial=0.0)
+    movable = np.max(np.abs(Jh @ Z), axis=1, initial=0.0) > MOVABLE_RTOL * scale
+    if not (near & movable).any():
+        return [
+            f"every positive-weight exact row with |h| <= {max(SLACK_THRESHOLDS):g} "
+            "is constant on the equality and pin rows"
+        ], {}
+    if not np.isfinite(h).all():
+        return [], {"nonfinite_h": True}
+    if isinstance(d, QuadraticKink):
+        G_all = (d.H @ theta + d.g) / prob.W
+    else:
+        G_all = O.grad_richardson(
+            lambda t: O.mean_nll_smooth(d, t, rows), np.asarray(theta, np.float64)
+        )
+    return [], {"h": h, "Jh": Jh, "w": w, "W": Wd, "movable": movable, "G_all": G_all}
+
+
+def _s_dimension(M: Arr, start: int) -> int:
+    """Dimension of the affine set of s that the stationarity equations leave free.
+
+    The rank of the s-block (columns from ``start``) of a null-space basis of
+    ``M``: an upper bound on the dimension of the s-set, before the box and
+    sign bounds cut it.
+    """
+    if not M.shape[1] or start >= M.shape[1]:
+        return 0
+    _, sv, Vt = np.linalg.svd(M)
+    tol = 100 * np.finfo(float).eps * max(M.shape) * (sv[0] if sv.size else 0)
+    N = Vt[int(np.sum(sv > tol)) :].T
+    if not N.shape[1]:
+        return 0
+    N_s = N[start:]
+    sv_s = np.linalg.svd(N_s, compute_uv=False)
+    return int(np.sum(sv_s > 1e-10 * max(1.0, float(sv_s[0]) if sv_s.size else 0.0)))
+
+
+def _kink_verdict(prob: Problem, theta: Arr, strict: Record) -> Record:
+    """The certificate's verdict, given the strict record at the same point."""
+    reasons, data = _kink_rows(prob, theta)
+    if reasons:
+        return {"verdict": "out of class", "reasons": reasons}
+    # Same-parameter F agreement comes from the strict record; it precedes the
+    # strict gradient gate, which a kink point may fail.
+    if "same_param_dF" not in strict:
+        return {"verdict": "not certified", "reasons": list(strict["reasons"])}
+    if strict["same_param_dF"] > GATES["same_param_F"] or not np.isfinite(
+        strict["F_lib"]
+    ):
+        return {"verdict": "not certified", "reasons": ["same-parameter NLL mismatch"]}
+    if data.get("nonfinite_h"):
+        return {"verdict": "not certified", "reasons": ["nonfinite h at a kink row"]}
+    h, Jh, w, Wd = data["h"], data["Jh"], data["w"], data["W"]
+    k = w[:, None] * Jh / Wd  # rows wᵢ ∇hᵢ / W on the F scale
+    signed = np.sign(h)[:, None] * k
+    try:
+        _, g_lib = prob.f_lib(theta)
+    except Exception as exc:
+        return {"verdict": "not certified", "reasons": [f"library NLL raised {exc!r}"]}
+    G_lib = np.asarray(g_lib, dtype=np.float64) / prob.W
+    raw, g, J = prob.ineq(theta)
+    Cn = prob.C / prob.s_eq[:, None]
+    ceq = (prob.C @ theta - prob.d) / prob.s_eq
+    rec: Record = {
+        "primal_viol": float(
+            max(np.max(-g, initial=0.0), np.max(np.abs(ceq), initial=0.0))
+        ),
+        "min_abs_h": float(np.min(np.abs(h))),
+    }
+    per: dict[str, Record] = {}
+    grad_fail, gate_fail, cq_fail = [], [], []
+    mfcq: Record | None = None
+    n_eq = Cn.shape[0]
+    for tau in SLACK_THRESHOLDS:
+        key = f"{tau:g}"
+        kink = data["movable"] & (np.abs(h) <= tau)
+        # The oracle's ∇F_smooth over this kink set: every other row's |h|
+        # term returns with its sign (h ≠ 0 there), exactly.
+        B = data["G_all"] + signed[~kink].sum(axis=0)
+        # The library gradient carries sign(hᵢ) wᵢ ∇hᵢ for each kink row, with
+        # np.sign(0) = 0 at h = 0 (likelihood._score); the oracle's sign is
+        # used, so a row whose library h rounds to the other sign fails here.
+        A = G_lib - signed[kink].sum(axis=0)
+        err = np.abs(A - B)
+        tol = GATES["grad_atol"] + GATES["grad_rtol"] * np.maximum(np.abs(A), np.abs(B))
+        row: Record = {
+            "n_kink": int(kink.sum()),
+            "kink": np.flatnonzero(kink),
+            "kink_sum": float(np.sum(w[kink] * np.abs(h[kink])) / Wd),
+            "grad_err_max": float(err.max(initial=0.0)),
+        }
+        per[key] = row
+        if not (np.isfinite(A).all() and np.isfinite(B).all() and np.all(err <= tol)):
+            grad_fail.append(key)
+            continue
+        if rec["primal_viol"] > GATES["primal"]:
+            continue
+        act = g <= tau
+        Mc = np.hstack([Cn.T, J[act].T])
+        M = np.hstack([Mc, -k[kink].T])
+        n_act, n_k = int(act.sum()), int(kink.sum())
+        lower = np.r_[np.full(n_eq, -np.inf), np.zeros(n_act), -np.ones(n_k)]
+        upper = np.r_[np.full(n_eq + n_act, np.inf), np.ones(n_k)]
+        z = np.zeros(M.shape[1])
+        if M.shape[1]:
+            sol = lsq_linear(M, B, bounds=(lower, upper), method="bvls", tol=1e-14)
+            if not sol.success or not np.isfinite(sol.x).all():
+                gate_fail.append(key)
+                row["bvls"] = "failed"
+                continue
+            z = sol.x
+        mu, s = z[n_eq : n_eq + n_act], z[n_eq + n_act :]
+        r = B - M @ z
+        comp = np.abs(mu * g[act])
+        c_rank, licq = _full_column_rank(Mc)
+        row.update(
+            n_active=n_act,
+            active=np.flatnonzero(act),
+            lambda_eq=z[:n_eq],
+            mu_ineq=mu,
+            s=s,
+            n_interior=int(np.sum(np.abs(s) < 1)),
+            s_dim=_s_dimension(M, n_eq + n_act),
+            stationarity=float(np.max(np.abs(r), initial=0.0)),
+            dual_viol=float(np.max(-mu, initial=0.0)),
+            complementarity_sum=float(comp.sum()),
+            rank=c_rank,
+            constraint_qualification="LICQ" if licq else None,
+        )
+        if not licq:
+            if mfcq is None:
+                mfcq = _mfcq_rows(prob, theta)
+            t_star = mfcq["per_threshold"][key]["t_star"]
+            row["t_star"] = t_star
+            if mfcq["equality_independent"] and t_star >= MFCQ_FLOOR:
+                row["constraint_qualification"] = "MFCQ"
+            else:
+                cq_fail.append(key)
+        row["pass"] = bool(
+            row["stationarity"] <= GATES["stationarity"]
+            and row["dual_viol"] <= GATES["dual"]
+            and row["complementarity_sum"] <= GATES["complementarity"]
+        )
+        if not row["pass"]:
+            gate_fail.append(key)
+    rec["per_threshold"] = per
+    reasons = []
+    if grad_fail:
+        reasons.append(
+            f"smooth gradient disagrees with oracle at tau = {', '.join(grad_fail)}"
+        )
+    if rec["primal_viol"] > GATES["primal"]:
+        reasons.append("primal violation > 1e-8")
+    if gate_fail:
+        reasons.append(f"first-order gates fail at tau = {', '.join(gate_fail)}")
+    if cq_fail:
+        reasons.append(
+            f"neither LICQ nor MFCQ (t* >= {MFCQ_FLOOR:g}, independent equality "
+            f"rows) holds at tau = {', '.join(cq_fail)}"
+        )
+    verdict = "not certified" if reasons else "certified"
+    return {**rec, "verdict": verdict, "reasons": reasons}
+
+
+def certify_kink(prob: Problem, theta: Arr) -> Record:
+    """Kink certificate: ``certified``, ``not certified`` or ``out of class``.
+
+    The class (ADR 0017, Decisions 2–3) is any Laplace likelihood of the
+    oracle (any censoring, truncation, scaling, shift, interaction, weights)
+    and the analytic ``QuadraticKink``, at a point where some *kink row* exists
+    at τ = 1e-6. At activity threshold τ ∈ {1e-8, 1e-7, 1e-6}, the kink rows
+    are the positive-weight exact rows with ``|hᵢ| <= τ`` whose ∇hᵢ is not
+    constant on the equality and pin rows. With ``F = g + Σ wᵢ|hᵢ|/W``, ``g``
+    and ``hᵢ`` continuously differentiable, F is Clarke regular, so
+
+        0 ∈ ∇F_smooth + Σ_{kink} sᵢ wᵢ∇hᵢ/W − Cᵀλ − J_actᵀμ,
+        sᵢ ∈ [−1, 1], μ ≥ 0,
+
+    is directional stationarity (``F′(θ; d) >= 0`` for every feasible d).
+    ``certified`` needs, at every τ:
+
+    - same-parameter F agreement (≤ 1e-9) and agreement of the smooth
+      gradients: the oracle's ``∇F_smooth`` over τ's kink set against the
+      library gradient less each kink row's ``sign(hᵢ) wᵢ∇hᵢ/W``;
+    - primal feasibility (≤ 1e-8);
+    - one BVLS solve for (λ free, μ >= 0, s ∈ [−1, 1]) against
+      ``∇F_smooth``, with stationarity ≤ 1e-6, dual ≤ 1e-8 and
+      complementarity sum ≤ 1e-6 over the constraint rows;
+    - a constraint qualification on the constraint rows only: LICQ, else
+      MFCQ (independent equality rows and t* >= ``MFCQ_FLOOR``).
+
+    Kink rows need no constraint qualification: s is box-bounded, so dependent
+    or duplicate kink rows leave s non-unique but its set compact. There is
+    no kink complementarity gate, since ``Σ wᵢ|hᵢ|/W <= τ``. The s values, how
+    many lie strictly inside (−1, 1), the dimension of the s-set (``s_dim``),
+    the rank and t* are diagnostics.
+
+    The oracle's ``∇F_smooth`` over τ's kink set is evaluated as Richardson of
+    ``F_smooth`` over every positive-weight exact row, plus each non-kink
+    row's ``sign(hᵢ) wᵢ∇hᵢ/W`` by complex step. The two are equal wherever
+    those rows have h ≠ 0, and the first is smooth whatever the other rows'
+    distance from their kinks, which a Richardson stencil (step 1e-3) would
+    otherwise cross.
+
+    Notes
+    -----
+    First-order evidence only: no local or global minimum is claimed, and
+    there is no second-order gate (ADR 0017, Decision 7).
+    """
+    theta = np.asarray(theta, dtype=np.float64)
+    return _kink_verdict(prob, theta, check(prob, theta))
+
+
+def accept(prob: Problem, theta: Arr) -> Record:
+    """All four verdicts at one point, and whether together they accept it.
+
+    A point is accepted when the strict verdict is ``accepted`` or the convex
+    KKT, the MFCQ or the kink certificate's verdict is ``certified``.
     """
     theta = np.asarray(theta, dtype=np.float64)
     strict = check(prob, theta)
     convex = _convex_verdict(prob, theta, strict)
     mfcq = _mfcq_verdict(prob, theta, strict)
+    kink = _kink_verdict(prob, theta, strict)
     accepted = (
         strict["verdict"] == "accepted"
         or convex["verdict"] == "certified"
         or mfcq["verdict"] == "certified"
+        or kink["verdict"] == "certified"
     )
-    return {"accepted": accepted, "strict": strict, "convex": convex, "mfcq": mfcq}
+    return {
+        "accepted": accepted,
+        "strict": strict,
+        "convex": convex,
+        "mfcq": mfcq,
+        "kink": kink,
+    }

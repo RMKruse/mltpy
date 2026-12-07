@@ -123,6 +123,13 @@ __init__.py     sole public surface
   rank-deficient point without MFCQ is `inconclusive`. Exponential ordinal
   cutpoints and Laplace kinks keep the rank veto. The floor and LP are the
   library's own, never shared with `tests/_solver_checker.py` (ADR 0015).
+- **Laplace near-kink label** (ADR 0017, Decision 6): a feasible smooth-gate
+  `rejected` at a point with a movable, positive-weight exact Laplace row at
+  `|h| ≤ 1e-6` (`laplace_near_kink`) is reported `inconclusive`
+  (`unverified: Laplace exact-row kink; …`). The roundoff override
+  (`laplace_differentiable`) wins where both apply. `verified`, any other
+  `inconclusive`, an infeasible `rejected` and the restart ranking never move.
+  The library issues no kink certificate; `certify_kink` is test-side only.
 - **auglag** (the default solver): a stall above the absolute projected
   stationarity/gap tolerance is nonconvergence (ADR 0006). Fitted-value parity
   alone does not establish convergence.
@@ -232,8 +239,8 @@ __init__.py     sole public surface
   fits, kink certificate for test-side acceptance of Laplace kink points.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API, the exponential per-path map and
-  test-side acceptance (strict verdict, convex KKT certificate and MFCQ
-  certificate).
+  test-side acceptance (strict verdict, convex KKT certificate, MFCQ
+  certificate and kink certificate).
 - `docs/examples/01`–`07`: worked notebooks.
 - Verify numerical claims against the code and the independent likelihood oracle.
 

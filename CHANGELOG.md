@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **Laplace points near the kink are unverified, not rejected** (ADR 0017,
+  Decision 6). A feasible point whose smooth first-order gates fail at every
+  activity threshold, with a movable, positive-weight exact Laplace row at
+  `|h| ≤ 1e-6`, is now reported with verdict `inconclusive` and a reason
+  starting `unverified: Laplace exact-row kink;`, where it was `rejected`.
+  The smooth gate's failure there does not show that the point fails the
+  nonsmooth first-order conditions. No other verdict moves, `converged` and
+  the restart ranking are unchanged, and the fitted points are bit for bit
+  the same. The test suite gains a *kink certificate*, a Clarke-stationarity
+  check at Laplace kink points, validated on a pre-registered 118-design
+  holdout (`research/kink-certificate/`). The library does not issue it.
+  (#271)
+
 - **Profile intervals where `vcov()` is refused or ridge-regularised**
   (ADR 0014, Decisions 11–12). Profile `confint()` seeded its bracket with
   `θ̂_j ± 3·se_j` from `vcov()`, so it inherited the refusal: on the scaled

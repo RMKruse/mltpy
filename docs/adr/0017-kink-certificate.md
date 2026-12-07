@@ -131,3 +131,26 @@ rows and pins.
   Laplace points.
 - `docs/dev/implementation-notes.md` and `CLAUDE.md` change with the
   implementation, not with this decision.
+
+## Implementation record (2026-12-07, [#271](https://github.com/RMKruse/mltpy/issues/271))
+
+The decision is implemented as written: `certify_kink` and `QuadraticKink` in
+`tests/_solver_checker.py`, `accept` returning four verdicts, and the near-kink
+label (`laplace_near_kink`, `_verify_point(near_kink=...)`). One evaluation
+detail follows Decision 5 exactly but not literally. The oracle's `∇F_smooth`
+over τ's kink set is Richardson of `F_smooth` over every positive-weight exact
+row, plus each non-kink row's `sign(hᵢ) wᵢ∇hᵢ/W` by complex step. The two are
+equal wherever those rows have h ≠ 0, and the first form keeps the stencil off
+the other rows' kinks.
+
+K1, K2 and K3 pass, so the certificate is adopted test-side (Decision 8).
+On the holdout, K2's 36 certified convex points all lie within 1e-6 of the
+best F (mlt 1.8.4 included). K3: the fits are bit-identical across the two trees, and
+every moved label is `rejected` → `inconclusive` near the kink (3,523 candidate
+labels and 216 returned labels on the holdout, and 91 gate calls in two suite
+tests). Power: 14 of the 41 lower held kink candidates of #267's kind certify
+(auglag 0/6, SLSQP 5/11, trust-constr 9/24). The rest stop short of the kink
+(9 trust-constr candidates have no row within 1e-6, and others have a row just
+outside the band or between thresholds), or fail the gradient gate by the
+oracle's Richardson step error near C¹ Laplace truncation and censoring terms.
+Evidence: `research/kink-certificate/`.

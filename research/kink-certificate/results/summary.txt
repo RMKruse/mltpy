@@ -1,0 +1,61 @@
+354 fits (118 designs), base 354
+checker errors: 0 []
+
+## Returned points
+| stratum | solver | fits | raised | library verified | kink in class | kink certified | accepted | accepted via kink only |
+|---|---|---|---|---|---|---|---|---|
+| convex | auglag | 18 | 0 | 0 | 18 | 4 | 4 | 4 |
+| convex | slsqp | 18 | 0 | 0 | 18 | 10 | 10 | 10 |
+| convex | trust-constr | 18 | 0 | 0 | 8 | 4 | 4 | 4 |
+| interaction | auglag | 12 | 0 | 0 | 12 | 2 | 2 | 2 |
+| interaction | slsqp | 12 | 0 | 0 | 12 | 8 | 8 | 8 |
+| interaction | trust-constr | 12 | 0 | 0 | 11 | 4 | 4 | 4 |
+| scaled | auglag | 18 | 0 | 0 | 18 | 2 | 2 | 2 |
+| scaled | slsqp | 18 | 0 | 0 | 18 | 7 | 7 | 7 |
+| scaled | trust-constr | 18 | 0 | 0 | 8 | 5 | 5 | 5 |
+| truncated | auglag | 60 | 0 | 5 | 55 | 5 | 10 | 5 |
+| truncated | slsqp | 60 | 0 | 10 | 50 | 37 | 47 | 37 |
+| truncated | trust-constr | 60 | 0 | 21 | 28 | 15 | 36 | 15 |
+| truncated_weighted | auglag | 10 | 0 | 1 | 9 | 1 | 2 | 1 |
+| truncated_weighted | slsqp | 10 | 0 | 1 | 9 | 5 | 6 | 5 |
+| truncated_weighted | trust-constr | 10 | 0 | 3 | 5 | 0 | 3 | 0 |
+
+## K2: soundness on the convex stratum
+kink-certified convex points: 36; above best by > 1e-6: 0 []
+best mltpy returned F - mlt 1.8.4 F on the 6 exact cells: min -2.57e-07, max -1.34e-09
+K2: PASS
+
+## K3: library labels against the base tree
+candidate labels moved: {'rejected -> inconclusive': 3523}
+returned labels moved: 216; largest min |h| among them: 6.676355480128571e-07
+K3 (holdout): PASS
+
+## Power (recorded, not a gate)
+  fits: 41
+  fits auglag: 6
+  fits slsqp: 11
+  fits trust-constr: 24
+  low certified: 14
+  low certified auglag: 0
+  low certified slsqp: 5
+  low certified trust-constr: 9
+  low in class: 32
+  low library inconclusive: 32
+  low library rejected: 9
+  low on kink (1e-8): 31
+  low verdict auglag: not certified: gates fail at tau = 1e-08, 1e-07, 1e-06: 6
+  low verdict slsqp: certified: 5
+  low verdict slsqp: not certified: gates fail at tau = 1e-08: 3
+  low verdict slsqp: not certified: gates fail at tau = 1e-08, 1e-07: 1
+  low verdict slsqp: not certified: gates fail at tau = 1e-08, 1e-07, 1e-06: 1
+  low verdict slsqp: not certified: smooth gradient (oracle Richardson step): 1
+  low verdict trust-constr: certified: 9
+  low verdict trust-constr: not certified: gates fail at tau = 1e-08: 2
+  low verdict trust-constr: not certified: gates fail at tau = 1e-08, 1e-07, 1e-06: 4
+  low verdict trust-constr: out of class: 9
+
+not-certified reasons:
+  174 x low: first-order gates fail
+  157 x returned: first-order gates fail
+  14 x low: smooth gradient disagrees with oracle
+  13 x returned: smooth gradient disagrees with oracle

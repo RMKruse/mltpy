@@ -298,14 +298,31 @@ acceptance, second-order sufficiency or global optimality. Laplace movable
 positive-weight exact rows at zero or within the floating-point summation error
 bound make smooth verification inapplicable. Zero-weight rows, transformations
 fixed by pins and censored zero endpoints alone do not create that obstacle.
-At such a kink no nonsmooth first-order check exists yet, so a finite, feasible
-point is returned unverified (`converged=False`, verdict `inconclusive`, a
+The library has no nonsmooth first-order check at such a kink. The test checker
+has one, the kink certificate (ADR 0017; see Test-side acceptance), which the
+library gate does not issue. So a finite, feasible point is returned unverified
+(`converged=False`, verdict `inconclusive`, a
 reason starting `unverified:`) with its raw status kept and a
 `ConvergenceWarning` from `fit()`. The smooth evidence stays in `verification`
 but certifies nothing: `sign(0)=0` can make it reject a true minimum
 (`|t| + 0.5t`) or accept through a chosen zero slope. A primal violation above
 `1e-8` is still `rejected`. Some Laplace fits that reported success before
 v0.6.0 now report unconverged.
+
+Beyond the roundoff band, a point with a movable, positive-weight exact row at
+`|h| ≤ 1e-6` (`laplace_near_kink`, `NEAR_KINK_BAND`) is a kink point at the
+kink certificate's widest threshold. There a smooth-gate `rejected` (feasible,
+failing the first-order gates at every threshold) is reported as
+`inconclusive`, reason `unverified: Laplace exact-row kink; …`, because that
+failure does not show the point fails the nonsmooth conditions: at
+`|h| = 1e-11` the smooth gradient carries `sign(h) w∇h`, which a kink weight
+in `[−1, 1]` may replace (ADR 0017, Decision 6; #267 saw 29 such points). The
+roundoff override wins where both apply. `verified`, a threshold-dependent
+`inconclusive` and an infeasible `rejected` never move, and neither does the
+restart ranking, which separates only `verified` from the rest. In the suite at
+`fa10eee` the label moves 91 gate calls, all in two Laplace kink tests (profile
+refits on the kink, and a refit at an infeasible pin), and nothing else
+(`research/kink-certificate/suite_diff.py`).
 Profile refits at such a kink are inner-fit failures (see Confidence intervals).
 
 Raw auglag diagnostics describe the returned θ (#204). `_kkt_state` is the
@@ -829,13 +846,13 @@ tails, while exact terms stay central. Simulation uniform clipping, finite
 quantile brackets, exponential support conventions and Laplace kink conventions
 are unchanged. Unsupported truncation combinations are separate remediation.
 
-## Test-side acceptance (ADR 0009, ADR 0011)
+## Test-side acceptance (ADR 0009, ADR 0011, ADR 0017)
 
 The test suite judges a returned point with the independent checker in
 `tests/_solver_checker.py`, against the oracle in `tests/_likelihood_oracle.py`.
 Neither imports `mltpy`, and neither reads solver status. A point is an
-*accepted solution* when at least one of the three verdicts below establishes
-it. `accept(prob, theta)` returns all three, the strict record with all of its
+*accepted solution* when at least one of the four verdicts below establishes
+it. `accept(prob, theta)` returns all four, the strict record with all of its
 per-threshold evidence, and the combined `accepted` flag.
 
 - **Strict** (`check`): `accepted`, `rejected` or `inconclusive`. Oracle
@@ -854,11 +871,16 @@ per-threshold evidence, and the combined `accepted` flag.
   strict record, plus the Mangasarian–Fromovitz constraint qualification at
   every threshold (below). Its class is any objective smooth on its feasible
   set.
+- **Kink certificate** (`certify_kink`): `certified`, `not certified` or
+  `out of class`. Clarke stationarity at a Laplace kink point, with its own
+  gradient gate and multiplier solve (below). Its class is any Laplace
+  likelihood, or the analytic `QuadraticKink`, at a point with a kink row.
 
 Class membership comes from `Problem.definition`, never from library state, for
-both certificates. The definition is the oracle's `Design`, `InteractionDesign`
-or `OrdinalDesign`, or a `Quadratic(H)` for closed-form calibration problems.
-A missing definition is out of class for both.
+every certificate. The definition is the oracle's `Design`, `InteractionDesign`
+or `OrdinalDesign`, or for closed-form calibration problems a `Quadratic(H)` or
+a `QuadraticKink(H, g, a, c, w)`. A missing definition is out of class for all
+three.
 
 ### Convex KKT certificate (ADR 0009)
 
@@ -1001,6 +1023,66 @@ establishes no objective-gap bound (ADR 0011, Decision 5). Like the convex
 certificate, it trusts the caller to attach the definition its oracle
 evaluates, and it does not check that a censored exponential problem carries
 its support rows.
+
+### Kink certificate (ADR 0017, #271)
+
+**Class.** Any Laplace `Design` or `InteractionDesign` (any censoring,
+truncation, scaling, shift or interaction, weights finite and nonnegative), and
+the calibration definition `QuadraticKink(H, g, a, c, w)`, whose total
+objective is `½θᵀHθ + gᵀθ + Σ wᵢ|aᵢᵀθ − cᵢ|` (its `objective` method takes
+`sign(0) = 0`, as the library does). A point is in class when some *kink row*
+exists at the widest threshold. At τ ∈ {1e-8, 1e-7, 1e-6} the kink rows are the
+positive-weight exact rows with `|hᵢ| ≤ τ` whose ∇hᵢ is not constant on the
+equality and pin rows: its component in null(C) exceeds `MOVABLE_RTOL` = 1e-10
+of its largest entry. Otherwise the point is `out of class` and the smooth
+certificates judge it. `QuadraticKink` is out of class for the convex
+certificate, and for the MFCQ certificate only on its kink (|h| ≤ 1e-8).
+
+**The oracle's smooth gradient.** At τ it is `∇F_smooth` over τ's kink set,
+evaluated as Richardson of `mean_nll_smooth` over *every* positive-weight exact
+row, plus each non-kink row's `sign(hᵢ) wᵢ∇hᵢ/W` by complex step
+(`kink_jacobian`). The two are equal wherever those rows have h ≠ 0. The second
+form is smooth whatever the other rows' distance from their kinks, which a
+Richardson stencil (step 1e-3) would cross. For `QuadraticKink` it is
+`(Hθ + g)/W`, in closed form.
+
+**Gates**, at every τ; a failure anywhere is `not certified`:
+
+1. same-parameter F ≤ 1e-9, from the strict record, which computes it before
+   its own gradient gate (which a kink point may fail);
+2. the oracle's smooth gradient against the library gradient less each kink
+   row's `sign(hᵢ) wᵢ∇hᵢ/W`, atol 1e-7 / rtol 1e-6. The library's Laplace
+   score is `np.sign(h)`, 0 at h = 0. The oracle's h decides the sign, so a row
+   whose library h rounds to the other sign fails here: conservative;
+3. primal ≤ 1e-8;
+4. one BVLS solve against the smooth gradient over `[Cᵀ | J_activeᵀ |
+   −(wᵢ∇hᵢ/W)ᵀ]` with λ free, μ ≥ 0 and s ∈ [−1, 1]: stationarity ≤ 1e-6,
+   dual ≤ 1e-8, complementarity sum ≤ 1e-6 over the constraint rows;
+5. LICQ on `[Cᵀ | J_activeᵀ]` (the strict rank rule), else MFCQ on the
+   constraint rows: independent equality rows and t* ≥ `MFCQ_FLOOR`.
+
+Kink rows need no constraint qualification, and there is no kink
+complementarity gate (`Σ wᵢ|hᵢ|/W ≤ τ`). Diagnostics per τ: s, the number
+strictly inside (−1, 1), `s_dim` (the rank of the s-block of a null-space basis
+of the stationarity matrix: an upper bound on the dimension of the s-set before
+the box and sign bounds), the rank, t* where MFCQ was needed, `kink_sum` and
+`grad_err_max`.
+
+**Calibration and holdout** (`tests/test_solver_checker.py`,
+`research/kink-certificate/`): K1 as pre-registered, plus the gates' adversaries
+(a wrong value, a wrong smooth gradient, a library sign of +1 at h = 0, an
+infeasible kink point, opposing constraint rows, duplicate active bounds under
+MFCQ, a pinned row). On the 118-design holdout K2 and K3 pass. Of the
+lower held candidates on 41 truncated fits, 14 certify. The rest lie short of
+the kink, or fail by the oracle's Richardson step error near the C¹ truncation
+and censored Laplace terms (1.1e-7 to 1.1e-6, which falls below 4.3e-8 at step
+1e-4).
+
+**Limitations.** First-order only: a certified point is directional
+stationary, not a claim of a local or global minimum, and there is no
+second-order gate (ADR 0017, Decision 7). The library issues no kink
+certificate (Decision 9); its only change is the near-kink label under
+Solver dispatch above.
 
 ### The oracle at the exponential support kink (ADR 0011, #235)
 

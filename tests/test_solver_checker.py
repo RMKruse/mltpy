@@ -21,7 +21,7 @@ import _solver_checker as S
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
-from scipy.optimize import OptimizeResult, brentq
+from scipy.optimize import OptimizeResult, brentq, linprog
 
 from mltpy._auglag import auglag_minimize
 from mltpy.basis import BernsteinBasis, InteractionBasis
@@ -1328,3 +1328,450 @@ def test_nonzero_offset_exponential_interval_points_are_mfcq_certified() -> None
             assert out["accepted"]
         verdicts[mfcq["verdict"]] += 1
     assert verdicts == {"certified": 56, "not certified": 1}
+
+
+# ---------------------------------------------------------------------------
+# Kink certificate (ADR 0017): K1 calibration and its gates
+# ---------------------------------------------------------------------------
+
+KINK_FAILS = "first-order gates fail at tau = 1e-08, 1e-07, 1e-06"
+
+
+def kink_problem(
+    definition: S.QuadraticKink,
+    A: S.Arr | None = None,
+    C: S.Arr | None = None,
+    weight: float = 1.0,
+) -> S.Problem:
+    """An analytic kink objective as both library and oracle, scaled by W."""
+    p = definition.g.size
+    A = np.zeros((0, p)) if A is None else A
+    C = np.zeros((0, p)) if C is None else C
+    scaled = S.QuadraticKink(
+        weight * definition.H,
+        weight * definition.g,
+        definition.a,
+        definition.c,
+        weight * definition.w,
+    )
+    return S.Problem(
+        weight,
+        scaled.objective,
+        scaled.objective,
+        A,
+        np.zeros(len(A)),
+        C,
+        np.zeros(len(C)),
+        np.ones(p),
+        definition=scaled,
+    )
+
+
+def abs_plus_linear(slope: float) -> S.QuadraticKink:
+    """|t| + slope * t: a minimum at the kink exactly when |slope| <= 1."""
+    return S.QuadraticKink(
+        np.zeros((1, 1)), np.array([slope]), np.ones((1, 1)), np.zeros(1), np.ones(1)
+    )
+
+
+@pytest.mark.parametrize("weight", [1e-8, 1.0, 1e8])
+def test_kink_at_a_minimum_is_certified_with_its_subgradient(weight: float) -> None:
+    """K1.1: |t| + 0.5 t at 0, with s = -0.5 at every threshold."""
+    out = S.accept(kink_problem(abs_plus_linear(0.5), weight=weight), np.zeros(1))
+    kink = out["kink"]
+    assert (kink["verdict"], kink["reasons"]) == ("certified", [])
+    assert out["accepted"]
+    assert out["mfcq"]["verdict"] == "out of class"
+    for row in kink["per_threshold"].values():
+        assert row["n_kink"] == 1
+        assert_allclose(row["s"], [-0.5], rtol=1e-12)
+        assert row["n_interior"] == 1
+        assert row["s_dim"] == 0
+        assert row["stationarity"] <= 1e-15
+
+
+def test_kink_with_descent_is_not_certified() -> None:
+    """K1.2: |t| + 1.5 t at 0; s saturates at -1 and leaves 0.5 unexplained."""
+    out = S.accept(kink_problem(abs_plus_linear(1.5)), np.zeros(1))
+    kink = out["kink"]
+    assert (kink["verdict"], kink["reasons"]) == ("not certified", [KINK_FAILS])
+    assert not out["accepted"]
+    for row in kink["per_threshold"].values():
+        assert_allclose(row["s"], [-1.0])
+        assert row["stationarity"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    "t,verdict,reasons",
+    [
+        (5e-7, "not certified", ["first-order gates fail at tau = 1e-08, 1e-07"]),
+        (-5e-7, "not certified", ["first-order gates fail at tau = 1e-08, 1e-07"]),
+        (5e-9, "certified", []),
+        (-5e-9, "certified", []),
+    ],
+)
+def test_every_threshold_must_pass(t: float, verdict: str, reasons: list[str]) -> None:
+    """K1.3: a row at 5e-7 is a smooth row at the two tighter thresholds."""
+    out = S.certify_kink(kink_problem(abs_plus_linear(0.5)), np.array([t]))
+    assert (out["verdict"], out["reasons"]) == (verdict, reasons)
+    counts = [row["n_kink"] for row in out["per_threshold"].values()]
+    assert counts == ([0, 0, 1] if abs(t) > 1e-7 else [1, 1, 1])
+
+
+@pytest.mark.parametrize(
+    "a,g",
+    [
+        # Duplicate rows: 2|t| + 0.5 t; s1 + s2 = -0.5 has a line of solutions.
+        (np.array([[1.0], [1.0]]), np.array([0.5])),
+        # p + 1 = 3 rows through the vertex 0 of R²: s1 + s3 = -0.1 and
+        # s2 + s3 = 0.2 leave one free direction inside the box.
+        (np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]), np.array([0.1, -0.2])),
+    ],
+)
+def test_dependent_kink_rows_at_an_optimum_are_certified(a: S.Arr, g: S.Arr) -> None:
+    """K1.4: kink rows need no constraint qualification; s is non-unique."""
+    p, m = g.size, len(a)
+    definition = S.QuadraticKink(np.zeros((p, p)), g, a, np.zeros(m), np.ones(m))
+    out = S.certify_kink(kink_problem(definition), np.zeros(p))
+    assert (out["verdict"], out["reasons"]) == ("certified", [])
+    for row in out["per_threshold"].values():
+        assert row["n_kink"] == m
+        assert row["s_dim"] == 1
+        assert np.all(np.abs(row["s"]) <= 1)
+        assert_allclose(a.T @ row["s"], -g, atol=1e-14)
+
+
+# ---------------------------------------------------------------------------
+# Kink certificate on Laplace likelihoods (K1.5, K1.6)
+# ---------------------------------------------------------------------------
+
+LAD_Y = np.array([0.05, 0.15, 0.22, 0.38, 0.47, 0.55, 0.69, 0.81, 0.93])
+LAD_X = np.array([0.7, -1.1, 0.4, 1.3, -0.2, -0.9, 0.8, -0.5, 1.6])
+
+
+def lad_optimum() -> tuple[S.Arr, S.Arr]:
+    """The exact MLE of an unscaled Laplace shift fit, and its kink rows.
+
+    With h(y|x) = θ0 (1 - y) + θ1 y + x β on support (0, 1), δ = θ1 - θ0 and
+    (c, b) = (θ0, β) / δ, the total NLL is n log 2 + δ L(c, b) - n log δ with
+    L(c, b) = Σ|c + y_i + x_i b|. Its minimum over (c, b) is a least-absolute-
+    deviations vertex, independent of δ, so δ = n / min L. The LP finds the
+    vertex's two zero-residual rows, which are then solved for exactly.
+    """
+    n = LAD_Y.size
+    # Variables (c, b, e+, e-): c + y + x b = e+ - e-, minimise Σ(e+ + e-).
+    A_eq = np.hstack([np.ones((n, 1)), LAD_X[:, None], -np.eye(n), np.eye(n)])
+    res = linprog(
+        np.r_[0.0, 0.0, np.ones(2 * n)],
+        A_eq=A_eq,
+        b_eq=-LAD_Y,
+        bounds=[(None, None)] * 2 + [(0, None)] * (2 * n),
+        method="highs",
+    )
+    assert res.status == 0
+    resid = res.x[0] + LAD_Y + LAD_X * res.x[1]
+    rows = np.flatnonzero(np.abs(resid) < 1e-9)
+    assert rows.size == 2
+    cb = np.linalg.solve(np.column_stack([np.ones(2), LAD_X[rows]]), -LAD_Y[rows])
+    delta = n / np.sum(np.abs(cb[0] + LAD_Y + LAD_X * cb[1]))
+    theta = np.array([delta * cb[0], delta * (cb[0] + 1.0), delta * cb[1]])
+    return theta, rows
+
+
+def laplace_lad_problem() -> S.Problem:
+    """The library and the independent oracle on the LAD design."""
+    d = O.Design(
+        "laplace", 1, (0.0, 1.0), LAD_Y.copy(), LAD_Y.copy(), LAD_Y.copy(),
+        X=LAD_X[:, None],
+    )  # fmt: skip
+    basis = BernsteinBasis(1, (0.0, 1.0))
+
+    def library(t: S.Arr) -> tuple[float, S.Arr]:
+        value, grad = cast(
+            tuple[float, S.Arr],
+            negative_log_likelihood(
+                t, basis, LAD_Y, X=LAD_X[:, None], gradient=True,
+                base_distribution="laplace",
+            ),
+        )  # fmt: skip
+        return float(value), grad
+
+    def F(t: O.CArr) -> O.Scalar:
+        return O.mean_nll(d, t)
+
+    def independent(t: S.Arr) -> tuple[float, S.Arr]:
+        # Laplace is not analytic in θ: Richardson, never a complex step.
+        return float(np.real(F(t))) * d.W, O.grad_richardson(F, t) * d.W
+
+    return S.Problem(
+        d.W,
+        library,
+        independent,
+        np.array([[-1.0, 1.0, 0.0]]),
+        np.zeros(1),
+        np.zeros((0, 3)),
+        np.zeros(0),
+        np.array([-1.0, 1.0, 0.0]),
+        definition=d,
+    )
+
+
+def test_convex_laplace_optimum_on_the_kink_is_certified() -> None:
+    """K1.6: the exact MLE of a convex Laplace fit, two rows on the kink."""
+    theta, rows = lad_optimum()
+    prob = laplace_lad_problem()
+    h = np.abs(S._exact_h(cast(O.Design, prob.definition), theta))
+    assert np.flatnonzero(h <= 1e-12).tolist() == rows.tolist()
+    out = S.accept(prob, theta)
+    kink = out["kink"]
+    assert (kink["verdict"], kink["reasons"]) == ("certified", [])
+    assert out["accepted"]
+    assert out["mfcq"]["verdict"] == "out of class"
+    for row in kink["per_threshold"].values():
+        assert row["kink"].tolist() == rows.tolist()
+        assert np.all(np.abs(row["s"]) < 1)
+        assert row["n_active"] == 0
+        assert row["constraint_qualification"] == "LICQ"
+        assert row["grad_err_max"] <= 1e-9
+
+
+@pytest.mark.parametrize("row", [0, 4, 8])
+def test_laplace_row_forced_onto_the_kink_off_the_optimum_is_not_certified(
+    row: int,
+) -> None:
+    """K1.5: β moved off the MLE and θ0 chosen to put one row on h = 0."""
+    theta, _ = lad_optimum()
+    delta = theta[1] - theta[0]
+    beta = theta[2] + 0.3 * delta
+    theta0 = -(delta * LAD_Y[row] + LAD_X[row] * beta)
+    point = np.array([theta0, theta0 + delta, beta])
+    out = S.certify_kink(laplace_lad_problem(), point)
+    assert (out["verdict"], out["reasons"]) == ("not certified", [KINK_FAILS])
+    for tau_row in out["per_threshold"].values():
+        assert tau_row["kink"].tolist() == [row]
+
+
+# ---------------------------------------------------------------------------
+# Kink certificate: class, oracle gates and constraint qualification
+# ---------------------------------------------------------------------------
+
+
+def test_kink_class_needs_a_laplace_or_kink_definition() -> None:
+    out = S.certify_kink(quadratic(), np.array([1.0, 2.0]))
+    assert out == {
+        "verdict": "out of class",
+        "reasons": ["not a Laplace likelihood or analytic kink objective"],
+    }
+    d = O.OrdinalDesign("laplace", 3, np.array([1, 2, 3, 2, 1, 3, 2]))
+    prob = oracle_problem(d, d.F, np.array([[-1.0, 1.0]]), np.array([0.5, 1.0]))
+    assert S.certify_kink(prob, np.array([-0.5, 0.5]))["verdict"] == "out of class"
+
+
+@pytest.mark.parametrize(
+    "kind,theta0,weight,in_class",
+    [
+        ("exact", 0.0, 1.0, True),
+        ("exact", 9e-7, 1.0, True),  # within the widest threshold
+        ("exact", 2e-6, 1.0, False),
+        ("exact", 0.0, 0.0, False),  # a zero-weight row is no kink row
+        ("right", 0.0, 1.0, False),  # censored Laplace terms are C¹
+        ("interaction", 0.0, 1.0, True),
+    ],
+)
+def test_kink_class_needs_a_positive_weight_exact_row_near_the_kink(
+    kind: str, theta0: float, weight: float, in_class: bool
+) -> None:
+    y = np.array([0.0, 0.3, 0.5, 0.7, 0.9])
+    w = np.array([weight, 1.0, 1.0, 1.0, 1.0])
+    prob: S.Problem
+    if kind == "interaction":
+        a, ad = O.bernstein(y, 1, (0.0, 1.0))
+        bx, _ = O.bernstein(np.linspace(0.1, 0.9, 5), 1, (0.0, 1.0))
+        inter = O.InteractionDesign("laplace", a, ad, bx, weights=w)
+        A = np.kron([[-1.0, 1.0]], np.eye(2))
+        prob = oracle_problem(inter, inter.F, A, np.ones(4))
+        theta = np.array([theta0, theta0, 1.0, 1.0])  # h = θ0 (1 - y) + y
+    else:
+        exact, upper = y.copy(), y.copy()
+        if kind == "right":
+            exact[0], upper[0] = np.nan, np.inf
+        d = O.Design("laplace", 1, (0.0, 1.0), exact, y, upper, weights=w)
+
+        def F(t: O.CArr) -> O.Scalar:
+            return O.mean_nll(d, t)
+
+        prob = oracle_problem(d, F, np.array([[-1.0, 1.0]]), np.ones(2))
+        theta = np.array([theta0, 1.0])
+    out = S.certify_kink(prob, theta)
+    if in_class:
+        assert out["verdict"] != "out of class", out
+    else:
+        assert out == {
+            "verdict": "out of class",
+            "reasons": ["no positive-weight exact row has |h| <= 1e-06"],
+        }
+
+
+def test_a_row_the_pins_make_constant_is_no_kink_row() -> None:
+    """|θ1| + 0.5 θ0 + θ0²/2 with θ1 pinned at 0: the kink is a constant."""
+    definition = S.QuadraticKink(
+        np.diag([1.0, 0.0]), np.array([0.5, 0.0]), np.array([[0.0, 1.0]]),
+        np.zeros(1), np.ones(1),
+    )  # fmt: skip
+    prob = kink_problem(definition, C=np.array([[0.0, 1.0]]))
+    out = S.certify_kink(prob, np.array([-0.5, 0.0]))
+    assert out == {
+        "verdict": "out of class",
+        "reasons": [
+            "every positive-weight exact row with |h| <= 1e-06 is constant on "
+            "the equality and pin rows"
+        ],
+    }
+    # With θ0 pinned at 0 instead, the row is a kink row, at s = 0.
+    prob = kink_problem(definition, C=np.array([[1.0, 0.0]]))
+    out = S.certify_kink(prob, np.zeros(2))
+    assert out["verdict"] == "certified"
+    assert_allclose(out["per_threshold"]["1e-06"]["s"], [0.0], atol=1e-15)
+
+
+@pytest.mark.parametrize("weights", ["zero", "negative", "nan"])
+def test_kink_class_needs_finite_nonnegative_weights(weights: str) -> None:
+    w = {"zero": 0.0, "negative": -1.0, "nan": np.nan}[weights]
+    definition = S.QuadraticKink(
+        np.zeros((1, 1)), np.array([0.5]), np.ones((1, 1)), np.zeros(1),
+        np.array([w]),
+    )  # fmt: skip
+    out = S.certify_kink(kink_problem(definition), np.zeros(1))
+    assert out["verdict"] == "out of class"
+    if weights == "zero":
+        assert out["reasons"] == ["no positive-weight exact row has |h| <= 1e-06"]
+    else:
+        assert out["reasons"] == ["weights are not finite and nonnegative"]
+
+
+def test_nonfinite_point_is_not_certified() -> None:
+    out = S.certify_kink(kink_problem(abs_plus_linear(0.5)), np.array([np.nan]))
+    assert out == {
+        "verdict": "not certified",
+        "reasons": ["nonfinite returned parameters"],
+    }
+
+
+GRAD_FAILS = "smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06"
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("value", "same-parameter NLL mismatch"),
+        ("smooth_gradient", GRAD_FAILS),
+        # The library's sign at h = 0 is np.sign(0) = 0 (likelihood._score);
+        # a library that took +1 there disagrees with the oracle's sign.
+        ("sign_at_zero", GRAD_FAILS),
+    ],
+)
+def test_kink_oracle_agreement_gates(fault: str, reason: str) -> None:
+    definition = abs_plus_linear(0.5)
+    prob = kink_problem(definition)
+
+    def library(t: S.Arr) -> tuple[float, S.Arr]:
+        value, grad = definition.objective(t)
+        if fault == "value":
+            return value + 1e-6, grad
+        if fault == "smooth_gradient":
+            return value, grad + 1e-5
+        return value, grad + np.where(t == 0, 1.0, 0.0)
+
+    out = S.certify_kink(replace(prob, f_lib=library), np.zeros(1))
+    assert (out["verdict"], out["reasons"]) == ("not certified", [reason])
+
+
+def test_kink_primal_gate() -> None:
+    """|t| + 0.5 t at 0 under t >= 1e-6: stationary on the kink, infeasible."""
+    prob = kink_problem(abs_plus_linear(0.5), A=np.ones((1, 1)))
+    prob = replace(prob, b=np.array([1e-6]))
+    out = S.certify_kink(prob, np.zeros(1))
+    assert (out["verdict"], out["reasons"]) == (
+        "not certified",
+        ["primal violation > 1e-8"],
+    )
+
+
+def two_coordinate_kink() -> S.QuadraticKink:
+    """|t1| + 0.5 t1 + t2: a kink row in t1, a descent direction in t2."""
+    return S.QuadraticKink(
+        np.zeros((2, 2)), np.array([0.5, 1.0]), np.array([[1.0, 0.0]]),
+        np.zeros(1), np.ones(1),
+    )  # fmt: skip
+
+
+def test_active_constraint_with_a_kink_row_is_certified() -> None:
+    """Under t2 >= 0: a kink row and an active bound, LICQ."""
+    prob = kink_problem(two_coordinate_kink(), A=np.array([[0.0, 1.0]]))
+    out = S.certify_kink(prob, np.zeros(2))
+    assert (out["verdict"], out["reasons"]) == ("certified", [])
+    for row in out["per_threshold"].values():
+        assert_allclose(row["mu_ineq"], [1.0])
+        assert_allclose(row["s"], [-0.5])
+        assert row["constraint_qualification"] == "LICQ"
+
+
+def test_dependent_constraint_rows_use_mfcq() -> None:
+    """Duplicate active bounds t2 >= 0 fail LICQ; MFCQ holds (t* = 1)."""
+    A = np.array([[0.0, 1.0], [0.0, 1.0]])
+    out = S.certify_kink(kink_problem(two_coordinate_kink(), A=A), np.zeros(2))
+    assert (out["verdict"], out["reasons"]) == ("certified", [])
+    for row in out["per_threshold"].values():
+        assert row["constraint_qualification"] == "MFCQ"
+        assert row["t_star"] == pytest.approx(1.0)
+
+
+def test_opposing_constraint_rows_fail_the_constraint_qualification() -> None:
+    """t2 >= 0 and -t2 >= 0: neither LICQ nor MFCQ (t* = 0)."""
+    A = np.array([[0.0, 1.0], [0.0, -1.0]])
+    out = S.certify_kink(kink_problem(two_coordinate_kink(), A=A), np.zeros(2))
+    assert (out["verdict"], out["reasons"]) == (
+        "not certified",
+        [
+            "neither LICQ nor MFCQ (t* >= 0.001, independent equality rows) "
+            "holds at tau = 1e-08, 1e-07, 1e-06"
+        ],
+    )
+
+
+def test_kink_certificate_leaves_the_other_verdicts_unchanged() -> None:
+    """accept() adds the kink verdict; the other three are the standalone ones."""
+    prob = laplace_lad_problem()
+    theta, _ = lad_optimum()
+    out = S.accept(prob, theta)
+    assert out["strict"]["verdict"] == S.check(prob, theta)["verdict"]
+    assert out["convex"] == S.certify_convex(prob, theta)
+    assert out["mfcq"]["verdict"] == S.certify_mfcq(prob, theta)["verdict"]
+    assert out["kink"]["verdict"] == S.certify_kink(prob, theta)["verdict"]
+    assert set(out) == {"accepted", "strict", "convex", "mfcq", "kink"}
+
+
+def test_quadratic_kink_is_outside_the_smooth_certificates_on_its_kink() -> None:
+    prob = kink_problem(abs_plus_linear(0.5))
+    assert S.certify_convex(prob, np.zeros(1)) == {
+        "verdict": "out of class",
+        "reasons": ["analytic kink objective is nonsmooth"],
+    }
+    assert S.certify_mfcq(prob, np.zeros(1))["verdict"] == "out of class"
+    # Off the kink it is smooth, and the MFCQ certificate judges it.
+    assert S.certify_mfcq(prob, np.array([0.1]))["verdict"] == "not certified"
+
+
+@pytest.mark.parametrize(
+    "H,g,a,c,w",
+    [
+        (np.zeros((2, 2)), np.zeros(1), np.ones((1, 1)), np.zeros(1), np.ones(1)),
+        (np.zeros((1, 1)), np.zeros(1), np.ones((1, 2)), np.zeros(1), np.ones(1)),
+        (np.zeros((1, 1)), np.zeros(1), np.ones((1, 1)), np.zeros(2), np.ones(1)),
+    ],
+)
+def test_quadratic_kink_validates_its_shapes(
+    H: S.Arr, g: S.Arr, a: S.Arr, c: S.Arr, w: S.Arr
+) -> None:
+    with pytest.raises(ValueError, match="QuadraticKink needs"):
+        S.QuadraticKink(H, g, a, c, w)

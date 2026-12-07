@@ -18,7 +18,12 @@ from mltpy.variables import CensoredData
 type Verification = dict[str, Any]
 
 
-def laplace_differentiable(
+# A smooth-gate rejection within this |h| of a Laplace kink is reported
+# unverified, not rejected (ADR 0017, Decision 6): the widest activity threshold.
+NEAR_KINK_BAND = 1e-6
+
+
+def _laplace_exact_rows(
     theta: NDArray[np.float64],
     basis: BernsteinBasis | InteractionBasis,
     y: NDArray[np.float64] | CensoredData,
@@ -27,18 +32,18 @@ def laplace_differentiable(
     offset: NDArray[np.float64] | None,
     scaling: NDArray[np.float64] | None,
     pins: dict[int, float],
-) -> bool:
-    """Only movable, positive-weight exact-row |h| terms have first-order kinks.
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_]]:
+    """h, its summation error bound and movability at positive-weight exact rows.
 
-    Zero CDF/survival endpoints are first-order smooth. Near-zero cancellation
-    within a floating-point summation error bound leaves regularity unresolved.
+    A row is movable when its h depends on a coefficient ``pins`` leaves free.
     """
     exact = y.exact if isinstance(y, CensoredData) else y
     keep = np.isfinite(exact)
     if weights is not None:
         keep &= weights > 0
     if not np.any(keep):
-        return True
+        empty = np.zeros(0)
+        return empty, empty, np.zeros(0, dtype=np.bool_)
     x = X[keep] if X is not None else None
     if isinstance(basis, InteractionBasis):
         if x is None:
@@ -69,7 +74,50 @@ def laplace_differentiable(
     # gamma_m bounds rounding in a length-m sum; extra operations cover scaling.
     m_eps = (2 * theta.size + 10) * np.finfo(float).eps
     error = m_eps / (1 - m_eps) * np.abs(terms).sum(axis=1)
+    return h, error, movable
+
+
+def laplace_differentiable(
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis | InteractionBasis,
+    y: NDArray[np.float64] | CensoredData,
+    X: NDArray[np.float64] | None,
+    weights: NDArray[np.float64] | None,
+    offset: NDArray[np.float64] | None,
+    scaling: NDArray[np.float64] | None,
+    pins: dict[int, float],
+) -> bool:
+    """Only movable, positive-weight exact-row |h| terms have first-order kinks.
+
+    Zero CDF/survival endpoints are first-order smooth. Near-zero cancellation
+    within a floating-point summation error bound leaves regularity unresolved.
+    """
+    h, error, movable = _laplace_exact_rows(
+        theta, basis, y, X, weights, offset, scaling, pins
+    )
     return bool(np.all(np.abs(h[movable]) > error[movable]))
+
+
+def laplace_near_kink(
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis | InteractionBasis,
+    y: NDArray[np.float64] | CensoredData,
+    X: NDArray[np.float64] | None,
+    weights: NDArray[np.float64] | None,
+    offset: NDArray[np.float64] | None,
+    scaling: NDArray[np.float64] | None,
+    pins: dict[int, float],
+) -> bool:
+    """Whether a movable, positive-weight exact row has ``|h| <= NEAR_KINK_BAND``.
+
+    Such a row is a kink row at the widest activity threshold of the test
+    checker's kink certificate (ADR 0017, Decisions 3 and 6). A NaN h counts
+    as near the kink: nothing shows it away from it.
+    """
+    h, _, movable = _laplace_exact_rows(
+        theta, basis, y, X, weights, offset, scaling, pins
+    )
+    return bool(np.any(~(np.abs(h[movable]) > NEAR_KINK_BAND)))
 
 
 type _Rows = tuple[

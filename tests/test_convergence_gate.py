@@ -1154,3 +1154,146 @@ def test_nonzero_offset_interval_designs_are_verified_under_mfcq(case, solver):
     assert result.verification["constraint_qualification"] == "MFCQ"
     # The test checker certifies the same point.
     assert S.certify_mfcq(prob, result.theta)["verdict"] == "certified"
+
+
+# ---------------------------------------------------------------------------
+# Near-kink Laplace label (ADR 0017, Decision 6; #271)
+# ---------------------------------------------------------------------------
+
+NEAR_KINK = "unverified: Laplace exact-row kink; a positive-weight exact row"
+
+
+@pytest.mark.parametrize(
+    "point,before",
+    [
+        ([1.0, 0.0], "rejected"),  # smooth gates fail at every threshold
+        ([1.0, 2.0], "verified"),
+        ([1 + 5e-8, 2.0], "inconclusive"),  # threshold-dependent
+        ([1 - 2e-8, 2.0], "rejected"),  # primal violation
+    ],
+)
+def test_near_kink_relabels_only_a_feasible_smooth_gate_rejection(point, before):
+    prob = quadratic()
+    cm = ConstraintMatrices(prob.A, prob.b, prob.C, prob.d)
+    theta = np.array(point)
+    plain = opt._verify_point(theta, prob.f_lib, cm, prob.anchor, 1.0)
+    near = opt._verify_point(theta, prob.f_lib, cm, prob.anchor, 1.0, near_kink=True)
+    assert plain["verdict"] == before
+    if before == "rejected" and plain["primal_violation"] <= 1e-8:
+        assert near["verdict"] == "inconclusive"
+        assert near["reason"].startswith(NEAR_KINK)
+        # The smooth evidence is kept.
+        np.testing.assert_equal(
+            {k: v for k, v in near.items() if k not in ("verdict", "reason")},
+            {k: v for k, v in plain.items() if k not in ("verdict", "reason")},
+        )
+    else:
+        np.testing.assert_equal(near, plain)
+
+
+def test_roundoff_override_wins_over_the_near_kink_label():
+    prob = quadratic()
+    cm = ConstraintMatrices(prob.A, prob.b, prob.C, prob.d)
+    out = opt._verify_point(
+        np.array([1.0, 0.0]),
+        prob.f_lib,
+        cm,
+        prob.anchor,
+        1.0,
+        nonsmooth=True,
+        near_kink=True,
+    )
+    assert out["reason"].startswith(
+        "unverified: Laplace exact-row kink or unresolved roundoff"
+    )
+
+
+# One exact row at y = 0 with theta_1 = s pinned, so h = theta_0; a second
+# exact row at y = 1 has h = s.
+@pytest.mark.parametrize(
+    "theta0,weights,pins,near",
+    [
+        (0.0, None, {}, True),
+        (5e-7, None, {}, True),
+        (-1e-6, None, {}, True),  # the band is closed
+        (2e-6, None, {}, False),
+        (np.nan, None, {}, True),  # nothing shows a NaN row away from the kink
+        (0.0, [0.0, 1.0], {}, False),  # zero weight
+        (0.0, None, {0: 0.0}, False),  # a pinned row is a constant
+    ],
+)
+def test_laplace_near_kink_classification(theta0, weights, pins, near):
+    assert (
+        gate.laplace_near_kink(
+            np.array([theta0, 1.0]),
+            UNIT,
+            np.array([0.0, 1.0]),
+            None,
+            None if weights is None else np.array(weights),
+            None,
+            None,
+            pins,
+        )
+        == near
+    )
+
+
+def test_laplace_near_kink_ignores_censored_rows():
+    y = CensoredData(
+        exact=np.array([np.nan, 1.0]),
+        lower=np.array([0.0, 1.0]),
+        upper=np.array([np.inf, 1.0]),
+    )
+    theta = np.array([0.0, 1.0])
+    assert not gate.laplace_near_kink(theta, UNIT, y, None, None, None, None, {})
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+@pytest.mark.parametrize("theta0,near", [(5e-7, True), (-5e-7, True), (2e-6, False)])
+def test_laplace_smooth_rejection_near_the_kink_is_unverified(
+    solver, theta0, near, monkeypatch
+):
+    # The "descent" kink: f(t) = |t| + 2 t near 0 with theta_1 = 0.5 pinned.
+    # Off the roundoff band the smooth gate applies and rejects (slope 1 or 3).
+    s = 0.5
+    theta = np.array([theta0, s])
+    assert gate.laplace_differentiable(
+        theta, UNIT, np.array([0.0]), None, None, None, None, {1: s}
+    )
+    _raw_success(monkeypatch, theta, free=[0])
+    result = opt.optimize(
+        UNIT,
+        np.array([0.0]),
+        config=opt.OptimizerConfig(
+            solver=solver, max_restarts=0, polish=False, fixed_params={1: s}
+        ),
+        base_distribution="laplace",
+    )
+    assert not result.converged
+    smooth = result.verification["per_threshold"].values()
+    assert not any(row["pass"] for row in smooth)
+    if near:
+        assert result.verification["verdict"] == "inconclusive"
+        assert result.verification["reason"].startswith(NEAR_KINK)
+    else:
+        assert result.verification["verdict"] == "rejected"
+
+
+@pytest.mark.parametrize("solver", SOLVERS)
+def test_laplace_interaction_smooth_rejection_near_the_kink_is_unverified(
+    solver, monkeypatch
+):
+    basis = InteractionBasis(UNIT, BernsteinBasis(1, (0.0, 1.0)))
+    # h(0 | x = 0.5) = (Theta_00 + Theta_01) / 2 = 4e-7: near, not on, the kink.
+    theta = np.array([-1.0, 1.0 + 8e-7, 2.0, 3.0])
+    _raw_success(monkeypatch, theta)
+    result = opt.optimize(
+        basis,
+        np.array([0.0]),
+        X=np.array([[0.5]]),
+        config=opt.OptimizerConfig(solver=solver, max_restarts=0, polish=False),
+        base_distribution="laplace",
+    )
+    assert not result.converged
+    assert result.verification["verdict"] == "inconclusive"
+    assert result.verification["reason"].startswith(NEAR_KINK)
