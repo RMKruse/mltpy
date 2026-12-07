@@ -167,6 +167,25 @@ gate accepts the same evidence as verified first-order convergence; the
 test-side certificate is its independent check.
 _Avoid_: Rank-aware certificate, relaxed checker
 
+**Kink row**:
+A positive-weight exact row of a Laplace kink fit whose `|h|` lies within the
+activity threshold of 0 and depends on a free coefficient. Its `|h|` term is
+nonsmooth there, so it enters the first-order conditions with a bounded
+weight in `[−1, 1]` instead of a gradient. A row that pins make constant is
+not a kink row.
+_Avoid_: Active Laplace row, kink constraint
+
+**Kink certificate**:
+Evidence that a point of a Laplace kink fit with kink rows meets the
+first-order optimality conditions at every activity threshold: zero lies in the
+subdifferential of the objective plus the cone of the active constraint rows,
+with each kink row's weight in `[−1, 1]`, and the constraint rows satisfy a
+constraint qualification. The objective is regular there, so this is the
+strongest first-order condition, that no feasible direction decreases it. Like
+the MFCQ certificate it is first-order evidence, not a claim of local or
+global optimality, and dependent kink rows do not void it.
+_Avoid_: Clarke certificate, nonsmooth certificate
+
 **Fixed coefficient**:
 A coefficient whose value the user sets before fitting, through `lower`, `upper`
 or `fixed_params`, or one whose feasible range those pins and the linear

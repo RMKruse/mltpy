@@ -167,3 +167,11 @@ floor stay as they are, and it remains the independent check. Once
 [Library gate verifies rank-deficient fits under MFCQ](https://github.com/RMKruse/mltpy/issues/247)
 lands, the four designs of Decision 7 are expected to report
 `converged=True`.
+
+## Amendment (2026-12-07, [#268](https://github.com/RMKruse/mltpy/issues/268)) — a fourth verdict
+
+[ADR 0017](0017-kink-certificate.md) adds a test-side *kink certificate* for
+points of a Laplace kink fit with kink rows. A point is accepted when the
+strict verdict is `accepted` or the convex KKT, MFCQ or kink certificate says
+`certified`. This certificate's class, gates and floor are unchanged: a
+positive-weight exact Laplace row on its kink is still `out of class` here.
