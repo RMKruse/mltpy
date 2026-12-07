@@ -58,7 +58,8 @@ Newton iterates leave the support.
    2026-12-01: the polish runs first, and the SLSQP refinement remains its
    fallback (see the amendment below). Amended 2026-12-07 (Decision 6):
    fits without support rows get the polish on the attempts the SLSQP
-   refinement does not refine.*
+   refinement does not refine. Decided 2026-12-07 (Decision 8): SLSQP-solver
+   fits get no polish.*
 3. **Placement and trigger.** The polish runs inside each attempt, before the
    restart stop test, on every attempt whose returned point is a usable
    candidate, whatever its raw status. Only a converged polish proposes a
@@ -432,3 +433,49 @@ verify on the kink, so nothing in the library flags this. Whether they move
 to BFGS is [Should Laplace kink fits on shift-path trust-constr use
 BFGS?](https://github.com/RMKruse/mltpy/issues/265). auglag, the default
 solver, is not affected.
+
+## Amendment (2026-12-07, [#264](https://github.com/RMKruse/mltpy/issues/264)) — SLSQP attempts the refinement skips stay unpolished
+
+Decided with RMKruse on 2026-12-07. Decision 6 left the same gap on the SLSQP
+solver: an SLSQP attempt the SLSQP refinement skips (a raw failure, no
+`max_iter` budget left, more than 1000 constraint rows) is neither refined nor
+polished.
+
+8. **SLSQP keeps the SLSQP refinement alone.** No code changes. The measured
+   rule, Decision 6's `_refinement_skips` trigger on every SLSQP fit (shift
+   and interaction, Laplace and support rows included), passed every
+   pre-registered criterion. It has no witness, though: no fit outside tests
+   that starve SLSQP on purpose changes verdict, so nothing is built. An SLSQP
+   fit left unverified because of an attempt the refinement skipped would
+   reopen the question.
+
+**Evidence** (`research/slsqp-polish-gap/`, at `bcd638b`).
+
+- **Criteria.** The same four as Decision 6, pre-registered with RMKruse. The
+  corpora: #180's 302 shift designs, #255's 192 interaction configurations,
+  #255's witness design under 8 data seeds, and the full suite with verdict
+  logging.
+- **No losses, no gains.**
+  - No fit leaves `verified` or `accept` anywhere, and checker verdicts in the
+    suite are identical.
+  - 287 corpus fits, all 192 grid fits and all 8 witness seeds are
+    bit-identical. The 15 support-row fits with n ≥ 1000 are better by at most
+    2.1e-13 per unit weight: there the polish ran on 39 attempts and was
+    accepted on 36.
+  - SLSQP verifies the witness on all 8 seeds already: it has no `maxiter`
+    gap there.
+  - At `bcd638b`, SLSQP has 5 raw-failure attempts in 669 on the corpus, and
+    every one of those fits verifies through another attempt. The 16 raw-failure rejected
+    fits the ticket cited came from the #180 campaign on older code.
+- **Cost.** The worst cell is ×1.25 (shift exponential support rows,
+  n = 1000), and no fit is over 1.5×.
+- **Suite.** R parity holds. 126 tests fail, all by design: 120 `slsqp`
+  cases of `test_polish_runs_where_the_refinement_does_not`, which assert
+  today's routing, and 6 tests that pin SLSQP with `max_iter=1` or `2` so a
+  fit stays unconverged. The polish does not count against `max_iter`, so it
+  rescued those attempts to `verified`.
+
+**Consequences.** trust-constr and SLSQP differ on skipped attempts: only
+trust-constr polishes them. On SLSQP, `max_iter` still starves a fit, which
+the suite's non-convergence tests rely on. The SLSQP refinement's skip rule
+stays `_refinement_skips`, shared with trust-constr's polish trigger.

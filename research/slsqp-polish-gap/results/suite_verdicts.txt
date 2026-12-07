@@ -1,0 +1,47 @@
+('after', 'chk', 'accepted') 346
+('after', 'chk', 'inconclusive') 228
+('after', 'chk', 'rejected') 104
+('after', 'lib', 'inconclusive') 132
+('after', 'lib', 'rejected') 2368
+('after', 'lib', 'verified') 28001
+('before', 'chk', 'accepted') 346
+('before', 'chk', 'inconclusive') 228
+('before', 'chk', 'rejected') 104
+('before', 'lib', 'inconclusive') 132
+('before', 'lib', 'rejected') 2412
+('before', 'lib', 'verified') 27951
+
+11 tests whose verdict multiset differs:
+- tests/test_model.py::TestFit::test_convergence_warning (call)
+    before {('lib', 'rejected'): 2}
+    after  {('lib', 'rejected'): 1, ('lib', 'verified'): 3}
+- tests/test_model.py::test_cdf_is_monotone_hypothesis (call)
+    before {('lib', 'verified'): 66}
+    after  {('lib', 'verified'): 60}
+- tests/test_optimizer.py::TestOptimizeReproducibility::test_different_seed_different_theta (call)
+    before {('lib', 'rejected'): 10}
+    after  {('lib', 'rejected'): 2, ('lib', 'verified'): 6}
+- tests/test_optimizer.py::TestOptimizeReproducibility::test_generator_instance_accepted (call)
+    before {('lib', 'rejected'): 10}
+    after  {('lib', 'rejected'): 2, ('lib', 'verified'): 6}
+- tests/test_optimizer.py::TestOptimizeReproducibility::test_same_seed_same_theta (call)
+    before {('lib', 'rejected'): 10}
+    after  {('lib', 'rejected'): 2, ('lib', 'verified'): 6}
+- tests/test_optimizer.py::TestOptimizeVerboseNonConvergence::test_verbose_warns_on_non_convergence (call)
+    before {('lib', 'rejected'): 5}
+    after  {('lib', 'rejected'): 1, ('lib', 'verified'): 3}
+- tests/test_optimizer.py::test_single_observation_passes_the_empty_check[slsqp] (call)
+    before {('lib', 'verified'): 2}
+    after  {('lib', 'verified'): 3}
+- tests/test_optimizer_search.py::test_budget_one_draws_nothing_before_failure_retries (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 1, ('lib', 'verified'): 3}
+- tests/test_optimizer_search.py::test_failure_retries_do_not_depend_on_the_budget[interaction] (call)
+    before {('lib', 'rejected'): 11}
+    after  {('lib', 'rejected'): 5, ('lib', 'verified'): 12}
+- tests/test_optimizer_search.py::test_failure_retries_do_not_depend_on_the_budget[plain] (call)
+    before {('lib', 'rejected'): 12}
+    after  {('lib', 'rejected'): 6, ('lib', 'verified'): 14}
+- tests/test_vcov.py::TestVerifiedNonPositiveDefiniteError::test_scaled_exponential_vertex[slsqp-active] (call)
+    before {('lib', 'verified'): 2}
+    after  {('lib', 'verified'): 4}

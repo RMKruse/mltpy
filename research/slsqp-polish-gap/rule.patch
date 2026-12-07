@@ -1,0 +1,31 @@
+--- src/mltpy/optimizer.py	2026-12-07 13:03:49
++++ src/mltpy/optimizer.py	2026-12-07 18:03:05
+@@ -3185,12 +3185,13 @@
+         # Inverse of ``_full_theta`` on the free coordinates.
+         return theta if free_idx is None else theta[free_idx]
+ 
+-    # ADR 0012: every trust-constr fit may polish (Decisions 2 and 6).
++    # ADR 0012: every trust-constr fit may polish (Decisions 2 and 6); #264
++    # candidate: SLSQP attempts the refinement skips polish too.
+     polish_problem = (
+         _shift_polish_problem(
+             basis, y, X, censoring, dist, obj_weights, offset, scaling, cm
+         )
+-        if solver == "trust-constr" and config.polish
++        if config.polish
+         else None
+     )
+ 
+@@ -3655,10 +3656,8 @@
+             constraints=constraints,
+             options=options_try,
+         )
+-        if (
+-            config.solver == "trust-constr"
+-            and config.polish
+-            and (sparse_jacobian or _refinement_skips(result, constraints, config))
++        if config.polish and (
++            sparse_jacobian or _refinement_skips(result, constraints, config)
+         ):
+             # Support-row attempts polish first; without support rows the
+             # polish runs only where the refinement would not (Decision 6).
