@@ -1,0 +1,53 @@
+--- a/src/mltpy/optimizer.py
++++ b/src/mltpy/optimizer.py
+@@ -1078,6 +1078,23 @@
+         return result
+ 
+ 
++def _refinement_skips(result: Any, constraints: Any, config: OptimizerConfig) -> bool:
++    """Whether :func:`_scipy_polish` leaves this attempt unrefined (#258, rule c)."""
++    if not (config.polish and result.success):
++        return True
++    if config.max_iter - int(result.nit) <= 0:
++        return True
++    n_rows = sum(
++        np.size(c["fun"](result.x))
++        if isinstance(c, dict)
++        else c.A.shape[0]
++        if isinstance(c, LinearConstraint)
++        else np.size(c.fun(result.x))
++        for c in constraints
++    )
++    return bool(n_rows > 1000)
++
++
+ # Errors that make a candidate unscorable: :func:`_restart_loop` ranks such a
+ # point as unusable.
+ _SCORING_ERRORS = (InfeasibleParameterError, FloatingPointError, LinAlgError)
+@@ -2856,7 +2873,7 @@
+             options=options_try,
+         )
+         refined = result
+-        if polish_problem is not None:
++        if polish_problem is not None and (sparse_jacobian or _refinement_skips(result, constraints_used, config)):
+             # ADR 0012: support-row trust-constr attempts get the active-set
+             # polish first, on full θ with the pins as equality rows.
+             refined = _polish_scipy_attempt(
+@@ -2904,7 +2921,7 @@
+         _shift_polish_problem(
+             basis, y, X, censoring, dist, obj_weights, offset, scaling, cm
+         )
+-        if sparse_jacobian and config.polish
++        if solver == "trust-constr" and config.polish
+         else None
+     )
+ 
+@@ -3365,7 +3382,7 @@
+             constraints=constraints,
+             options=options_try,
+         )
+-        if sparse_jacobian and config.polish:
++        if config.solver == "trust-constr" and config.polish and (sparse_jacobian or _refinement_skips(result, constraints, config)):
+             refined = _polish_scipy_attempt(
+                 result,
+                 polish_problem,

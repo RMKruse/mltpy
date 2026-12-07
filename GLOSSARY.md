@@ -123,6 +123,14 @@ multiplier signs hold; the restart ranking, not the polish, decides whether
 that candidate replaces the solver's point.
 _Avoid_: Newton-CG polish (the earlier, interior-only trust-ncg step)
 
+**SLSQP refinement**:
+An SLSQP re-solve from a SciPy attempt's point, within the attempt's remaining
+iteration budget. It runs only on a raw success with budget left and at most
+1000 constraint rows, and its point competes with the attempt's under the
+restart ranking. A trust-constr attempt that it does not refine gets the
+active-set polish instead (ADR 0012).
+_Avoid_: SLSQP polish (the active-set polish is the polish)
+
 **Inconclusive solution validity**:
 The available independent evidence cannot establish whether a fitted point meets
 the applicable validity requirements. It establishes neither acceptance nor a

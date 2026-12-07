@@ -56,7 +56,9 @@ Newton iterates leave the support.
    Jacobians (#210). There the polish replaces the SLSQP refinement. Every
    other trust-constr fit keeps the SLSQP refinement. *Amended
    2026-12-01: the polish runs first, and the SLSQP refinement remains its
-   fallback (see the amendment below).*
+   fallback (see the amendment below). Amended 2026-12-07 (Decision 6):
+   fits without support rows get the polish on the attempts the SLSQP
+   refinement does not refine.*
 3. **Placement and trigger.** The polish runs inside each attempt, before the
    restart stop test, on every attempt whose returned point is a usable
    candidate, whatever its raw status. Only a converged polish proposes a
@@ -268,3 +270,68 @@ raises `InfeasibleParameterError` gets `hess=None` and fresh
   raw trust-constr point before the SLSQP refinement, was `inconclusive` on
   BFGS and is `verified` on the Hessian route. The fit's final verdict is
   `verified` on both.
+
+## Amendment (2026-12-07, [#258](https://github.com/RMKruse/mltpy/issues/258)) — the polish where the SLSQP refinement does not run
+
+Decided with RMKruse on 2026-12-07. Decision 2 left trust-constr fits without
+support rows with the SLSQP refinement alone. The refinement runs only on a raw
+success with `max_iter` budget left and at most 1000 constraint rows. An
+attempt that stops on `maxiter` is never refined. On #255's 4×2, n = 1000
+max-extreme-value interaction fit, all four attempts stopped that way and the
+fit was reported `rejected`, while a converged polish from the same point
+verified at auglag's F.
+
+6. **Fits without support rows get the polish where the refinement does not
+   run.** On a trust-constr fit without observation-wise exponential support
+   rows, shift or interaction, the active-set polish runs on an attempt
+   exactly when the SLSQP refinement would not refine it: a raw failure, no
+   `max_iter` budget left, or more than 1000 constraint rows. Placement,
+   trigger on usable points and candidate rule are Decision 3's. When the
+   polish proposes no accepted candidate, the attempt's raw point stands, as
+   before. An attempt the refinement does refine is not polished. Laplace fits
+   follow the same rule. Support-row fits keep Decision 2 as amended on
+   2026-12-01: polish first, refinement as fallback.
+
+**Evidence** (`research/trust-constr-polish-widening/`, at `43862f2`).
+
+- **Criteria.** The adoption criteria were pre-registered with RMKruse:
+  - no fit leaves `verified` or `accept`;
+  - no verified F worse by more than 1e-4 per unit weight;
+  - R parity;
+  - a median cost of at most 1.5× per cell.
+- **Corpora.** #180's 302 shift designs, #255's 192 interaction
+  configurations, the witness under 8 data seeds, and the full test suite
+  with verdict logging.
+- **Rule (a)** extends Decision 2 as amended to every trust-constr fit:
+  polish first everywhere.
+  - It moves no verdict but the witness's.
+  - It improves F by at most 6.9e-10.
+  - It fails the cost criterion on shift fits at n = 10⁴: median ×1.80 to
+    ×2.07 on logistic, exponential, max-extreme-value and Laplace.
+  - Cause: without support rows the refinement runs on every successful
+    attempt, whatever n, and already finishes the point. The polish there is
+    pure overhead.
+- **Rule (c)**, this decision, passes every criterion.
+  - The witness moves from `rejected` (F 1.4071466779539) to `verified` and
+    checker-accepted at auglag's F (1.4071466772616), in 0.67 s instead of
+    2.64 s, because the failure retries end.
+  - Every other fit of the 302 + 192 + 8 is bit-identical to the base, in θ,
+    F and both verdicts.
+  - The suite passes (7,071 tests) with every library and checker verdict
+    unchanged.
+  - No cell is slower than ×1.06.
+
+**Consequences.**
+
+- A trust-constr attempt without support rows that ends on a raw failure can
+  now return a polished point, with `converged=True` where the gate verifies
+  it.
+- Successful attempts are unaffected, so the change is invisible on every
+  fit that verified before.
+- ADR 0008 Decision 2's list of polished trust-constr fits widens
+  accordingly.
+- SLSQP-solver attempts the refinement skips have the same gap. Whether they
+  get the polish is [Should SLSQP attempts the refinement skips get the
+  active-set polish?](https://github.com/RMKruse/mltpy/issues/264).
+
+**Implementation:** [trust-constr fits without support rows get the active-set polish where the SLSQP refinement does not run](https://github.com/RMKruse/mltpy/issues/263).

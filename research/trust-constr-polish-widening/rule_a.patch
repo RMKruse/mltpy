@@ -1,0 +1,22 @@
+diff --git a/src/mltpy/optimizer.py b/src/mltpy/optimizer.py
+index 96341b4..cdce149 100644
+--- a/src/mltpy/optimizer.py
++++ b/src/mltpy/optimizer.py
+@@ -2904,7 +2904,7 @@ def _optimize_scipy(
+         _shift_polish_problem(
+             basis, y, X, censoring, dist, obj_weights, offset, scaling, cm
+         )
+-        if sparse_jacobian and config.polish
++        if solver == "trust-constr" and config.polish
+         else None
+     )
+ 
+@@ -3365,7 +3365,7 @@ def _interaction_scipy(
+             constraints=constraints,
+             options=options_try,
+         )
+-        if sparse_jacobian and config.polish:
++        if config.solver == "trust-constr" and config.polish:
+             refined = _polish_scipy_attempt(
+                 result,
+                 polish_problem,

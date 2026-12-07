@@ -1,0 +1,221 @@
+('after', 'chk', 'accepted') 345
+('after', 'chk', 'inconclusive') 228
+('after', 'chk', 'rejected') 104
+('after', 'lib', 'inconclusive') 109
+('after', 'lib', 'rejected') 1470
+('after', 'lib', 'verified') 25087
+('before', 'chk', 'accepted') 345
+('before', 'chk', 'inconclusive') 228
+('before', 'chk', 'rejected') 104
+('before', 'lib', 'inconclusive') 107
+('before', 'lib', 'rejected') 1464
+('before', 'lib', 'verified') 24947
+
+69 tests whose verdict multiset differs:
+- tests/test_confidence.py::test_profile_laplace_kink_refits_fail_before_interval[trust-constr] (call)
+    before {('lib', 'rejected'): 78, ('lib', 'verified'): 20}
+    after  {('lib', 'rejected'): 102, ('lib', 'verified'): 25}
+- tests/test_confidence.py::test_profile_no_usable_candidate_gives_nan_side_under_parm_none[trust-constr-lower] (call)
+    before {('lib', 'verified'): 400}
+    after  {('lib', 'verified'): 404}
+- tests/test_confidence.py::test_profile_no_usable_candidate_gives_nan_side_under_parm_none[trust-constr-upper] (call)
+    before {('lib', 'verified'): 399, ('lib', 'inconclusive'): 1}
+    after  {('lib', 'verified'): 402, ('lib', 'inconclusive'): 2}
+- tests/test_confidence.py::test_profile_no_usable_candidate_raises_under_explicit_parm[trust-constr-lower] (call)
+    before {('lib', 'verified'): 12}
+    after  {('lib', 'verified'): 16}
+- tests/test_confidence.py::test_profile_no_usable_candidate_raises_under_explicit_parm[trust-constr-upper] (call)
+    before {('lib', 'verified'): 56}
+    after  {('lib', 'verified'): 60}
+- tests/test_confidence.py::test_profile_witness_parm_none_warns_instead_of_raising[trust-constr] (call)
+    before {('lib', 'verified'): 170, ('lib', 'rejected'): 2}
+    after  {('lib', 'verified'): 173, ('lib', 'rejected'): 2}
+- tests/test_constant_rows.py::TestSatisfiedConstantSupportRow::test_fixed_theta0_on_or_above_the_floor_verifies[trust-constr-0.2] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_constant_rows.py::TestScaledPaths::test_scale_only_fixed_theta0_on_the_floor[trust-constr] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_convergence_gate.py::test_laplace_zero_censoring_endpoints_use_the_ordinary_gate[trust-constr] (call)
+    before {('lib', 'verified'): 6}
+    after  {('lib', 'verified'): 7}
+- tests/test_convergence_gate.py::test_real_paths_match_independent_gate[interaction-trust-constr] (call)
+    before {('lib', 'verified'): 4, ('chk', 'accepted'): 1}
+    after  {('lib', 'verified'): 5, ('chk', 'accepted'): 1}
+- tests/test_convergence_gate.py::test_real_paths_match_independent_gate[truncated-trust-constr] (call)
+    before {('lib', 'verified'): 16, ('chk', 'accepted'): 1}
+    after  {('lib', 'verified'): 20, ('chk', 'accepted'): 1}
+- tests/test_convergence_gate.py::test_real_paths_match_independent_gate[truncated_left-trust-constr] (call)
+    before {('lib', 'verified'): 16, ('chk', 'accepted'): 1}
+    after  {('lib', 'verified'): 19, ('chk', 'accepted'): 1}
+- tests/test_empty_constraints.py::test_binary_fits_pass_independent_gate[intercept-ordinal] (call)
+    before {('lib', 'verified'): 10, ('chk', 'accepted'): 3}
+    after  {('lib', 'verified'): 11, ('chk', 'accepted'): 3}
+- tests/test_empty_constraints.py::test_binary_fits_pass_independent_gate[intercept-polr] (call)
+    before {('lib', 'verified'): 10, ('chk', 'accepted'): 3}
+    after  {('lib', 'verified'): 11, ('chk', 'accepted'): 3}
+- tests/test_empty_constraints.py::test_binary_fits_pass_independent_gate[pinned-ordinal] (call)
+    before {('lib', 'verified'): 10, ('chk', 'accepted'): 3}
+    after  {('lib', 'verified'): 11, ('chk', 'accepted'): 3}
+- tests/test_empty_constraints.py::test_binary_fits_pass_independent_gate[pinned-polr] (call)
+    before {('lib', 'verified'): 10, ('chk', 'accepted'): 3}
+    after  {('lib', 'verified'): 11, ('chk', 'accepted'): 3}
+- tests/test_empty_constraints.py::test_binary_fits_pass_independent_gate[regression-ordinal] (call)
+    before {('lib', 'verified'): 10, ('chk', 'accepted'): 3}
+    after  {('lib', 'verified'): 11, ('chk', 'accepted'): 3}
+- tests/test_empty_constraints.py::test_binary_fits_pass_independent_gate[regression-polr] (call)
+    before {('lib', 'verified'): 10, ('chk', 'accepted'): 3}
+    after  {('lib', 'verified'): 11, ('chk', 'accepted'): 3}
+- tests/test_empty_constraints.py::test_interaction_scipy_omits_empty_rows[trust-constr] (call)
+    before {('lib', 'verified'): 3}
+    after  {('lib', 'verified'): 4}
+- tests/test_fixed_coefficients.py::TestEveryCoefficientFixed::test_profile_of_the_only_free_coefficient[trust-constr] (call)
+    before {('lib', 'verified'): 48}
+    after  {('lib', 'verified'): 49}
+- tests/test_fixed_coefficients.py::TestProfileBracketStopsAtFixedNeighbour::test_upper_root_lies_inside_the_bound[trust-constr] (call)
+    before {('lib', 'verified'): 92}
+    after  {('lib', 'verified'): 91, ('lib', 'inconclusive'): 1}
+- tests/test_fixed_coefficients.py::TestProfileEndpointAtFixedNeighbour::test_endpoint_is_the_neighbour[trust-constr-('interior', 1, 'upper', -0.51)] (call)
+    before {('lib', 'verified'): 56}
+    after  {('lib', 'verified'): 66}
+- tests/test_fixed_coefficients.py::TestProfileEndpointAtFixedNeighbour::test_endpoint_is_the_neighbour[trust-constr-('interior', 3, 'lower', -0.51)] (call)
+    before {('lib', 'verified'): 52}
+    after  {('lib', 'verified'): 62}
+- tests/test_fixed_coefficients.py::TestProfileEndpointAtFixedNeighbour::test_endpoint_is_the_neighbour[trust-constr-('upper', 3, 'upper', 2.29)] (call)
+    before {('lib', 'verified'): 56}
+    after  {('lib', 'verified'): 57}
+- tests/test_fixed_coefficients.py::TestProfileRefitsKeepUserPins::test_every_refit_carries_the_user_pin[trust-constr] (call)
+    before {('lib', 'verified'): 232}
+    after  {('lib', 'verified'): 234}
+- tests/test_fixed_coefficients.py::TestProfileRefitsKeepUserPins::test_squeezed_refit_at_the_neighbour_is_verified[trust-constr] (call)
+    before {('lib', 'verified'): 8}
+    after  {('lib', 'verified'): 10}
+- tests/test_fixed_coefficients.py::TestSqueezedCoefficient::test_equals_the_written_out_fit[trust-constr] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_fixed_coefficients.py::TestSqueezedCoefficient::test_fit_is_verified_at_c_exactly[trust-constr] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_model.py::test_cdf_is_monotone_hypothesis (call)
+    before {('lib', 'verified'): 66}
+    after  {('lib', 'verified'): 68}
+- tests/test_optimizer.py::TestFixedParamsScipy::test_fixed_params_stacks_with_lower_upper[trust-constr] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_optimizer.py::TestInteractionDesignReuse::test_optimize_builds_design_once[trust-constr-scaled] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_optimizer.py::TestInteractionDesignReuse::test_optimize_builds_design_once[trust-constr-unscaled] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_optimizer.py::TestOptimizeInputValidation::test_compatible_boundary_pins[trust-constr] (call)
+    before {('lib', 'verified'): 8}
+    after  {('lib', 'verified'): 10}
+- tests/test_optimizer.py::TestPolishStep::test_scipy_polish_does_not_regress_nll[trust-constr] (call)
+    before {('lib', 'verified'): 6}
+    after  {('lib', 'verified'): 7}
+- tests/test_optimizer.py::TestThetaStart::test_laplace_refit_at_infeasible_pin_keeps_exact_hessian (call)
+    before {('lib', 'verified'): 4, ('lib', 'rejected'): 26}
+    after  {('lib', 'verified'): 4, ('lib', 'rejected'): 34}
+- tests/test_optimizer.py::TestThetaStart::test_pinned_retry_starts_are_feasible[trust-constr] (call)
+    before {('lib', 'verified'): 8}
+    after  {('lib', 'verified'): 12}
+- tests/test_optimizer.py::test_single_observation_passes_the_empty_check[trust-constr] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_optimizer.py::test_trust_constr_normal_mle[True] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_optimizer_interaction_trust_constr.py::test_trust_constr_verifies_at_auglag_likelihood[cauchy-scaled-weighted] (call)
+    before {('lib', 'verified'): 8}
+    after  {('lib', 'verified'): 9}
+- tests/test_optimizer_interaction_trust_constr.py::test_trust_constr_verifies_at_auglag_likelihood[logistic-scaled-weighted] (call)
+    before {('lib', 'verified'): 8}
+    after  {('lib', 'verified'): 9}
+- tests/test_optimizer_interaction_trust_constr.py::test_trust_constr_verifies_at_auglag_likelihood[max_extreme_value-scaled-unweighted] (call)
+    before {('lib', 'verified'): 8}
+    after  {('lib', 'verified'): 9}
+- tests/test_optimizer_interaction_trust_constr.py::test_trust_constr_verifies_at_auglag_likelihood[max_extreme_value-unscaled-unweighted] (call)
+    before {('lib', 'verified'): 8}
+    after  {('lib', 'verified'): 9}
+- tests/test_optimizer_interaction_trust_constr.py::test_trust_constr_verifies_at_auglag_likelihood[max_extreme_value-unscaled-weighted] (call)
+    before {('lib', 'verified'): 8}
+    after  {('lib', 'verified'): 9}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[empty_shift-exponential-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[empty_shift-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[interaction-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[interaction_intercept-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[intercept-exponential-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[intercept-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[pinned-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[scale_only-exponential-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[scale_only-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[scaled-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[scaled_offset-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[scaled_pinned-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_sparse_support.py::test_refinement_routing[shift-normal-trust-constr-accepted] (call)
+    before {('lib', 'rejected'): 4}
+    after  {('lib', 'rejected'): 2}
+- tests/test_optimizer_weight_scale.py::test_inference_and_profile_keep_statistical_units[trust-constr] (call)
+    before {('lib', 'verified'): 28}
+    after  {('lib', 'verified'): 32}
+- tests/test_optimizer_weight_scale.py::test_solver_callbacks_use_F[True-interaction-trust-constr] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_optimizer_weight_scale.py::test_weight_sweep[interaction-trust-constr] (call)
+    before {('lib', 'verified'): 20, ('chk', 'accepted'): 5}
+    after  {('lib', 'verified'): 22, ('chk', 'accepted'): 5}
+- tests/test_optimizer_weight_scale.py::test_weight_sweep[left-trust-constr] (call)
+    before {('lib', 'verified'): 20, ('chk', 'accepted'): 5}
+    after  {('lib', 'verified'): 22, ('chk', 'accepted'): 5}
+- tests/test_optimizer_weight_scale.py::test_weight_sweep[ordinal-trust-constr] (call)
+    before {('lib', 'verified'): 20, ('chk', 'accepted'): 5}
+    after  {('lib', 'verified'): 22, ('chk', 'accepted'): 5}
+- tests/test_optimizer_weight_scale.py::test_weight_sweep[pinned-trust-constr] (call)
+    before {('lib', 'verified'): 20, ('chk', 'accepted'): 5}
+    after  {('lib', 'verified'): 25, ('chk', 'accepted'): 5}
+- tests/test_optimizer_weight_scale.py::test_weight_sweep[scaled_interaction-trust-constr] (call)
+    before {('lib', 'verified'): 20, ('chk', 'accepted'): 5}
+    after  {('lib', 'verified'): 21, ('chk', 'accepted'): 5}
+- tests/test_optimizer_weight_scale.py::test_weight_sweep[truncated-trust-constr] (call)
+    before {('lib', 'verified'): 80, ('chk', 'accepted'): 5}
+    after  {('lib', 'verified'): 91, ('chk', 'accepted'): 5}
+- tests/test_optimizer_weight_scale.py::test_weight_sweep[truncated_left-trust-constr] (call)
+    before {('lib', 'verified'): 80, ('chk', 'accepted'): 5}
+    after  {('lib', 'verified'): 90, ('chk', 'accepted'): 5}
+- tests/test_optimizer_weight_scale.py::test_weight_sweep[truncated_right-trust-constr] (call)
+    before {('lib', 'verified'): 80, ('chk', 'accepted'): 5}
+    after  {('lib', 'verified'): 92, ('chk', 'accepted'): 5}
+- tests/test_polr_tail.py::test_instrumented_polr[fixture-normal-trust-constr] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_polr_tail.py::test_instrumented_polr[min_extreme_value-min_extreme_value-trust-constr] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
+- tests/test_weights_offset.py::test_r_weights_parity[trust-constr-boxcox-BoxCox-normal-CensoringType.NONE--1.0] (call)
+    before {('lib', 'verified'): 4}
+    after  {('lib', 'verified'): 5}
