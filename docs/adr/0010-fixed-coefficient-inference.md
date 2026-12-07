@@ -4,7 +4,7 @@
 
 **Status:** Accepted
 
-**Contract:** the resolution of [What should a profile interval be for a coefficient fixed by lower/upper?](https://github.com/RMKruse/mltpy/issues/223)
+**Contract:** the resolution of [What should a profile interval be for a coefficient fixed by lower/upper?](https://github.com/RMKruse/mltpy/issues/223); Decision 12 is the resolution of [Should the feasible range and forced coefficients cover the scaled exponential support rows?](https://github.com/RMKruse/mltpy/issues/269)
 
 **Implementation:** [Fixed coefficients are not estimated: pin-aware covariance, nan intervals and free-only degrees of freedom](https://github.com/RMKruse/mltpy/issues/231), [Constraint rows that touch only fixed coefficients are validated and dropped](https://github.com/RMKruse/mltpy/issues/232), [Profile intervals respect fixed coefficients](https://github.com/RMKruse/mltpy/issues/233), [Coefficients forced onto the support floor are fixed, and profiles end at the feasible range](https://github.com/RMKruse/mltpy/issues/262)
 
@@ -38,8 +38,8 @@ so R offers no profile reference.
    `upper` or `fixed_params`; by Decision 9, any coefficient
    monotonicity squeezes between two of them of equal value; and, by
    Decision 10, any coefficient whose feasible range under the pins and
-   the linear constraint rows is a single point. Every rule below applies
-   to all of them.
+   the linear constraint rows is a single point; Decision 12 extends this
+   to the scaled support rows. Every rule below applies to all of them.
 2. **Covariance.** `vcov()` conditions on the fixed coefficients in every
    `regularize` mode: `V = P (Pᵀ H P)⁻¹ Pᵀ`, where `P` selects the free
    coordinates. This equals the top-left block of the bordered KKT inverse
@@ -105,8 +105,9 @@ so R offers no profile reference.
     range is at most 1e-8·max(1, |c|) wide is a fixed coefficient, pinned to
     exactly c, the value of the pin that bounds it. It stays the single
     source of pins, and the presolve is exact up to the gate's feasibility
-    tolerance. Decisions 2–8 apply unchanged. A scaling coefficient γ is
-    never forced, because the scaled support rows are nonlinear. Without a
+    tolerance. Decisions 2–8 apply unchanged. No linear row has a non-zero
+    on a scaling coefficient γ, so this decision never forces γ; the
+    nonlinear scaled support rows are Decision 12's. Without a
     pin nothing can be forced (monotonicity leaves the top basis
     coefficient free above), so the LP never runs there, and every fit
     without linear support rows keeps Decision 9 alone, bit for bit. The
@@ -124,9 +125,10 @@ so R offers no profile reference.
     other fit it is today's `_profile_bounds`, bit for bit. The bracket is
     clipped at the end, and the end is the endpoint when the likelihood
     ratio there is still below χ²₁. Nothing warns, and an explicit `parm`
-    does not raise. The nonlinear scaled support rows contribute no end:
-    a pin past them stays an inner-fit failure, so an understated range is
-    incomplete, never wrong. When θ̂_j lies past an end by at most 1e-8 (the
+    does not raise. The nonlinear scaled support rows contribute ends only
+    through Decision 12's relaxation. Where that is slack, or where no end
+    is known, a pin past the true end stays an inner-fit failure, so an
+    understated range is incomplete, never wrong. When θ̂_j lies past an end by at most 1e-8 (the
     gate's feasibility tolerance), the profile starts from the end; further
     out it is an inner-fit failure, as before. When θ̂_j is on an end, the
     side facing it needs no seed. If its SE is exactly 0, which happens
@@ -141,6 +143,66 @@ so R offers no profile reference.
     [floor, χ²₁/(2W)], with W the total weight, because ℓ_p is linear in θ0
     on the exponential base. R gives no reference: `tram`'s `profile.tram`
     profiles only `coef(tram)`, never basis coefficients.
+12. **Scaled support rows bound the range by a tangent relaxation** (#269,
+    decided with RMKruse on 2026-12-07). The scaled support rows
+    `θ0·fᵢ + x_d,i·β ≥ −offsetᵢ`, `fᵢ = exp(0.5·x_s,i·γ)` (ADR 0005), are
+    nonlinear, so Decisions 10–11 gave them no end and γ was never forced.
+    Split γ into fixed components γ_F and free components γ_R, and let
+    `κᵢ = exp(0.5·x_s,i,F·γ_F)` (1 when no γ is fixed). For θ0 ≤ 0,
+    `e^u ≥ 1 + u` gives `θ0·fᵢ ≤ κᵢ·θ0 + 0.5·κᵢ·x_s,i,R·δ` with
+    `δ = θ0·γ_R`. So every feasible point with θ0 ≤ 0 maps to a point
+    (θ, β, δ) of the *relaxed rows*
+
+        κᵢ·θ0 + 0.5·κᵢ·x_s,i,R·δ + x_d,i·β ≥ −offsetᵢ,   θ0 ≤ 0,
+
+    with δ ∈ ℝ^{|R|} free. These enter Decision 10's HiGHS LP together
+    with monotonicity and the pins. Ranges over the relaxed set enclose the
+    true ones, so every end they give is valid. The relaxation is exact at
+    γ_R = 0. When every γ is fixed, R is empty, and the rows are exactly
+    linear in (θ0, β) for θ0 of either sign. Decision 10 then applies to
+    them as written, without the row θ0 ≤ 0. The solver still receives the
+    nonlinear block unchanged. Only the range LP uses these rows.
+    - **Lower end of a basis coefficient θ_k:** min(L₋, L₊). L₋ is min θ_k
+      over the relaxed rows. L₊ is min θ_k over monotonicity, the pins and
+      θ0 ≥ 0, with no support rows; for θ0 itself L₊ = 0, a valid but slack
+      end when the true floor is above 0. An infeasible LP contributes +∞.
+      If both are infeasible, the end is unknown (−∞), as in Decision 10.
+    - **Upper ends of basis coefficients** come from monotonicity and the
+      pins alone. A support row never bounds a basis coefficient above,
+      because θ0's factor κᵢ·fᵢ is positive.
+    - **β and δ ranges** come from the relaxed rows only when every
+      feasible point has θ0 ≤ 0, that is when max θ0 over monotonicity and
+      the pins is ≤ 0. Otherwise they are unknown.
+    - **γ_R's range** is `[δ_hi/a, δ_lo/a]` componentwise, and only when θ0
+      is fixed at a < 0. A pin can fix θ0, or this LP can force it, after
+      which the LP runs once more with θ0 pinned. At a = 0 the rows do not
+      involve γ, and with θ0 free, δ/θ0 is unbounded, so γ_R's range is
+      unknown in both cases.
+
+    Decision 10's width rule then forces coefficients. A basis coefficient
+    takes its right fixed neighbour, β the midpoint of its range, and γ_k
+    `d_k/a`, with `d_k` the midpoint of δ_k's range. This replaces "γ is
+    never forced": γ is forced only through this decision, and only with θ0
+    fixed below 0. A scaled row whose coefficients are all fixed is a
+    constant row, checked at the gate's normalised 1e-8 tolerance because a
+    forced pin enters it (Decision 10's implementation record), and then
+    dropped. Decision 11 uses these ends for profiles unchanged. A slack end
+    lies beyond the true floor. The refit there fails, and the profile
+    bisects inward from it (#262), so the worst case is today's `nan` and
+    never a wrong endpoint. Every endpoint still comes from a verified refit.
+    Fits with no scaled support rows have no δ column and are unchanged bit
+    for bit.
+
+    Witness: on the #240 scaled vertex (n = 1000, order 6, offset 0.2, two
+    shift covariates and one scale covariate, all of both signs), the
+    relaxed floor is exactly −0.2, the true floor, which Jensen's inequality
+    reaches at β = 0, γ = 0 because 0 lies in the interior of the convex
+    hull of the rows (x_d,i, x_s,i). With θ0 pinned at −0.2 the LP gives
+    β = 0 and δ = 0 as single points, so β and γ are forced to 0. Before
+    this decision θ0's profile was `nan` on both sides on every solver. The
+    first lower bracket point, −0.2003, lay beyond the floor. The upper
+    side's refit at −0.2 was `inconclusive`: its active Jacobian was rank
+    deficient, with an MFCQ margin below 1e-3.
 
 ## Considered options
 
@@ -186,6 +248,28 @@ so R offers no profile reference.
 - **A first-order seed χ²₁/(2λ_j) from the bound's multiplier** (Decision
   11). Rejected: it needs comparable multipliers from every solver. The
   fallback step with doublings reaches the same root within Brent's 1e-6.
+- **No end from the scaled support rows** (Decision 12). Rejected: the
+  floor is part of the model (ADR 0005) on scaled fits too, and the scaled
+  vertex's θ0 stayed `nan` on both sides.
+- **A closed-form floor** (Decision 12). With a constant offset c and 0 in
+  the interior of the convex hull of the rows (x_d,i, x_s,i), the floor is
+  −c. Rejected: it covers only those designs, which is why Decision 10
+  rejected a closed form for the linear rows.
+- **The exact convex programme** (Decision 12). For θ0 = −t < 0 the rows
+  read `log t + 0.5·x_s,i·γ ≤ log(offsetᵢ + x_d,i·β)`, convex in
+  (log t, γ, β). Rejected: it needs a nonlinear solver, whose approximate
+  answer could put an end inside the feasible range, which is wrong, not
+  merely incomplete, unless a dual certificate backs it. The relaxation is
+  valid by construction and is exact on the witness.
+- **Forcing β only, keeping "γ is never forced"** (Decision 12). Rejected:
+  on the witness floor the rows `−0.2·fᵢ ≥ −0.2` leave only γ = 0, so the
+  pinned refit stays degenerate.
+- **No end for a floor above 0** (Decision 12). Rejected: the end 0 is
+  valid, and clipping there gives the profile #262's inward bisection
+  instead of an inner-fit failure at an overshooting doubling.
+- **The relaxation when γ is fixed** (Decision 12). Rejected: the exact
+  rows are linear there, so Decision 10's exact LP applies to θ0 of either
+  sign.
 
 ## Consequences
 
@@ -222,6 +306,12 @@ so R offers no profile reference.
   the exponential support floor are finite on every solver, and they can
   end exactly at the floor, where χ²₁ calibration is only nominal, as at a
   fixed neighbour.
+- **Scaled support rows bound the range** (Decision 12). On scaled
+  exponential fits, θ0's profile ends at the floor where the relaxation is
+  exact, and pinned fits on the floor force β and γ and become verifiable.
+  Where the relaxation is slack, ends stay incomplete, never wrong. The pin
+  set of scaled fits now depends on the data too. Each LP gains one column
+  per free γ.
 
 ## Implementation record (2026-12-07, [#262](https://github.com/RMKruse/mltpy/issues/262))
 
