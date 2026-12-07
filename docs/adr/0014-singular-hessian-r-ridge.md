@@ -389,3 +389,32 @@ lower side is past the support floor, and its pinned refit at the floor is
 Decisions 10–11, which come first. The ticket's shallow truncated point is
 stale: since ADR 0013 no default fit reaches it. Implementation:
 [Profile intervals where vcov() is refused or ridge-regularised](https://github.com/RMKruse/mltpy/issues/266).
+
+**Implementation record (2026-12-07, [#266](https://github.com/RMKruse/mltpy/issues/266)).**
+Decisions 11–12 are implemented in `model._profile_seed_se`. It calls
+`_vcov("active", refuse_ridge=True)` and catches exactly two signals:
+`_VcovRefusedError`, the `RuntimeError` subclass `_vcov` now raises for
+Decision 8's refusal, and `_VcovRidgedError`, which `_vcov` raises in place
+of R's ridge warning only under `refuse_ridge=True`. Either one gives the
+small seed. Every other error propagates. To report the ridge, `_vcov_mlt_ridge`
+returns R's warning text and `_vcov` emits it, at the same stack level as
+before, so `vcov()` and every other consumer still warn. Where the seed is
+the covariance's, it is `sqrt(diag(V))` from the same `_vcov`, bit for bit
+`standard_errors()`. Since the seed is positive, ADR 0010 Decision 11's
+zero-SE rules (the far side only, θ̂_j within the tolerance counting as on
+an end) do not apply to it.
+
+At `42ca21d` the unscaled vertex already had finite intervals on every
+coefficient: #262's feasible range clips the ridge SE's overshoot onto the
+floor. The change there removes the ridge warning from the profile call and
+moves the intervals by at most 2.6e-7. On the scaled vertex θ₁–θ₆, both β
+and γ get finite intervals on every solver, agreeing to 1.8e-9. θ₀ there
+stays an inner-fit failure. The scaled support rows are nonlinear, so ADR
+0010 Decisions 10–11 give θ₀ no feasible-range end, and pinned on the floor
+it forces β and γ to 0, an `inconclusive` refit. The acceptance criterion
+"θ₀ finite on both witnesses" was amended with RMKruse on 2026-12-07 to the
+unscaled witness; whether the scaled rows should get an end is a separate
+decision. On the profile calls of the inference test files (151 calls),
+every call whose `vcov()` is neither refused nor ridged returns the same
+intervals bit for bit. Evidence: `research/profile-refused-seed/`
+(implementation section).

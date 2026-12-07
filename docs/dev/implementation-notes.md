@@ -490,7 +490,10 @@ is used", and `RuntimeError` when both are singular. `"auglag"` tries the
 active-set form first, then bare `H`, then the ridge; `None` raises. The ridge
 sets the variance along the flat direction, about `1/(p·λ)` per coefficient
 (SE 447 for p = 5), as in R. The pseudoinverse is no longer used. Profile
-brackets on such fits are seeded from the ridge SE.
+brackets on such fits are not seeded from the ridge SE, which measures the
+regulariser: where `vcov()` is ridged or refused, `_profile_seed_se` returns
+`None` and both sides start from `1e-4·max(1, |θ̂_j|)`, with no ridge warning
+(ADR 0014, Decisions 11–12, #266).
 
 **The bordered form in factored evaluation (ADR 0014, #252 / #254).** Where
 `K = [[H, A_aᵀ], [A_a, 0]]` passes R's test, `_bordered_vcov` returns its
@@ -522,8 +525,8 @@ drops such rows before solving, so none reaches `_A_ineq_`). Fits without fixed
 coefficients take the old path unchanged; a replay of 21 unpinned fits (168
 outputs: `vcov` in all three modes, SEs, Wald intervals, sandwich, Wald test,
 AIC/BIC) is bitwise identical to `34001dd`. `standard_errors()` is 0 on a
-fixed row; `sandwich_vcov`, `confband` and the profile bracket seed inherit
-the conditional `V`.
+fixed row; `sandwich_vcov`, `confband` and the profile bracket seed (where
+`vcov()` is neither refused nor ridged) inherit the conditional `V`.
 
 `confint()` decides the fixed rows before branching on `type`: they are
 `[nan, nan]` for both types and both `parm` modes, with no refit and no

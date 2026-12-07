@@ -184,9 +184,12 @@ __init__.py     sole public surface
   refuses (`RuntimeError`), in every `regularize` mode, any strictly
   negative diagonal entry of the returned matrix, as R `vcov.mlt` does: no
   tolerance, no eigenvalue test, fixed rows (exactly 0) pass. The check
-  lives in `_vcov`, which every consumer (SEs, Wald and profile seed,
-  sandwich, `wald_test`, `confband`) goes through; no library code reads
-  `_vcov_matrix` directly.
+  lives in `_vcov`, which every consumer (SEs, Wald `confint`, sandwich,
+  `wald_test`, `confband`, the profile seed) goes through; no library code
+  reads `_vcov_matrix` directly. Profile `confint()` alone does not inherit
+  the refusal: where `_vcov` raises `_VcovRefusedError`, or with
+  `refuse_ridge=True` `_VcovRidgedError` for R's ridge, the bracket is
+  seeded with `1e-4·max(1, |θ̂_j|)` and nothing warns (Decisions 11–12).
 - **Fixed coefficients** (set by `lower`, `upper` or `fixed_params`, plus
   any basis coefficient squeezed between two equal ones, Decision 9, plus,
   on a fit with linear exponential support rows and a pin, any basis or β

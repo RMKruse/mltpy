@@ -8,6 +8,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **Profile intervals where `vcov()` is refused or ridge-regularised**
+  (ADR 0014, Decisions 11–12). Profile `confint()` seeded its bracket with
+  `θ̂_j ± 3·se_j` from `vcov()`, so it inherited the refusal: on the scaled
+  exponential vertex (n = 1000, order 6, offset 0.2), which all three
+  solvers verify, it raised before any refit. Where `vcov()` returned R's
+  ridge, the "SE" was the regulariser's scale (378 and 1000 on the unscaled
+  vertex), and the profile repeated R's ridge warning. A profile interval
+  is the likelihood-ratio set and needs no covariance, so it is now
+  computed there, seeded with `1e-4·max(1, |θ̂_j|)` on both sides (ADR
+  0010 Decision 11's zero-SE seed), without the ridge warning. On the
+  scaled vertex θ₁–θ₆, both β and γ get finite intervals on every solver,
+  agreeing to 1.8e-9; θ₀ stays an inner-fit failure, since the nonlinear
+  scaled support rows give it no feasible-range end. On the unscaled vertex
+  the intervals move by at most 2.6e-7, within brentq's `xtol` of 1e-6.
+  Standard errors, Wald `confint()`, the sandwich, `wald_test()` and
+  `confband()` keep refusing, and every fit whose `vcov()` is `inv(H)` or
+  the active-set form keeps its profile intervals bit for bit. At such
+  points the χ²₁ calibration is nominal. This differs from
+  `tram::profile.tram`, which stops where `vcov.mlt` does. (#266)
+
 - **Coefficients the pins force onto the support floor are fixed** (ADR
   0010, Decision 10). On an exponential fit with linear support rows and at
   least one pin, a basis or shift coefficient whose feasible range (two

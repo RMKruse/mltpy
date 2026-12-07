@@ -40,6 +40,7 @@ from mltpy import (
     score_matrix,
 )
 from mltpy.basis import BernsteinBasis
+from mltpy.model import _VcovRefusedError
 from mltpy.optimizer import OptimizationResult
 from mltpy.tram import BoxCox, Colr, Coxph
 
@@ -1310,9 +1311,8 @@ def _non_pd_error(call: Any) -> tuple[str, list[warnings.WarningMessage]]:
 
 def _min_diag(model: MLT, regularize: str | None) -> float:
     """The minimum diagonal entry of the matrix ``vcov()`` refuses."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return float(np.min(np.diag(model._vcov_matrix(regularize))))
+    V, _ridge_message = model._vcov_matrix(regularize)
+    return float(np.min(np.diag(V)))
 
 
 def _assert_verified_message(
@@ -1412,14 +1412,14 @@ class TestTruncatedWitnessFollowsR:
         [
             lambda m: m.standard_errors(),
             lambda m: m.confint(),
-            lambda m: m.confint(type="profile", parm=[0]),
         ],
-        ids=["standard_errors", "confint", "confint_profile"],
+        ids=["standard_errors", "confint"],
     )
     def test_shallow_point_raises_verified_message(self, call: Any) -> None:
         """R refuses this Hessian ("Hessian is not invertible"); mltpy raises
-        the verified-fit message, from standard errors, Wald intervals and
-        the profile bracket seed alike, and warns nothing."""
+        the verified-fit message, from standard errors and Wald intervals
+        alike, and warns nothing. Profile intervals no longer inherit the
+        refusal (ADR 0014, Decision 11), so their case was removed."""
         refusal = _trunc_refusal()
         assert refusal == R_REFUSAL
         model = _trunc_shallow_fit()
@@ -1542,10 +1542,11 @@ _WITH_REGULARIZE: dict[str, Any] = {
         _unit_row(m, 0), vcov="sandwich", regularize=r
     ),
 }
-# Consumers without a ``regularize`` argument, which use "active".
+# Consumers without a ``regularize`` argument, which use "active". Profile
+# intervals are not among them: they do not inherit the refusal (ADR 0014,
+# Decision 11; TestProfileWhereVcovIsRefusedOrRidged).
 _ACTIVE_ONLY: dict[str, Any] = {
     "confint_wald": lambda m, r: m.confint(),
-    "profile": lambda m, r: m.confint(type="profile", parm=[0]),
     "confband": lambda m, r: _band(m),
 }
 
@@ -1652,6 +1653,158 @@ class TestConsumersInheritRefusal:
         band = model.confband(grid, what="trafo")
         assert np.all(np.isfinite(band))
         assert np.all(band[:, 1] <= band[:, 0]) and np.all(band[:, 0] <= band[:, 2])
+
+
+_REFUSED_PARM = (1, 7, 9)  # θ₁, β₁ and γ
+
+
+@functools.cache
+def _refused_vertex_profile(solver: str) -> tuple[np.ndarray, list[str]]:
+    """Profile intervals at the scaled vertex, and every warning they emit."""
+    model = _exp_vertex_fit(solver, scaled=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ci = model.confint(type="profile", parm=list(_REFUSED_PARM))
+    return ci, [str(w.message) for w in caught]
+
+
+class TestProfileWhereVcovIsRefusedOrRidged:
+    """Profile intervals do not inherit ``vcov()``'s refusal, and where it is
+    refused or R's ridge the bracket starts from ``1e-4·max(1, |θ̂_j|)``
+    (ADR 0014, Decisions 11–12; #266). Witnesses: the #240 exponential
+    vertex, scaled (``vcov()`` refused) and unscaled (R's ridge).
+
+    No R reference: R has no MLE at these designs (its own fits end at
+    logLik −Inf), and ``tram::profile.tram`` takes its step from
+    ``sqrt(diag(vcov()))``, so it stops where ``vcov.mlt`` refuses. The
+    full run over every coefficient on all three solvers is
+    ``research/profile-refused-seed/implementation.py``.
+    """
+
+    @pytest.mark.parametrize("scaled", [True, False], ids=["refused", "ridged"])
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_seed_takes_no_covariance_and_warns_nothing(
+        self, solver: str, scaled: bool
+    ) -> None:
+        model = _exp_vertex_fit(solver, scaled)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert model._profile_seed_se() is None
+        assert caught == []
+        # vcov() itself is unchanged: R's ridge warns, and on the scaled
+        # vertex the ridged matrix is then refused.
+        with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
+            if scaled:
+                with pytest.raises(_VcovRefusedError, match="negative diagonal"):
+                    model.vcov()
+            else:
+                model.vcov()
+
+    def test_seed_is_the_small_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Both sides start at 1e-4·max(1, |θ̂_j|), ADR 0010 Decision 11's
+        zero-SE seed, with the same three-fold first bracket multiplier."""
+        model = _exp_vertex_fit("slsqp", scaled=True)
+        steps: list[float] = []
+
+        def record(f: Any, *, step: float, **kwargs: Any) -> float:
+            steps.append(step)
+            return 0.0
+
+        monkeypatch.setattr(model, "_profile_root", record)
+        model.confint(type="profile", parm=[0, 6])
+        expected = [1e-4] * 2 + [1e-4 * abs(model.theta_[6])] * 2
+        assert steps == expected
+
+    def test_seed_keeps_the_standard_errors_elsewhere(self) -> None:
+        """Where ``vcov()`` is ``inv(H)`` or the active-set form, the seed is
+        ``standard_errors()`` bit for bit."""
+        rng = np.random.default_rng(8917)
+        y = rng.lognormal(size=120)
+        interior = BoxCox(
+            order=4, support=(float(y.min() - 0.05), float(y.max() + 0.05))
+        ).fit(y)
+        y = np.random.default_rng(0).exponential(size=40)
+        floor = MLT(
+            order=3,
+            support=(0.0, float(y.max() + 0.1)),
+            base_distribution="exponential",
+            optimizer_config=OptimizerConfig(solver="auglag", random_state=0),
+        ).fit(y)
+        for model in (interior, floor):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                seed = model._profile_seed_se()
+                se = model.standard_errors()
+            assert seed is not None
+            np.testing.assert_array_equal(seed, se)
+        assert se[0] == 0.0  # the active-set form holds θ₀ on the floor
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_refused_vertex_gives_finite_intervals(self, solver: str) -> None:
+        """Before #266 this raised the refusal before any refit. θ₁, β₁ and
+        γ: finite, around θ̂, and nothing warns."""
+        ci, messages = _refused_vertex_profile(solver)
+        assert messages == []
+        assert np.isfinite(ci).all()
+        theta = _exp_vertex_fit(solver, scaled=True).theta_[list(_REFUSED_PARM)]
+        assert np.all(ci[:, 0] < theta) and np.all(theta < ci[:, 1])
+
+    def test_refused_vertex_intervals_agree_across_solvers(self) -> None:
+        cis = [_refused_vertex_profile(s)[0] for s in SOLVERS]
+        for ci in cis[1:]:
+            np.testing.assert_allclose(ci, cis[0], rtol=0, atol=1e-6)
+
+    def test_ridged_vertex_auglag_gives_finite_intervals_without_ridge_warning(
+        self,
+    ) -> None:
+        """θ₀ starts at the support floor −offset (its feasible range, ADR
+        0010 Decision 11); both β are finite. The profile emits no ridge
+        warning, although ``vcov()`` does."""
+        model = _exp_vertex_fit("auglag", scaled=False)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ci = model.confint(type="profile", parm=[0, 7, 8])
+        assert [str(w.message) for w in caught] == []
+        assert np.isfinite(ci).all()
+        np.testing.assert_allclose(ci[0, 0], -0.2, rtol=0, atol=1e-12)
+        assert np.all(ci[1:, 0] < 0.0) and np.all(0.0 < ci[1:, 1])
+
+    def test_refused_vertex_theta0_is_still_an_inner_fit_failure(self) -> None:
+        """The scaled support rows are nonlinear, so ADR 0010 Decisions 10–11
+        give θ₀ no feasible-range end: the first lower point, −0.2003, lies
+        past the floor, and an explicit ``parm`` raises there (#266's
+        acceptance criterion was amended for this; whether those rows
+        should get an end is a separate decision)."""
+        model = _exp_vertex_fit("slsqp", scaled=True)
+        assert model._profile_bounds(0) == (None, None)
+        with pytest.raises(
+            RuntimeError, match="inner-fit failure for parameter 0 on the lower side"
+        ):
+            model.confint(type="profile", parm=[0])
+
+    def test_unverified_fit_warns_once_and_is_not_refused(self) -> None:
+        model = _unverified_copy(_exp_vertex_fit("slsqp", scaled=True))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            ci = model.confint(type="profile", parm=[7])
+        assert np.isfinite(ci).all()
+        assert [w.category for w in caught] == [ConvergenceWarning]
+        assert "inconclusive" in str(caught[0].message)
+
+    @pytest.mark.parametrize("parm", [[7], None])
+    def test_other_covariance_errors_propagate(
+        self, parm: list[int] | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only the refusal and the ridge are caught: any other error of the
+        covariance path propagates, for any ``parm``."""
+        model = copy.copy(_exp_vertex_fit("slsqp", scaled=True))
+
+        def broken(regularize: str | None) -> Any:
+            raise RuntimeError("Hessian is not invertible: injected")
+
+        monkeypatch.setattr(model, "_vcov_matrix", broken)
+        with pytest.raises(RuntimeError, match="injected"):
+            model.confint(type="profile", parm=parm)
 
 
 # ---------------------------------------------------------------------------

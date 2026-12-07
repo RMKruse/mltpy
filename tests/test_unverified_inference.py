@@ -263,14 +263,14 @@ def test_summary_adds_no_warning(kind: str) -> None:
     [
         lambda m: m.standard_errors(),
         lambda m: m.confint(),
-        lambda m: m.confint(type="profile", parm=[0]),
     ],
-    ids=["standard_errors", "confint", "confint_profile"],
+    ids=["standard_errors", "confint"],
 )
 def test_witness_non_pd_error_names_verdict(rejected_witness: MLT, call: Any) -> None:
     """On the rejected auglag witness ``vcov()`` is not positive definite:
-    Wald and profile intervals raise before any refit, after one warning,
-    and the error names the verdict and reason."""
+    standard errors and Wald intervals raise after one warning, and the
+    error names the verdict and reason. Profile intervals no longer inherit
+    the refusal (ADR 0014, Decision 11), so their case was removed."""
     model = rejected_witness
     evidence = model.result_.verification
     with warnings.catch_warnings(record=True) as caught:

@@ -1288,7 +1288,7 @@ def binary_floor_witness(request):
 
 def _profile_quietly(model, **kwargs):
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)  # R's ridge vcov
+        warnings.simplefilter("ignore", UserWarning)  # SciPy warnings in refits
         warnings.simplefilter("error", ConvergenceWarning)
         return model.confint(level=0.95, type="profile", **kwargs)
 
@@ -1333,16 +1333,31 @@ def test_profile_witness_auglag_zero_se_seeds_the_far_side():
     assert np.isfinite(_profile_quietly(model, parm=[0])).all()
 
 
-def test_profile_witness_bisects_inward_from_a_failed_end():
-    """slsqp's ridge SE clips θ₃'s first lower bracket point to the end 0.
-    Pinned there, θ₃ forces every coefficient to 0, where h′ ≡ 0 and the
-    likelihood is −∞, so that refit fails. The search bisects inward, and
-    the root satisfies the likelihood-ratio equation."""
+def test_profile_witness_bisects_inward_from_a_failed_end(monkeypatch):
+    """A seed on the scale of slsqp's ridge SE (about 500) clips θ₃'s first
+    lower bracket point to the end 0. Pinned there, θ₃ forces every
+    coefficient to 0, where h′ ≡ 0 and the likelihood is −∞, so that refit
+    fails. The search bisects inward, and the root satisfies the
+    likelihood-ratio equation. Since #266 a ridged fit starts from the small
+    seed and no longer reaches the end (ADR 0014, Decision 12), so the
+    large seed is supplied here."""
     from scipy.stats import chi2
 
     model = _support_floor_fit("slsqp")
     assert model._profile_bounds(3) == (0.0, None)
+    monkeypatch.setattr(
+        model, "_profile_seed_se", lambda: np.full(model.theta_.size, 500.0)
+    )
+    tried = []
+    real = model._profile_loglik_at
+
+    def logged(j, v):
+        tried.append(v)
+        return real(j, v)
+
+    monkeypatch.setattr(model, "_profile_loglik_at", logged)
     lo = _profile_quietly(model, parm=[3])[0, 0]
+    assert 0.0 in tried  # the end was tried, and the search bisected inward
     ll = model._profile_loglik_at(3, lo)
     lr = 2.0 * (model.result_.log_likelihood - ll)
     np.testing.assert_allclose(lr, chi2.ppf(0.95, df=1), rtol=1e-4)
@@ -1389,9 +1404,10 @@ def test_profile_witness_rounding_past_the_floor_starts_from_it():
 def test_profile_theta_hat_far_past_the_floor_is_an_inner_fit_failure(parm):
     """Further out than 1e-8, θ̂_j outside its feasible range is an inner-fit
     failure on the side facing the end, without a refit. (The far side's
-    ``brentq`` evaluates the infeasible θ̂_j itself, so it fails too. slsqp's
-    ridge SE is used because auglag's SE for θ₀ is exactly 0, which off the
-    end is refused first.)"""
+    ``brentq`` evaluates the infeasible θ̂_j itself, so it fails too. slsqp is
+    used because its ``vcov()`` is R's ridge, so the seed is the small step
+    (ADR 0014, Decision 12), while auglag's SE for θ₀ is exactly 0, which off
+    the end is refused first.)"""
     import copy
 
     model = copy.copy(_support_floor_fit("slsqp"))

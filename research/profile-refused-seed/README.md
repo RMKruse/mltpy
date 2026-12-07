@@ -34,3 +34,38 @@ is `seed.json` (intervals, refit counts, times, warnings) and `seed.out`.
   forces β = 0. ADR 0010 Decisions 10–11 (#262) resolve both.
 - Wall time with the small seed: SLSQP 6–7 s, trust-constr 23–30 s, auglag
   33–51 s for the whole `parm=None` call.
+
+## Implementation (#266)
+
+Code: before `42ca21d`, after the #266 change; numpy 2.5.4, scipy 1.18.1.
+
+```bash
+PYTHONPATH=<src> .venv/bin/python research/profile-refused-seed/implementation.py <out.json>
+.venv/bin/python research/profile-refused-seed/compare.py \
+    research/profile-refused-seed/implementation_before.json \
+    research/profile-refused-seed/implementation_after.json
+```
+
+`implementation.out` holds the comparison. Since #262, the unscaled (ridge)
+vertex already had finite intervals on every coefficient before #266: the
+feasible range clips the ridge SE's first lower points, near −1130, back
+onto the support floor. The `nan` sides above come from `aa612b5`.
+
+| Fit | Before (`42ca21d`) | After (#266) |
+|---|---|---|
+| unscaled (ridge), each solver | all finite, ridge warning from the profile; 188–190 refits | all finite, no warning; 265–266 refits; max change 2.6e-7 (brentq xtol 1e-6) |
+| scaled (refused), each solver | raises before any refit | finite on θ₁–θ₆, both β and γ; 285 refits |
+
+- Across solvers the intervals agree to 1.9e-10 (unscaled) and 1.8e-9
+  (scaled).
+- On the scaled vertex θ₀ is `nan` on both sides on every solver, with two
+  inner-fit-failure warnings. Its support rows θ₀·exp(0.5·xₛ·γ) + xβ ≥ −0.2
+  are nonlinear, so ADR 0010 Decisions 10–11 give it no feasible-range end:
+  the first lower point −0.2003 is infeasible, and the refit pinned at the
+  floor −0.2 is `inconclusive` (rank-deficient active Jacobian, MFCQ
+  margin below 1e-3), because the rows then force β and γ to 0. The
+  acceptance criterion "θ₀ finite on both witnesses" was amended with
+  RMKruse on 2026-12-07 to the unscaled witness. Whether the scaled support
+  rows should get an end is a separate question on the map.
+- Wall time for the whole `parm=None` call: SLSQP 7–11 s, trust-constr
+  26–32 s, auglag 37–51 s.

@@ -115,12 +115,19 @@ def _solve_rcond(A: NDArray[np.float64]) -> float:
     return float(rcond)
 
 
-def _vcov_mlt_ridge(H: NDArray[np.float64]) -> NDArray[np.float64]:
+def _vcov_mlt_ridge(H: NDArray[np.float64]) -> tuple[NDArray[np.float64], str]:
     """Steps 2 and 3 of R ``mlt::vcov.mlt`` for a Hessian ``solve()`` refuses.
 
     R inverts ``H + (step − 1)·1e-6·I`` for ``step = 2, 3`` and warns
     "Hessian is not invertible, an approximation is used"; when both are
     refused it stops with "Hessian is not invertible".
+
+    Returns
+    -------
+    tuple[NDArray[np.float64], str]
+        The inverse of the first ridged matrix ``solve()`` accepts, and R's
+        warning for it, which :meth:`ConditionalTransformationModel._vcov`
+        emits.
 
     Raises
     ------
@@ -133,19 +140,15 @@ def _vcov_mlt_ridge(H: NDArray[np.float64]) -> NDArray[np.float64]:
         lam = (step - 1) * _VCOV_RIDGE_LAMBDA
         H_ridge = H + lam * np.eye(n)
         if _solve_rcond(H_ridge) >= _MACHINE_EPS:
-            warnings.warn(
+            message = (
                 "Hessian is not invertible, an approximation is used: its "
                 f"reciprocal condition number {rcond:.3g} is below machine "
                 f"epsilon {_MACHINE_EPS:.3g}, so vcov() returns "
                 f"inv(H + {lam:g}·I) as R mlt::vcov.mlt does. Variances "
                 "along the singular direction are set by this ridge, not by "
-                "the data.",
-                UserWarning,
-                # _vcov_mlt_ridge ← _vcov_of ← _vcov_matrix ← _vcov ← vcov
-                # ← caller
-                stacklevel=6,
+                "the data."
             )
-            return cast(NDArray[np.float64], np.linalg.inv(H_ridge))
+            return cast(NDArray[np.float64], np.linalg.inv(H_ridge)), message
     raise RuntimeError(
         "Hessian is not invertible: R's solve() test refuses H (reciprocal "
         f"condition number {rcond:.3g}) and H + λ·I for "
@@ -292,6 +295,27 @@ class _ProfileInnerFailure(Exception):
         self.j = j
         self.diagnostic = diagnostic
         super().__init__(diagnostic)
+
+
+class _VcovRefusedError(RuntimeError):
+    """Internal — :meth:`ConditionalTransformationModel.vcov` refuses its matrix.
+
+    Raised by :meth:`ConditionalTransformationModel._vcov` when the returned
+    matrix has a strictly negative diagonal entry, R ``vcov.mlt``'s refusal
+    (ADR 0014, Decision 8). Users see a :class:`RuntimeError` from every
+    covariance consumer. The profile bracket seed catches exactly this class
+    and seeds without the covariance instead (Decisions 11–12).
+    """
+
+
+class _VcovRidgedError(RuntimeError):
+    """Internal — the covariance would be R's ridge ``inv(H + λ·I)``.
+
+    Raised only by ``_vcov(regularize, refuse_ridge=True)``, in place of R's
+    "Hessian is not invertible, an approximation is used" warning, for the
+    profile bracket seed, which does not use a ridge-regularised covariance
+    (ADR 0014, Decision 12). Never reaches end users.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -2243,33 +2267,52 @@ class ConditionalTransformationModel:
         ``mlt::vcov.mlt`` stops with "Hessian is not invertible".  There is
         no tolerance and no eigenvalue test: like R, an indefinite matrix with
         a non-negative diagonal is returned.  The exactly zero rows of fixed
-        coefficients pass.  :meth:`standard_errors`, :meth:`confint`,
+        coefficients pass.  :meth:`standard_errors`, Wald :meth:`confint`,
         :meth:`sandwich_vcov`, :meth:`sandwich_se`, :meth:`wald_test` and
         :meth:`confband` all build on this matrix and inherit the refusal;
         :attr:`hessian_` stays available, as ``Hessian()`` does in R.
+        Profile :meth:`confint` does not inherit it (Decision 11): a
+        likelihood-ratio interval needs no covariance.
         """
         self._check_is_fitted()
         self._warn_if_unverified("vcov")
         return self._vcov(regularize)
 
-    def _vcov(self, regularize: str | None) -> NDArray[np.float64]:
+    def _vcov(
+        self, regularize: str | None, *, refuse_ridge: bool = False
+    ) -> NDArray[np.float64]:
         """:meth:`vcov` without the unverified-fit warning, for internal callers.
 
         The single path every covariance consumer takes, so each inherits R's
         refusal (ADR 0014, Decision 8): a strictly negative diagonal entry
-        anywhere in the returned matrix raises ``RuntimeError``.
+        anywhere in the returned matrix raises :class:`_VcovRefusedError`, a
+        ``RuntimeError``.  Where the matrix is R's ridge ``inv(H + λ·I)``
+        (Decision 2) this emits R's warning, or, with ``refuse_ridge=True``,
+        raises :class:`_VcovRidgedError` instead of warning; that is for the
+        profile bracket seed, which does not use a ridged covariance
+        (Decision 12).
         """
-        V = self._vcov_matrix(regularize)
+        V, ridge_message = self._vcov_matrix(regularize)
+        if ridge_message is not None:
+            if refuse_ridge:
+                raise _VcovRidgedError(ridge_message)
+            # _vcov ← vcov ← caller
+            warnings.warn(ridge_message, UserWarning, stacklevel=3)
         diag = np.diag(V)
         if np.any(diag < 0.0):
-            raise RuntimeError(self._non_pd_message(regularize, float(np.min(diag))))
+            raise _VcovRefusedError(
+                self._non_pd_message(regularize, float(np.min(diag)))
+            )
         return V
 
-    def _vcov_matrix(self, regularize: str | None) -> NDArray[np.float64]:
+    def _vcov_matrix(
+        self, regularize: str | None
+    ) -> tuple[NDArray[np.float64], str | None]:
         """The ADR 0014 sequence and ADR 0010 embedding, before R's refusal.
 
-        Only :meth:`_vcov` calls this; every consumer goes through
-        :meth:`_vcov` so that none can skip the refusal.
+        Returns the matrix and, where it is R's ridge, R's warning for it
+        (``None`` otherwise).  Only :meth:`_vcov` calls this; every consumer
+        goes through :meth:`_vcov` so that none can skip the refusal.
         """
         self._check_is_fitted()
         if self.hessian_ is None:
@@ -2295,34 +2338,36 @@ class ConditionalTransformationModel:
         n = H.shape[0]
         free = np.setdiff1d(np.arange(n), fixed)
         V = np.zeros((n, n), dtype=np.float64)
+        ridge_message: str | None = None
         if free.size:
             A_free = None if self._A_ineq_ is None else self._A_ineq_[:, free]
-            V[np.ix_(free, free)] = self._vcov_of(
+            V[np.ix_(free, free)], ridge_message = self._vcov_of(
                 H[np.ix_(free, free)], A_free, regularize
             )
-        return V
+        return V, ridge_message
 
     def _vcov_of(
         self,
         H: NDArray[np.float64],
         A_ineq: NDArray[np.float64] | None,
         regularize: str | None,
-    ) -> NDArray[np.float64]:
+    ) -> tuple[NDArray[np.float64], str | None]:
         """Covariance from a Hessian and its inequality rows, per mode.
 
         ``H`` and ``A_ineq`` are the full problem's, or their free block and
-        free columns on a fit with fixed coefficients (ADR 0010).
+        free columns on a fit with fixed coefficients (ADR 0010).  Returns the
+        matrix and R's ridge warning where it is R's ridge, else ``None``.
         """
         # 'auglag': pre-augment unconditionally when active constraints exist.
         # The other two modes go through bare inv first.
         if regularize == "auglag":
             V_constrained = self._constrained_vcov_active(H, A_ineq)
             if V_constrained is not None:
-                return V_constrained
+                return V_constrained, None
             # No binding constraint, no auglag artefacts, or a singular
             # bordered matrix: R mlt::vcov.mlt (ADR 0014).
             if _solve_rcond(H) >= _MACHINE_EPS:
-                return cast(NDArray[np.float64], np.linalg.inv(H))
+                return cast(NDArray[np.float64], np.linalg.inv(H)), None
             return _vcov_mlt_ridge(H)
 
         # ADR 0014: "singular" is R's solve() test, not an exactly zero pivot;
@@ -2330,7 +2375,7 @@ class ConditionalTransformationModel:
         # exact-data Hessian (reciprocal condition number ~1e-17).
         rcond = _solve_rcond(H)
         if rcond >= _MACHINE_EPS:
-            return cast(NDArray[np.float64], np.linalg.inv(H))
+            return cast(NDArray[np.float64], np.linalg.inv(H)), None
         if regularize is None:
             raise RuntimeError(
                 "vcov() could not be computed: the Hessian matrix is singular "
@@ -2348,7 +2393,7 @@ class ConditionalTransformationModel:
         # active-set-constrained (bordered KKT) form, else R's ridge.
         V_constrained = self._constrained_vcov_active(H, A_ineq)
         if V_constrained is not None:
-            return V_constrained
+            return V_constrained, None
         return _vcov_mlt_ridge(H)
 
     def _constrained_vcov_active(
@@ -3151,10 +3196,11 @@ class ConditionalTransformationModel:
             outside ``[0, len(theta_))``, or ``type`` is not one of
             ``{"wald", "profile"}``.
         RuntimeError
-            Propagated from :meth:`vcov` on singular Hessians or where it
-            refuses a negative diagonal entry (R's rule, ADR 0014, Decision
-            8), for Wald intervals and for the profile bracket seed alike,
-            before any refit; or
+            Propagated from :meth:`vcov` for Wald intervals, on singular
+            Hessians or where it refuses a negative diagonal entry (R's rule,
+            ADR 0014, Decision 8).  Profile intervals do not inherit that
+            refusal (see Notes); any other error of the covariance that
+            seeds them propagates before any refit.  Raised
             from the profile-CI bracket search / inner-fit failure when
             an explicit ``parm`` was provided (profile).  Under
             ``parm=None`` the same failures become
@@ -3174,6 +3220,25 @@ class ConditionalTransformationModel:
             may be wider than at a verified maximum.  Nothing is refused
             and the returned intervals are unchanged.  Under ``parm=None``,
             profile bracket and inner-fit failures warn separately.
+
+        Notes
+        -----
+        The profile bracket starts at :math:`\\hat\\theta_j \\pm 3\\,s_j`, with
+        :math:`s_j` the standard error from ``vcov(regularize="active")``,
+        and doubles the multiplier.  Where :meth:`vcov` refuses its matrix
+        for a negative diagonal entry, or returns R's ridge
+        :math:`(H + \\lambda I)^{-1}`, the profile interval is still
+        computed: it is the likelihood-ratio set and needs no positive
+        definite Hessian (ADR 0014, Decision 11).  There
+        :math:`s_j = 10^{-4}\\max(1, |\\hat\\theta_j|)` on both sides, the
+        zero-SE seed above, since a ridge SE measures the regulariser rather
+        than the likelihood (Decision 12); the call emits neither the
+        refusal nor R's ridge warning.  Such points are typically a vertex
+        held by active constraint rows with an indefinite or singular
+        Hessian, where the :math:`\\chi^2_1` calibration of the interval is
+        only nominal, as at the ends of a feasible range.  This differs
+        from ``tram::profile.tram``, which steps by
+        ``sqrt(diag(vcov()))`` and so stops where ``vcov.mlt`` stops.
 
         Examples
         --------
@@ -3516,8 +3581,10 @@ class ConditionalTransformationModel:
 
         by :func:`scipy.optimize.brentq`.  The bracket is grown adaptively:
         starting at ``θ̂_j ± 3·se_j``, the multiplier doubles up to 24
-        times until ``f`` changes sign.  Failure to bracket within the
-        widest multiplier raises :class:`RuntimeError` naming the
+        times until ``f`` changes sign.  ``se_j`` is
+        :meth:`_profile_seed_se`'s, or ``1e-4·max(1, |θ̂_j|)`` where
+        :meth:`vcov` is refused or ridged (ADR 0014, Decision 12).  Failure
+        to bracket within the widest multiplier raises :class:`RuntimeError` naming the
         parameter and the largest ``|f|`` value observed.
 
         The roots are sought inside the parameter space: an end ``c`` of
@@ -3549,7 +3616,7 @@ class ConditionalTransformationModel:
                 "Model parameters are unexpectedly missing after fitting."
             )
 
-        se = self._standard_errors("active")
+        se = self._profile_seed_se()
         theta_hat = self.theta_
         ll_hat = float(self.result_.log_likelihood)
         crit = float(chi2.ppf(level, df=1))
@@ -3559,7 +3626,8 @@ class ConditionalTransformationModel:
         for row, raw_j in enumerate(idx):
             j = int(raw_j)
             th = float(theta_hat[j])
-            s = float(se[j])
+            # None: vcov() is refused or ridged, so the small seed below.
+            s = None if se is None else float(se[j])
             lower_bound, upper_bound = self._profile_bounds(j)
             # ADR 0010 Decision 11: θ̂_j past an end by rounding starts from
             # the end; with a zero SE, θ̂_j within the same tolerance inside
@@ -3576,7 +3644,9 @@ class ConditionalTransformationModel:
                 elif past > tol and feasible_range:
                     outside[side] = past
             on_end = anchor in (lower_bound, upper_bound)
-            if not np.isfinite(s) or s < 0.0 or (s == 0.0 and not on_end):
+            if s is not None and (
+                not np.isfinite(s) or s < 0.0 or (s == 0.0 and not on_end)
+            ):
                 raise RuntimeError(
                     f"Profile-CI requires a finite, positive Wald SE to "
                     f"seed the bracket search; se[{j}] = {s!r}. The "
@@ -3584,7 +3654,12 @@ class ConditionalTransformationModel:
                     f"confint(type='wald') with regularize='active' "
                     f"first to diagnose."
                 )
-            step = s if s > 0.0 else self._PROFILE_ZERO_SE_STEP * max(1.0, abs(th))
+            # ADR 0010 Decision 11's zero-SE seed is also ADR 0014 Decision
+            # 12's seed where vcov() is refused or ridged.
+            if s is not None and s > 0.0:
+                step = s
+            else:
+                step = self._PROFILE_ZERO_SE_STEP * max(1.0, abs(th))
 
             def f(v: float, _j: int = j) -> float:
                 return 2.0 * (ll_hat - self._profile_loglik_at(_j, v)) - crit
@@ -3617,6 +3692,25 @@ class ConditionalTransformationModel:
                     bound=bound,
                 )
         return out
+
+    def _profile_seed_se(self) -> NDArray[np.float64] | None:
+        """The standard errors that seed the profile bracket, if usable.
+
+        ``sqrt(diag(vcov(regularize="active")))`` where :meth:`vcov` returns
+        ``inv(H)`` or the active-set form, bit for bit as
+        :meth:`standard_errors`.  ``None`` where :meth:`vcov` refuses the
+        matrix (ADR 0014, Decision 8) or would return R's ridge (Decision 2):
+        the profile interval does not inherit the refusal (Decision 11), and
+        a ridge SE measures the regulariser, not the likelihood, so the
+        bracket starts from ``1e-4·max(1, |θ̂_j|)`` instead (Decision 12),
+        without R's ridge warning.  Every other error of :meth:`_vcov`
+        propagates.
+        """
+        try:
+            V = self._vcov("active", refuse_ridge=True)
+        except (_VcovRefusedError, _VcovRidgedError):
+            return None
+        return cast(NDArray[np.float64], np.sqrt(np.diag(V)))
 
     def _profile_root(
         self,
