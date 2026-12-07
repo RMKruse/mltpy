@@ -335,3 +335,57 @@ verified at auglag's F.
   active-set polish?](https://github.com/RMKruse/mltpy/issues/264).
 
 **Implementation:** [trust-constr fits without support rows get the active-set polish where the SLSQP refinement does not run](https://github.com/RMKruse/mltpy/issues/263).
+
+## Amendment (2026-12-07, [#259](https://github.com/RMKruse/mltpy/issues/259)) — Laplace shift fits keep the exact Hessian
+
+Decided with RMKruse on 2026-12-07. Decision 5 put Laplace interaction fits on
+BFGS, because the closed form's ψ' = 0 leaves Newton's model with no curvature
+in h. The shift path also takes ψ' = 0 for Laplace and still passed its exact
+Hessian, unmeasured.
+
+7. **Laplace shift fits keep the exact Hessian and the 1e-6 barrier.** No
+   code changes. Decision 1's list of BFGS attempts is unchanged.
+
+**Evidence** (`research/laplace-shift-trust-constr-hessian/`, at `19bea8e`).
+
+- **Pre-registration** (on the ticket, before any measurement):
+  - Routes: the exact Hessian at 1e-6 against BFGS at SciPy's default barrier
+    (Decision 5's rule), with auglag and SLSQP as F references.
+  - One rule for every Laplace shift fit, with the burden on the change.
+  - Criteria:
+    1. no fit leaves `verified` or `accept`;
+    2. on fits with exact rows, BFGS is more than 1e-6 above the best route in
+       fewer designs than the Hessian, with a median gap no larger;
+    3. no F worse than the Hessian's by more than 1e-4 per unit weight;
+    4. a median cost of at most 1.5× per cell;
+    5. R parity.
+- **Corpus.** 183 designs: 156 well-specified grid designs (five censoring
+  types, n up to 10⁴, orders 2–8, scaled, weighted, truncated, 3 seeds) and
+  the 27 Laplace shift designs of #180.
+- **BFGS fails criteria 1, 3 and 4.** It passes 2 and 5.
+  - Criterion 1: 4 designs. On 2, the Hessian verifies a point 0.07–0.08 above
+    the best F while BFGS ends lower on the kink. On the other 2 (#180's
+    `features_11`), BFGS ends 0.008 and 0.02 above the best F.
+  - Criterion 3: 6 designs. They are those 2, `features_10_s0` (5.6e-4) and 3
+    truncated designs where the Hessian stops, unverified, in a separate basin
+    0.026–0.036 below the point BFGS verifies.
+  - Criterion 4: 18 of 61 cells. 13 are censored-only cells where the Hessian
+    takes 0.01–0.11 s.
+- **The strata split starkly.**
+  - On the 63 censored-only designs the routes are equivalent: no design ends
+    more than 1e-6 above the best route, and 62 against 63 verify.
+  - On the 120 Laplace kink fits the Hessian is the weakest route:
+    - it ends more than 1e-6 above the best route on 88 (median 3e-3, worst
+      2.2 per unit weight), against 19 for BFGS (median 1.7e-9, worst 0.04);
+    - it stops on `maxiter` in 359 of 510 attempts;
+    - on the 15 R cells it is up to 0.155 worse than mlt 1.8.4, while BFGS is
+      within 3e-6 of R.
+- **Pre-registered consequence.** Under the pre-registration such a split is
+  not an outcome of this decision but a follow-up.
+
+**Consequences.** Laplace kink fits on shift-path trust-constr keep a route
+that often stops far above the best reachable F. Laplace kink fits cannot
+verify on the kink, so nothing in the library flags this. Whether they move
+to BFGS is [Should Laplace kink fits on shift-path trust-constr use
+BFGS?](https://github.com/RMKruse/mltpy/issues/265). auglag, the default
+solver, is not affected.

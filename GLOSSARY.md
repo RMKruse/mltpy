@@ -131,6 +131,14 @@ restart ranking. A trust-constr attempt that it does not refine gets the
 active-set polish instead (ADR 0012).
 _Avoid_: SLSQP polish (the active-set polish is the polish)
 
+**Laplace kink fit**:
+A Laplace fit with at least one positive-weight exact row, so its likelihood
+has `|h|` kinks and its point can lie on `h = 0`, where no first-order check
+applies. Censored and truncated Laplace terms are continuously differentiable,
+so a censored-only Laplace fit is not a kink fit. A kink fit is judged by its
+objective against other routes, not by verification alone.
+_Avoid_: Laplace fit (when meaning only those with exact rows), nonsmooth fit
+
 **Inconclusive solution validity**:
 The available independent evidence cannot establish whether a fitted point meets
 the applicable validity requirements. It establishes neither acceptance nor a
