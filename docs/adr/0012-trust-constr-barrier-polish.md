@@ -479,3 +479,76 @@ polished.
 trust-constr polishes them. On SLSQP, `max_iter` still starves a fit, which
 the suite's non-convergence tests rely on. The SLSQP refinement's skip rule
 stays `_refinement_skips`, shared with trust-constr's polish trigger.
+
+## Amendment (2026-12-07, [#265](https://github.com/RMKruse/mltpy/issues/265)) — Laplace kink fits keep the exact Hessian
+
+Decided with RMKruse on 2026-12-07. Decision 7's measurement split by stratum.
+The censored-only fits were equivalent on both routes. On the *Laplace kink
+fits* (`GLOSSARY.md`), the Hessian route was the weakest of four. This
+follow-up asked whether kink fits alone should move to BFGS.
+
+9. **Laplace kink fits keep the exact Hessian and the 1e-6 barrier.** No code
+   changes. Decision 1's list of BFGS attempts is unchanged. The rule that
+   would move every kink fit to BFGS with SciPy's default barrier failed its
+   pre-registered criteria on a fresh holdout.
+
+**Evidence** (`research/laplace-kink-trust-constr-bfgs/`, at `bc5d2dd`).
+
+- **Discovery.** In Decision 7's records, BFGS was never more than 1e-4 worse
+  than the Hessian on the 105 untruncated kink designs, and moved no verdict.
+  All eight designs behind Decision 7's failed criteria 1 and 3 are truncated:
+  truncation makes F nonconvex, so the route mostly decided which basin a fit
+  landed in. The split was found by looking at the data, so the criteria were
+  pre-registered and judged on new data.
+- **Pre-registration** (on the ticket, before the holdout ran):
+  - Untruncated kink fits keep Decision 7's per-design criteria 1–3.
+  - Truncated kink fits are judged in aggregate. BFGS must have:
+    - no more designs above the best route;
+    - a median gap and a worst gap no larger;
+    - no more designs where it is more than 1e-4 worse than the Hessian than
+      the other way;
+    - a net `verified` count no lower.
+  - Cost is judged in aggregate: a median per-cell ratio of at most 1.5, and a
+    total time no larger.
+  - R parity.
+  - Outcomes: a failure on untruncated fits keeps the Hessian.
+- **Holdout.** 154 kink designs:
+  - 90 untruncated grid designs on new seeds;
+  - 40 left-truncated designs on new seeds;
+  - #180's 24 Laplace kink designs.
+
+  The library refuses scaling together with truncation. Before any result was
+  examined, the 20 scaled truncated designs were replaced by unscaled seeds.
+- **Untruncated (105) fails criterion 3.**
+  - BFGS is more than 1e-4 worse than the Hessian on 3 designs, all n = 100
+    and censored, by 3.1e-4 to 3e-3. Every route is `rejected` there.
+  - Criteria 1 and 2 pass. BFGS ends above the best route on 15 designs,
+    against 81 for the Hessian (median gap 1.8e-9 against 4.6e-3, worst 3e-3
+    against 1.7). The Hessian is more than 1e-4 worse on 76.
+- **Truncated (49) fails the `verified` count.**
+  - `verified` falls from 18 to 13: 13 designs leave it and 8 gain it.
+  - On 10 of the 13 losses, the Hessian's verified point is 0.053–0.14 above
+    the best route, and BFGS ends lower, on the kink. Only `features_11` seeds
+    0 and 1 are clean losses, at 0.0076 and 0.02.
+  - The four F criteria pass. BFGS ends above the best route on 16 designs
+    against 29, with a median gap of 8e-11 against 1.2e-3 and a worst gap of
+    0.065 against 0.14. It is more than 1e-4 worse on 10 designs, the Hessian
+    on 21.
+- **Cost and R parity pass.**
+  - The median per-cell ratio is 0.59, and the totals are 204 s against 334 s.
+  - All 13 `SingularHessianFollowsR` tests pass.
+  - On the 15 R cells, BFGS is within 4.1e-7 of mlt 1.8.4, and the Hessian up
+    to 0.12 worse.
+
+**Consequences.**
+- Laplace kink fits on shift-path trust-constr keep a route that often stops
+  above the best reachable F: by more than 1e-6 on 110 of the 154 holdout
+  designs, and by up to 1.7 per unit weight.
+- Kink fits can't verify on the kink, so the library flags none of this.
+  auglag, the default solver, is not affected.
+- Most of the `verified` count that decided the truncated stratum belongs to
+  points above the best route, while the better optimum sits on the kink. The
+  restart ranking prefers such points in the same way. That is
+  [Should restart ranking on Laplace kink fits compare F before
+  verification?](https://github.com/RMKruse/mltpy/issues/267), which this
+  decision does not settle.

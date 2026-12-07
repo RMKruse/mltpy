@@ -1,0 +1,25 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.13.13, pytest-9.2.0, pluggy-1.7.0 -- /Users/entropy/Git/mltpy/.venv/bin/python3
+cachedir: .pytest_cache
+hypothesis profile 'default'
+rootdir: /Users/entropy/Git/mltpy/.claude/worktrees/issue-265-laplace-kink-bfgs
+configfile: pyproject.toml
+plugins: cov-7.1.0, hypothesis-6.170.14, platformdirs-4.14.2, anyio-4.15.1
+collecting ... collected 249 items / 236 deselected / 13 selected
+
+tests/test_vcov.py::TestSingularHessianFollowsR::test_laplace_hessian_matches_R PASSED [  7%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_singularity_test_agrees_with_R PASSED [ 15%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_singularity_test_accepts_regular_hessian PASSED [ 23%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_ridge_on_R_hessian_matches_R[active] PASSED [ 30%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_ridge_on_R_hessian_matches_R[auglag] PASSED [ 38%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_fitted_laplace_vcov_matches_R[auglag] PASSED [ 46%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_fitted_laplace_vcov_matches_R[slsqp] PASSED [ 53%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_fitted_laplace_vcov_matches_R[trust-constr] PASSED [ 61%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_ridge_step_three_matches_R PASSED [ 69%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_ridge_failure_raises[active] PASSED [ 76%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_ridge_failure_raises[auglag] PASSED [ 84%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_none_raises_on_computationally_singular_hessian PASSED [ 92%]
+tests/test_vcov.py::TestSingularHessianFollowsR::test_regular_hessian_is_bare_inverse_without_warning PASSED [100%]
+
+kink_route: 2 Laplace kink trust-constr calls on BFGS, 0 censored-only calls on the Hessian
+====================== 13 passed, 236 deselected in 0.23s ======================
