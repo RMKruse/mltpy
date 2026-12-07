@@ -189,5 +189,6 @@ A covariance matrix with a strictly negative diagonal entry, the case in which
 R `mlt` stops with "Hessian is not invertible". No inference is computed from
 it: no standard errors, sandwich, Wald test, Wald interval or confidence band.
 It is a statement about the matrix, not about the fit, which may still be
-verified.
+verified. A profile interval does not depend on the covariance, so it is still
+computed there.
 _Avoid_: Negative variance, indefinite vcov

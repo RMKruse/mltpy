@@ -317,3 +317,75 @@ n = 50, order 6, θ₆ fixed) rounds negative under `inv(K)` on the free block
 and is non-negative now. One existing test asserted the unpinned `"auglag"`
 block bitwise equal to `inv(K)[:n, :n]`; Decision 9 changes that evaluation
 on purpose, so it now asserts the same matrix to rounding.
+
+## Amendment (2026-12-07, [#260](https://github.com/RMKruse/mltpy/issues/260)) — the profile bracket seed does not need the covariance
+
+Decided with RMKruse on 2026-12-07. The question was whether profile
+`confint()` should still return a likelihood-ratio interval at a fit whose
+`vcov()` is refused, and what seeds its bracket there.
+
+Until now the profile bracket started at `θ̂_j ± 3·se_j` with `se` from
+`vcov()`, so the profile inherited Decision 8's refusal. On the scaled
+exponential vertex, which all three solvers verify, it raised before any
+refit. Where `vcov()` returns R's ridge (Decision 2), the "SE" is about
+1/√1e-6 ≈ 1000 times the regulariser's scale, not the likelihood's. On the
+unscaled vertex (SEs 378 and 1000) the first lower bracket points of θ₁–θ₆
+land near −1130, past the support floor, and those sides come back `nan` on
+every solver. R behaves the same way, for an incidental reason:
+`tram::profile.tram` takes its step from `sqrt(diag(vcov(fitted)))`, so it
+stops where `vcov.mlt` stops and steps by the ridge where `vcov.mlt` returns
+it. R gives no reference here. Its own fits of these designs end at logLik
+−Inf, and `profile.tram` profiles only `coef(tram)`.
+
+11. **Profile intervals do not inherit the refusal.** A profile interval is
+    the likelihood-ratio set, `2(ℓ̂ − ℓ_p(v)) ≤ χ²₁`, which needs no positive
+    definite Hessian. The SE only decides where the bracket search starts.
+    The profile bracket seed is therefore the one place in Decision 8's
+    consumer list that does not inherit the refusal. Standard errors, Wald
+    `confint()`, the sandwich, `wald_test()` and `confband()` keep refusing.
+    Refits, their verification gate, "better solution found" and ADR 0010's
+    bracket ends are unchanged. This is an intentional divergence from
+    `tram::profile.tram`. At such points (a vertex held by active rows with
+    an indefinite or singular Hessian), the χ²₁ calibration is only nominal,
+    as at ADR 0010's feasible-range ends. The `confint()` docstring says so,
+    and no warning is emitted.
+12. **The seed where `vcov()` is refused or ridge-regularised** is
+    1e-4·max(1, |θ̂_j|) on both sides, with the existing doublings. This is
+    ADR 0010 Decision 11's zero-SE seed, so there is one rule. It starts
+    small and only grows, so it never puts a first bracket point far
+    outside the likelihood's scale. Every fit whose `vcov()` is `inv(H)` or
+    the active-set form keeps its SE seed bit for bit. The seed never reads
+    `_vcov_matrix`. It learns that the matrix was refused or ridged from
+    `_vcov` through a specific signal, not a broad `except RuntimeError`.
+    Because the profile does not use the ridge, it no longer emits the ridge
+    warning.
+
+**Considered and rejected:**
+- *Refusing, as R does.* That carries over an implementation detail of
+  `profile.tram`'s step size, not a statistical judgement. mltpy's profile
+  already differs from R's: it finds roots with brentq instead of
+  interpolating a spline over steps, and it profiles basis coefficients.
+- *1/√H_jj, falling back to the small seed where H_jj ≤ 0.* It needs about
+  40% fewer refits on the witnesses (149–163 against 263–285). But at the
+  vertex H_jj of β is exactly 0, and a tiny positive H_jj just off the vertex
+  would give a seed near 1e10, the ridge's overshoot again, unless a further
+  cap is added.
+- *Keeping the ridge SE as the seed* and relying on ADR 0010's feasible-range
+  clipping. That leaves coefficients with an unbounded range (β) stepping
+  1000 at a time.
+- *Replacing the seed on every fit.* It moves every profile interval within
+  brentq's xtol for no gain.
+
+Evidence (`research/profile-refused-seed/`, code `aa612b5`, numpy 2.5.4,
+scipy 1.18.1): the #240 exponential vertex witnesses (n = 1000, order 6,
+offset 0.2), unscaled and scaled, on auglag, SLSQP and trust-constr, with
+every coefficient profiled under today's seed, the small seed and 1/√H_jj.
+With the small seed, every coefficient except θ₀ gets a finite interval on
+every solver, scaled and unscaled. Across solvers they agree to 1.8e-9. The
+small seed and 1/√H_jj agree to 2.0e-7 (xtol 1e-6), and on the unscaled vertex
+the small seed agrees with today's finite sides to 1.8e-7. θ₀ stays `nan`: its
+lower side is past the support floor, and its pinned refit at the floor is
+`inconclusive` because the floor then forces β = 0. Both are ADR 0010
+Decisions 10–11, which come first. The ticket's shallow truncated point is
+stale: since ADR 0013 no default fit reaches it. Implementation:
+[Profile intervals where vcov() is refused or ridge-regularised](https://github.com/RMKruse/mltpy/issues/266).
