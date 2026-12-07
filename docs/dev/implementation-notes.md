@@ -1037,3 +1037,35 @@ Such points can fail oracle agreement. Calibration:
   through the strict checker. None shows a gradient disagreement, and the 56 at
   the common vertex are inconclusive on rank only, as in the feasible-side
   recheck of `research/exp-offset-remeasure/`.
+
+### The oracle's smooth part on Laplace kink rows (ADR 0017, #270)
+
+The kink certificate needs two oracle evaluations, both in
+`tests/_likelihood_oracle.py` and for a kink set `K` that the caller passes in
+as row indices or a boolean mask. The oracle never infers `K`. It accepts only
+exact rows, and only on the Laplace base when `K` is nonempty. Zero-weight
+rows may be members and contribute nothing.
+
+- `mean_nll_smooth(d, θ, K)` is `F_smooth`, the mean NLL with the `|h|` term
+  of each row in `K` dropped. Each such row keeps `−log 2 + log h′`, and every
+  other term stays, truncation corrections included. On shift and interaction
+  designs `F_smooth = F − Σ_{i∈K} wᵢ|hᵢ| / W`, but the oracle drops the term
+  rather than subtract it. An empty `K` gives `mean_nll` (or
+  `InteractionDesign.F`) bit for bit. Near a point whose kink rows are all in
+  `K`, `F_smooth` is smooth, so `grad_richardson` differentiates it.
+- `kink_jacobian(d, θ, K)` is the `|K| × len(θ)` matrix of `∇hᵢ` by complex
+  step, since h is analytic in θ on every design the oracle covers. `kink_h`
+  gives the h values themselves.
+
+Calibration in `tests/test_likelihood_oracle.py` covers:
+
+- the identity `F_smooth + Σ wᵢ|hᵢ|/W = F` to 1e-12 relative on shift,
+  scaled, interaction, truncated and weighted designs;
+- the empty set, bit for bit on every link;
+- Richardson against the closed-form smooth gradient at kink rows with
+  `|h|` of 0, 1e-13 and 1e-6. The 1e-6 case also shows Richardson of the
+  full F failing there, since a central difference of `|h|` at exactly 0 is
+  0 and cannot tell the two apart;
+- the complex-step Jacobian against its closed form (scaled shift and
+  interaction) to 1e-12;
+- zero-weight rows and malformed kink sets.

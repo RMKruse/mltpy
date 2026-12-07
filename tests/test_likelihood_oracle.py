@@ -586,3 +586,341 @@ def test_library_exact_normal_clipping_witness() -> None:
     t = np.array([40.0, 41.0])
     got = negative_log_likelihood(t, BernsteinBasis(1, (0.0, 1.0)), y)
     assert_allclose(cast(float, got), O.mean_nll(d, t), rtol=0, atol=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Kink certificate: smooth part and kink-row Jacobian (ADR 0017, Decision 5)
+# ---------------------------------------------------------------------------
+
+type SmoothKind = Literal["shift", "scaled", "interaction", "truncated", "weighted"]
+SMOOTH_KINDS: tuple[SmoothKind, ...] = (
+    "shift",
+    "scaled",
+    "interaction",
+    "truncated",
+    "weighted",
+)
+SMOOTH_N, SMOOTH_EXACT = 40, 30  # rows 30..39 are censored on shift designs
+
+
+def laplace_shift(
+    rng: np.random.Generator,
+    *,
+    ns: int = 0,
+    truncated: bool = False,
+    weighted: bool = False,
+    link: str = "laplace",
+) -> tuple[O.Design, O.Arr]:
+    """Order 3 on (0, 4): 30 exact rows, then 5 interval and 5 right-censored."""
+    n, row = SMOOTH_N, np.arange(SMOOTH_N)
+    y = rng.uniform(0.5, 3.5, n)
+    exact = np.where(row < SMOOTH_EXACT, y, np.nan)
+    lower = np.where(row < SMOOTH_EXACT, y, y - 0.3)
+    upper = np.where(row < SMOOTH_EXACT, y, np.where(row < 35, y + 0.3, np.inf))
+    tl = tu = None
+    if truncated:
+        tl = np.where(rng.uniform(size=n) < 0.7, lower - 0.4, -np.inf)
+        bounded = np.isfinite(upper) & (rng.uniform(size=n) < 0.7)
+        tu = np.where(bounded, upper + 0.4, np.inf)
+    weights = None
+    if weighted:
+        weights = rng.uniform(0.2, 3.0, n)
+        weights[[0, 3, 7, 32, 37]] = 0.0
+    d = O.Design(
+        link,
+        3,
+        (0.0, 4.0),
+        exact,
+        lower,
+        upper,
+        X=rng.normal(size=(n, 2)) * 0.5,
+        Xs=rng.normal(size=(n, ns)) * 0.5 if ns else None,
+        offset=rng.normal(size=n) * 0.1,
+        weights=weights,
+        tl=tl,
+        tu=tu,
+    )
+    theta = np.concatenate(
+        [np.sort(rng.normal(np.linspace(-2.0, 2.0, 4), 0.2)), [0.4, -0.3]]
+    )
+    return d, np.concatenate([theta, rng.normal(size=ns) * 0.3])
+
+
+def laplace_interaction(
+    rng: np.random.Generator, ns: int = 1
+) -> tuple[O.InteractionDesign, O.Arr]:
+    """The audit's interaction design on the Laplace base, two zero weights."""
+    d, theta = interaction_case("bernstein", ns, True)
+    d.link = "laplace"
+    assert d.weights is not None
+    d.weights[[2, 11]] = 0.0
+    theta = theta + rng.normal(scale=0.1, size=theta.size)
+    theta[: d.pq] = np.sort(theta[: d.pq].reshape(4, 3), axis=0).ravel()
+    return d, theta
+
+
+def smooth_case(
+    kind: SmoothKind, seed: int
+) -> tuple[O.Design | O.InteractionDesign, O.Arr, O.Arr]:
+    """A design, an off-kink point and a random kink set of exact rows."""
+    rng = np.random.default_rng(seed)
+    d: O.Design | O.InteractionDesign
+    if kind == "interaction":
+        d, theta = laplace_interaction(rng)
+        rows = len(d.a)
+    else:
+        d, theta = laplace_shift(
+            rng,
+            ns=1 if kind == "scaled" else 0,
+            truncated=kind == "truncated",
+            weighted=kind == "weighted",
+        )
+        rows = SMOOTH_EXACT
+    kink = np.sort(rng.choice(rows, size=8, replace=False))
+    return d, theta, kink
+
+
+def total_nll(d: O.Design | O.InteractionDesign, theta: O.CArr) -> O.Scalar:
+    return d.F(theta) if isinstance(d, O.InteractionDesign) else O.mean_nll(d, theta)
+
+
+def kink_abs(d: O.Design | O.InteractionDesign, theta: O.Arr, kink: O.Arr) -> float:
+    """sum_{i in kink} w_i |h_i| / W, with h written out from the model."""
+    if isinstance(d, O.InteractionDesign):
+        T = np.einsum("ij,ik->ijk", d.a[kink], d.bx[kink]).reshape(len(kink), -1)
+        f = np.ones(len(kink))
+        if d.Xs is not None:
+            f = np.exp(0.5 * d.Xs[kink] @ theta[d.pq :])
+        assert d.offset is not None
+        h = (T @ theta[: d.pq]) * f + d.offset[kink]
+    else:
+        B, _ = O.bernstein(d.exact[kink], d.order, d.support)
+        f = np.ones(len(kink))
+        if d.Xs is not None:
+            f = np.exp(0.5 * d.Xs[kink] @ theta[6:])
+        assert d.X is not None and d.offset is not None
+        h = (B @ theta[:4]) * f + d.X[kink] @ theta[4:6] + d.offset[kink]
+    w = np.ones(len(kink)) if d.weights is None else d.weights[kink]
+    return float(np.sum(w * np.abs(h)) / d.W)
+
+
+@pytest.mark.parametrize("kind", SMOOTH_KINDS)
+@pytest.mark.parametrize("seed", (0, 1, 2))
+def test_smooth_part_identity(kind: SmoothKind, seed: int) -> None:
+    """F_smooth + sum w|h| / W = F off the kink, though F_smooth drops the term."""
+    d, theta, kink = smooth_case(kind, seed)
+    smooth = cast(float, O.mean_nll_smooth(d, theta, kink))
+    abs_h = kink_abs(d, theta, kink)
+    assert abs_h > 0
+    assert_allclose(smooth + abs_h, total_nll(d, theta), rtol=1e-12, atol=0)
+    mask = np.zeros(SMOOTH_N if isinstance(d, O.Design) else len(d.a), bool)
+    mask[kink] = True
+    assert O.mean_nll_smooth(d, theta, mask) == smooth
+
+
+@pytest.mark.parametrize("link", O.LINKS)
+@pytest.mark.parametrize("empty", ("tuple", "indices", "mask"))
+def test_empty_kink_set_is_the_oracle(link: str, empty: str) -> None:
+    """K = ∅ reproduces today's value and gradient bit for bit, on every link."""
+    d, theta = laplace_shift(
+        np.random.default_rng(5), ns=1, truncated=True, weighted=True, link=link
+    )
+    if link == "exponential":
+        theta[:4] += 3.0  # inside the support, off the pexp kink
+    kink: O.Kink = {
+        "tuple": (),
+        "indices": np.array([], dtype=np.int64),
+        "mask": np.zeros(d.n, bool),
+    }[empty]
+
+    def smooth(t: O.CArr) -> O.Scalar:
+        return O.mean_nll_smooth(d, t, kink)
+
+    def full(t: O.CArr) -> O.Scalar:
+        return O.mean_nll(d, t)
+
+    assert np.isfinite(full(theta))
+    assert smooth(theta) == full(theta)
+    grad = O.grad_complex_step if link in O.ANALYTIC else O.grad_richardson
+    np.testing.assert_array_equal(grad(smooth, theta), grad(full, theta))
+
+
+def test_empty_kink_set_is_the_interaction_oracle() -> None:
+    d, theta = laplace_interaction(np.random.default_rng(6))
+
+    def smooth(t: O.CArr) -> O.Scalar:
+        return O.mean_nll_smooth(d, t, ())
+
+    assert smooth(theta) == d.F(theta)
+    np.testing.assert_array_equal(
+        O.grad_richardson(smooth, theta), O.grad_richardson(d.F, theta)
+    )
+
+
+@pytest.mark.parametrize("seed", (0, 1, 2))
+@pytest.mark.parametrize("weighted", (False, True))
+@pytest.mark.parametrize("h_kink", (0.0, 1e-13, 1e-6))
+def test_smooth_gradient_on_the_kink(seed: int, weighted: bool, h_kink: float) -> None:
+    """At the kink, Richardson of F_smooth matches the closed form.
+
+    Unscaled shift, exact rows: W F_smooth = sum_{i not in K} w_i |h_i|
+    - sum_i w_i log h'_i + const, so W ∇F_smooth is
+    sum_{i not in K} w_i sign(h_i) (B_i, X_i) - sum_i w_i (D_i / h'_i, 0).
+    Rows off the kink sit at |h| >= 0.2, beyond the Richardson stencil. The
+    kink rows sit at |h| = h_kink with alternating signs: within 1e-12 (the
+    acceptance case), and at the widest activity threshold 1e-6, where
+    Richardson of the full F is visibly wrong and the test discriminates (at
+    h = 0 a central difference of |h| is 0 and cannot).
+    """
+    rng = np.random.default_rng(100 + seed)
+    n, kink = 25, np.array([1, 4, 9, 16, 24])
+    y = rng.uniform(0.5, 3.5, n)
+    X = rng.normal(size=(n, 2)) * 0.5
+    theta = np.concatenate(
+        [np.sort(rng.normal(np.linspace(-2.0, 2.0, 4), 0.2)), [0.4, -0.3]]
+    )
+    B, D = O.bernstein(y, 3, (0.0, 4.0))
+    J = np.column_stack([B, X])
+    target = rng.choice((-1.0, 1.0), n) * rng.uniform(0.2, 1.0, n)
+    target[kink] = h_kink * np.array([1.0, -1.0, 1.0, -1.0, 1.0])
+    offset = target - J @ theta
+    w = rng.uniform(0.2, 3.0, n) if weighted else None
+    d = O.Design("laplace", 3, (0.0, 4.0), y, y, y, X=X, offset=offset, weights=w)
+    assert np.all(
+        np.abs(np.real(O.kink_h(d, theta, kink))) <= max(h_kink * 1.01, 1e-12)
+    )
+    off = np.setdiff1d(np.arange(n), kink)
+    ww = np.ones(n) if w is None else w
+    h = J @ theta + offset
+    expected = (
+        (ww[off] * np.sign(h[off])) @ J[off]
+        - np.concatenate([(ww / (D @ theta[:4])) @ D, np.zeros(2)])
+    ) / d.W
+
+    def smooth(t: O.CArr) -> O.Scalar:
+        return O.mean_nll_smooth(d, t, kink)
+
+    def full(t: O.CArr) -> O.Scalar:
+        return O.mean_nll(d, t)
+
+    assert_allclose(O.grad_richardson(smooth, theta), expected, rtol=1e-6, atol=1e-7)
+    if h_kink >= 1e-6:
+        # About h_kink / step per kink row: 7e-5 to 9e-5 on these seeds.
+        full_error = np.max(np.abs(O.grad_richardson(full, theta) - expected))
+        assert full_error > 1e-5
+
+
+@pytest.mark.parametrize("ns", (0, 1, 2))
+def test_shift_kink_jacobian_closed_form(ns: int) -> None:
+    """∇h = (B_i f_i, X_i, 0.5 Xs_i (B_i θ_b) f_i), f_i = exp(0.5 Xs_i γ)."""
+    d, theta = laplace_shift(
+        np.random.default_rng(7), ns=ns, truncated=True, weighted=True
+    )
+    kink = np.array([0, 5, 12, 29])  # row 0 has zero weight
+    B, _ = O.bernstein(d.exact[kink], 3, (0.0, 4.0))
+    assert d.X is not None and d.offset is not None
+    f = np.ones(4) if d.Xs is None else np.exp(0.5 * d.Xs[kink] @ theta[6:])
+    blocks = [B * f[:, None], d.X[kink]]
+    if d.Xs is not None:
+        blocks.append(0.5 * d.Xs[kink] * ((B @ theta[:4]) * f)[:, None])
+    h = (B @ theta[:4]) * f + d.X[kink] @ theta[4:6] + d.offset[kink]
+    assert_allclose(np.real(O.kink_h(d, theta, kink)), h, rtol=1e-14, atol=1e-15)
+    assert_allclose(
+        O.kink_jacobian(d, theta, kink),
+        np.column_stack(blocks),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize("ns", (0, 1))
+def test_interaction_kink_jacobian_closed_form(ns: int) -> None:
+    """∇h = ((a_i ⊗ b_i) f_i, 0.5 Xs_i g_i f_i), g_i = a_i Θ b_iᵀ."""
+    d, theta = laplace_interaction(np.random.default_rng(8), ns)
+    kink = np.array([2, 17, 40, 59])  # row 2 has zero weight
+    T = np.einsum("ij,ik->ijk", d.a[kink], d.bx[kink]).reshape(4, -1)
+    g = T @ theta[: d.pq]
+    f = np.ones(4) if d.Xs is None else np.exp(0.5 * d.Xs[kink] @ theta[d.pq :])
+    blocks = [T * f[:, None]]
+    if d.Xs is not None:
+        blocks.append(0.5 * d.Xs[kink] * (g * f)[:, None])
+    assert_allclose(
+        O.kink_jacobian(d, theta, kink),
+        np.column_stack(blocks),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+def test_empty_kink_jacobian() -> None:
+    d, theta = laplace_shift(np.random.default_rng(9), ns=1)
+    assert O.kink_jacobian(d, theta, ()).shape == (0, theta.size)
+
+
+@pytest.mark.parametrize("kind", ("shift", "interaction"))
+def test_zero_weight_rows_contribute_nothing(kind: str) -> None:
+    """In the kink set or out of it, as if the row were not in the data."""
+    rng = np.random.default_rng(10)
+    d: O.Design | O.InteractionDesign
+    reduced: O.Design | O.InteractionDesign
+    if kind == "shift":
+        d, theta = laplace_shift(rng, weighted=True)
+        assert d.weights is not None and d.X is not None and d.offset is not None
+        keep = d.weights > 0
+        reduced = O.Design(
+            d.link,
+            d.order,
+            d.support,
+            d.exact[keep],
+            d.lower[keep],
+            d.upper[keep],
+            X=d.X[keep],
+            offset=d.offset[keep],
+            weights=d.weights[keep],
+        )
+        zero = np.flatnonzero(~keep & np.isfinite(d.exact))
+    else:
+        d, theta = laplace_interaction(rng)
+        assert d.weights is not None and d.Xs is not None and d.offset is not None
+        keep = d.weights > 0
+        reduced = O.InteractionDesign(
+            d.link,
+            d.a[keep],
+            d.ad[keep],
+            d.bx[keep],
+            d.Xs[keep],
+            d.offset[keep],
+            d.weights[keep],
+        )
+        zero = np.flatnonzero(~keep)
+    assert zero.size >= 2
+    live = np.array([5, 10, 20])
+    without = O.mean_nll_smooth(d, theta, live)
+    assert O.mean_nll_smooth(d, theta, np.sort(np.r_[live, zero])) == without
+    reduced_kink = np.searchsorted(np.flatnonzero(keep), live)
+    assert_allclose(
+        without, O.mean_nll_smooth(reduced, theta, reduced_kink), rtol=1e-14, atol=0
+    )
+
+
+@pytest.mark.parametrize(
+    "kink,link,error,match",
+    [
+        ([3], "normal", ValueError, "Laplace base"),
+        ([SMOOTH_EXACT + 1], "laplace", ValueError, "must be exact"),
+        ([SMOOTH_N], "laplace", ValueError, r"\[0, 40\)"),
+        ([-1], "laplace", ValueError, r"\[0, 40\)"),
+        ([2, 2], "laplace", ValueError, "unique"),
+        ([[1, 2]], "laplace", ValueError, "1-d"),
+        (np.ones(3, bool), "laplace", ValueError, r"shape \(40,\)"),
+        ([0.5], "laplace", TypeError, "integer indices or a boolean mask"),
+    ],
+)
+def test_kink_set_errors(
+    kink: O.Kink, link: str, error: type[Exception], match: str
+) -> None:
+    d, theta = laplace_shift(np.random.default_rng(11), link=link)
+    with pytest.raises(error, match=match):
+        O.mean_nll_smooth(d, theta, kink)
+    with pytest.raises(error, match=match):
+        O.kink_jacobian(d, theta, kink)

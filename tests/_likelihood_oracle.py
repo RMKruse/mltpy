@@ -21,11 +21,16 @@ lower endpoint or a survival term with ``-KINK_BAND <= Re h <= 0`` keeps its
 of ``log(exp(-h_lo) - exp(-h_hi))`` or ``-h`` (ADR 0011, Decision 1). On the
 feasible set h(a|x_i) >= 0 the likelihood equals that smooth extension, so its
 KKT conditions are the extension's. Truncation corrections use the same terms.
+
+For the kink certificate (ADR 0017, Decision 5), ``mean_nll_smooth`` is the
+objective with the ``|h|`` term of each exact Laplace row in a caller-given
+kink set removed (its ``-log h'`` stays), and ``kink_jacobian`` is the
+complex-step Jacobian of h at those rows, h being analytic in θ.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -41,6 +46,8 @@ type Arr = NDArray[np.float64]
 type CArr = NDArray[np.inexact[Any]]
 type Scalar = float | complex
 type Objective = Callable[[CArr], Scalar]
+# A kink set: row indices, or a boolean mask over every row (ADR 0017).
+type Kink = Sequence[int] | NDArray[np.integer[Any]] | NDArray[np.bool_]
 
 LINKS = (
     "normal",
@@ -283,18 +290,70 @@ def _h_at(d: Design, y: Arr, rows: NDArray[np.bool_], theta: CArr) -> CArr:
     return ((B @ tb) * fac + shift)[rows]
 
 
-def row_loglik(d: Design, theta: CArr) -> CArr:
-    """Per-row log-likelihood contributions l_i (unweighted, unclipped)."""
+def _kink_mask(
+    kink: Kink, n: int, link: str, exact: NDArray[np.bool_]
+) -> NDArray[np.bool_]:
+    """The kink set as a row mask, validated; the oracle never infers it.
+
+    A nonempty set needs the Laplace base and exact rows only. Zero-weight
+    rows may be members; they contribute nothing either way.
+    """
+    k = np.asarray(kink)
+    mask = np.zeros(n, dtype=np.bool_)
+    if k.dtype == np.bool_:
+        if k.shape != (n,):
+            raise ValueError(
+                f"kink as a mask must have shape ({n},), received {k.shape}"
+            )
+        mask[:] = k
+    elif k.size == 0:
+        pass
+    elif np.issubdtype(k.dtype, np.integer):
+        if k.ndim != 1:
+            raise ValueError(f"kink indices must be 1-d, received shape {k.shape}")
+        if k.min() < 0 or k.max() >= n:
+            raise ValueError(
+                f"kink indices must lie in [0, {n}), received {k.min()}..{k.max()}"
+            )
+        if np.unique(k).size != k.size:
+            raise ValueError("kink indices must be unique, received duplicates")
+        mask[k] = True
+    else:
+        raise TypeError(
+            f"kink must be integer indices or a boolean mask, received {k.dtype}"
+        )
+    if mask.any() and link != "laplace":
+        raise ValueError(f"kink rows need the Laplace base, received link {link!r}")
+    censored = mask & ~exact
+    if censored.any():
+        raise ValueError(
+            f"kink rows must be exact, received censored rows "
+            f"{np.flatnonzero(censored).tolist()}"
+        )
+    return mask
+
+
+def row_loglik(d: Design, theta: CArr, kink: Kink = ()) -> CArr:
+    """Per-row log-likelihood contributions l_i (unweighted, unclipped).
+
+    An exact Laplace row in ``kink`` drops its ``-|h|`` term and keeps
+    ``-log 2 + log h'`` (ADR 0017, Decision 5).
+    """
     theta = np.asarray(theta)
     tb, fac, shift = _parts(d, theta)
     n = d.n
     ll = np.zeros(n, dtype=np.result_type(theta, np.float64))
     ex = np.isfinite(d.exact)
+    on_kink = _kink_mask(kink, n, d.link, ex)[ex]
     if ex.any():
         B, D = bernstein(d.exact[ex], d.order, d.support)
         h = (B @ tb) * fac[ex] + shift[ex]
         hp = (D @ tb) * fac[ex]
-        ll[ex] = logpdf(h, d.link) + np.log(hp)
+        logf = logpdf(h, d.link)
+        if on_kink.any():
+            # Laplace log f = -|h| - log 2, evaluated without its |h| term.
+            logf = np.where(on_kink, -np.log(2.0), logf)
+        ll[ex] = logf + np.log(hp)
     ce = ~ex
     lo_f = np.isfinite(d.lower) & ce
     hi_f = np.isfinite(d.upper) & ce
@@ -329,13 +388,17 @@ def row_loglik(d: Design, theta: CArr) -> CArr:
     return ll
 
 
+def _weighted_mean_nll(ll: CArr, weights: Arr | None, W: float) -> Scalar:
+    """-sum w_i l_i / W; zero-weight rows are excluded, never 0*inf."""
+    if weights is None:
+        return cast(Scalar, -np.sum(ll) / W)
+    keep = weights != 0
+    return cast(Scalar, -np.sum(weights[keep] * ll[keep]) / W)
+
+
 def mean_nll(d: Design, theta: CArr) -> Scalar:
     """F = -sum w_i l_i / W; zero-weight rows are excluded, never 0*inf."""
-    ll = row_loglik(d, theta)
-    if d.weights is None:
-        return cast(Scalar, -np.sum(ll) / d.W)
-    keep = d.weights != 0
-    return cast(Scalar, -np.sum(d.weights[keep] * ll[keep]) / d.W)
+    return _weighted_mean_nll(row_loglik(d, theta), d.weights, d.W)
 
 
 def grad_complex_step(fun: Objective, theta: Arr, step: float = 1e-30) -> Arr:
@@ -484,7 +547,8 @@ class InteractionDesign:
     def W(self) -> float:
         return float(len(self.a) if self.weights is None else np.sum(self.weights))
 
-    def rows(self, theta: CArr) -> CArr:
+    def trafo(self, theta: CArr) -> tuple[CArr, CArr]:
+        """h and h' at every row, scaling and offset included."""
         Th = theta[: self.pq].reshape(self.a.shape[1], self.bx.shape[1])
         g = np.einsum("ij,jk,ik->i", self.a, Th, self.bx)
         gp = np.einsum("ij,jk,ik->i", self.ad, Th, self.bx)
@@ -492,16 +556,24 @@ class InteractionDesign:
             f = np.exp(0.5 * (self.Xs @ theta[self.pq :]))
             g, gp = g * f, gp * f
         h = g if self.offset is None else g + self.offset
+        return h, gp
+
+    def rows(self, theta: CArr, kink: Kink = ()) -> CArr:
+        """Row log-likelihoods; rows in ``kink`` drop their Laplace ``-|h|``."""
+        on_kink = _kink_mask(
+            kink, len(self.a), self.link, np.ones(len(self.a), dtype=np.bool_)
+        )
+        h, gp = self.trafo(theta)
         if self.link == "laplace" and self.branch is not None:
-            return cast(CArr, -self.branch * h - np.log(2.0) + np.log(gp))
-        return cast(CArr, logpdf(h, self.link) + np.log(gp))
+            logf = -self.branch * h - np.log(2.0)
+        else:
+            logf = logpdf(h, self.link)
+        if on_kink.any():
+            logf = np.where(on_kink, -np.log(2.0), logf)
+        return cast(CArr, logf + np.log(gp))
 
     def F(self, theta: CArr) -> Scalar:
-        ll = self.rows(theta)
-        if self.weights is None:
-            return cast(Scalar, -np.sum(ll) / self.W)
-        keep = self.weights != 0
-        return cast(Scalar, -np.sum(self.weights[keep] * ll[keep]) / self.W)
+        return _weighted_mean_nll(self.rows(theta), self.weights, self.W)
 
 
 @dataclass
@@ -545,8 +617,56 @@ class OrdinalDesign:
         return ll
 
     def F(self, theta: CArr) -> Scalar:
-        ll = self.rows(theta)
-        if self.weights is None:
-            return cast(Scalar, -np.sum(ll) / self.W)
-        keep = self.weights != 0
-        return cast(Scalar, -np.sum(self.weights[keep] * ll[keep]) / self.W)
+        return _weighted_mean_nll(self.rows(theta), self.weights, self.W)
+
+
+# ---------------------------------------------------------------------------
+# Kink certificate (ADR 0017, Decision 5)
+# ---------------------------------------------------------------------------
+
+
+def mean_nll_smooth(d: Design | InteractionDesign, theta: CArr, kink: Kink) -> Scalar:
+    """F_smooth: the mean NLL with the |h| term of each kink row dropped.
+
+    A positive-weight exact Laplace row contributes w (log 2 + |h| - log h'),
+    so F_smooth = F - sum_{i in kink} w_i |h_i| / W. It is evaluated by
+    dropping the term, never by subtracting it; every other term stays,
+    including the kink rows' -log h' and any truncation correction. The
+    caller passes ``kink`` in. F_smooth is smooth near a point whose kink rows
+    are all in ``kink``, so differentiate it with ``grad_richardson``. An
+    empty set is ``mean_nll`` (``InteractionDesign.F``) bit for bit.
+    """
+    if isinstance(d, InteractionDesign):
+        return _weighted_mean_nll(d.rows(theta, kink), d.weights, d.W)
+    return _weighted_mean_nll(row_loglik(d, theta, kink), d.weights, d.W)
+
+
+def kink_h(d: Design | InteractionDesign, theta: CArr, kink: Kink) -> CArr:
+    """h at the kink rows, in row order; complex-capable."""
+    theta = np.asarray(theta)
+    if isinstance(d, InteractionDesign):
+        n = len(d.a)
+        mask = _kink_mask(kink, n, d.link, np.ones(n, dtype=np.bool_))
+        return d.trafo(theta)[0][mask]
+    mask = _kink_mask(kink, d.n, d.link, np.isfinite(d.exact))
+    tb, fac, shift = _parts(d, theta)
+    B, _ = bernstein(d.exact[mask], d.order, d.support)
+    return cast(CArr, (B @ tb) * fac[mask] + shift[mask])
+
+
+def kink_jacobian(
+    d: Design | InteractionDesign, theta: Arr, kink: Kink, step: float = 1e-30
+) -> Arr:
+    """The rows ∇h_i, i in ``kink``, by complex step: shape (|kink|, len(theta)).
+
+    h is analytic in θ on every design the oracle covers (shift, scaled and
+    interaction, with or without offset, censoring and truncation), so the
+    complex step has no subtractive cancellation.
+    """
+    theta = np.asarray(theta, dtype=np.float64)
+    J = np.empty((kink_h(d, theta, kink).size, theta.size))
+    for j in range(theta.size):
+        t = theta.astype(np.complex128)
+        t[j] += 1j * step
+        J[:, j] = np.imag(kink_h(d, t, kink)) / step
+    return J
