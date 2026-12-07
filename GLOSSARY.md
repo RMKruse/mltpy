@@ -151,13 +151,22 @@ _Avoid_: Rank-aware certificate, relaxed checker
 
 **Fixed coefficient**:
 A coefficient whose value the user sets before fitting, through `lower`, `upper`
-or `fixed_params`, or one that monotonicity squeezes onto the common value of
-two such coefficients on either side of it, which no data can move. It is not
+or `fixed_params`, or one whose feasible range those pins and the linear
+constraint rows shrink to a single point, which no data can move: squeezed by
+monotonicity between two equal pins, or forced onto the exponential support
+floor by a pin. It is not
 estimated: it has no sampling variance, adds no degree of freedom and gets no
 confidence interval. It is distinct from a coefficient held on its boundary by
 an active monotonicity row, which is still estimated, and from the value a
 profile refit pins, which is the profile's own hypothesis.
-_Avoid_: Bound, constrained coefficient
+_Avoid_: Bound, constrained coefficient, forced coefficient
+
+**Feasible range**:
+The interval of values one coefficient can take on the feasible set, given the
+fixed coefficients. Its ends come from pins, monotonicity and the exponential
+support floor. A profile interval never leaves it. A coefficient on an end of
+its feasible range is still estimated unless the range is a single point.
+_Avoid_: Profile bound, parameter bounds
 
 **Refused covariance**:
 A covariance matrix with a strictly negative diagonal entry, the case in which

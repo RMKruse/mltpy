@@ -35,9 +35,11 @@ so R offers no profile reference.
 ## Decision
 
 1. **Fixed coefficient** (`GLOSSARY.md`): any coefficient set through `lower`,
-   `upper` or `fixed_params`, and, by Decision 9, any coefficient
-   monotonicity squeezes between two of them of equal value. Every rule
-   below applies to all of them.
+   `upper` or `fixed_params`; by Decision 9, any coefficient
+   monotonicity squeezes between two of them of equal value; and, by
+   Decision 10, any coefficient whose feasible range under the pins and
+   the linear constraint rows is a single point. Every rule below applies
+   to all of them.
 2. **Covariance.** `vcov()` conditions on the fixed coefficients in every
    `regularize` mode: `V = P (Pᵀ H P)⁻¹ Pᵀ`, where `P` selects the free
    coordinates. This equals the top-left block of the bordered KKT inverse
@@ -58,7 +60,8 @@ so R offers no profile reference.
    space. Where monotonicity with a fixed basis coefficient c bounds the range,
    the bracket stops at c, and c is the endpoint when the likelihood ratio at c
    is still below χ²₁. No warning is given, as for coefficients tied by active
-   monotonicity rows.
+   monotonicity rows. Decision 11 extends this to every end of a
+   coefficient's feasible range.
 7. **Constant rows.** A constraint row that touches only fixed coefficients is
    validated, then dropped. This is an exact presolve: the feasible set is
    unchanged.
@@ -91,6 +94,53 @@ so R offers no profile reference.
    not rescue it, because no direction makes both rows strictly positive
    (t* = 0). A profile refit at a fixed neighbour's value squeezes the same
    way. Before this decision it was pinned only there (#233).
+10. **Forced coefficients** (#257, decided with RMKruse on 2026-12-07). The
+    *feasible range* of a coefficient (`GLOSSARY.md`) is the interval of
+    values it takes on the feasible set given the pins. On a fit with linear
+    exponential support rows (`h(lower|x_i) ≥ −offset_i`, ADR 0005, unscaled
+    or with no nonlinear block) and at least one pin, `_parameter_pins`
+    takes the linear constraint rows and computes each free coefficient's
+    feasible range as min and max of θ_j by HiGHS LP over monotonicity, the
+    linear support rows and the pins. A coefficient, basis or shift, whose
+    range is at most 1e-8·max(1, |c|) wide is a fixed coefficient, pinned to
+    exactly c, the value of the pin that bounds it. It stays the single
+    source of pins, and the presolve is exact up to the gate's feasibility
+    tolerance. Decisions 2–8 apply unchanged. A scaling coefficient γ is
+    never forced, because the scaled support rows are nonlinear. Without a
+    pin nothing can be forced (monotonicity leaves the top basis
+    coefficient free above), so the LP never runs there, and every fit
+    without linear support rows keeps Decision 9 alone, bit for bit. The
+    pin set now depends on the data (X, offset), not only on the config.
+    Witness: on the unconditional exponential fit (n = 40, order 3) the
+    refit with θ1 pinned at the floor 0 forces θ0 = 0. The rows θ0 ≥ 0 and
+    θ0 ≤ θ1 = 0 leave no interior, so MFCQ fails, and all three solvers
+    report `inconclusive` at the same log-likelihood (−69.40). A user fit
+    with `fixed_params={1: 0.0}` is the same problem. With one covariate of
+    both signs and offset 0, θ0 = 0 forces β = 0 as well.
+11. **Profiles end at the feasible range** (#257, decided with RMKruse on
+    2026-12-07). Decision 6's rule applies at both ends of a coefficient's
+    feasible range, not only at a fixed basis neighbour. On fits with
+    linear support rows the range comes from Decision 10's LP; on every
+    other fit it is today's `_profile_bounds`, bit for bit. The bracket is
+    clipped at the end, and the end is the endpoint when the likelihood
+    ratio there is still below χ²₁. Nothing warns, and an explicit `parm`
+    does not raise. The nonlinear scaled support rows contribute no end:
+    a pin past them stays an inner-fit failure, so an understated range is
+    incomplete, never wrong. When θ̂_j lies past an end by at most 1e-8 (the
+    gate's feasibility tolerance), the profile starts from the end; further
+    out it is an inner-fit failure, as before. When θ̂_j is on an end, the
+    side facing it needs no seed. If its SE is exactly 0, which happens
+    where the active-set covariance holds θ_j on the bound, the far side is
+    seeded with 1e-4·max(1, |θ̂_j|) and the existing doublings, with no
+    warning. Before this decision the support-floor witness gave `nan`
+    with a warning on the lower side of every basis coefficient on SLSQP
+    and trust-constr. A ridge SE of about 500 put the first bracket point
+    near −1500, past the floor that θ0 ≥ 0 and monotonicity impose. The
+    upper side of θ0 also failed where θ̂0 = −8.5e-17, and auglag's zero SE
+    for θ0 made the whole call raise. θ0's interval is now
+    [floor, χ²₁/(2W)], with W the total weight, because ℓ_p is linear in θ0
+    on the exponential base. R gives no reference: `tram`'s `profile.tram`
+    profiles only `coef(tram)`, never basis coefficients.
 
 ## Considered options
 
@@ -118,6 +168,24 @@ so R offers no profile reference.
 - **Stopping the profile bracket an ε inside c.** Rejected: it is an
   approximation, and it leaves user fits with equal adjacent pins
   `inconclusive`.
+- **`nan` with a warning at the support floor, or an open interval there**
+  (Decision 11). Rejected: the floor is part of the model (ADR 0005), as a
+  pin is, and the likelihood-ratio set is defined on the parameter space.
+  Today's `nan` on θ1–θ3 comes from the bracket overshooting the floor, not
+  from θ̂ being on it.
+- **A closed-form floor for unconditional fits only** (Decision 10).
+  Rejected: on a conditional fit, the bound on θ0 is
+  min over β of max_i(−offset_i − x_i β), which needs an LP in general,
+  and verified conditional vertex fits are where it bites (#247).
+- **Forcing only inside profile refits** (Decision 10). Rejected: it leaves
+  user fits pinned at the floor `inconclusive`, the same defect as #245.
+- **Forcing basis coefficients only** (Decision 10). Rejected: a forced β is
+  just as determined and leaves the refit just as empty.
+- **A separate "forced coefficient" term.** Rejected: downstream it behaves
+  exactly as a fixed coefficient.
+- **A first-order seed χ²₁/(2λ_j) from the bound's multiplier** (Decision
+  11). Rejected: it needs comparable multipliers from every solver. The
+  fallback step with doublings reaches the same root within Brent's 1e-6.
 
 ## Consequences
 
@@ -144,5 +212,13 @@ so R offers no profile reference.
   df 2 and AIC 406.664. The tests compare against R's written-out fit
   (`reference/squeezed_*`). R's own fit of the witness is an intentional
   difference: df 3, AIC 408.664, and a finite Wald interval for θ3.
-- **Other single-coefficient bounds remain open.** Profile brackets at bounds
-  such as the exponential support floor on θ0 are not decided here.
+- **Coefficients forced by support rows are fixed** (Decision 10). Pinned
+  exponential fits whose pins force other coefficients onto the support
+  floor become verifiable, with fewer degrees of freedom. Their reference
+  is R's `mlt(fixed=)` with the forced coefficients written out. The pin set
+  now depends on the data, which costs at most two LPs per coefficient on
+  pinned fits with linear support rows.
+- **Profiles end at the feasible range** (Decision 11). Profile intervals at
+  the exponential support floor are finite on every solver, and they can
+  end exactly at the floor, where χ²₁ calibration is only nominal, as at a
+  fixed neighbour.
