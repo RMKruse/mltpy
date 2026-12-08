@@ -63,10 +63,10 @@ from mltpy.optimizer import (
     OptimizationResult,
     OptimizerConfig,
     _feasible_ranges,
-    _linear_support_rows,
-    _LinearRows,
     _optimize,
     _parameter_pins,
+    _range_rows,
+    _RangeRows,
     optimize,
 )
 from mltpy.variables import CensoredData, CensoringType
@@ -1207,14 +1207,14 @@ class ConditionalTransformationModel:
         if self.optimizer_config is None or isinstance(self.basis, InteractionBasis):
             fixed: list[int] = []
         else:
-            # Decision 10: on a fit with linear support rows the pins can
-            # force further coefficients, as optimize() derived them.
+            # Decisions 10 and 12: on a fit with exponential support rows
+            # the pins can force further coefficients, as optimize() derived
+            # them.
+            rows = self._support_range_rows(
+                X_clean, offset_clean, int(result.theta.size)
+            )
             fixed = sorted(
-                _parameter_pins(
-                    self.optimizer_config,
-                    self.basis.order + 1,
-                    self._linear_rows(X_clean, offset_clean, int(result.theta.size)),
-                )
+                _parameter_pins(self.optimizer_config, self.basis.order + 1, rows)
             )
         self._fixed_idx_ = np.array(fixed, dtype=np.intp)
         self.n_free_params_ = int(result.theta.size) - len(fixed)
@@ -3124,13 +3124,12 @@ class ConditionalTransformationModel:
         **Fixed coefficients** (ADR 0010).  A coefficient set through
         ``OptimizerConfig.lower``, ``upper`` or ``fixed_params``, squeezed
         by monotonicity between two equal ones (Decision 9), or forced onto
-        one value by the pins and the exponential support rows (Decision
-        10), is not
-        estimated, so its row is ``[nan, nan]`` for both types, with an
-        explicit ``parm`` and with ``parm=None``, as R's ``confint`` gives
-        ``NA NA``.  No refit runs for it and it emits no warning of its own;
-        under ``parm=None`` this silent ``nan`` differs from an inner-fit
-        failure, which warns.  Wald rows of free coefficients use the
+        one value by the pins and the exponential support rows (Decisions
+        10 and 12), is not estimated, so its row is ``[nan, nan]`` for both
+        types, with an explicit ``parm`` and with ``parm=None``, as R's
+        ``confint`` gives ``NA NA``.  No refit runs for it and it emits no
+        warning of its own; under ``parm=None`` this silent ``nan`` differs
+        from an inner-fit failure, which warns.  Wald rows of free coefficients use the
         covariance conditioned on the fixed ones (:meth:`vcov`).
 
         A profile interval of a free coefficient is the likelihood-ratio set
@@ -3144,13 +3143,16 @@ class ConditionalTransformationModel:
         or without a refit when :math:`\\hat\\theta_j = c`, as for a
         coefficient tied to a fixed one.  This emits no warning.
 
-        On an exponential fit with linear support rows the bracket ends are
-        instead the ends of the coefficient's *feasible range*, its minimum
-        and maximum over monotonicity and the support rows with the fixed
-        coefficients held, found by HiGHS LP (Decision 11).  The support
-        floor of :math:`\\theta_0` and every basis coefficient above it is
-        such an end, under the same rule, so these intervals can end
-        exactly at the floor.  On the exponential base :math:`\\ell_p` is
+        On an exponential fit the bracket ends are instead the ends of the
+        coefficient's *feasible range*, its minimum and maximum over
+        monotonicity and the support rows with the fixed coefficients held,
+        found by HiGHS LP (Decision 11).  The support floor of
+        :math:`\\theta_0` and every basis coefficient above it is such an
+        end, under the same rule, so these intervals can end exactly at the
+        floor.  Scaled support rows are nonlinear; their linear relaxation
+        gives ends that enclose the range (Decision 12), so an end may lie
+        beyond the true floor, where the refit fails and the search bisects
+        inward.  On the exponential base :math:`\\ell_p` is
         linear in :math:`\\theta_0`, so with :math:`\\hat\\theta_0` on the
         floor its interval is :math:`[\\text{floor},
         \\chi^2_{1,1-\\alpha}/(2W)]`, :math:`W` the total weight.  When
@@ -3320,23 +3322,24 @@ class ConditionalTransformationModel:
             return self.optimizer_config
         return OptimizerConfig()
 
-    def _linear_rows(
+    def _support_range_rows(
         self,
         X: NDArray[np.float64] | None,
         offset: NDArray[np.float64] | None,
         total_params: int,
-    ) -> _LinearRows | None:
-        """The fit's linear rows ``A θ ≥ b`` when it has linear support rows.
+    ) -> _RangeRows | None:
+        """The fit's feasible-range rows when it has exponential support rows.
 
-        Monotonicity and the linear exponential support rows on the training
+        Monotonicity and the exponential support rows on the training
         ``X`` / ``offset``, as :func:`~mltpy.optimizer.optimize` builds them
-        (:func:`~mltpy.optimizer._linear_support_rows`); ``None`` for an
-        :class:`~mltpy.basis.InteractionBasis`, a base other than
-        exponential, or nonlinear scaled support rows.
+        (:func:`~mltpy.optimizer._range_rows`): linear rows ``(A, b)``, or
+        the scaled rows whose relaxation bounds the ranges (ADR 0010,
+        Decision 12); ``None`` for an :class:`~mltpy.basis.InteractionBasis`
+        or a base other than exponential.
         """
         if isinstance(self.basis, InteractionBasis):
             return None
-        return _linear_support_rows(
+        return _range_rows(
             self.basis.order + 1,
             total_params,
             nonneg_lower=self.base_distribution == "exponential",
@@ -3346,23 +3349,25 @@ class ConditionalTransformationModel:
             X_scale=self.scaling,
         )
 
-    def _profile_rows(self) -> _LinearRows | None:
-        """:meth:`_linear_rows` on the cached training data."""
+    def _profile_rows(self) -> _RangeRows | None:
+        """:meth:`_support_range_rows` on the cached training data."""
         if self.theta_ is None:
             return None
-        return self._linear_rows(
+        return self._support_range_rows(
             self._X_train_, self._offset_train_, int(self.theta_.size)
         )
 
     def _profile_bounds(self, j: int) -> tuple[float | None, float | None]:
         """The ends of ``theta_[j]``'s feasible range that bound its profile.
 
-        On a fit with linear exponential support rows (ADR 0010, Decision
-        11) this is the *feasible range* of θ_j: its minimum and maximum over
-        the monotonicity and linear support rows with the fixed coefficients
-        held, each found by HiGHS LP
-        (:func:`~mltpy.optimizer._feasible_ranges`). That includes the
-        support floor of θ0 and every basis coefficient above it.
+        On a fit with exponential support rows (ADR 0010, Decision 11) this
+        is the *feasible range* of θ_j: its minimum and maximum over the
+        monotonicity and support rows with the fixed coefficients held, each
+        found by HiGHS LP (:func:`~mltpy.optimizer._feasible_ranges`). That
+        includes the support floor of θ0 and every basis coefficient above
+        it. On scaled support rows, which are nonlinear, the LP runs over
+        their linear relaxation and the ends enclose the range (Decision 12):
+        valid, but possibly slack.
 
         On every other fit only fixed basis coefficients bound it (Decision
         6). Monotonicity orders the basis coefficients,
@@ -3589,10 +3594,10 @@ class ConditionalTransformationModel:
 
         The roots are sought inside the parameter space: an end ``c`` of
         the coefficient's range (:meth:`_profile_bounds`: a fixed basis
-        neighbour, or on fits with linear support rows an end of its
+        neighbour, or on fits with exponential support rows an end of its
         feasible range) bounds the bracket on its side, and ``c`` is that
         side's endpoint when ``f(c) ≤ 0`` or ``θ̂_j`` already lies on it
-        (ADR 0010, Decisions 6 and 11).  When ``θ̂_j`` lies past an end by at
+        (ADR 0010, Decisions 6, 11 and 12).  When ``θ̂_j`` lies past an end by at
         most ``1e-8·max(1, |c|)`` the search starts from the end; on a
         feasible range, further out the side facing it is an inner-fit
         failure.  A zero SE is allowed only with ``θ̂_j`` on an end (within

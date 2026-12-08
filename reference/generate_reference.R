@@ -4072,3 +4072,80 @@ writeLines(sprintf("%.17g", c(as.numeric(ll_fo), attr(ll_fo, "df"),
 cat(sprintf("forced_coef ref: theta %s, logLik %.10f, df %d, AIC %.7f\n",
             paste(format(coef(fit_fo), digits = 10), collapse = " "),
             as.numeric(ll_fo), as.integer(attr(ll_fo, "df")), AIC(fit_fo)))
+
+# ---------------------------------------------------------------------------
+# Scaled forced coefficients (issue #272, ADR 0010 Decision 12): mlt(fixed=)
+# ---------------------------------------------------------------------------
+# On the #240 scaled exponential vertex the support rows are
+# theta_b[0] * exp(0.5 * x_s,i * gamma) + x_d,i' beta + 0.2 >= 0. With
+# theta_b[0] pinned at the floor -0.2, the rows read
+# -0.2 * (exp(0.5 * x_s,i * gamma) - 1) + x_d,i' beta >= 0; since 0 lies in
+# the interior of the convex hull of (x_d,i, x_s,i), only beta = 0,
+# gamma = 0 satisfies all of them, so the pin forces both. mltpy pins them,
+# and the fit with fixed_params={0: -0.2} is the unconditional fit with
+# offset 0.2 and Bs1(y) = -0.2, df 6: no covariate enters the likelihood.
+# That written-out fit is the reference. h(a) = -0.2 + 0.2 = 0 and
+# monotonicity keep h >= 0 on the support.
+#
+# Data: the #240 scaled vertex response, 1000 draws from NumPy (seed 1),
+# written by reference/write_forced_scaled_coef_data.py. Bernstein order 6
+# on support (0, 1.01 * max(y)), Exponential, offset 0.2.
+#
+# Writes (17 significant digits):
+#   forced_scaled_coef_theta.txt  - coef(fit), all 7 coefficients
+#   forced_scaled_coef_loglik.txt - logLik, its df and AIC, one per line
+.forced_scaled_coef_path <- function(stem) {
+  file.path(out_dir, sprintf("forced_scaled_coef_%s.txt", stem))
+}
+y_fs <- scan(.forced_scaled_coef_path("y"), quiet = TRUE)
+stopifnot(length(y_fs) == 1000L)
+b_fs <- Bernstein_basis(numeric_var("y", support = c(0, 1.01 * max(y_fs))),
+                        order = 6, ui = "increasing")
+m_fs <- ctm(b_fs, todistr = "Exponential")
+fit_fs <- mlt(m_fs, data = data.frame(y = y_fs), offset = rep(0.2, 1000L),
+              fixed = c("Bs1(y)" = -0.2),
+              optim = mltoptim(abstol = 1e-12, reltol = 1e-12))
+stopifnot(fit_fs$convergence == 0)
+# R's auglag stops about 6e-6 below the optimum here (logLik -1053.8940984):
+# the top coefficient is weakly identified and two monotonicity rows are
+# active. The reference is that fit polished by Newton steps on its active
+# set (the free coefficients whose neighbours tie within 1e-6 move as one),
+# with R's own analytical score and Hessian of the negative log-likelihood
+# (Gradient(), Hessian()). The KKT conditions are then checked: the reduced
+# gradient vanishes, every active row has a positive multiplier and every
+# inactive row is strictly feasible.
+th_fs <- coef(fit_fs)[-1]
+grp_fs <- cumsum(c(TRUE, diff(th_fs) > 1e-6))
+M_fs <- outer(grp_fs, seq_len(max(grp_fs)), "==") * 1
+u_fs <- drop(solve(crossprod(M_fs), crossprod(M_fs, th_fs)))
+for (it in 1:50) {
+  p_fs <- drop(M_fs %*% u_fs)
+  step_fs <- solve(crossprod(M_fs, Hessian(fit_fs, parm = p_fs) %*% M_fs),
+                   crossprod(M_fs, Gradient(fit_fs, parm = p_fs)))
+  u_fs <- u_fs - drop(step_fs)
+  if (max(abs(step_fs)) < 1e-13) break
+}
+p_fs <- drop(M_fs %*% u_fs)
+g_fs <- Gradient(fit_fs, parm = p_fs)
+# Monotonicity rows over the free coefficients: Bs2 - Bs1 >= 0 (Bs1 fixed at
+# -0.2), then Bs(k+1) - Bs(k) >= 0. Stationarity: g = sum_k lambda_k a_k.
+A_fs <- rbind(c(1, rep(0, 5)), cbind(0, diag(5)) - cbind(diag(5), 0))
+slack_fs <- drop(A_fs %*% p_fs) - c(0.2, rep(0, 5))
+active_fs <- c(FALSE, diff(grp_fs) == 0)
+lambda_fs <- qr.solve(t(A_fs[active_fs, , drop = FALSE]), g_fs)
+stopifnot(it < 50, max(abs(crossprod(M_fs, g_fs))) < 1e-10,
+          max(abs(g_fs - drop(t(A_fs[active_fs, , drop = FALSE]) %*%
+                                lambda_fs))) < 1e-10,
+          all(lambda_fs > 0), all(slack_fs[!active_fs] > 0),
+          logLik(fit_fs, parm = p_fs) > logLik(fit_fs))
+theta_fs <- c(-0.2, p_fs)
+ll_fs <- as.numeric(logLik(fit_fs, parm = p_fs))
+df_fs <- attr(logLik(fit_fs), "df")
+stopifnot(df_fs == 6L)
+writeLines(sprintf("%.17g", theta_fs), con = .forced_scaled_coef_path("theta"))
+writeLines(sprintf("%.17g", c(ll_fs, df_fs, -2 * ll_fs + 2 * df_fs)),
+           con = .forced_scaled_coef_path("loglik"))
+cat(sprintf(paste0("forced_scaled_coef ref: theta %s, logLik %.10f, df %d ",
+                   "(auglag logLik %.10f, %d Newton steps)\n"),
+            paste(format(theta_fs, digits = 10), collapse = " "), ll_fs,
+            as.integer(df_fs), as.numeric(logLik(fit_fs)), it))

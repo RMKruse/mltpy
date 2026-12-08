@@ -352,3 +352,69 @@ interval is finite; 24 seeded fits without linear support rows or without
 pins replay bit for bit; no test-checker verdict and no pre-existing
 test's library verdict moves; the forced-set LPs cost 0.20 s at n = 10⁴
 and 2.15 s at 10⁵ per derivation.
+
+## Implementation record (2026-12-08, [#272](https://github.com/RMKruse/mltpy/issues/272))
+
+Decision 12 is implemented in `optimizer._range_rows`, which returns the
+linear rows or, for the nonlinear block, a `_ScaledRows` (monotonicity
+plus the `ScaledSupportConstraint`), and in `_scaled_ranges` and
+`_forced_coefficients`. `_feasible_ranges` dispatches on the row type, so
+the linear path makes the same LP calls as before. `_forced_coefficients`
+runs a second pass when the first forces θ0. Profiles reach the ends
+through `ConditionalTransformationModel._support_range_rows`, unchanged
+otherwise. Three cases were settled with RMKruse in the implementation
+session:
+
+- **auglag boxes pinned θ0, β and γ in the scaled increment solve.** That
+  solve held a pin on θ0, β or γ only through its PHR equality row. With
+  θ0, β and γ all pinned, every scaled support row is constant and dropped.
+  γ was then held by a penalty alone, along which the likelihood grows
+  exponentially, so the subproblem was unbounded. auglag raised "no
+  usable candidate", on the base tree too, for the same pins written out by
+  hand. Each pinned identity coordinate of the increment solve (θ0, β, γ)
+  is now boxed at its value. Its equality row stays, and the bound
+  multiplier `ν_lo − ν_up` is folded into that row's `λ_eq`, so the
+  reported multipliers still satisfy stationarity. Pinned basis
+  coefficients above θ0 are increments, not coordinates, and keep the PHR
+  row only. Scaled auglag fits with a β or γ pin move, the scaled no-shift
+  fits included, since they use the same solve. The four such suite fits
+  stay verified and keep passing their assertions.
+- **SLSQP's θ is compared with R at rtol 1e-5.** On the forced fit SLSQP's
+  top coefficient θ6 differs from R's by 1.4e-6 relative, along a flat
+  direction. Its ℓ agrees to 4e-14 relative. ℓ, df and AIC are checked at
+  1e-6 on every solver, and θ at 1e-6 on auglag and trust-constr.
+- **A scaled constant row with a forced pin is checked at the gate's
+  tolerance.** A forced β or γ is a midpoint, so the row it makes constant
+  can sit just below 0. Such a row (one with a non-zero Jacobian entry on a
+  forced coordinate) is checked at
+  `g/max(1, |offsetᵢ|, ‖∇g‖₁) ≥ −1e-8`, as Decision 10 checks linear rows.
+  Every other constant row stays exact.
+
+R's `mlt` stops this design about 6e-6 short in ℓ, and its θ is off by
+3e-5. `reference/generate_reference.R` therefore polishes its fit by
+active-set Newton steps, checks KKT and the gain in ℓ, then writes
+`reference/forced_scaled_coef_*`.
+
+Evidence (`research/scaled-support-range/`):
+
+- On the scaled vertex θ0's interval is [−0.2, −0.198059006387] on all
+  three solvers, with the upper ends agreeing to 4e-13. The oracle's
+  likelihood ratio at a verified refit pinned there is χ²₁ to brentq's
+  `xtol`. Every other interval equals #266's to 3e-16. No side moved, and
+  no warning was raised.
+- `fixed_params={0: -0.2}` forces β = γ = 0 and verifies on every solver.
+  Its ℓ matches R's to 4e-14 relative, with df 6.
+- The slack-floor witness ends at its relaxed floor 1.6e-4 below the true
+  one. The profile bisects inward and gives `nan` there, never an end past
+  the true floor. The positive-floor witness gets the end 0.
+- The relaxed floor never lies above the convex programme's floor or above
+  θ0 at sampled feasible points (12 seeded designs).
+- 39 fits replay bit for bit: #262's 24, plus 15 unpinned scaled fits
+  (shift, shift and offset, offset only, right-censored, and the vertex).
+  Outside the new tests, the suite's library verdicts move only on those
+  four pinned scaled auglag fits, the auglag vertex profile and the
+  rewritten #266 θ0 test. All of them stay verified, and the test-side
+  strict and acceptance verdicts move nowhere.
+- The forced-set LPs cost 0.11 s at n = 10⁴ and 1.06 s at 10⁵ with a θ6
+  pin. With a θ0 pin, which also runs β, δ and γ, they cost 0.17 s and
+  1.67 s, inside twice #262's figures.

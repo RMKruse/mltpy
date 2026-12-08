@@ -1488,11 +1488,12 @@ def _drop_fixed_rows(
     point exists. A scaled support row that is constant on that set
     (:func:`_fixed_only_support_rows`) equals ``g_i(θ_c)``: with ``c_0 = 0``
     its free γ entries multiply ``c_0``. The comparison is exact, as for the
-    monotonicity check among the pins, except on a linear row with a non-zero
-    on a ``forced`` coefficient (ADR 0010, Decision 10). Such a value comes
-    from a feasible-range LP, so the row is checked against the gate's
-    normalised feasibility tolerance: it holds when
-    ``(a_rᵀθ_c − b_r) / max(1, |b_r|, ‖a_r‖₁) ≥ −1e-8``.
+    monotonicity check among the pins, except on a row with a non-zero on a
+    ``forced`` coefficient (ADR 0010, Decisions 10 and 12). Such a value
+    comes from a feasible-range LP, so the row is checked against the gate's
+    normalised feasibility tolerance: a linear row holds when
+    ``(a_rᵀθ_c − b_r) / max(1, |b_r|, ‖a_r‖₁) ≥ −1e-8``, a scaled one when
+    ``g_i(θ_c) / max(1, |offset_i|, ‖∇g_i(θ_c)‖₁) ≥ −1e-8``.
     """
     if not fixed:
         return D, support_rows, support_rhs, nonlinear
@@ -1531,9 +1532,25 @@ def _drop_fixed_rows(
     if nonlinear is not None:
         constant = _fixed_only_support_rows(nonlinear, fixed)
         if constant.any():
-            values, _ = nonlinear(theta_c)
+            values, jac = nonlinear(theta_c)
+            # ADR 0010 Decision 12: a row whose Jacobian at the fixed values
+            # has a non-zero on a forced coefficient is checked against the
+            # gate's normalised tolerance, its scale max(1, |offset_i|,
+            # ‖∇g_i‖₁) mirroring the linear rows' max(1, |b|, ‖a‖₁).
+            tolerant = np.any(jac[:, sorted(forced)] != 0.0, axis=1)
+            scale = np.maximum.reduce(
+                [
+                    np.ones(nonlinear.n_rows),
+                    np.abs(nonlinear.offset),
+                    np.abs(jac).sum(axis=1),
+                ]
+            )
             for i in np.flatnonzero(constant):
-                if values[i] < 0.0:
+                if (
+                    values[i] / scale[i] < -_FORCED_ROW_TOL
+                    if tolerant[i]
+                    else values[i] < 0.0
+                ):
                     raise _constant_row_error(
                         "exponential support",
                         int(i),

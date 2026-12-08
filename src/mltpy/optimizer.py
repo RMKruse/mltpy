@@ -259,12 +259,21 @@ class OptimizerConfig:
         with the pins held, is found by HiGHS LP, two per free basis or
         shift coefficient. A range at most ``1e-8·max(1, |c|)`` wide pins
         the coefficient to ``c``: the nearest fixed basis neighbour to its
-        right for a basis coefficient, the range's midpoint for β. A
-        scaling coefficient γ is never forced. For example,
-        ``fixed_params={1: 0.0}`` forces θ[0] = 0 on an unconditional fit,
-        and ``lower=0.0`` with covariates of both signs and no offset forces
-        β = 0. The pin set then depends on the data, not only on this
-        config.
+        right for a basis coefficient, the range's midpoint for β. For
+        example, ``fixed_params={1: 0.0}`` forces θ[0] = 0 on an
+        unconditional fit, and ``lower=0.0`` with covariates of both signs
+        and no offset forces β = 0. The pin set then depends on the data,
+        not only on this config.
+
+        Scaled support rows ``θ_b[0]·exp(0.5·x_s,i·γ) + x_d,i·β ≥
+        −offset_i`` (a shift block or an offset) are nonlinear; their linear
+        relaxation in ``(θ_b[0], β, θ_b[0]·γ)`` for θ_b[0] ≤ 0 gives ranges
+        that enclose the true ones, and the same rule forces coefficients
+        on them (ADR 0010, Decision 12). There γ can be forced too, to the
+        midpoint of its range, but only once θ[0] is fixed below 0. For
+        example, with offset 0.2 and covariates (shift and scale) whose
+        convex hull holds 0 in its interior, ``fixed_params={0: -0.2}``
+        forces β = 0 and γ = 0.
 
         Indices outside ``[0, total_params)`` raise :class:`ValueError`.
     search_budget:
@@ -1790,7 +1799,32 @@ _RANGE_LP_OPTIONS = {
 _LinearRows = tuple[NDArray[np.float64], NDArray[np.float64]]
 
 
-def _linear_support_rows(
+@dataclass(frozen=True, eq=False)
+class _ScaledRows:
+    """The range-LP data of a fit with nonlinear scaled support rows.
+
+    ADR 0010, Decision 12. The scaled exponential support rows
+    ``θ0·fᵢ + x_d,i·β ≥ −offsetᵢ``, ``fᵢ = exp(0.5·x_s,i·γ)`` (ADR 0005), are
+    nonlinear in γ, so :func:`_feasible_ranges` builds their linear
+    relaxation for the pins at hand (:func:`_scaled_ranges`).
+
+    Attributes
+    ----------
+    monotone:
+        ``(A, b)``: the padded monotonicity rows ``A θ ≥ b``, as
+        :func:`optimize` builds them, before any pin is applied.
+    support:
+        The nonlinear support block (its design, scaling design and offset).
+    """
+
+    monotone: _LinearRows
+    support: ScaledSupportConstraint
+
+
+_RangeRows = _LinearRows | _ScaledRows
+
+
+def _range_rows(
     n_params: int,
     total_params: int,
     *,
@@ -1799,13 +1833,11 @@ def _linear_support_rows(
     offset: NDArray[np.float64] | None,
     q_s: int,
     X_scale: NDArray[np.float64] | None,
-) -> _LinearRows | None:
-    """The linear rows ``A θ ≥ b`` of a fit with linear exponential support rows.
+) -> _RangeRows | None:
+    """The rows of the feasible-range LP of a fit with exponential support rows.
 
-    ``A`` stacks the padded monotonicity rows and the linear support rows
-    ``h(a|x_i) ≥ −offset_i`` (ADR 0005), as :func:`optimize` builds them,
-    before any pin is applied. These are the rows of the feasible-range LP
-    (ADR 0010, Decisions 10 and 11).
+    These are the rows of ADR 0010, Decisions 10–12, as :func:`optimize`
+    builds them, before any pin is applied.
 
     Parameters
     ----------
@@ -1818,10 +1850,12 @@ def _linear_support_rows(
 
     Returns
     -------
-    tuple or None
-        ``(A, b)``; ``None`` when the fit has no linear support rows: a base
-        other than exponential, or scaled support rows that are nonlinear in
-        γ (ADR 0005, Decision 2).
+    tuple, _ScaledRows or None
+        ``(A, b)``, the padded monotonicity rows stacked over the linear
+        support rows ``h(a|x_i) ≥ −offset_i``, when those rows are linear
+        (Decision 10); :class:`_ScaledRows` when they are nonlinear in γ
+        (ADR 0005, Decision 2; ADR 0010, Decision 12); ``None`` for a base
+        other than exponential.
     """
     if not nonneg_lower:
         return None
@@ -1834,33 +1868,127 @@ def _linear_support_rows(
         q_s=q_s,
         X_scale=X_scale,
     )
-    if cm.nonlinear_ineq is not None or cm.A_ineq.shape[0] <= max(n_params - 1, 0):
+    if cm.nonlinear_ineq is not None:
+        return _ScaledRows((cm.A_ineq, cm.b_ineq), cm.nonlinear_ineq)
+    if cm.A_ineq.shape[0] <= max(n_params - 1, 0):
         return None
     return cm.A_ineq, cm.b_ineq
 
 
+def _linear_support_rows(
+    n_params: int,
+    total_params: int,
+    *,
+    nonneg_lower: bool,
+    X: NDArray[np.float64] | None,
+    offset: NDArray[np.float64] | None,
+    q_s: int,
+    X_scale: NDArray[np.float64] | None,
+) -> _LinearRows | None:
+    """The linear rows ``A θ ≥ b`` of a fit with linear exponential support rows.
+
+    :func:`_range_rows` where its rows are linear (ADR 0010, Decisions 10
+    and 11); ``None`` for a base other than exponential and for scaled
+    support rows that are nonlinear in γ (ADR 0005, Decision 2).
+    """
+    rows = _range_rows(
+        n_params,
+        total_params,
+        nonneg_lower=nonneg_lower,
+        X=X,
+        offset=offset,
+        q_s=q_s,
+        X_scale=X_scale,
+    )
+    return rows if isinstance(rows, tuple) else None
+
+
+# A linear programme ``A_ub x ≤ b_ub`` over the free columns, with the map
+# from parameter index to column; ``None`` when a constant row is broken.
+_RangeLP = tuple[NDArray[np.float64], NDArray[np.float64], dict[int, int]]
+
+
+def _range_lp(
+    A: NDArray[np.float64], b: NDArray[np.float64], pins: dict[int, float]
+) -> _RangeLP | None:
+    """``A z ≥ b`` with the pins substituted, as HiGHS's ``A_ub z ≤ b_ub``.
+
+    Rows that are zero on every free coordinate are constant and are left
+    out; identical rows are merged. Both steps leave the feasible set
+    unchanged. ``None`` when a constant row is broken, so that no point is
+    feasible (the builders raise ``ConstantRowError`` for it, ADR 0010,
+    Decision 7). Pin indices are columns of ``A``.
+    """
+    total = A.shape[1]
+    fixed = np.zeros(total, dtype=bool)
+    theta_c = np.zeros(total, dtype=np.float64)
+    if pins:
+        fixed[list(pins)] = True
+        theta_c[list(pins)] = list(pins.values())
+    A_free = A[:, ~fixed]
+    rhs = b - A @ theta_c
+    varying = np.any(A_free != 0.0, axis=1)
+    if np.any(rhs[~varying] > 0.0):
+        return None
+    reduced = np.unique(np.column_stack([A_free[varying], rhs[varying]]), axis=0)
+    column = {int(k): i for i, k in enumerate(np.flatnonzero(~fixed))}
+    return -reduced[:, :-1], -reduced[:, -1], column
+
+
+def _lp_end(lp: _RangeLP | None, j: int, sense: float) -> float | None:
+    """``min`` (``sense = 1``) or ``max`` (``sense = −1``) of column ``j``.
+
+    ``−sense·inf`` where the LP is unbounded, where column ``j`` touches no
+    row, or where HiGHS fails; ``None`` where the LP is infeasible.
+    """
+    if lp is None:
+        return None
+    A_lp, b_lp, column = lp
+    i = column[j]
+    if not A_lp[:, i].any():
+        return -sense * np.inf
+    cost = np.zeros(A_lp.shape[1], dtype=np.float64)
+    cost[i] = sense
+    res = linprog(
+        cost,
+        A_ub=A_lp,
+        b_ub=b_lp,
+        bounds=(None, None),
+        method="highs",
+        options=_RANGE_LP_OPTIONS,
+    )
+    if res.status == 0:
+        return sense * float(res.fun)
+    if res.status == 2:
+        return None
+    return -sense * np.inf
+
+
 def _feasible_ranges(
-    pins: dict[int, float], rows: _LinearRows, indices: list[int]
+    pins: dict[int, float], rows: _RangeRows, indices: list[int]
 ) -> dict[int, tuple[float, float]]:
     """Feasible range of each free coefficient in ``indices`` (ADR 0010).
 
-    The *feasible range* of θ_j is ``[min θ_j, max θ_j]`` over
-    ``{θ : A θ ≥ b, θ_F = c_F}``, with ``F`` the pinned indices. With the
-    pins substituted, each end is a linear programme over the free
-    coordinates ``x``:
+    The *feasible range* of θ_j is ``[min θ_j, max θ_j]`` over the feasible
+    set with the fixed coefficients held, ``θ_F = c_F``.
+
+    With linear rows ``A θ ≥ b`` (Decision 10), each end is a linear
+    programme over the free coordinates ``x``:
 
         min / max  x_j   s.t.   A_free x ≥ b − A_F c_F,
 
     solved by HiGHS. Rows that are zero on every free coordinate are
     constant and are left out; identical rows are merged. Both steps leave
-    the feasible set unchanged.
+    the feasible set unchanged. Scaled support rows, which are nonlinear,
+    give ends that enclose the range instead (Decision 12,
+    :func:`_scaled_ranges`).
 
     Parameters
     ----------
     pins:
         ``{index: value}`` of the fixed coefficients.
     rows:
-        ``(A, b)`` from :func:`_linear_support_rows`.
+        ``(A, b)`` or :class:`_ScaledRows` from :func:`_range_rows`.
     indices:
         Free coefficients whose range is wanted.
 
@@ -1871,55 +1999,148 @@ def _feasible_ranges(
         unbounded, and also where it is not solved to optimality
         (infeasible pins, or a HiGHS failure): an understated range is never
         wrong, since nothing is forced on it and a profile is not clipped.
-        A coefficient that no row touches, such as γ, has ``(−inf, inf)``.
+        A coefficient that no row touches, such as a γ of linear rows, has
+        ``(−inf, inf)``.
     """
+    if isinstance(rows, _ScaledRows):
+        return _scaled_ranges(pins, rows, indices)
     A, b = rows
-    total = A.shape[1]
-    fixed = np.zeros(total, dtype=bool)
-    theta_c = np.zeros(total, dtype=np.float64)
-    if pins:
-        fixed[list(pins)] = True
-        theta_c[list(pins)] = list(pins.values())
-    A_free = A[:, ~fixed]
-    rhs = b - A @ theta_c
-    varying = np.any(A_free != 0.0, axis=1)
-    unknown = (-np.inf, np.inf)
-    if np.any(rhs[~varying] > 0.0):
-        # A constant row the pins break: no feasible point; the builders
-        # raise ConstantRowError for it (ADR 0010, Decision 7).
-        return dict.fromkeys(indices, unknown)
-    reduced = np.unique(np.column_stack([A_free[varying], rhs[varying]]), axis=0)
-    A_lp, b_lp = -reduced[:, :-1], -reduced[:, -1]
-    column = {int(k): i for i, k in enumerate(np.flatnonzero(~fixed))}
+    lp = _range_lp(A, b, pins)
     out: dict[int, tuple[float, float]] = {}
     for j in indices:
-        i = column[j]
-        if not A_lp[:, i].any():
-            out[j] = unknown
-            continue
-        ends: list[float] = []
-        for sense in (1.0, -1.0):
-            cost = np.zeros(A_lp.shape[1], dtype=np.float64)
-            cost[i] = sense
-            res = linprog(
-                cost,
-                A_ub=A_lp,
-                b_ub=b_lp,
-                bounds=(None, None),
-                method="highs",
-                options=_RANGE_LP_OPTIONS,
-            )
-            ends.append(sense * float(res.fun) if res.status == 0 else -sense * np.inf)
-        out[j] = (ends[0], ends[1])
+        lo, hi = _lp_end(lp, j, 1.0), _lp_end(lp, j, -1.0)
+        out[j] = (-np.inf if lo is None else lo, np.inf if hi is None else hi)
     return out
 
 
+def _scaled_ranges(
+    pins: dict[int, float], rows: _ScaledRows, indices: list[int]
+) -> dict[int, tuple[float, float]]:
+    """Ranges that enclose the feasible ranges under scaled support rows.
+
+    ADR 0010, Decision 12. Split γ into its fixed components γ_F and free
+    components γ_R, and let ``κᵢ = exp(0.5·x_s,i,F·γ_F)`` (1 when no γ is
+    fixed).
+
+    * With every γ fixed (R empty) the rows ``κᵢ·θ0 + x_d,i·β ≥ −offsetᵢ``
+      are exactly linear, and Decision 10 applies to them as written.
+    * Otherwise, for θ0 ≤ 0, ``e^u ≥ 1 + u`` gives
+      ``θ0·fᵢ ≤ κᵢ·θ0 + 0.5·κᵢ·x_s,i,R·δ`` with ``δ = θ0·γ_R``. Every
+      feasible point with θ0 ≤ 0 is then a point of the *relaxed rows*
+
+          κᵢ·θ0 + 0.5·κᵢ·x_s,i,R·δ + x_d,i·β ≥ −offsetᵢ,   θ0 ≤ 0,
+
+      with δ ∈ ℝ^{|R|} free, which enter the LP with monotonicity and the
+      pins. Ranges over the relaxed set enclose the true ones, and the
+      relaxation is exact at γ_R = 0.
+
+      - The lower end of a basis coefficient θ_k is min(L₋, L₊): L₋ is
+        min θ_k over the relaxed rows, L₊ over monotonicity, the pins and
+        θ0 ≥ 0. An infeasible LP contributes +∞; if both are infeasible the
+        end is unknown (−∞).
+      - Upper ends of basis coefficients come from monotonicity and the
+        pins alone: a support row has the positive factor κᵢ·fᵢ on θ0 and
+        no entry on θ1, …, θ_{p−1}, so it never bounds them above.
+      - β's range comes from the relaxed rows only when every feasible
+        point has θ0 ≤ 0, i.e. when max θ0 over monotonicity and the pins
+        is ≤ 0.
+      - γ_R's range is ``[δ_hi/a, δ_lo/a]`` componentwise, and only when θ0
+        is fixed at a < 0 (then δ = a·γ_R exactly). At a = 0 the rows do
+        not involve γ, and with θ0 free δ/θ0 is unbounded, so the range is
+        unknown in both cases.
+
+    Every other end is unknown, ``(−inf, inf)``. Parameters and return value
+    as for :func:`_feasible_ranges`.
+    """
+    g = rows.support
+    p, q_d = g.n_params, g.q_d
+    total = g.n_total
+    A_mono, b_mono = rows.monotone
+    gamma = [p + q_d + k for k in range(g.q_s)]
+    fixed_g = [k for k in range(g.q_s) if gamma[k] in pins]
+    free_g = [k for k in range(g.q_s) if gamma[k] not in pins]
+    gamma_f = np.array([pins[gamma[k]] for k in fixed_g], dtype=np.float64)
+    kappa = np.exp(0.5 * (g.X_scale[:, fixed_g] @ gamma_f))
+    support = np.zeros((g.n_rows, total), dtype=np.float64)
+    support[:, 0] = kappa
+    support[:, p : p + q_d] = g.X
+    if not free_g:
+        A = np.vstack([A_mono, support])
+        b = np.concatenate([b_mono, -g.offset])
+        return _feasible_ranges(pins, (A, b), indices)
+
+    m = len(free_g)
+    e0 = np.zeros((1, total + m), dtype=np.float64)
+    e0[0, 0] = 1.0
+    A_pad = np.hstack([A_mono, np.zeros((A_mono.shape[0], m))])
+    delta = 0.5 * kappa[:, None] * g.X_scale[:, free_g]
+    relaxed = _range_lp(
+        np.vstack([A_pad, np.hstack([support, delta]), -e0]),
+        np.concatenate([b_mono, -g.offset, [0.0]]),
+        pins,
+    )
+    plus = _range_lp(np.vstack([A_pad, e0]), np.concatenate([b_mono, [0.0]]), pins)
+    mono = _range_lp(A_pad, b_mono, pins)
+    theta0_max = pins[0] if 0 in pins else _lp_end(mono, 0, -1.0)
+    nonpositive = theta0_max is not None and theta0_max <= 0.0
+    a = pins.get(0)
+
+    def relaxed_range(column: int) -> tuple[float, float]:
+        lo, hi = _lp_end(relaxed, column, 1.0), _lp_end(relaxed, column, -1.0)
+        if lo is None or hi is None:
+            return -np.inf, np.inf
+        return lo, hi
+
+    unknown = (-np.inf, np.inf)
+    out: dict[int, tuple[float, float]] = {}
+    for j in indices:
+        if j < p:
+            ends = [
+                v
+                for v in (_lp_end(relaxed, j, 1.0), _lp_end(plus, j, 1.0))
+                if v is not None
+            ]
+            hi = _lp_end(mono, j, -1.0)
+            out[j] = (min(ends) if ends else -np.inf, np.inf if hi is None else hi)
+        elif j < p + q_d:
+            out[j] = relaxed_range(j) if nonpositive else unknown
+        elif a is not None and a < 0.0:
+            d_lo, d_hi = relaxed_range(total + free_g.index(j - p - q_d))
+            out[j] = (d_hi / a, d_lo / a)
+        else:
+            out[j] = unknown
+    return out
+
+
+def _forced_pass(
+    pins: dict[int, float], rows: _RangeRows, n_params: int
+) -> dict[int, float]:
+    """One pass of Decision 10's width rule over every free coefficient."""
+    total = rows.support.n_total if isinstance(rows, _ScaledRows) else rows[0].shape[1]
+    ranges = _feasible_ranges(pins, rows, [j for j in range(total) if j not in pins])
+    forced: dict[int, float] = {}
+    for j, (lo, hi) in ranges.items():
+        if not (np.isfinite(lo) and np.isfinite(hi)):
+            continue
+        if j < n_params:
+            right = [i for i in pins if j < i < n_params]
+            if not right:
+                continue
+            c = float(pins[min(right)])
+        else:
+            # + 0.0 turns the −0.0 of a forced γ = 0/a into 0.0.
+            c = 0.5 * (lo + hi) + 0.0
+        if hi - lo <= _FORCED_RANGE_TOL * max(1.0, abs(c)):
+            forced[j] = c
+    return forced
+
+
 def _forced_coefficients(
-    pins: dict[int, float], rows: _LinearRows, n_params: int
+    pins: dict[int, float], rows: _RangeRows, n_params: int
 ) -> dict[int, float]:
     """The free coefficients the pins and support rows force onto one value.
 
-    ADR 0010, Decision 10: a free coefficient whose feasible range
+    ADR 0010, Decisions 10 and 12: a free coefficient whose feasible range
     (:func:`_feasible_ranges`) ``[lo, hi]`` satisfies
     ``hi − lo ≤ 1e-8 · max(1, |c|)`` is a fixed coefficient, pinned to c.
 
@@ -1927,19 +2148,24 @@ def _forced_coefficients(
       since a support row has a positive entry on θ_0 and none on
       θ_1, …, θ_{p−1}. So ``hi`` is its nearest fixed basis neighbour to
       the right, ``c = c_r``, and c is exactly a pin value.
-    * Any other coefficient (a shift coefficient β) takes the midpoint
-      ``c = (lo + hi) / 2``. A row it makes constant is then checked against
-      the gate's feasibility tolerance (``forced=`` of the constraint
-      builders), not exactly.
+    * Any other coefficient takes the midpoint ``c = (lo + hi) / 2``: a
+      shift coefficient β, and, on scaled support rows with θ0 fixed at
+      a < 0, a scaling coefficient γ_k, whose midpoint is ``d_k/a`` with
+      ``d_k`` the midpoint of δ_k's range. A row it makes constant is then
+      checked against the gate's feasibility tolerance (``forced=`` of the
+      constraint builders), not exactly.
 
-    γ, on which no linear row has a non-zero entry, is never forced.
+    On scaled support rows a first pass that forces θ0 is followed by one
+    more with θ0 (and every coefficient forced so far) pinned, since only
+    then does γ get a range (Decision 12). A γ of linear rows is never
+    forced: no linear row has a non-zero entry on it.
 
     Parameters
     ----------
     pins:
         ``{index: value}`` of the user's and squeezed pins.
     rows:
-        ``(A, b)`` from :func:`_linear_support_rows`.
+        ``(A, b)`` or :class:`_ScaledRows` from :func:`_range_rows`.
     n_params:
         Number of basis coefficients.
 
@@ -1952,35 +2178,24 @@ def _forced_coefficients(
     """
     if not pins:
         return {}
-    total = rows[0].shape[1]
-    ranges = _feasible_ranges(pins, rows, [j for j in range(total) if j not in pins])
-    forced: dict[int, float] = {}
-    for j, (lo, hi) in ranges.items():
-        if not (np.isfinite(lo) and np.isfinite(hi)):
-            continue
-        if j < n_params:
-            right = [i for i in pins if j < i < n_params]
-            if not right:
-                continue
-            c = float(pins[min(right)])
-        else:
-            c = 0.5 * (lo + hi)
-        if hi - lo <= _FORCED_RANGE_TOL * max(1.0, abs(c)):
-            forced[j] = c
+    forced = _forced_pass(pins, rows, n_params)
+    if isinstance(rows, _ScaledRows) and 0 in forced:
+        later = _forced_pass({**pins, **forced}, rows, n_params)
+        forced.update(later)
     return forced
 
 
 def _parameter_pins(
-    config: OptimizerConfig, n_params: int, rows: _LinearRows | None = None
+    config: OptimizerConfig, n_params: int, rows: _RangeRows | None = None
 ) -> dict[int, float]:
     """The coefficients :func:`optimize` pins on a non-interaction basis.
 
     These are the *fixed coefficients* of ADR 0010: ``fixed_params``, then
     ``lower`` on θ[0] and ``upper`` on θ[n_params − 1], then every free basis
     coefficient that monotonicity squeezes between two of them of equal value
-    (Decision 9, :func:`_squeezed_coefficients`), then, on a fit with linear
+    (Decision 9, :func:`_squeezed_coefficients`), then, on a fit with
     exponential support rows, every coefficient that the pins and those rows
-    force onto one value (Decision 10, :func:`_forced_coefficients`).
+    force onto one value (Decisions 10 and 12, :func:`_forced_coefficients`).
     Inference conditions on them (zero covariance, no interval, no degree of
     freedom). The interaction path pins nothing.
 
@@ -1993,9 +2208,9 @@ def _parameter_pins(
     n_params:
         Number of basis coefficients, ``basis.order + 1``.
     rows:
-        ``(A, b)`` of the fit's linear rows (:func:`_linear_support_rows`),
-        or ``None`` (default) when it has no linear support rows; then no
-        coefficient is forced and the result depends on ``config`` alone.
+        The fit's range rows (:func:`_range_rows`), or ``None`` (default)
+        when it has no exponential support rows; then no coefficient is
+        forced and the result depends on ``config`` alone.
 
     Returns
     -------
@@ -2598,14 +2813,15 @@ def _optimize(
             ),
         )
     nonneg_lower = base_distribution == "exponential"
-    # ADR 0010 Decision 10: on a fit with linear exponential support rows and
-    # a pin, a coefficient they force onto one value is fixed too. It joins
-    # the local config like a squeezed one; the fallback refit gets the
-    # config without it and derives the same set.
+    # ADR 0010 Decisions 10 and 12: on a fit with exponential support rows
+    # (linear, or the relaxation of the scaled rows) and a pin, a coefficient
+    # they force onto one value is fixed too. It joins the local config like
+    # a squeezed one; the fallback refit gets the config without it and
+    # derives the same set.
     unforced_config = config
     forced: dict[int, float] = {}
     if config.fixed_params or config.lower is not None or config.upper is not None:
-        support_rows = _linear_support_rows(
+        support_rows = _range_rows(
             n_params,
             total_params,
             nonneg_lower=nonneg_lower,
@@ -3854,6 +4070,7 @@ def _increment_auglag(
     options: AugLagOptions,
     *,
     intercept_lower: float = -np.inf,
+    pinned: dict[int, float] | None = None,
 ) -> tuple[
     Callable[[NDArray[np.float64]], AugLagResult],
     Callable[[NDArray[np.float64], AugLagResult], AugLagResult],
@@ -3891,6 +4108,13 @@ def _increment_auglag(
         collapsed support row on the scale-only path (#114), ``−inf`` (no
         bound) when the support rows are the nonlinear block.  Mutually
         exclusive with ``support_nl``: each path has exactly one support form.
+    pinned:
+        ``{index: value}`` of the fixed coefficients (``None``: none). Each
+        one on an identity coordinate, ``δ_0 = θ_b[0]``, β or γ, is boxed
+        at its value, ``value ≤ δ_i ≤ value``, in every inner solve; its
+        equality row stays in ``cm`` (ADR 0010, Decision 12, implementation
+        record). A pinned ``θ_b[k]``, k ≥ 1, is a sum of increments and stays
+        an equality row only.
 
     Returns
     -------
@@ -3899,10 +4123,12 @@ def _increment_auglag(
         refer to the same constraint functions (``A_ineq`` rows, then the
         support rows; equality rows; ``nu_lower[k]`` is the bound
         ``δ_k ≥ 0``, i.e. monotonicity row ``k − 1`` of the full set, and
-        ``nu_lower[0]`` the bound ``θ_b[0] ≥ intercept_lower``), so they need
-        no transformation.  A row that ``cm`` dropped as constant (ADR 0010,
-        Decision 7) keeps its bound, which the pins imply; the caller maps
-        bound multipliers only onto the rows that remain.
+        ``nu_lower[0]`` the bound ``θ_b[0] ≥ intercept_lower``; on a boxed
+        pin ``nu_lower[i] − nu_upper[i]`` is the force of its equality row),
+        so they need no transformation.  A row that ``cm`` dropped as
+        constant (ADR 0010, Decision 7) keeps its bound, which the pins
+        imply; the caller maps bound multipliers only onto the rows that
+        remain.
     reevaluate : Callable
         ``(θ, result) ↦ AugLagResult``: ``result``'s diagnostics recomputed
         at a new θ in the same increment coordinates
@@ -3931,6 +4157,15 @@ def _increment_auglag(
     in ``g_i`` against a quadratic penalty.  ``T`` is unit lower-triangular
     on the ``θ_b`` block, so the reparametrisation is exact and the fitted
     model is unchanged.
+
+    A pin held only by its PHR equality row has the same flaw. Where the
+    pins make every scaled support row constant (ADR 0010, Decision 7), as
+    when θ_b[0] = a < 0, β and γ are fixed or forced (Decision 12), no
+    support row is left to penalise, and a pinned γ that drifts in the inner
+    solve sends ``a·f_i`` to −∞ exponentially, against a penalty quadratic
+    in the drift. Boxing the pinned identity coordinates at their values
+    keeps every inner iterate on the pins, so the subproblem is the bounded
+    one over the free coordinates.
     """
     if support_nl is not None and np.isfinite(intercept_lower):
         raise ValueError(
@@ -3946,7 +4181,11 @@ def _increment_auglag(
     lb = np.full(total_params, -np.inf)
     lb[0] = intercept_lower
     lb[1:n_params] = 0.0
-    box = (lb, np.full(total_params, np.inf))
+    ub = np.full(total_params, np.inf)
+    for i, value in (pinned or {}).items():
+        if i == 0 or i >= n_params:
+            lb[i] = ub[i] = value
+    box = (lb, ub)
     A_d = cm.A_ineq @ T_inv
     C_d = cm.C_eq @ T_inv
 
@@ -4190,6 +4429,7 @@ def _optimize_auglag(
             total_params,
             auglag_opts,
             intercept_lower=intercept_lower,
+            pinned=pins,
         )
 
     # Active-set polish (ADR 0008) on the θ-coordinate problem: every row,
@@ -4243,6 +4483,22 @@ def _optimize_auglag(
             mu[support_row] += res.nu_lower[0]
         return mu
 
+    def eq_multipliers(res: AugLagResult) -> NDArray[np.float64]:
+        if not use_increment_coords:
+            return res.lambda_eq
+        # A pin on an identity coordinate is boxed (_increment_auglag): its
+        # equality row e_iᵀθ = c never goes infeasible, and its force is the
+        # bound multiplier ν_lo[i] − ν_up[i]. The row is the first e_i of C_eq.
+        lam = res.lambda_eq.copy()
+        for i in pins:
+            if i == 0 or i >= n_params:
+                e_i = np.zeros(total_params, dtype=np.float64)
+                e_i[i] = 1.0
+                rows = np.flatnonzero(np.all(cm.C_eq == e_i, axis=1))
+                if rows.size:
+                    lam[rows[0]] += res.nu_lower[i] - res.nu_upper[i]
+        return lam
+
     mu_ineq = row_multipliers(best_auglag_result)
     final_theta = best_auglag_result.theta
 
@@ -4267,7 +4523,7 @@ def _optimize_auglag(
         kkt_residual=best_auglag_result.kkt_residual,
         rho_final=best_auglag_result.rho_final,
         mu_ineq=mu_ineq * obj_scale,
-        lambda_eq=best_auglag_result.lambda_eq * obj_scale,
+        lambda_eq=eq_multipliers(best_auglag_result) * obj_scale,
         constraint_A_ineq=a_ineq_report,
         constraint_C_eq=c_eq,
     )

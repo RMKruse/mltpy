@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **Scaled exponential support rows bound the feasible range and force β
+  and γ** (ADR 0010, Decision 12). The support rows of a scaled
+  exponential fit with a shift block or an offset,
+  `θ0·exp(0.5·x_s·γ) + x_d·β ≥ −offset`, are nonlinear, so they gave no
+  feasible-range end and forced no coefficient. For θ0 ≤ 0, `e^u ≥ 1 + u`
+  turns them into linear rows in (θ0, β, θ0·γ), whose LP ranges enclose
+  the true ones; with every γ fixed the rows are exactly linear. On the
+  #240 scaled vertex (n = 1000, order 6, offset 0.2) θ0's profile interval,
+  `nan` on both sides on every solver before, is now [−0.2, −0.1980590]
+  on all three, agreeing to 4e-13, with the likelihood ratio χ²₁ at its
+  upper end; every other interval is unchanged. `fixed_params={0: -0.2}`
+  there forces β = 0 and γ = 0, and the fit, `inconclusive` on every
+  solver before, is verified and matches R's `mlt(fixed=)` fit. Where the
+  relaxation is slack, a range end lies beyond the true floor, and a
+  profile there bisects inward or gives `nan`, never a wrong endpoint.
+  auglag's scaled increment-coordinate solve now boxes every pinned θ0, β
+  and γ at its value: with all three pinned the support rows are constant
+  and dropped, γ was held only by a penalty row along which the
+  likelihood grows exponentially, and auglag raised "no usable candidate".
+  A row that only a forced pin makes constant, scaled ones included, is
+  checked at the gate's normalised tolerance 1e-8. Fits without scaled
+  support rows, and scaled fits without pins, are unchanged bit for bit.
+  (#272)
+
 - **Laplace points near the kink are unverified, not rejected** (ADR 0017,
   Decision 6). A feasible point whose smooth first-order gates fail at every
   activity threshold, with a movable, positive-weight exact Laplace row at

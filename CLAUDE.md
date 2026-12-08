@@ -199,22 +199,26 @@ __init__.py     sole public surface
   seeded with `1e-4·max(1, |θ̂_j|)` and nothing warns (Decisions 11–12).
 - **Fixed coefficients** (set by `lower`, `upper` or `fixed_params`, plus
   any basis coefficient squeezed between two equal ones, Decision 9, plus,
-  on a fit with linear exponential support rows and a pin, any basis or β
-  coefficient whose feasible range is at most `1e-8·max(1, |c|)` wide,
-  Decision 10; `optimizer._parameter_pins` is the single source and takes
-  the linear rows) are not estimated (ADR 0010). The range comes from two
-  HiGHS LPs per coefficient over monotonicity, the linear support rows and
-  the pins; a forced basis coefficient takes its right fixed neighbour's
-  value, a forced β the range midpoint, and a row only a forced pin makes
-  constant is checked at the gate's normalised tolerance 1e-8, not exactly.
-  γ is never forced. `vcov()` is `P (Pᵀ H P)⁻¹ Pᵀ` over the free
-  coordinates in
+  on a fit with exponential support rows and a pin, any coefficient whose
+  feasible range is at most `1e-8·max(1, |c|)` wide, Decisions 10 and 12;
+  `optimizer._parameter_pins` is the single source and takes
+  `_range_rows`) are not estimated (ADR 0010). The range comes from
+  HiGHS LPs per coefficient over monotonicity, the support rows and the
+  pins; scaled support rows enter through their tangent relaxation in
+  (θ0, β, δ = θ0·γ_R), whose ends are valid but may be slack. A forced
+  basis coefficient takes its right fixed neighbour's value, a forced β the
+  range midpoint, and a forced γ (only on scaled rows with θ0 fixed below 0;
+  a pass that forces θ0 runs once more) `d/a`. A row, linear or scaled,
+  that only a forced pin makes constant is checked at the gate's normalised
+  tolerance 1e-8, not exactly. auglag's scaled increment solve boxes every
+  pinned θ0, β and γ at its value. `vcov()` is `P (Pᵀ H P)⁻¹ Pᵀ` over the
+  free coordinates in
   every `regularize` mode, with exactly zero fixed rows and columns and the
   `(p+q, p+q)` shape kept; `confint()` gives `[nan, nan]` on a fixed row for
   both types, with no refit and no warning; a profile refit keeps every
   fixed coefficient, and the bracket of a free coefficient stops at an end
-  `c` of its range (its nearest fixed basis neighbour; on fits with linear
-  support rows its LP feasible range, Decision 11), which is the endpoint
+  `c` of its range (its nearest fixed basis neighbour; on fits with
+  support rows its LP feasible range, Decisions 11–12), which is the endpoint
   when the likelihood ratio at `c` is below χ²₁. θ̂_j past an end by at most
   `1e-8·max(1, |c|)` starts the search from it, a zero SE on an end seeds
   the far side with `1e-4·max(1, |θ̂_j|)`, and a failed refit at an end makes

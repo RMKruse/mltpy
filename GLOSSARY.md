@@ -188,10 +188,11 @@ _Avoid_: Clarke certificate, nonsmooth certificate
 
 **Fixed coefficient**:
 A coefficient whose value the user sets before fitting, through `lower`, `upper`
-or `fixed_params`, or one whose feasible range those pins and the linear
+or `fixed_params`, or one whose feasible range those pins and the
 constraint rows shrink to a single point, which no data can move: squeezed by
-monotonicity between two equal pins, or forced onto the exponential support
-floor by a pin. It is not
+monotonicity between two equal pins, or forced by a pin onto the exponential
+support floor, or onto the one shift or scaling value the floor leaves. It is
+not
 estimated: it has no sampling variance, adds no degree of freedom and gets no
 confidence interval. It is distinct from a coefficient held on its boundary by
 an active monotonicity row, which is still estimated, and from the value a
@@ -201,8 +202,10 @@ _Avoid_: Bound, constrained coefficient, forced coefficient
 **Feasible range**:
 The interval of values one coefficient can take on the feasible set, given the
 fixed coefficients. Its ends come from pins, monotonicity and the exponential
-support floor. A profile interval never leaves it. A coefficient on an end of
-its feasible range is still estimated unless the range is a single point.
+support floor. Under a scaling term the floor is nonlinear, and the library
+knows only ends that enclose the range, which may lie beyond it. A profile
+interval never leaves it. A coefficient on an end of its feasible range is
+still estimated unless the range is a single point.
 _Avoid_: Profile bound, parameter bounds
 
 **Refused covariance**:

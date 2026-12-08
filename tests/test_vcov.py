@@ -1769,18 +1769,19 @@ class TestProfileWhereVcovIsRefusedOrRidged:
         np.testing.assert_allclose(ci[0, 0], -0.2, rtol=0, atol=1e-12)
         assert np.all(ci[1:, 0] < 0.0) and np.all(0.0 < ci[1:, 1])
 
-    def test_refused_vertex_theta0_is_still_an_inner_fit_failure(self) -> None:
-        """The scaled support rows are nonlinear, so ADR 0010 Decisions 10–11
-        give θ₀ no feasible-range end: the first lower point, −0.2003, lies
-        past the floor, and an explicit ``parm`` raises there (#266's
-        acceptance criterion was amended for this; whether those rows
-        should get an end is a separate decision)."""
+    def test_refused_vertex_theta0_ends_at_the_floor(self) -> None:
+        """Until #272 the nonlinear scaled support rows gave θ₀ no
+        feasible-range end: the first lower point, −0.2003, lay past the
+        floor, and an explicit ``parm`` raised there. Their tangent
+        relaxation (ADR 0010, Decision 12) gives the exact floor −0.2, so
+        θ₀'s interval is finite and starts there, with ``vcov()`` still
+        refused."""
         model = _exp_vertex_fit("slsqp", scaled=True)
-        assert model._profile_bounds(0) == (None, None)
-        with pytest.raises(
-            RuntimeError, match="inner-fit failure for parameter 0 on the lower side"
-        ):
-            model.confint(type="profile", parm=[0])
+        assert model._profile_bounds(0) == (-0.2, None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            ci = model.confint(type="profile", parm=[0])
+        assert ci[0, 0] == -0.2 and np.isfinite(ci[0, 1])
 
     def test_unverified_fit_warns_once_and_is_not_refused(self) -> None:
         model = _unverified_copy(_exp_vertex_fit("slsqp", scaled=True))

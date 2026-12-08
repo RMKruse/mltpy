@@ -1010,6 +1010,60 @@ class TestForcedRows:
             build_constraint_matrices(4, fixed={1: 0.0}, forced=forced)
 
 
+def _forced_scaled_kwargs(beta: float, gamma: float) -> dict[str, Any]:
+    """Scaled rows −0.2·exp(±0.5·γ) ± β + 0.2 ≥ 0 with θ0 = −0.2, which
+    force β = γ = 0 (ADR 0010 Decision 12); ``beta`` and ``gamma`` are the
+    values they are pinned to."""
+    return dict(
+        total_params=5,
+        nonneg_lower=True,
+        X=np.array([[1.0], [-1.0]]),
+        offset=np.full(2, 0.2),
+        q_s=1,
+        X_scale=np.array([[1.0], [-1.0]]),
+        fixed={0: -0.2, 3: beta, 4: gamma},
+    )
+
+
+class TestForcedScaledRows:
+    """A scaled support row made constant by a forced coefficient holds up
+    to the gate's tolerance, normalised by max(1, |offsetᵢ|, ‖∇gᵢ‖₁)
+    (issue #272); without ``forced`` the check stays exact."""
+
+    @pytest.mark.parametrize(
+        ("beta", "gamma", "forced"),
+        [
+            (1e-12, 0.0, [3]),
+            (-1e-12, 0.0, [3]),
+            (0.0, 1e-12, [4]),
+            (0.0, -1e-12, [4]),
+            # θ0 forced: every row has a non-zero on it.
+            (1e-12, 0.0, [0]),
+        ],
+    )
+    def test_forced_row_within_tolerance_is_dropped(self, beta, gamma, forced):
+        kwargs = _forced_scaled_kwargs(beta, gamma)
+        with pytest.raises(ConstantRowError, match="exponential support row"):
+            build_constraint_matrices(3, **kwargs)
+        cm = build_constraint_matrices(3, forced=forced, **kwargs)
+        assert cm.nonlinear_ineq is None
+
+    @pytest.mark.parametrize("beta", [1e-7, -1e-7])
+    def test_forced_row_beyond_tolerance_raises(self, beta):
+        """‖∇gᵢ‖₁ = 1 + 1 + 0.1 = 2.1: a violation of 1e-7 is 4.8e-8."""
+        with pytest.raises(ConstantRowError, match="exponential support row"):
+            build_constraint_matrices(3, forced=[3], **_forced_scaled_kwargs(beta, 0.0))
+
+    def test_gamma_forced_does_not_relax_rows_without_x_s(self):
+        """A row with x_s,i = 0 has no non-zero on γ; it stays exact."""
+        kwargs = _forced_scaled_kwargs(0.0, 0.0)
+        kwargs.update(
+            X_scale=np.array([[1.0], [0.0]]), fixed={0: -0.2 - 1e-12, 3: 0.0, 4: 0.0}
+        )
+        with pytest.raises(ConstantRowError, match="exponential support row 1"):
+            build_constraint_matrices(3, forced=[4], **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Property-based tests
 # ---------------------------------------------------------------------------

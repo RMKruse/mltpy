@@ -1591,3 +1591,584 @@ class TestForcedCoefficient:
         np.testing.assert_allclose(
             forced.log_likelihood, written.log_likelihood, rtol=1e-9, atol=1e-10
         )
+
+
+# ---------------------------------------------------------------------------
+# Scaled support rows (issue #272, ADR 0010 Decision 12)
+# ---------------------------------------------------------------------------
+# The scaled rows θ0·fᵢ + x_d,i·β ≥ −offsetᵢ, fᵢ = exp(0.5·x_s,i·γ), are
+# nonlinear. For θ0 ≤ 0, e^u ≥ 1 + u gives the relaxed linear rows
+# κᵢθ0 + 0.5κᵢx_s,i,R·δ + x_d,i·β ≥ −offsetᵢ, θ0 ≤ 0, with δ = θ0·γ_R free,
+# whose ranges enclose the true ones. With every γ fixed the rows are exactly
+# linear (Decision 10 as written).
+
+# The hull design: 0 lies in the interior of the convex hull of the rows
+# (x_d,i, x_s,i), so the relaxed floor is exactly −offset.
+_HULL_X = np.array([[1.0], [-1.0], [0.0], [0.0]])
+_HULL_XS = np.array([[0.0], [0.0], [1.0], [-1.0]])
+
+
+def _scaled_rows(
+    n_params: int,
+    X: np.ndarray | None,
+    X_scale: np.ndarray,
+    offset: np.ndarray,
+) -> Any:
+    total = n_params + (0 if X is None else X.shape[1]) + X_scale.shape[1]
+    rows = optimizer_module._range_rows(
+        n_params,
+        total,
+        nonneg_lower=True,
+        X=X,
+        offset=offset,
+        q_s=X_scale.shape[1],
+        X_scale=X_scale,
+    )
+    assert isinstance(rows, optimizer_module._ScaledRows)
+    return rows
+
+
+def _hull_rows(offset: float = 0.2) -> Any:
+    return _scaled_rows(3, _HULL_X, _HULL_XS, np.full(4, offset))
+
+
+def _true_floor(X: np.ndarray, X_scale: np.ndarray, offset: np.ndarray) -> float:
+    """min θ0 over the exact scaled rows, for a floor below 0 (test-only).
+
+    For θ0 = −t < 0 the rows read ``t·exp(0.5·x_s,i·γ) ≤ offsetᵢ + x_d,i·β``,
+    i.e. ``log t + 0.5·x_s,i·γ − log(offsetᵢ + x_d,i·β) ≤ 0``: a convex
+    programme in (log t, β, γ). Its maximum s* gives the floor ``−exp(s*)``.
+
+    SLSQP's point is accepted only with a KKT certificate, which proves
+    global optimality for a convex programme: on the rows active to 1e-7,
+    multipliers λ ≥ 0 (NNLS) with Σλᵢ = 1, Σλᵢ·x_d,i/(offsetᵢ + x_d,i·β) = 0
+    and Σλᵢ·x_s,i = 0, to 1e-8.
+    """
+    from scipy.optimize import minimize, nnls
+
+    q_d = X.shape[1]
+
+    def rows(z: np.ndarray) -> np.ndarray:
+        s, beta, gamma = z[0], z[1 : 1 + q_d], z[1 + q_d :]
+        arg = offset + X @ beta
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.log(arg) - 0.5 * (X_scale @ gamma) - s
+
+    def jac(z: np.ndarray) -> np.ndarray:
+        arg = offset + X @ z[1 : 1 + q_d]
+        return np.column_stack(
+            [-np.ones(len(offset)), X / arg[:, None], -0.5 * X_scale]
+        )
+
+    z0 = np.zeros(1 + q_d + X_scale.shape[1])
+    z0[0] = float(np.log(offset.min())) - 1.0
+    res = minimize(
+        lambda z: -z[0],
+        z0,
+        jac=lambda z: -np.eye(z.size)[0],
+        constraints=[{"type": "ineq", "fun": rows, "jac": jac}],
+        method="SLSQP",
+        options={"ftol": 1e-15, "maxiter": 2000},
+    )
+    values = rows(res.x)
+    assert np.all(values >= -1e-10)
+    active = values <= 1e-7
+    # KKT of max s: e_s = Σ λᵢ·(−∇cᵢ), i.e. M λ = e_s with M's columns
+    # (1, x_d,i/argᵢ, 0.5·x_s,i).
+    M = -jac(res.x)[active].T
+    target = np.zeros(M.shape[0])
+    target[0] = 1.0
+    _, residual = nnls(M, target)
+    assert residual <= 1e-8, (res.message, residual)
+    return -float(np.exp(res.x[0]))
+
+
+class TestRangeRows:
+    def test_scaled_block_gives_scaled_rows(self):
+        rows = _hull_rows()
+        np.testing.assert_array_equal(rows.support.X, _HULL_X)
+        np.testing.assert_array_equal(rows.support.X_scale, _HULL_XS)
+        np.testing.assert_array_equal(rows.support.offset, np.full(4, 0.2))
+        A, b = rows.monotone
+        np.testing.assert_array_equal(
+            A, [[-1.0, 1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 1.0, 0.0, 0.0]]
+        )
+        np.testing.assert_array_equal(b, [0.0, 0.0])
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            dict(X=np.array([[1.0], [-2.0]]), offset=np.array([0.5, 0.0])),
+            dict(X=None, offset=None, q_s=1, X_scale=np.ones((2, 1))),
+        ],
+    )
+    def test_linear_rows_are_unchanged(self, kwargs):
+        kwargs = {"q_s": 0, "X_scale": None, **kwargs}
+        total = 3 + (0 if kwargs["X"] is None else 1) + kwargs["q_s"]
+        rows = optimizer_module._range_rows(3, total, nonneg_lower=True, **kwargs)
+        A, b = optimizer_module._linear_support_rows(
+            3, total, nonneg_lower=True, **kwargs
+        )
+        assert isinstance(rows, tuple)
+        np.testing.assert_array_equal(rows[0], A)
+        np.testing.assert_array_equal(rows[1], b)
+
+    def test_none_without_support_rows(self):
+        rows = optimizer_module._range_rows(
+            3, 3, nonneg_lower=False, X=None, offset=None, q_s=0, X_scale=None
+        )
+        assert rows is None
+
+
+class TestScaledFeasibleRanges:
+    def test_relaxed_floor_is_exact_on_the_hull(self):
+        """No pins: every basis coefficient lies in [−0.2, ∞); β and γ are
+        unknown, because θ0 can be positive."""
+        ranges = optimizer_module._feasible_ranges({}, _hull_rows(), list(range(5)))
+        for j in range(3):
+            assert ranges[j][1] == np.inf
+            np.testing.assert_allclose(ranges[j][0], -0.2, rtol=0, atol=1e-15)
+        assert ranges[3] == ranges[4] == (-np.inf, np.inf)
+
+    def test_theta0_on_the_floor_forces_beta_and_gamma(self):
+        ranges = optimizer_module._feasible_ranges(
+            {0: -0.2}, _hull_rows(), [1, 2, 3, 4]
+        )
+        np.testing.assert_allclose(ranges[1][0], -0.2, rtol=0, atol=1e-15)
+        assert ranges[1][1] == np.inf
+        for j in (3, 4):
+            np.testing.assert_allclose(ranges[j], [0.0, 0.0], rtol=0, atol=1e-15)
+
+    def test_theta0_below_zero_bounds_gamma_through_delta(self):
+        """θ0 = a = −0.1 above the floor −0.2: the rows ±β ≥ −0.1 and
+        ±δ/2 ≥ −0.1 give β ∈ [−0.1, 0.1], δ ∈ [−0.2, 0.2] and
+        γ = δ/a ∈ [−2, 2]."""
+        ranges = optimizer_module._feasible_ranges({0: -0.1}, _hull_rows(), [3, 4])
+        np.testing.assert_allclose(ranges[3], [-0.1, 0.1], rtol=1e-12)
+        np.testing.assert_allclose(ranges[4], [-2.0, 2.0], rtol=1e-12)
+
+    @pytest.mark.parametrize("a", [0.0, 0.3])
+    def test_gamma_is_unknown_unless_theta0_is_fixed_below_zero(self, a):
+        """At a = 0 the rows do not involve γ; above 0 the relaxation does
+        not apply, so β is unknown too."""
+        ranges = optimizer_module._feasible_ranges({0: a}, _hull_rows(), [1, 3, 4])
+        assert ranges[4] == (-np.inf, np.inf)
+        assert ranges[1] == (a, np.inf)
+        if a > 0.0:
+            assert ranges[3] == (-np.inf, np.inf)
+
+    def test_positive_floor_ends_at_zero(self):
+        """offset ≡ −0.2: the relaxed rows have no point with θ0 ≤ 0, so the
+        end is L₊ = 0, valid but slack (the true floor is 0.2)."""
+        rows = _scaled_rows(3, None, np.array([[1.0], [-1.0]]), np.full(2, -0.2))
+        ranges = optimizer_module._feasible_ranges({}, rows, [0, 1, 2])
+        assert ranges == dict.fromkeys(range(3), (0.0, np.inf))
+
+    def test_upper_ends_come_from_monotonicity_and_pins(self):
+        ranges = optimizer_module._feasible_ranges({2: 1.5}, _hull_rows(), [0, 1])
+        for j in (0, 1):
+            np.testing.assert_allclose(ranges[j], [-0.2, 1.5], rtol=0, atol=1e-15)
+
+    @pytest.mark.parametrize("g", [2.0 * np.log(2.0), -1.3])
+    def test_every_gamma_fixed_gives_the_exact_floor(self, g):
+        """A5 of #272: with γ fixed at g and x_d = x_s = ±1 the rows are
+        κ±·θ0 ± β ≥ −0.2, κ± = exp(±g/2); their sum gives the exact floor
+        −0.4/(κ₊ + κ₋) = −0.2/cosh(g/2)."""
+        s = np.array([[1.0], [-1.0]])
+        rows = _scaled_rows(3, s, s, np.full(2, 0.2))
+        lo, hi = optimizer_module._feasible_ranges({4: g}, rows, [0])[0]
+        np.testing.assert_allclose(lo, -0.2 / np.cosh(g / 2.0), rtol=1e-12)
+        assert hi == np.inf
+
+    @pytest.mark.parametrize("pins", [{1: -1.0}, {0: -1.0}])
+    def test_infeasible_pins_give_unknown_lower_ends(self, pins):
+        """Below the floor −0.2 no point is feasible: every lower end, and
+        β's and γ's ranges, are unknown. Basis upper ends still come from
+        monotonicity and the pins."""
+        free = [j for j in range(5) if j not in pins]
+        ranges = optimizer_module._feasible_ranges(pins, _hull_rows(), free)
+        for j in free:
+            assert ranges[j][0] == -np.inf
+            if j >= 3:
+                assert ranges[j][1] == np.inf
+
+
+class TestScaledForcedPins:
+    def test_theta0_pin_on_the_floor_forces_beta_and_gamma(self):
+        config = OptimizerConfig(fixed_params={0: -0.2})
+        pins = optimizer_module._parameter_pins(config, 3, _hull_rows())
+        assert pins == {0: -0.2, 3: 0.0, 4: 0.0}
+        assert all(isinstance(v, float) for v in pins.values())
+        assert not np.signbit(pins[4])  # d/a with d = 0 is +0.0
+
+    def test_forced_theta0_runs_a_second_pass(self):
+        """θ1 pinned at −0.2 forces θ0 = −0.2 against the relaxed floor; only
+        with θ0 pinned does γ get a range, so a second LP pass forces it."""
+        config = OptimizerConfig(fixed_params={1: -0.2})
+        pins = optimizer_module._parameter_pins(config, 3, _hull_rows())
+        assert pins == {0: -0.2, 1: -0.2, 3: 0.0, 4: 0.0}
+
+    def test_beta_forced_off_zero_with_gamma_fixed(self):
+        """A5 of #272: γ fixed at 2·ln 2 and θ0 pinned on the exact floor
+        −0.16 force β = 0.2·tanh(ln 2) = 0.12, the LP midpoint."""
+        s = np.array([[1.0], [-1.0]])
+        rows = _scaled_rows(3, s, s, np.full(2, 0.2))
+        g = 2.0 * np.log(2.0)
+        config = OptimizerConfig(fixed_params={0: -0.2 / np.cosh(g / 2.0), 4: g})
+        pins = optimizer_module._parameter_pins(config, 3, rows)
+        assert pins.keys() == {0, 3, 4}
+        np.testing.assert_allclose(pins[3], 0.2 * np.tanh(g / 2.0), rtol=1e-9)
+
+    def test_theta0_above_the_floor_forces_nothing(self):
+        config = OptimizerConfig(fixed_params={0: -0.1})
+        pins = optimizer_module._parameter_pins(config, 3, _hull_rows())
+        assert pins == {0: -0.1}
+
+    def test_no_lp_without_a_pin(self, monkeypatch):
+        def fail(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("the LP ran without a pin")
+
+        monkeypatch.setattr(optimizer_module, "linprog", fail)
+        assert (
+            optimizer_module._parameter_pins(OptimizerConfig(), 3, _hull_rows()) == {}
+        )
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_relaxed_floor_is_below_the_true_floor(seed):
+    """A6 of #272: on random designs the relaxed floor is at most the
+    convex-programme floor, and at most θ0 at every sampled feasible point."""
+    rng = np.random.default_rng(27200 + seed)
+    n = 25
+    X = rng.normal(size=(n, int(rng.integers(1, 3))))
+    X_scale = rng.normal(size=(n, int(rng.integers(1, 3))))
+    offset = 0.2 * np.exp(rng.normal(scale=0.5, size=n))
+    rows = _scaled_rows(4, X, X_scale, offset)
+    relaxed = optimizer_module._feasible_ranges({}, rows, [0])[0][0]
+    assert relaxed <= _true_floor(X, X_scale, offset) + 1e-9
+    for _ in range(200):
+        beta = rng.normal(scale=0.3, size=X.shape[1])
+        gamma = rng.normal(scale=1.0, size=X_scale.shape[1])
+        f = np.exp(0.5 * (X_scale @ gamma))
+        # The smallest feasible θ0 at (β, γ), whatever its sign.
+        theta0 = float(np.max((-offset - X @ beta) / f))
+        assert relaxed <= theta0 + 1e-12
+
+
+# The #240 scaled exponential vertex: n = 1000, order 6, offset 0.2, two
+# shift covariates and one scale covariate, all of both signs. Its MLE has
+# θ̂0 = −0.2 and β̂ = γ̂ = 0.
+
+
+def _forced_scaled_ref_path(name: str) -> pathlib.Path:
+    path = REF_DIR / f"forced_scaled_coef_{name}.txt"
+    if not path.exists():
+        pytest.skip(f"{path.name} missing; run reference/generate_reference.R")
+    return path
+
+
+@functools.cache
+def _load_forced_scaled_writer() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "write_forced_scaled_coef_data", REF_DIR / "write_forced_scaled_coef_data.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@functools.cache
+def _scaled_vertex(solver: str, pinned: bool) -> MLT:
+    """The #240 scaled vertex, optionally with θ0 pinned at the floor; must
+    not be mutated."""
+    y, X, X_scale = _load_forced_scaled_writer().draw()
+    model = MLT(
+        order=6,
+        support=(0.0, float(y.max()) * 1.01),
+        base_distribution="exponential",
+        scaling=X_scale,
+        optimizer_config=OptimizerConfig(
+            solver=solver,
+            fixed_params={0: -0.2} if pinned else None,
+            random_state=0,
+        ),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return model.fit(y, X, offset=np.full(y.size, 0.2))
+
+
+class TestScaledForcedCoefficient:
+    def test_data_matches_the_writer(self):
+        y = np.loadtxt(_forced_scaled_ref_path("y"))
+        np.testing.assert_array_equal(y, _load_forced_scaled_writer().draw()[0])
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_floor_pin_forces_beta_and_gamma(self, solver):
+        """A2 of #272. Before, γ was never forced and the scaled rows gave
+        no range, so only the user's pin was fixed."""
+        m = _scaled_vertex(solver, pinned=True)
+        assert m.result_.verification["verdict"] == "verified"
+        np.testing.assert_array_equal(m._fixed_idx_, [0, 7, 8, 9])
+        assert np.all(m.theta_[7:] == 0.0)
+        assert m.n_free_params_ == 6
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_matches_R(self, solver):
+        """R's ``mlt(fixed=)`` with no covariates, offset 0.2 and
+        Bs1(y) = −0.2, polished on its active set in R.
+
+        The top coefficient θ6 is barely identified on this design: slsqp
+        stops with θ6 1.4e-6 (relative) from R at a log-likelihood 4e-11
+        lower, well inside the gate's stationarity tolerance, and returns
+        the same point on the no-covariate fit. So slsqp's θ is compared at
+        rtol 1e-5 (decided with RMKruse in #272); ℓ, df and AIC, and the
+        other solvers' θ, at the usual 1e-6."""
+        ll_r, df_r, aic_r = np.loadtxt(_forced_scaled_ref_path("loglik"))
+        theta_r = np.loadtxt(_forced_scaled_ref_path("theta"))
+        m = _scaled_vertex(solver, pinned=True)
+        np.testing.assert_allclose(
+            m.result_.log_likelihood, ll_r, rtol=1e-6, atol=1e-10
+        )
+        assert m.n_free_params_ == df_r == 6
+        np.testing.assert_allclose(m.aic(), aic_r, rtol=1e-6, atol=1e-10)
+        rtol = 1e-5 if solver == "slsqp" else 1e-6
+        np.testing.assert_allclose(m.theta_[:7], theta_r, rtol=rtol, atol=1e-10)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_user_config_keeps_what_the_user_wrote(self, solver):
+        config = _scaled_vertex(solver, pinned=True).optimizer_config
+        assert config.fixed_params == {0: -0.2}
+
+    def test_auglag_boxed_pins_carry_their_multipliers(self):
+        """The boxed pins' force is their bound multiplier, reported on
+        their equality rows: ∇NLL = Aᵀμ + Cᵀλ to auglag's KKT tolerance,
+        with a non-zero λ on θ0's pin row."""
+        m = _scaled_vertex("auglag", pinned=True)
+        res = m.result_
+        y, X, X_scale = _load_forced_scaled_writer().draw()
+        out = negative_log_likelihood(
+            m.theta_,
+            m.basis,
+            y,
+            X,
+            gradient=True,
+            base_distribution="exponential",
+            offset=np.full(y.size, 0.2),
+            scaling=X_scale,
+        )
+        assert isinstance(out, tuple)
+        grad = out[1]
+        assert res.constraint_C_eq is not None and res.lambda_eq is not None
+        pin_rows = [
+            int(np.flatnonzero(res.constraint_C_eq[:, i])[0]) for i in (0, 7, 8, 9)
+        ]
+        assert abs(res.lambda_eq[pin_rows[0]]) > 1.0
+        fitted = res.constraint_A_ineq.T @ res.mu_ineq
+        fitted = fitted + res.constraint_C_eq.T @ res.lambda_eq
+        scale = max(1.0, float(np.max(np.abs(grad))))
+        np.testing.assert_allclose(grad, fitted, atol=1e-4 * scale)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_equals_the_written_out_fit(self, solver):
+        """With θ0, β and γ all pinned every scaled support row is constant
+        and dropped. Before #272 auglag then held γ only by a PHR equality
+        row, along which the NLL falls exponentially, and raised "no usable
+        candidate"; its increment solve now boxes the pinned coordinates."""
+        y, X, X_scale = _load_forced_scaled_writer().draw()
+        written = optimize(
+            _scaled_vertex(solver, pinned=True).basis,
+            y,
+            X=X,
+            scaling=X_scale,
+            config=OptimizerConfig(
+                solver=solver,
+                random_state=0,
+                fixed_params={0: -0.2, 7: 0.0, 8: 0.0, 9: 0.0},
+            ),
+            base_distribution="exponential",
+            offset=np.full(y.size, 0.2),
+        )
+        assert written.verification["verdict"] == "verified"
+        np.testing.assert_allclose(
+            written.theta,
+            _scaled_vertex(solver, pinned=True).theta_,
+            rtol=1e-12,
+            atol=0,
+        )
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_exact_floor_pin_with_gamma_fixed_forces_beta(self, solver):
+        """A5 of #272: γ fixed at 2·ln 2 makes the rows exactly linear, the
+        floor is −0.2/cosh(ln 2) = −0.16, and a pin there forces β = 0.12;
+        the refit verifies and equals the written-out fit."""
+        rng = np.random.default_rng(2725)
+        n = 80
+        s = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)[:, None]
+        y = rng.exponential(size=n) + 0.05
+        g = 2.0 * np.log(2.0)
+        floor = -0.2 / np.cosh(g / 2.0)
+        basis = BernsteinBasis(order=3, support=(0.0, float(y.max() + 0.1)))
+        forced, written = (
+            optimize(
+                basis,
+                y,
+                X=s,
+                scaling=s,
+                config=OptimizerConfig(
+                    solver=solver, random_state=0, fixed_params=pins
+                ),
+                base_distribution="exponential",
+                offset=np.full(n, 0.2),
+            )
+            for pins in ({0: floor, 5: g}, {0: floor, 4: 0.12, 5: g})
+        )
+        assert forced.verification["verdict"] == "verified"
+        np.testing.assert_allclose(forced.theta[4], 0.12, rtol=1e-9)
+        np.testing.assert_allclose(
+            forced.log_likelihood, written.log_likelihood, rtol=1e-9, atol=1e-10
+        )
+
+
+@functools.cache
+def _vertex_theta0_profile(solver: str) -> tuple[float, float, int]:
+    """θ0's profile interval at the scaled vertex and its warning count."""
+    model = _scaled_vertex(solver, pinned=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ci = model.confint(level=0.95, type="profile", parm=[0])
+    return float(ci[0, 0]), float(ci[0, 1]), len(caught)
+
+
+class TestScaledVertexProfile:
+    """A1 of #272: θ0's profile at the #240 scaled vertex. Before #272 it
+    was ``nan`` on both sides on every solver. The run over every
+    coefficient is ``research/scaled-support-range/vertex_profile.py``."""
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_range_end_is_the_floor(self, solver):
+        m = _scaled_vertex(solver, pinned=False)
+        assert m._profile_bounds(0) == (-0.2, None)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_theta0_interval_is_finite_from_the_floor(self, solver):
+        lo, hi, n_warnings = _vertex_theta0_profile(solver)
+        assert lo == -0.2
+        assert np.isfinite(hi) and hi > -0.2
+        assert n_warnings == 0
+
+    def test_upper_ends_agree_across_solvers(self):
+        his = [_vertex_theta0_profile(s)[1] for s in SOLVERS]
+        np.testing.assert_allclose(his[1:], his[0], rtol=0, atol=1e-6)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_upper_end_is_the_likelihood_ratio_root(self, solver):
+        """The oracle's likelihood ratio at the upper end, refitted with θ0
+        pinned there, is χ²₁ up to brentq's xtol 1e-6 on θ0, which moves it
+        by about |∂LR/∂θ0|·1e-6 ≈ 2W·1e-6 = 2e-3."""
+        import _likelihood_oracle as O
+
+        m = _scaled_vertex(solver, pinned=False)
+        hi = _vertex_theta0_profile(solver)[1]
+        y, X, X_scale = _load_forced_scaled_writer().draw()
+        offset = np.full(y.size, 0.2)
+        refit = optimize(
+            m.basis,
+            y,
+            X=X,
+            scaling=X_scale,
+            config=OptimizerConfig(solver=solver, random_state=0, fixed_params={0: hi}),
+            base_distribution="exponential",
+            offset=offset,
+        )
+        assert refit.verification["verdict"] == "verified"
+        design = O.Design(
+            "exponential",
+            6,
+            (0.0, float(y.max()) * 1.01),
+            y,
+            y,
+            y,
+            X=X,
+            Xs=X_scale,
+            offset=offset,
+        )
+        nll_hat = float(O.mean_nll(design, m.theta_))
+        lr = 2.0 * design.W * (float(O.mean_nll(design, refit.theta)) - nll_hat)
+        np.testing.assert_allclose(lr, chi2.ppf(0.95, df=1), rtol=0, atol=4e-3)
+
+
+@functools.cache
+def _scaled_profile_witness(solver: str, offset_rule: str) -> tuple[MLT, Any]:
+    """A3/A4 witnesses of #272; must not be mutated.
+
+    ``"slack"``: one shift and one scale covariate, offsetᵢ = 0.2·exp(x_s,i)
+    and Y | x ~ Exp(rate exp(x_s)), i.e. h(y|x) = y·exp(x_s): θ0 = −0.2,
+    γ = 2, β = 0, where every support row is active. The relaxation is
+    slack there, since e^u > 1 + u off u = 0. ``"positive"``: the scale
+    covariate alone and offset ≡ −0.2.
+    """
+    rng = np.random.default_rng(2723)
+    n = 150
+    x = rng.normal(size=(n, 1))
+    xs = rng.normal(size=(n, 1))
+    if offset_rule == "slack":
+        y = rng.exponential(size=n) * np.exp(-xs[:, 0])
+        offset, X = 0.2 * np.exp(xs[:, 0]), x
+    else:
+        y = rng.exponential(scale=np.exp(-0.3 * x[:, 0]))
+        offset, X = np.full(n, -0.2), None
+    model = MLT(
+        order=4,
+        support=(0.0, float(y.max()) * 1.01),
+        base_distribution="exponential",
+        scaling=xs,
+        optimizer_config=OptimizerConfig(solver=solver, random_state=0),
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        model.fit(y, X, offset=offset)
+    return model, (X, xs, offset)
+
+
+def _profile_endpoints_from_verified_refits(
+    model: MLT, parm: tuple[int, ...] = (0, 1)
+) -> np.ndarray:
+    """Profile ``parm`` as ``confint()`` without ``parm`` does (an
+    inner-fit failure is ``nan``), then refit at every finite endpoint:
+    ``_profile_loglik_at`` raises unless the refit is verified."""
+    idx = np.array(parm)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ci = model._confint_profile(level=0.95, idx=idx, strict=False)
+        for row, col in zip(*np.nonzero(np.isfinite(ci)), strict=True):
+            model._profile_loglik_at(int(idx[row]), float(ci[row, col]))
+    return ci
+
+
+class TestScaledProfileWitnesses:
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_slack_floor_endpoints_lie_in_the_true_range(self, solver):
+        """A3: offsetᵢ = 0.2·exp(x_s,i) makes the relaxation slack. Every
+        finite endpoint of a basis coefficient lies above the true floor
+        (the convex programme) and comes from a verified refit; ``nan`` is
+        allowed."""
+        model, (X, xs, offset) = _scaled_profile_witness(solver, "slack")
+        assert model.result_.verification["verdict"] == "verified"
+        floor = _true_floor(X, xs, offset)
+        lo_end, _ = model._profile_bounds(0)
+        # The relaxed end −0.200155 lies below the true floor −0.2: slack.
+        assert lo_end is not None and lo_end < floor - 1e-5
+        ci = _profile_endpoints_from_verified_refits(model)
+        assert np.all(ci[np.isfinite(ci)] >= floor - 1e-8)
+
+    @pytest.mark.parametrize("solver", SOLVERS)
+    def test_positive_floor_end_is_zero(self, solver):
+        """A4: offset ≡ −0.2 puts the true floor at 0.2 (at γ = 0, since
+        x_s has both signs); θ0's range end is the valid, slack 0."""
+        model, _ = _scaled_profile_witness(solver, "positive")
+        assert model.result_.verification["verdict"] == "verified"
+        assert model._profile_bounds(0) == (0.0, None)
+        ci = _profile_endpoints_from_verified_refits(model, (0,))
+        assert np.all(ci[np.isfinite(ci)] >= 0.2 - 1e-8)
