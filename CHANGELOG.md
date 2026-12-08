@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **Laplace kink fits are polished onto the kink** (ADR 0008, amendment of
+  2026-12-08). On a Laplace fit with a positive-weight exact row, every
+  usable attempt of every solver is polished with kink rows held at
+  `h = 0`. These are the movable, positive-weight exact rows: the
+  `|h|` kinks where most such fits stop short. On SLSQP and trust-constr
+  the polish runs after the SLSQP refinement. The polish works on the
+  smooth part of the likelihood, and each kink row's multiplier is boxed
+  by its weight. A converged polish competes with the attempt's point under
+  the restart ranking. Where the plain polish would not run, it is offered
+  only if it holds a kink row. On a fresh pre-registered holdout (118
+  designs × 3 solvers), returns more than 1e-9 above the best fall from 98
+  to 7 on auglag, 24 to 12 on SLSQP and 88 to 48 on trust-constr. No
+  returned value rises, and no `verified` verdict moves. On the exact
+  cells, every return that lay more than 1e-9 above mlt 1.8.4 now lies at
+  or below it, except one trust-constr fit in another basin, unchanged.
+  The worst median cost ratio is 1.30. Returned values change on these
+  fits. On the convex LAD test design, every solver now returns the exact
+  MLE, an LP vertex. Returned points that the test checker's kink
+  certificate accepts rise from 15 to 105 on auglag, 74 to 103 on SLSQP
+  and 20 to 70 on trust-constr. Their library verdict stays `inconclusive`
+  (near-kink label). Censored-only Laplace fits and every other fit are
+  unchanged bit for bit (the test suite, #180's 302 shift designs and #255's
+  192 interaction configurations). (#274)
+
 - **Scaled exponential support rows bound the feasible range and force β
   and γ** (ADR 0010, Decision 12). The support rows of a scaled
   exponential fit with a shift block or an offset,

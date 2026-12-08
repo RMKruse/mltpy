@@ -194,6 +194,13 @@ class DistOps:
 
     kind: BaseDistribution
     scipy: Any
+    # Laplace only: exact rows drop the ``|h|`` of ``log f``, so the
+    # likelihood is the smooth part ``F_smooth`` of ADR 0017, Decision 5,
+    # over every positive-weight exact row (the kink-aware active-set polish,
+    # ADR 0008, amendment of 2026-12-08). Read only by the exact-row value,
+    # gradient and Hessian kernels (``_exact_logpdf``, ``_exact_neg_score``);
+    # censored, interval and truncation terms keep the full Laplace forms.
+    smooth_part: bool = False
 
     def __getattr__(self, name: str) -> Any:
         # Dataclass attributes (``kind``, ``scipy``) are resolved normally;
@@ -361,6 +368,8 @@ _MEV_OPS = DistOps("min_extreme_value", _mev)
 _MAXEV_OPS = DistOps("max_extreme_value", _maxev)
 _EXPON_OPS = DistOps("exponential", _expon)
 _LAPLACE_OPS = DistOps("laplace", _laplace)
+# The Laplace smooth part on exact rows (see :attr:`DistOps.smooth_part`).
+_LAPLACE_SMOOTH_OPS = DistOps("laplace", _laplace, smooth_part=True)
 _CAUCHY_OPS = DistOps("cauchy", _cauchy)
 
 
@@ -1086,6 +1095,30 @@ def _shift(
     if X is not None and beta is not None:
         return h + X @ beta
     return h
+
+
+def _exact_logpdf(h: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
+    """``log f(h)`` on exact rows; the Laplace smooth part keeps only ``−log 2``.
+
+    With :attr:`DistOps.smooth_part` the ``−|h|`` of the Laplace log density
+    is dropped (ADR 0017, Decision 5), so exact rows contribute
+    ``w_i (log 2 − log h'_i)`` to the negative log-likelihood. Every other
+    distribution object returns :meth:`DistOps.logpdf` unchanged.
+    """
+    if dist.smooth_part:
+        return np.full_like(h, -_LOG2)
+    return dist.logpdf(h)
+
+
+def _exact_neg_score(h: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
+    """``−d log f/dh`` on exact rows: zero for the Laplace smooth part.
+
+    The companion of :func:`_exact_logpdf`; ``_d2_logpdf`` is already zero
+    for Laplace, so value, gradient and Hessian describe the same function.
+    """
+    if dist.smooth_part:
+        return np.zeros_like(h)
+    return _neg_score(h, dist)
 
 
 def _neg_score(h: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
@@ -2157,14 +2190,14 @@ def _ll_and_grad_none(
 
     with np.errstate(invalid="ignore", divide="ignore"):
         # Smooth analytical extension for exponential at h<0 — see _ll_none.
-        log_pdf_h = dist.logpdf(h)
+        log_pdf_h = _exact_logpdf(h, dist)
         if weights is not None:
             ll = np.dot(weights, log_pdf_h + np.log(hp))
         else:
             ll = np.sum(log_pdf_h) + np.sum(np.log(hp))
         if not want_grad:
             return ll, None
-        ns = _neg_score(h, dist)
+        ns = _exact_neg_score(h, dist)
         wns = ns if weights is None else weights * ns
         if f is not None:
             ihp0 = _inverse_hp(hp0, weights)
@@ -2856,7 +2889,7 @@ def _hess_none(
     H = np.zeros((p + q_d + q_s, p + q_d + q_s), dtype=np.float64)
     H[: p + q_d, : p + q_d] = H_shift
     # γ blocks.  ∂NLL_exact/∂h = -ψ (already weighted via psi_w below).
-    psi = -_neg_score(h, dist)
+    psi = -_exact_neg_score(h, dist)
     psi_w = psi if weights is None else weights * psi
     _add_scaled_gamma_blocks_h(H, B, X, scaling, f, h0, w_chain, -psi_w, p, q_d, q_s)
     return H
@@ -3210,7 +3243,7 @@ def _ll_interaction_none(
     _check_finite_result(h, "transformation h")
 
     with np.errstate(invalid="ignore", divide="ignore"):
-        log_pdf_h = dist.logpdf(h)
+        log_pdf_h = _exact_logpdf(h, dist)
         per_obs = log_pdf_h + np.log(hp)
         if weights is not None:
             return np.float64(np.dot(weights, per_obs))
@@ -3276,14 +3309,14 @@ def _ll_and_grad_interaction_none(
     h = h_raw
     _check_finite_result(h, "transformation h")
 
-    ns = _neg_score(h, dist)
+    ns = _exact_neg_score(h, dist)
     wns = ns if weights is None else weights * ns
     # The d_design (log-Jacobian) term uses the *unscaled* gp because the
     # scale factor f cancels in ∂log(hp)/∂Θ = d_design / gp.
     ihp0 = _inverse_hp(gp, weights)
 
     with np.errstate(invalid="ignore", divide="ignore"):
-        log_pdf_h = dist.logpdf(h)
+        log_pdf_h = _exact_logpdf(h, dist)
         if weights is not None:
             ll = np.float64(np.dot(weights, log_pdf_h + np.log(hp)))
         else:
@@ -3775,7 +3808,7 @@ def _hessian_interaction(
         q_s = scaling.shape[1]
         H = np.zeros((pq + q_s, pq + q_s), dtype=np.float64)
         H[:pq, :pq] = H_T
-        r = _neg_score(h, dist)  # ∂NLL/∂h = -ψ(h)
+        r = _exact_neg_score(h, dist)  # ∂NLL/∂h = -ψ(h)
         if weights is not None:
             r = weights * r
         _add_scaled_gamma_blocks_h(

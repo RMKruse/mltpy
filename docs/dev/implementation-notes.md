@@ -194,9 +194,11 @@ polish can stall, where a fresh SLSQP solve on at most 1000 rows still
 converges. Above 1000 rows the fallback is skipped as before, which is where
 the polish matters.
 
-trust-constr fits without support rows, shift or interaction and Laplace
-included, run the same polish on exactly the attempts the SLSQP refinement
-does not refine (ADR 0012, Decision 6): a raw failure such as `maxiter`, no
+trust-constr fits without support rows, shift or interaction, run the same
+polish on exactly the attempts the SLSQP refinement does not refine (ADR
+0012, Decision 6). Laplace kink fits are the exception: they take the
+kink-aware polish on every attempt (below). The attempts the refinement skips
+are: a raw failure such as `maxiter`, no
 `max_iter` budget left, or more than 1000 constraint rows.
 `_refinement_skips` is that predicate, shared with `_scipy_polish` so the two
 cannot drift apart. `_optimize_scipy` therefore builds the polish problem for
@@ -360,6 +362,29 @@ attempt's candidate, raw or polished, is what the failure-retry stop test, the
 ranking, `_Search.records` and so `CompetingSolutionsWarning` judge; nothing is
 polished after selection. `raw_success` and the message keep the selected
 attempt's raw auglag status, and an accepted polish's message names both stages.
+
+On a *Laplace kink fit* (a Laplace fit with a positive-weight exact row), the
+polish is kink-aware (ADR 0008, amendment of 2026-12-08, #274).
+`mltpy._kink.laplace_kink_rows` builds the kink candidates: the movable,
+positive-weight exact rows, with `h(θ)`, its Jacobian and, on scaled designs,
+its curvature. Each candidate is weighted by the solver's unit-sum weight, so
+its multiplier box `|λᵢ| ≤ wᵢ/W` is its weight inside `F`. A row that pins make
+constant is not a candidate. The polish objective is the smooth part,
+`likelihood._LAPLACE_SMOOTH_OPS`. It is the library's own Laplace kernels with
+every positive-weight exact row's `w|h|` dropped (`DistOps.smooth_part`), so
+`F_s` and `F` share one code path and the sign of `h` is never recomputed.
+`_polish` adds the off-working-set candidates as linear pieces `wᵢσᵢhᵢ` on a
+fixed side `σᵢ`. A step that would cross `hᵢ = 0` is cut there and the row
+joins the working set. A kink row whose bounded least-squares multiplier
+reaches its box is released, to the side the release direction points to.
+`PolishResult.kink_working` and `multipliers_kink` report the held rows;
+`working` stays the inequality rows. auglag passes this problem in place of
+the plain one. `_optimize_scipy` and `_interaction_scipy` run it on every
+usable attempt after `_scipy_polish`. On an attempt where the plain polish
+would not run, a candidate that holds no kink row is not offered
+(`require_kink_rows`), so a point the refinement finished stays put. The
+stage text names the kink rows held. Censored-only Laplace fits and all
+other fits take the plain polish, unchanged bit for bit.
 
 Candidate scoring, reported log-likelihood, observed information, row scores
 and profile likelihood ratios retain the original weights. Auglag multipliers

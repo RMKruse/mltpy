@@ -338,6 +338,36 @@ the design.
   classified as reached by the polish or in another basin. The count of
   verified returns above a held lower point, which should not move.
 
+**Development record (2026-12-08, [#274](https://github.com/RMKruse/mltpy/issues/274)).**
+Decided with RMKruse after the development run on #271's holdout and before
+the fresh holdout ran.
+
+- *No-kink-row candidates.* When the kink-aware polish settles with no kink
+  row in `W`, it is the plain polish. On the attempts where the plain polish
+  would not run (SciPy attempts the SLSQP refinement finishes, ADR 0012
+  Decision 6), such a candidate is not offered. In development it
+  re-polished all 35 verified truncated SLSQP and trust-constr returns to
+  within |ΔF| ≤ 5e-13. On one fit, SLSQP on `trunc_right` n = 1000 seed 23,
+  it slid 0.05 along a flat direction to another verified point, where the
+  strict checker's acceptance and MFCQ certificate were lost. auglag
+  polishes every attempt and keeps the rule of Decision 5.
+- *P1's truncated clause.* auglag halves on its own; the truncated strata
+  halve on the count pooled over the three solvers. Per solver, SLSQP and
+  trust-constr cannot halve. Their misses there include the verified returns
+  above a held lower point, which no polish moves (Evidence above), and these
+  alone are half the base count in development (SLSQP 11 of 22,
+  trust-constr 24 of 48).
+- *P3's checker clause.* No certification is lost: no strict `accepted`,
+  convex `certified` or MFCQ `certified` verdict of the base becomes anything
+  else on the same fit. Points the polish moves onto the kink change class
+  by design (MFCQ `not certified` → `out of class`, 24 trust-constr returns in
+  development); every move is reported.
+- The cost gate is judged on its stricter reading, every cell's median ≤ 1.5.
+- The polish's iteration limit stays 30 for kink rows. Development with 100
+  changed P1 by 3 trust-constr returns (44 → 41). The rest are raw `maxiter`
+  failures in other basins, from which a local Newton polish does not
+  arrive.
+
 **Considered options.**
 
 - **A separate kink-only module.** Rejected: the polish already has the
@@ -360,3 +390,52 @@ lower and onto the vertex, and returned values change on those fits. Verified
 returns do not move, so #267's flaw remains until the library adopts the kink
 certificate. `docs/dev/implementation-notes.md` and `CLAUDE.md` change with
 the implementation, not with this decision.
+
+## Implementation record (2026-12-08, [#274](https://github.com/RMKruse/mltpy/issues/274))
+
+The amendment of 2026-12-08 is implemented as decided, with its development
+record's rule.
+
+- `mltpy._kink.laplace_kink_rows` builds the kink candidates, and
+  `_polish.KinkRows` is the block the polish takes.
+- `likelihood._LAPLACE_SMOOTH_OPS` evaluates `F_s` through the library's own
+  kernels. They drop every positive-weight exact row's `w|h|`, so the sign
+  of `h` is never recomputed outside them.
+- `_polish` holds kink rows in `W`. Candidates off `W` enter as linear
+  pieces on a fixed side. The ratio test cuts a step at `hᵢ = 0`, and a row
+  whose multiplier reaches its box is released to the side the release
+  direction gives.
+- `_optimize`, `_optimize_auglag`, `_optimize_scipy` and
+  `_optimize_interaction` route kink fits as Decision 4 says.
+  `require_kink_rows` keeps a no-kink-row candidate off the attempts the plain
+  polish skips.
+
+The fresh holdout passes P1–P4 and the cost gate under the development
+record's readings, and no demotion rule applies.
+
+| Gate | Fresh holdout |
+|---|---|
+| P1 | auglag 98 → 7, SLSQP 24 → 12, trust-constr 88 → 48; truncated pooled 122 → 58 |
+| P2 | no rise above 1e-12 |
+| P3 | no `verified` verdict moves, no certification lost |
+| P4 | only the base's own +0.51 trust-constr cell |
+| Cost | worst cell median 1.30 |
+
+Non-kink fits are bit-identical in θ and the full candidate sequence on #180's
+302 shift designs and #255's 192 interaction configurations. In the test
+suite, no shared (test, θ) key changes its library verdict.
+
+Kink-certified returned points rise from 15 to 105 of 118 on auglag, 74 to
+103 on SLSQP, and 20 to 70 on trust-constr. Counting the points the checker's
+sign rule misses at |h| ~ 1e-16, they are 112, 110 and 76 (below). These
+counts are the input to library adoption of the kink certificate, which stays
+in the umbrella's fog. Verified returns above a held lower point are
+unchanged (trust-constr 24, SLSQP 6, auglag 3).
+
+The checker's kink certificate subtracts `Σ sign(hᵢ) wᵢ∇hᵢ` with the
+oracle's sign. On a row the polish holds at `|h| ~ 1e-16`, the library's and
+the oracle's `h` can round to opposite signs, and the certificate then
+reports a smooth-gradient disagreement. This happens at 20 returned interaction
+points. It is a test-side artefact, recorded and not changed here.
+
+Evidence: `research/kink-polish/`.

@@ -284,6 +284,11 @@ def test_polish_runs_where_the_refinement_does_not(
     attempts are polished whatever their exit, and SLSQP-solver attempts
     never. The refinement runs only on a successful attempt with budget
     left whose polish, if any, proposed no accepted candidate.
+
+    The routing design's Laplace fits are kink fits (exact rows): there
+    every attempt of both solvers gets the kink-aware polish, after the SLSQP
+    refinement wherever it runs (ADR 0008, amendment of 2026-12-08,
+    Decision 4).
     """
     support = _support_rows(solver, link, path)
     skips = exit_ != "success"
@@ -314,9 +319,13 @@ def test_polish_runs_where_the_refinement_does_not(
     monkeypatch.setattr(opt, "_polish_scipy_attempt", polish)
     _routing_fit(path, link, solver, polish=True)
     assert set(attempts) == {solver}
-    polished = solver == "trust-constr" and (support or skips)
+    kink_fit = link == "laplace"
+    polished = kink_fit or (solver == "trust-constr" and (support or skips))
     assert len(problems) == (len(attempts) if polished else 0)
-    refined = not skips and not (polished and polish_outcome == "accepted")
+    assert all((p.kink is not None) == kink_fit for p in problems)
+    refined = not skips and (
+        kink_fit or not (polished and polish_outcome == "accepted")
+    )
     assert len(refinements) == (len(attempts) if refined else 0)
     if polished and not path.startswith("interaction"):
         pins = {int(np.flatnonzero(row)[0]) for row in problems[0].C}

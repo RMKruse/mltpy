@@ -346,3 +346,185 @@ def test_misshaped_rows_raise() -> None:
     )
     with pytest.raises(ValueError, match="A"):
         active_set_polish(problem, np.zeros(2))
+
+
+# ---------------------------------------------------------------------------
+# Kink rows (ADR 0008, amendment of 2026-12-08)
+# ---------------------------------------------------------------------------
+
+
+class _LinearKink:
+    """Kink candidates h(θ) = Jθ − a with weights w; h is linear in θ."""
+
+    curved = False
+
+    def __init__(self, J: Vec, a: Vec, w: Vec) -> None:
+        self.J, self.a, self.weights = J, a, w
+
+    def __call__(self, theta: Vec) -> tuple[Vec, Vec]:
+        return self.J @ theta - self.a, self.J
+
+    def hessian(self, theta: Vec, v: Vec) -> Vec:
+        return np.zeros((theta.size, theta.size))
+
+
+class _ScaledKink:
+    """One scaled kink candidate h(θ) = θ₀·exp(θ₁/2) with weight w."""
+
+    curved = True
+
+    def __init__(self, w: float) -> None:
+        self.weights = np.array([w])
+
+    def __call__(self, theta: Vec) -> tuple[Vec, Vec]:
+        e = np.exp(0.5 * theta[1])
+        return np.array([theta[0] * e]), np.array([[e, 0.5 * theta[0] * e]])
+
+    def hessian(self, theta: Vec, v: Vec) -> Vec:
+        e = np.exp(0.5 * theta[1])
+        return float(v[0]) * np.array([[0.0, 0.5 * e], [0.5 * e, 0.25 * theta[0] * e]])
+
+
+def _kink_problem(
+    c: Vec,
+    kink: _LinearKink | _ScaledKink,
+    A: Vec | None = None,
+    b: Vec | None = None,
+) -> PolishProblem:
+    """Smooth part F_s(θ) = ½‖θ − c‖², so F = F_s + Σ w_i |h_i(θ)|."""
+    base = _problem(c, A=A, b=b)
+    return PolishProblem(
+        fun=base.fun, hess=base.hess, A=base.A, b=base.b, C=base.C, d=base.d, kink=kink
+    )
+
+
+def _full_f(problem: PolishProblem, theta: Vec) -> float:
+    assert problem.kink is not None
+    h, _ = problem.kink(theta)
+    return problem.fun(theta)[0] + float(problem.kink.weights @ np.abs(h))
+
+
+def test_point_short_of_the_vertex_moves_onto_it() -> None:
+    # Two kink rows through the origin; ∇F_s(0) = −c lies inside the box hull,
+    # so the minimiser of F is the vertex θ = 0 with both rows on the kink.
+    c = np.array([0.1, 0.05])
+    kink = _LinearKink(np.array([[1.0, 1.0], [1.0, -1.0]]), np.zeros(2), np.ones(2))
+    problem = _kink_problem(c, kink)
+    theta0 = np.array([2e-5, 1e-5])  # h = (3e-5, 1e-5): both outside the band
+    res = active_set_polish(problem, theta0)
+    assert res.converged
+    assert sorted(res.kink_working.tolist()) == [0, 1]
+    assert_allclose(res.theta, np.zeros(2), atol=1e-15)
+    assert res.n_added == 2
+    # ∇F_s(0) = −c = λ₁(1, 1) + λ₂(1, −1), inside |λ| ≤ 1.
+    lam = dict(zip(res.kink_working.tolist(), res.multipliers_kink, strict=True))
+    assert_allclose([lam[0], lam[1]], [-0.075, -0.025], atol=1e-14)
+    assert _full_f(problem, res.theta) < _full_f(problem, theta0)
+
+
+@pytest.mark.parametrize(("c", "expected"), [(2.0, 1.0), (-2.0, -1.0)])
+def test_kink_row_whose_multiplier_leaves_its_box_is_released(
+    c: float, expected: float
+) -> None:
+    # F = ½(θ − c)² + |θ| starts in the band; |c| > 1 puts the minimiser at the
+    # soft threshold c − sign(c), off the kink, on the side the release picks.
+    problem = _kink_problem(
+        np.array([c]), _LinearKink(np.eye(1), np.zeros(1), np.ones(1))
+    )
+    res = active_set_polish(problem, np.array([1e-7]))
+    assert res.converged
+    assert res.n_released == 1
+    assert res.kink_working.size == 0
+    assert_allclose(res.theta, [expected], rtol=1e-14)
+
+
+def test_kink_row_whose_multiplier_stays_in_its_box_holds_the_vertex() -> None:
+    problem = _kink_problem(
+        np.array([0.5]), _LinearKink(np.eye(1), np.zeros(1), np.ones(1))
+    )
+    res = active_set_polish(problem, np.array([1e-7]))
+    assert res.converged
+    assert res.kink_working.tolist() == [0]
+    assert res.theta[0] == 0.0
+    assert_allclose(res.multipliers_kink, [-0.5], atol=1e-15)
+
+
+def test_kink_row_box_scales_with_its_weight() -> None:
+    # Weight 0.25 < |c| = 0.5: the row leaves the kink, θ = c − w.
+    problem = _kink_problem(
+        np.array([0.5]), _LinearKink(np.eye(1), np.zeros(1), np.array([0.25]))
+    )
+    res = active_set_polish(problem, np.array([0.0]))
+    assert res.converged
+    assert_allclose(res.theta, [0.25], rtol=1e-14)
+
+
+def test_scaled_kink_row_on_the_vertex() -> None:
+    # h = θ₀·exp(θ₁/2) = 0 at θ₀ = 0, where θ₁ = c₁ and ∇F_s = (−c₀, 0) =
+    # λ·(e^{θ₁/2}, 0): λ = −c₀ e^{−c₁/2}, inside the box w = 1.
+    c = np.array([0.2, 0.4])
+    problem = _kink_problem(c, _ScaledKink(1.0))
+    res = active_set_polish(problem, np.array([3e-5, 0.0]))
+    assert res.converged
+    assert res.kink_working.tolist() == [0]
+    assert_allclose(res.theta, [0.0, 0.4], atol=1e-14)
+    assert_allclose(res.multipliers_kink, [-0.2 * np.exp(-0.2)], rtol=1e-12)
+
+
+def test_scaled_kink_row_off_the_vertex_uses_its_curvature() -> None:
+    # θ₀ > 0: F = ½‖θ − c‖² + θ₀ e^{θ₁/2}, whose stationary point solves
+    # θ₀ − c₀ + e^{θ₁/2} = 0 and θ₁ − c₁ + ½θ₀ e^{θ₁/2} = 0.
+    c = np.array([3.0, 0.4])
+    problem = _kink_problem(c, _ScaledKink(1.0))
+    res = active_set_polish(problem, np.array([1.0, 0.0]))
+    assert res.converged
+    assert res.kink_working.size == 0
+    t0, t1 = res.theta
+    e = np.exp(0.5 * t1)
+    assert_allclose([t0 - c[0] + e, t1 - c[1] + 0.5 * t0 * e], [0.0, 0.0], atol=1e-13)
+    # Newton with the curvature term converges quadratically.
+    assert res.n_iter <= 6
+
+
+def test_kink_row_with_an_inequality_row() -> None:
+    # θ₁ ≥ θ₀ + 0.1 is active at the solution and the kink row h = θ₀ holds:
+    # minimise ½‖θ − c‖² + |θ₀| with c = (0.05, 0).
+    c = np.array([0.05, 0.0])
+    problem = _kink_problem(
+        c,
+        _LinearKink(np.array([[1.0, 0.0]]), np.zeros(1), np.ones(1)),
+        A=np.array([[-1.0, 1.0]]),
+        b=np.array([0.1]),
+    )
+    res = active_set_polish(problem, np.array([0.3, 0.5]))
+    assert res.converged
+    assert res.working.tolist() == [0]
+    assert res.kink_working.tolist() == [0]
+    assert_allclose(res.theta, [0.0, 0.1], atol=1e-15)
+    assert res.multipliers_ineq[0] >= 0.0
+    assert abs(res.multipliers_kink[0]) <= 1.0
+
+
+def test_without_a_kink_block_the_kink_fields_are_empty() -> None:
+    res = active_set_polish(_problem(np.array([1.0, 2.0])), np.zeros(2))
+    assert res.kink_working.size == 0
+    assert res.multipliers_kink.size == 0
+
+
+def test_kink_candidate_on_the_far_side_stays_off_the_kink() -> None:
+    # A candidate far from 0 that the Newton step never crosses keeps its side.
+    c = np.array([5.0])
+    problem = _kink_problem(c, _LinearKink(np.eye(1), np.zeros(1), np.ones(1)))
+    res = active_set_polish(problem, np.array([3.0]))
+    assert res.converged
+    assert res.n_added == 0
+    assert_allclose(res.theta, [4.0], rtol=1e-15)
+
+
+@pytest.mark.parametrize("w", [0.0, -1.0, np.nan])
+def test_nonpositive_or_nonfinite_kink_weights_raise(w: float) -> None:
+    problem = _kink_problem(
+        np.zeros(1), _LinearKink(np.eye(1), np.zeros(1), np.array([w]))
+    )
+    with pytest.raises(ValueError, match="kink.weights"):
+        active_set_polish(problem, np.zeros(1))

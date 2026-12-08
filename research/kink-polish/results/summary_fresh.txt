@@ -1,0 +1,89 @@
+designs 118; fits change 354, base 354
+raised: none
+
+P1 precision: returns more than 1e-9 above the best
+  auglag       base  98 -> change   7  falls=True halves=True  per stratum (base, change): {'convex': (15, 0), 'scaled': (16, 0), 'interaction': (9, 0), 'truncated': (50, 6), 'truncated_weighted': (8, 1)}
+    truncated strata (reported): 58 -> 7
+  slsqp        base  24 -> change  12  falls=True  per stratum (base, change): {'convex': (1, 0), 'scaled': (5, 0), 'interaction': (4, 0), 'truncated': (13, 11), 'truncated_weighted': (1, 1)}
+    truncated strata (reported): 14 -> 12
+  trust-constr base  88 -> change  48  falls=True  per stratum (base, change): {'convex': (12, 3), 'scaled': (16, 6), 'interaction': (10, 0), 'truncated': (43, 32), 'truncated_weighted': (7, 7)}
+    truncated strata (reported): 50 -> 39
+  truncated strata pooled over solvers: 122 -> 58, halves=True
+  P1 pass
+  per-stratum falls (all solvers): {'convex': True, 'scaled': True, 'interaction': True, 'truncated': True, 'truncated_weighted': False}
+
+P2 never worse: 0 returns rise by more than 1e-12; 0 newly raise
+  P2 pass
+
+P3 soundness: verified verdict moves 0
+  strict/convex/MFCQ moves: {'returned.strict rejected->inconclusive': 3, 'returned.mfcq not certified->out of class': 20, 'low.strict rejected->inconclusive': 3, 'low.mfcq not certified->out of class': 23}
+    returned.strict rejected->inconclusive: [('core_exact_n1000_o4_s0_w0_t0_seed28', 'trust-constr'), ('core_left_n1000_o4_s1_w0_t0_seed30', 'trust-constr'), ('core_left_n100_o4_s0_w0_t0_seed29', 'trust-constr')]
+    returned.mfcq not certified->out of class: [('core_exact_n1000_o4_s0_w0_t0_seed28', 'trust-constr'), ('core_exact_n1000_o4_s0_w0_t0_seed29', 'trust-constr'), ('core_exact_n1000_o4_s1_w0_t0_seed28', 'trust-constr'), ('core_left_n1000_o4_s0_w0_t0_seed28', 'trust-constr')]
+    low.strict rejected->inconclusive: [('core_exact_n1000_o4_s0_w0_t0_seed28', 'trust-constr'), ('core_left_n1000_o4_s1_w0_t0_seed30', 'trust-constr'), ('core_left_n100_o4_s0_w0_t0_seed29', 'trust-constr')]
+    low.mfcq not certified->out of class: [('core_exact_n1000_o4_s0_w0_t0_seed28', 'trust-constr'), ('core_exact_n1000_o4_s0_w0_t0_seed29', 'trust-constr'), ('core_exact_n1000_o4_s1_w0_t0_seed28', 'trust-constr'), ('core_left_n1000_o4_s0_w0_t0_seed28', 'trust-constr')]
+  certifications lost: 0
+  verified returns whose θ moved (recorded): {'auglag': 3}
+  P3 (holdout part) pass; bit-identity is judged on the suite and corpora (compare_identity.py)
+
+P4 R: exact cells more than 1e-9 above mlt 1.8.4
+    core_exact_n1000_o4_s0_w0_t0_seed28 trust-constr: change -2.01e-09, base +1.95e-03
+    core_exact_n1000_o4_s0_w0_t0_seed29 auglag: change -4.83e-08, base +1.39e-07
+    core_exact_n1000_o4_s0_w0_t0_seed29 trust-constr: change -4.83e-08, base +1.55e-03
+    core_exact_n1000_o4_s0_w0_t0_seed30 auglag: change -1.02e-08, base +4.49e-08
+    core_exact_n1000_o4_s0_w0_t0_seed30 trust-constr: change +5.13e-01, base +5.13e-01
+    core_exact_n100_o4_s0_w0_t0_seed28 auglag: change -6.34e-08, base +1.15e-05
+    core_exact_n100_o4_s0_w0_t0_seed29 auglag: change -5.70e-10, base +1.28e-09
+    core_exact_n100_o4_s0_w0_t0_seed30 auglag: change -6.63e-09, base +4.03e-07
+  6 cells; P4 pass
+
+Cost: median wall-time ratio change/base per solver x stratum
+    auglag       convex               median  0.81 max   1.15 (n=18)
+    auglag       scaled               median  0.77 max   1.11 (n=18)
+    auglag       interaction          median  1.14 max   1.26 (n=12)
+    auglag       truncated            median  0.72 max   0.82 (n=60)
+    auglag       truncated_weighted   median  0.74 max   0.80 (n=10)
+    slsqp        convex               median  1.22 max   1.35 (n=18)
+    slsqp        scaled               median  1.15 max   1.47 (n=18)
+    slsqp        interaction          median  1.30 max   1.56 (n=12)
+    slsqp        truncated            median  1.08 max   1.21 (n=60)
+    slsqp        truncated_weighted   median  1.08 max   1.19 (n=10)
+    trust-constr convex               median  1.07 max   1.21 (n=18)
+    trust-constr scaled               median  1.01 max   1.11 (n=18)
+    trust-constr interaction          median  1.18 max   1.25 (n=12)
+    trust-constr truncated            median  0.98 max   1.06 (n=60)
+    trust-constr truncated_weighted   median  0.99 max   1.03 (n=10)
+  worst cell median 1.30; reading A (every cell <= 1.5) pass; reading B (median of cells <= 1.5, worst <= 3) pass
+  reading A by solver: {'auglag': True, 'slsqp': True, 'trust-constr': True}  by stratum: {'convex': True, 'scaled': True, 'interaction': True, 'truncated': True, 'truncated_weighted': True}
+
+Demotion rules
+  SLSQP: cost (reading A) True; some return improves by > 1e-9: True; kink-certified returns base 74 -> change 103
+  SLSQP demoted (reading A): False
+  scaled stratum: fails P1/cost False; others pass False; demoted False
+
+Recorded: kink-certified returned / lowest held points (sign-aligned)
+  base   auglag       convex 2(2)/2(2) of 18; scaled 0(0)/0(0) of 18; interacti 1(1)/1(1) of 12; truncated 9(9)/9(9) of 60; truncated 3(3)/3(3) of 10
+  base   slsqp        convex 13(13)/13(13) of 18; scaled 6(6)/6(6) of 18; interacti 7(7)/7(7) of 12; truncated 41(41)/44(44) of 60; truncated 7(7)/7(7) of 10
+  base   trust-constr convex 5(5)/5(5) of 18; scaled 0(0)/0(0) of 18; interacti 2(2)/2(2) of 12; truncated 12(12)/18(18) of 60; truncated 1(1)/5(5) of 10
+  change auglag       convex 18(18)/18(18) of 18; scaled 18(18)/18(18) of 18; interacti 5(12)/5(12) of 12; truncated 54(54)/56(56) of 60; truncated 10(10)/10(10) of 10
+  change slsqp        convex 18(18)/18(18) of 18; scaled 18(18)/18(18) of 18; interacti 5(12)/5(12) of 12; truncated 53(53)/58(58) of 60; truncated 9(9)/10(10) of 10
+  change trust-constr convex 15(15)/15(15) of 18; scaled 12(12)/12(12) of 18; interacti 6(12)/6(12) of 12; truncated 33(33)/51(51) of 60; truncated 4(4)/9(9) of 10
+
+Recorded: kink-aware polish convergence, truncated vs untruncated
+  auglag       untruncated 192/192 converged; others: {}
+  auglag       truncated   553/555 converged; others: {'iteration limit (30)': 2}
+  slsqp        untruncated 192/192 converged; others: {}
+  slsqp        truncated   544/547 converged; others: {'iteration limit (30)': 3}
+  trust-constr untruncated 153/192 converged; others: {'iteration limit (30)': 39}
+  trust-constr truncated   372/496 converged; others: {'iteration limit (30)': 113, 'line search made no progress': 10, 'KKT signs fail and no working row can be released': 1}
+
+Recorded: trust-constr returns more than 1e-4 above the best, by cause
+  base   {'unpolished (polish declined or did not converge)': 42, 'verified smooth point': 24}
+  change {'unpolished (polish declined or did not converge)': 17, 'verified smooth point': 24, 'polished onto the kink (other basin)': 2}
+
+Recorded: verified returns above a held lower point (> 1e-6)
+  base   {'trust-constr': 24, 'slsqp': 6, 'auglag': 3}
+  change {'trust-constr': 24, 'slsqp': 6, 'auglag': 3}
+
+Sign artefact (diagnostic): judged points with h rounding to opposite signs: {('trust-constr', 'returned'): 6, ('trust-constr', 'low'): 6, ('auglag', 'returned'): 7, ('auglag', 'low'): 7, ('slsqp', 'returned'): 7, ('slsqp', 'low'): 7}
+
+Summary: P1 pass, P2 pass, P3 pass, P4 pass, cost A pass, cost B pass

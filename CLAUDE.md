@@ -82,6 +82,7 @@ basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
                 Intercept, OneHot, Interaction (a(y) ⊗ b(x))
 constraints.py  monotonicity / boundary / scaled-support constraints
 likelihood.py   (negative_)log_likelihood + gradients, _get_dist
+_kink.py        Laplace kink rows for the kink-aware polish (ADR 0008)
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
 optimizer.py    OptimizerConfig, optimize()
@@ -139,6 +140,14 @@ __init__.py     sole public surface
   a candidate, which competes with the attempt's raw point under the restart
   ranking. That candidate is what the failure-retry stop test, the ranking and
   the search records judge; nothing is polished after selection.
+- **Kink-aware polish** (ADR 0008, amendment of 2026-12-08): on a Laplace
+  fit with a positive-weight exact row, every usable attempt of every solver
+  (SciPy after `_scipy_polish`) is polished with kink rows (movable,
+  positive-weight exact rows, `_kink.laplace_kink_rows`) held at `h = 0`.
+  It runs on the smooth part `_LAPLACE_SMOOTH_OPS`, and each kink multiplier
+  is boxed, `|λᵢ| ≤ wᵢ/W`. Where the plain polish would not run, a candidate
+  holding no kink row is not offered. Censored-only Laplace and every other
+  fit keep the plain polish bit for bit.
 - **auglag solver fallback:** an auglag fit on the shift path with a walled
   row (exponential base, not `OrdinalBasis`, a positive-weight interval or
   left-censored row) whose search yields no verified candidate, or no
@@ -157,8 +166,8 @@ __init__.py     sole public surface
   with the auglag polish on full θ (pins as equality rows) and its candidate
   rule. When it proposes no accepted candidate, the SLSQP refinement
   (≤ 1000 rows) is the fallback; every other SciPy fit keeps that
-  refinement. trust-constr fits without support rows (Laplace included)
-  also get the polish, but only on attempts the refinement skips: a raw
+  refinement. trust-constr fits without support rows (Laplace kink fits
+  aside) also get the polish, but only on attempts the refinement skips: a raw
   failure, no `max_iter` budget left, or more than 1000 rows
   (`_refinement_skips`, shared with `_scipy_polish`). Interaction
   support-row designs stay on BFGS (ADR 0012).

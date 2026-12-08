@@ -45,7 +45,8 @@ from mltpy._convergence import (
     primal_violation,
     verify,
 )
-from mltpy._polish import PolishProblem, active_set_polish
+from mltpy._kink import LaplaceKinkRows, laplace_kink_rows
+from mltpy._polish import PolishProblem, PolishResult, active_set_polish
 from mltpy.basis import BernsteinBasis, InteractionBasis, OrdinalBasis
 from mltpy.constraints import (
     ConstraintMatrices,
@@ -58,6 +59,7 @@ from mltpy.constraints import (
     fixed_only_rows,
 )
 from mltpy.likelihood import (
+    _LAPLACE_SMOOTH_OPS,
     BaseDistribution,
     DistOps,
     InfeasibleParameterError,
@@ -1192,6 +1194,7 @@ def _polish_scipy_attempt(
     weight_sum: float,
     to_full: Callable[[NDArray[np.float64]], NDArray[np.float64]] = _identity,
     to_free: Callable[[NDArray[np.float64]], NDArray[np.float64]] = _identity,
+    require_kink_rows: bool = False,
 ) -> Any:
     """Polish one trust-constr attempt on its active set (ADR 0012).
 
@@ -1217,6 +1220,13 @@ def _polish_scipy_attempt(
     allowance ``W·(price + 1e-12)``, ``W = weight_sum``. An accepted polish
     keeps the raw status and success, and its message names both stages. A
     polish that fails numerically keeps the raw point.
+
+    On a Laplace kink fit the problem is the kink-aware one, run on every
+    usable attempt after any SLSQP refinement (ADR 0008, amendment of
+    2026-12-08, Decision 4). ``require_kink_rows`` marks an attempt the plain
+    polish would not run on; there a polish that settles with no kink row in
+    its working set is the plain polish, and it proposes no candidate (the
+    amendment's development record).
     """
     theta = to_full(np.asarray(result.x, dtype=np.float64))
     if not np.all(np.isfinite(theta)):
@@ -1233,6 +1243,8 @@ def _polish_scipy_attempt(
         return result
     if not polished.converged:
         return result
+    if require_kink_rows and polished.kink_working.size == 0:
+        return result
     x = to_free(polished.theta)
     candidate = to_full(x)
     if np.array_equal(candidate, theta) or not _polish_competes(
@@ -1246,14 +1258,23 @@ def _polish_scipy_attempt(
     step = float(np.max(np.abs(candidate - theta)))
     out = OptimizeResult(result)
     out.x = x
-    out.message = (
-        f"{solver}: {result.message}; active-set polish ({polished.n_iter} "
-        f"iterations, {polished.working.size} working inequality rows: "
-        f"{polished.reason}) moved θ by {step:.2e} (max abs)."
-    )
-    out.raw_status = getattr(result, "status", None)
-    out.raw_success = bool(result.success)
+    # An SLSQP-refined input (kink fits, ADR 0008 amendment of 2026-12-08,
+    # Decision 4) already names its stages and carries the raw status.
+    staged = hasattr(result, "raw_status")
+    head = str(result.message) if staged else f"{solver}: {result.message}"
+    out.message = f"{head}; {_polish_stage(polished)} moved θ by {step:.2e} (max abs)."
+    out.raw_status = result.raw_status if staged else getattr(result, "status", None)
+    out.raw_success = bool(result.raw_success if staged else result.success)
     return out
+
+
+def _polish_stage(polished: PolishResult) -> str:
+    """The polish's stage text in a solver message."""
+    rows = f"{polished.working.size} working inequality rows"
+    if polished.kink_working.size:
+        rows += f", {polished.kink_working.size} kink rows"
+    name = "active-set polish"
+    return f"{name} ({polished.n_iter} iterations, {rows}: {polished.reason})"
 
 
 def _shift_polish_problem(
@@ -1266,6 +1287,7 @@ def _shift_polish_problem(
     offset: NDArray[np.float64] | None,
     scaling: NDArray[np.float64] | None,
     cm: ConstraintMatrices,
+    kink: LaplaceKinkRows | None = None,
 ) -> PolishProblem:
     """ADR 0008's polish problem for a shift fit, in full-θ coordinates.
 
@@ -1275,7 +1297,14 @@ def _shift_polish_problem(
     are those of ``cm``: linear inequalities, equality rows (``lower`` /
     ``upper`` and ``fixed_params`` pins) and the scaled support rows as the
     nonlinear block.
+
+    With ``kink`` (a Laplace kink fit, ADR 0008 amendment of 2026-12-08) the
+    problem is the kink-aware one: its objective and Hessian are the smooth
+    part ``F_s`` (every positive-weight exact row's ``|h|`` dropped, ADR 0017
+    Decision 5), and the kink candidates are its kink block.
     """
+    if kink is not None:
+        dist = _LAPLACE_SMOOTH_OPS
 
     def fun(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         value, grad = cast(
@@ -1316,6 +1345,7 @@ def _shift_polish_problem(
         C=cm.C_eq,
         d=cm.d_eq,
         nonlinear=cm.nonlinear_ineq,
+        kink=kink,
     )
 
 
@@ -3017,6 +3047,15 @@ def _optimize(
         perturbed=perturbed,
         weight_sum=float(n if weights is None else weights.sum()),
     )
+    # ADR 0008, amendment of 2026-12-08: a Laplace kink fit's polish is the
+    # kink-aware one, on every usable attempt of every solver.
+    kink = (
+        laplace_kink_rows(
+            basis, y, X, _solver_weights(weights, n)[0], offset, scaling, pins
+        )
+        if base_distribution == "laplace" and config.polish
+        else None
+    )
 
     if config.solver == "auglag":
         # ADR 0016: a walled fit whose auglag search verifies nothing, or
@@ -3062,6 +3101,7 @@ def _optimize(
                 verification_fn=verification,
                 search=search,
                 forced=frozenset(forced),
+                kink=kink,
             )
         except _NoUsableCandidate as exc:
             if not fallback:
@@ -3108,6 +3148,7 @@ def _optimize(
             search=search,
             retry_start=feasible_start,
             forced=frozenset(forced),
+            kink=kink,
         )
 
     result.random_seed = random_seed
@@ -3141,6 +3182,7 @@ def _optimize_scipy(
     search: _Search | None = None,
     retry_start: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None,
     forced: frozenset[int] = frozenset(),
+    kink: LaplaceKinkRows | None = None,
 ) -> OptimizationResult:
     """SLSQP / trust-constr optimisation path for the shift basis.
 
@@ -3154,7 +3196,10 @@ def _optimize_scipy(
     ``fixed_params`` pins as equality rows; trust-constr's active-set polish
     (ADR 0012) solves on them. ``forced`` names the pins that are forced
     coefficients (ADR 0010, Decision 10), whose constant rows are checked
-    against the gate's tolerance.
+    against the gate's tolerance. ``kink`` holds the kink candidates of a
+    Laplace kink fit: every usable attempt then gets the SLSQP refinement
+    where it runs, and the kink-aware active-set polish from its result
+    (ADR 0008, amendment of 2026-12-08, Decision 4).
     """
     # This path only ever runs for the two scipy solvers; narrow the type so
     # the overloaded ``build_constraints`` matches (auglag is dispatched away
@@ -3375,10 +3420,35 @@ def _optimize_scipy(
             constraints=constraints_used,
             options=options_try,
         )
-        refined = result
-        if polish_problem is not None and (
+        plain_polish = polish_problem is not None and (
             sparse_jacobian or _refinement_skips(result, constraints_used, config)
-        ):
+        )
+        if kink_problem is not None:
+            # Decision 4: the SLSQP refinement where it runs, then the
+            # kink-aware polish from its point, on every usable attempt. Where
+            # the plain polish would not run, only a candidate holding a kink
+            # row is offered.
+            return _polish_scipy_attempt(
+                _scipy_polish(
+                    result,
+                    obj_used,
+                    lambda t: true_nll(_full_theta(t)),
+                    constraints_used,
+                    config,
+                    jac,
+                    lambda t: verification_fn(_full_theta(t)),
+                ),
+                kink_problem,
+                solver=solver,
+                true_nll=true_nll,
+                verification_fn=verification_fn,
+                weight_sum=weight_sum,
+                to_full=_full_theta,
+                to_free=_free_theta,
+                require_kink_rows=not plain_polish,
+            )
+        refined = result
+        if plain_polish and polish_problem is not None:
             # ADR 0012: support-row trust-constr attempts get the active-set
             # polish first, on full θ with the pins as equality rows. Without
             # support rows it runs only where the SLSQP refinement would not
@@ -3433,6 +3503,15 @@ def _optimize_scipy(
         )
         if solver == "trust-constr" and config.polish
         else None
+    )
+    # ADR 0008, amendment of 2026-12-08, Decision 4: on a Laplace kink fit the
+    # kink-aware polish replaces it, on SLSQP and trust-constr alike.
+    kink_problem = (
+        None
+        if kink is None
+        else _shift_polish_problem(
+            basis, y, X, censoring, dist, obj_weights, offset, scaling, cm, kink
+        )
     )
 
     def hess(theta: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -3636,6 +3715,47 @@ def _optimize_interaction(
     polish_problem = PolishProblem(
         fun=polish_fun, hess=hess, A=cm.A_ineq, b=cm.b_ineq, C=cm.C_eq, d=cm.d_eq
     )
+    # ADR 0008, amendment of 2026-12-08: on a Laplace kink fit every solver
+    # polishes every usable attempt with the kink-aware polish, whose
+    # objective is the smooth part F_s (ADR 0017, Decision 5).
+    kink = (
+        laplace_kink_rows(basis, y, X, obj_weights, offset, scaling, {})
+        if dist.kind == "laplace" and config.polish
+        else None
+    )
+    kink_problem: PolishProblem | None = None
+    if kink is not None:
+
+        def smooth_fun(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+            value, grad = _interaction_nll_and_grad(
+                kron,
+                t,
+                _LAPLACE_SMOOTH_OPS,
+                weights=obj_weights,
+                offset=offset,
+                scaling=scaling,
+            )
+            return float(value), np.asarray(grad, dtype=np.float64)
+
+        def smooth_hess(t: NDArray[np.float64]) -> NDArray[np.float64]:
+            return _hessian_interaction(
+                kron,
+                t,
+                _LAPLACE_SMOOTH_OPS,
+                weights=obj_weights,
+                offset=offset,
+                scaling=scaling,
+            )
+
+        kink_problem = PolishProblem(
+            fun=smooth_fun,
+            hess=smooth_hess,
+            A=cm.A_ineq,
+            b=cm.b_ineq,
+            C=cm.C_eq,
+            d=cm.d_eq,
+            kink=kink,
+        )
 
     def original(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         return _interaction_nll_and_grad(
@@ -3683,7 +3803,7 @@ def _optimize_interaction(
         result = _interaction_auglag(
             obj=obj,
             true_nll=true_nll,
-            polish_problem=polish_problem,
+            polish_problem=polish_problem if kink_problem is None else kink_problem,
             theta_init=theta_init,
             cm=cm,
             config=config,
@@ -3710,6 +3830,7 @@ def _optimize_interaction(
             # ADR 0012, Decision 5: ψ' = 0 off and on the kink gives Newton
             # no curvature in h, so Laplace fits keep BFGS.
             exact_hessian=dist.name != "laplace",
+            kink_problem=kink_problem,
         )
 
     result.verification = verification(result.theta)
@@ -3816,6 +3937,7 @@ def _interaction_scipy(
     verification_fn: Callable[[NDArray[np.float64]], Verification],
     search: _Search | None = None,
     exact_hessian: bool = False,
+    kink_problem: PolishProblem | None = None,
 ) -> OptimizationResult:
     """SLSQP / trust-constr path for the interaction basis.
 
@@ -3838,6 +3960,11 @@ def _interaction_scipy(
     SLSQP refinement does not refine (:func:`_refinement_skips`: a raw
     failure, no ``max_iter`` budget left, more than 1000 rows; Decision 6).
     ``obj_scale`` is the total weight ``W`` of the polish's allowance.
+
+    ``kink_problem`` is the kink-aware polish problem of a Laplace kink fit.
+    Every usable attempt then gets the SLSQP refinement where it runs and
+    the kink-aware polish from its result, on both solvers (ADR 0008,
+    amendment of 2026-12-08, Decision 4).
     """
     A_ineq = cm.A_ineq
     b_ineq = cm.b_ineq
@@ -3898,11 +4025,24 @@ def _interaction_scipy(
             constraints=constraints,
             options=options_try,
         )
-        if (
+        plain_polish = (
             config.solver == "trust-constr"
             and config.polish
             and (sparse_jacobian or _refinement_skips(result, constraints, config))
-        ):
+        )
+        if kink_problem is not None:
+            return _polish_scipy_attempt(
+                _scipy_polish(
+                    result, obj, true_nll, constraints, config, True, verification_fn
+                ),
+                kink_problem,
+                solver=config.solver,
+                true_nll=true_nll,
+                verification_fn=verification_fn,
+                weight_sum=obj_scale,
+                require_kink_rows=not plain_polish,
+            )
+        if plain_polish:
             # Support-row attempts polish first; without support rows the
             # polish runs only where the refinement would not (Decision 6).
             refined = _polish_scipy_attempt(
@@ -4009,10 +4149,7 @@ def _polish_auglag(
         true_nll,
         verification_fn,
         nll_allowance=weight_sum * (polished.price + _POLISH_NLL_TOL),
-        stage=(
-            f"active-set polish ({polished.n_iter} iterations, "
-            f"{polished.working.size} working inequality rows: {polished.reason})"
-        ),
+        stage=_polish_stage(polished),
     )
 
 
@@ -4273,6 +4410,7 @@ def _optimize_auglag(
     verification_fn: Callable[[NDArray[np.float64]], Verification],
     search: _Search | None = None,
     forced: frozenset[int] = frozenset(),
+    kink: LaplaceKinkRows | None = None,
 ) -> OptimizationResult:
     """Augmented Lagrangian optimisation path (PHR).
 
@@ -4281,7 +4419,9 @@ def _optimize_auglag(
     always uses gradients regardless of ``config.use_gradient`` because
     L-BFGS-B requires them. ``forced`` names the pins that are forced
     coefficients (ADR 0010, Decision 10), whose constant rows are checked
-    against the gate's tolerance.
+    against the gate's tolerance. ``kink`` holds the kink candidates of a
+    Laplace kink fit, whose attempts get the kink-aware active-set polish
+    (ADR 0008, amendment of 2026-12-08).
     """
     q_s = scaling.shape[1] if scaling is not None else 0
     pins = _parameter_pins(config, n_params)
@@ -4434,9 +4574,10 @@ def _optimize_auglag(
 
     # Active-set polish (ADR 0008) on the θ-coordinate problem: every row,
     # including the boxed ones of the increment solve, is a row of ``cm``
-    # (its nonlinear block is ``support_nl``).
+    # (its nonlinear block is ``support_nl``). On a Laplace kink fit it is
+    # the kink-aware polish (amendment of 2026-12-08).
     problem = _shift_polish_problem(
-        basis, y, X, censoring, dist, obj_weights, offset, scaling, cm
+        basis, y, X, censoring, dist, obj_weights, offset, scaling, cm, kink
     )
 
     def run_attempt(t: NDArray[np.float64]) -> AugLagResult:
