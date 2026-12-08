@@ -154,3 +154,7 @@ tests). Power: 14 of the 41 lower held kink candidates of #267's kind certify
 outside the band or between thresholds), or fail the gradient gate by the
 oracle's Richardson step error near C¹ Laplace truncation and censoring terms.
 Evidence: `research/kink-certificate/`.
+
+On that power, RMKruse decided on 2026-12-08 that the kink-aware polish comes
+first (ADR 0008, amendment of 2026-12-08, [#273](https://github.com/RMKruse/mltpy/issues/273)),
+and library adoption of the certificate waits for the power re-measured after it.

@@ -120,7 +120,10 @@ rows active at it (ADR 0008). It runs inside the attempt, so the restart loop
 judges the attempt's candidate: the solver's point or its accepted polish. It
 offers a new candidate only when the Newton step has become negligible and the
 multiplier signs hold; the restart ranking, not the polish, decides whether
-that candidate replaces the solver's point.
+that candidate replaces the solver's point. On a Laplace kink fit its working
+set also holds kink rows at `h = 0`, with bounded weights in place of
+multiplier signs, so a point that stops short of the kink is moved onto it
+(ADR 0008, amendment of 2026-12-08).
 _Avoid_: Newton-CG polish (the earlier, interior-only trust-ncg step)
 
 **SLSQP refinement**:
@@ -172,7 +175,9 @@ A positive-weight exact row of a Laplace kink fit whose `|h|` lies within the
 activity threshold of 0 and depends on a free coefficient. Its `|h|` term is
 nonsmooth there, so it enters the first-order conditions with a bounded
 weight in `[−1, 1]` instead of a gradient. A row that pins make constant is
-not a kink row.
+not a kink row. The active-set polish uses the same definition with its own
+1e-6 band, and also takes a row as a kink row when a step would cross its
+`h = 0`.
 _Avoid_: Active Laplace row, kink constraint
 
 **Kink certificate**:

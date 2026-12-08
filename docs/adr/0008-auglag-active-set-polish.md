@@ -242,3 +242,121 @@ points?](https://github.com/RMKruse/mltpy/issues/268). It also settles the
 
 **Consequence.** Until then, a truncated kink fit can return a verified point
 above a lower kink point it already found, on every solver, with no warning.
+
+## Amendment (2026-12-08, [#273](https://github.com/RMKruse/mltpy/issues/273)) — kink rows in the active-set polish
+
+Decided with RMKruse; adoption waits on the pre-registered holdout below. On a
+*Laplace kink fit* (`GLOSSARY.md`), the active-set polish also holds *kink
+rows* at `h = 0`, so a point that stops short of the kink is moved onto it.
+
+**Evidence** (`research/kink-certificate/results/holdout_*.jsonl`, #271's 118
+designs × 3 solvers at `fa10eee` plus #271). This run is discovery evidence
+only. The gap is per unit weight, against the lowest F any solver reached on
+the design.
+
+- Most kink fits verify nothing, so the ranking returns the lowest unverified
+  candidate. 113 such returns lie 1e-9 to 1e-4 above the best (auglag 92,
+  SLSQP 8, trust-constr 13), and 41 more than 1e-4 (SLSQP 2, trust-constr 39).
+- The kink certificate's power is low for the same reason. The points stop
+  short of the vertex: a further row sits at `|h|` from 1.1e-6 to 1.1e-5 on
+  convex points that tie the best F, and at 7.6e-6 to 1.2e-4 on trust-constr
+  (#267).
+- Today's polish sees F with its `|h|` terms, and at a kink the KKT test
+  rarely passes, so it mostly proposes nothing.
+- All 41 verified returns of truncated kink fits lie more than 1e-4 above the
+  best. No polish changes them: a kink point is never `verified`, and the
+  ranking puts verified first (amendment of 2026-12-07). That question is
+  library adoption of the kink certificate, which stays in the umbrella's fog
+  until the power is re-measured after this polish.
+
+**Decision.**
+
+1. **Kink rows.** On a Laplace kink fit, the working set `W` may hold kink
+   rows, movable positive-weight exact rows held at `hᵢ(θ) = 0`. On that
+   manifold the `|h|` terms of `W`'s kink rows vanish, so the Newton model is
+   the smooth part `F_smooth` (ADR 0017, Decision 5). Each kink row's
+   multiplier is boxed, `|λᵢ| ≤ wᵢ/W` on F's mean-weight scale, in place of
+   `λ ≥ 0`. A row whose fitted multiplier leaves its box is released by the
+   existing Moreau step. A settled point then meets the kink certificate's
+   condition, `∇F_smooth = Σ sᵢ (wᵢ/W) ∇hᵢ + Mᵀλ` with `|sᵢ| ≤ 1`.
+2. **Entry.** The starting `W` holds the kink rows within the polish's
+   normalised distance, `|hᵢ| / ‖∇hᵢ‖ ≤ 1e-6`. The ratio test treats a kink
+   as a boundary: a step that would cross `hᵢ = 0` on any exact row is cut
+   there, and that row joins `W`. Pinned-constant rows are not kink rows.
+3. **Designs.** Shift, interaction and scaled shift. On scaled designs the
+   kink rows are nonlinear in γ, so restoration and `∇²L` use
+   `Σ λᵢ ∇²hᵢ`, as for the nonlinear support rows.
+4. **Where it runs.** On a Laplace kink fit, the kink-aware polish replaces
+   the active-set polish, on every usable attempt of every solver. On SLSQP
+   and trust-constr it runs after any SLSQP refinement, from the refined
+   point. This widens ADR 0012 Decisions 6 and 8 for kink fits only. Every
+   other fit, censored-only Laplace included, is unchanged bit for bit.
+5. **Candidate.** Only a converged polish proposes a candidate. Converged
+   means settled by the Newton-step test, on a consistent working set, with
+   `λ ≥ 0` on inequality rows and kink multipliers in their boxes, fitted by
+   bounded least squares against `∇F_smooth`, and a residual of at most
+   `1e-8·‖∇F_smooth‖∞`. The candidate competes with the attempt's point
+   under `_candidate_rank`. It keeps the library's own verdict (near-kink
+   `inconclusive`), so it wins only within the unverified class, by NLL.
+6. **C¹ terms.** Truncation and censored Laplace terms, whose Hessian jumps
+   at `h = 0`, get no special handling. They are not kink rows, and the step
+   test and line search tolerate a curvature jump. Results are reported per
+   stratum, so a failure there is visible.
+
+**Pre-registration.**
+
+- *Corpus.* Development on #271's holdout. Judgement on a fresh holdout from
+  the same generator and strata (convex, interaction, scaled, truncated,
+  truncated-weighted), with seeds from 28 on: #259 used 0–2, #265 3–12, and
+  #271 6–8, 6–11 and 13–27. Before the run, one design per stratum is
+  smoke-fitted with no results examined. mlt 1.8.4 references come for the
+  exact cells (#259's `r_reference.R`). Bit-identity is checked on the test
+  suite, #180's 302 shift designs and #255's 192 interaction configurations.
+- *Gates* (gap per unit weight against the best F of any route, either tree
+  or mlt 1.8.4):
+  - **P1, precision.** Per solver, the number of returned points more than
+    1e-9 above the best falls, and on auglag and on the truncated strata it
+    at least halves.
+  - **P2, never worse.** No returned F rises by more than 1e-12 against the
+    base tree.
+  - **P3, soundness.** No `verified` verdict moves. Non-kink fits are
+    bit-identical in θ and the full candidate sequence. No strict, convex or
+    MFCQ checker verdict moves.
+  - **P4, R.** No exact cell's returned F lies more than 1e-9 above mlt
+    1.8.4's, unless the base tree's already did.
+  - **Cost.** The median wall-time ratio (change / base) is at most 1.5 in
+    every solver × stratum cell, and at most 3 in the worst.
+- *Demotion rules.* SLSQP drops out of Decision 4, and keeps the SLSQP
+  refinement alone, if it fails the cost gate, or if no SLSQP return improves
+  by more than 1e-9 and its kink-certified count does not rise. The scaled
+  stratum drops out of Decision 3 if it fails P1 or the cost gate while the
+  others pass. A demotion is a rule outcome, not a new decision.
+- *Recorded, not gated.* Kink-certified counts of returned and lowest held
+  points per solver × stratum, which are the input to library adoption. The
+  polish convergence rate and its reasons, split truncated versus
+  untruncated. trust-constr's returns more than 1e-4 above the best,
+  classified as reached by the polish or in another basin. The count of
+  verified returns above a held lower point, which should not move.
+
+**Considered options.**
+
+- **A separate kink-only module.** Rejected: the polish already has the
+  working set, restoration, ratio test, release and stop test. A kink row
+  differs only in its multiplier box.
+- **A wide fixed band (1e-4) for the starting set.** Rejected: it would pin
+  rows that belong off the kink, and they would then need releasing. The
+  ratio test reaches rows from 1e-5 to 1e-4 because the step towards the
+  vertex crosses them.
+- **A second pass after today's polish.** Rejected: today's polish cannot
+  converge at a kink, so the pass would only add cost.
+- **auglag only, or auglag and trust-constr only.** Deferred to the SLSQP
+  demotion rule: a polished point only competes, so on SLSQP the cost is
+  runtime, not verdicts.
+- **Treat the C¹ truncation and censored kinks as kink rows.** Rejected:
+  their gradient is continuous, so they need no bounded weight.
+
+**Consequences.** If the holdout passes, unverified returns of kink fits move
+lower and onto the vertex, and returned values change on those fits. Verified
+returns do not move, so #267's flaw remains until the library adopts the kink
+certificate. `docs/dev/implementation-notes.md` and `CLAUDE.md` change with
+the implementation, not with this decision.
