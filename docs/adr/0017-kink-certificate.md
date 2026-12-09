@@ -158,3 +158,67 @@ Evidence: `research/kink-certificate/`.
 On that power, RMKruse decided on 2026-12-08 that the kink-aware polish comes
 first (ADR 0008, amendment of 2026-12-08, [#273](https://github.com/RMKruse/mltpy/issues/273)),
 and library adoption of the certificate waits for the power re-measured after it.
+
+## Amendment (2026-12-09, [#275](https://github.com/RMKruse/mltpy/issues/275)) — the library's sign at roundoff
+
+Decisions 1–4 and 6–9 are unchanged. Decision 5's gradient-agreement gate
+gains a fallback for rows whose sign is unresolved. Decided with RMKruse.
+
+**The defect.** The kink-aware polish (ADR 0008, amendment of 2026-12-08)
+holds rows at `|h| ~ 1e-16`. There the library's `h` and the oracle's can
+round to opposite sides of 0 (for example −2.8e-18 against +4.4e-16). The
+library's gradient then carries `σᵢ wᵢ∇hᵢ/W` with `σᵢ = np.sign(h_lib)`,
+while the gate subtracts `sign(h_or) wᵢ∇hᵢ/W`. The gap of one or two
+`wᵢ∇hᵢ/W` failed the gate, so 20 returned points of #274's fresh holdout
+were reported "smooth gradient disagrees with oracle". All of them were
+interaction points.
+
+**Decision 5, amended.** A *roundoff row* is a positive-weight exact row with
+`|hᵢ| ≤ 2γ_m (|∇hᵢ|·|θ| + |cᵢ|)`, where `m = 2·len(θ) + 10` and `cᵢ` is the
+row's constant (the offset). γ_m bounds a length-m sum of products,
+`|∇hᵢ|·|θ| + |cᵢ|` bounds its absolute terms, and the factor 2 adds the
+library's error to the oracle's. Within it, `h` can round to either sign
+on either side. The gate first runs as before, with the oracle's sign. Only
+if that fails, and roundoff rows exist, one HiGHS MILP chooses the
+library's signs `σᵢ ∈ {−1, 0, 1}` on those rows that minimise the scaled
+gap. The gate then reruns with those signs. The signs are recorded. The
+multiplier solve is unchanged: it never used the library's gradient. Movable
+or not, the rule is the same. A row that pins make constant has `∇hᵢ` in
+the span of the equality rows, so its sign does not change stationarity.
+The checker still takes nothing from library code.
+
+**Considered options.**
+
+- **The library's own `h`** (the ticket's first framing, and #274's
+  diagnostic, which used the gate's `_laplace_exact_rows`). Rejected. The
+  score computes `h` separately from the gate, so its sign can differ from
+  the gate's too, and the checker would depend on library internals.
+- **σ boxed in `[−1, 1]`** (the Clarke-subdifferential reading, an LP).
+  Chosen first, then rejected once the calibration adversary showed its
+  cost. A library gradient error of 1e-5 along `∇h` at `h = 0` certified,
+  with σ = 1e-5. A box forgives any error along a roundoff row of up to
+  `wᵢ|∇hᵢ|/W`. Integer σ forgives only another rounding of the sign.
+- **Project out the roundoff rows' span.** Rejected: looser still, and
+  blind along those directions.
+
+**Behaviour change.** A library that takes sign +1 at exactly `h = 0`,
+where the oracle takes `np.sign(0) = 0`, was a gate adversary
+("a library sign of +1 at h = 0"). It now certifies, with σ = 1: at `h = 0`
+that sign is a valid rounding. Three adversaries replace it. A wrong sign at
+`h = 1e-9`, off roundoff, still fails. So does a library term of
+`2 wᵢ∇hᵢ/W` on roundoff, which is no sign. The wrong smooth gradient
+(1e-5 along `∇h` at `h = 0`) also still fails.
+
+**Implementation record.** `_roundoff_agreement` and the fallback in
+`_kink_verdict` (`tests/_solver_checker.py`). On #274's fresh holdout,
+rejudged on the unchanged library (all 354 fits replay bit for bit), the
+moved checker verdicts are exactly the 20 returned and 20 lowest-held points
+that #274's `sign_aligned` diagnostic predicted. Each moves
+`kink: not certified → certified` and `accepted: False → True`, all in the
+interaction stratum. No strict, convex or MFCQ verdict moves.
+Kink-certified returns go from 105 / 103 / 70 to 112 / 110 / 76 (auglag,
+SLSQP, trust-constr), with interaction 12/12 on every solver, and
+lowest-held points from 107 / 109 / 93 to 114 / 116 / 99. In the suite,
+no shared checker verdict moves (618 strict and 435 `accept` keys); the keys in one run only are the reparametrised agreement-gate test and the new tests, and the scaled and interaction tests' six points are certified The scaled and interaction
+tests of `test_optimizer_kink_polish.py` now assert certification. The
+library is unchanged. Evidence: `research/kink-roundoff/`.

@@ -1,0 +1,43 @@
+
+## lib: 12731 keys before, 12733 after, 12445 shared
+   one run only: 286 before, 288 after
+   1 x call count only {'rejected': 4} -> {'rejected': 2}
+   10 x call count only {'rejected': 2} -> {'rejected': 1}
+   9 x call count only {'rejected': 1} -> {'rejected': 2}
+   1 x call count only {'verified': 11} -> {'verified': 12}
+   1 x call count only {'verified': 4} -> {'verified': 6}
+   shared keys leaving 'verified': 0
+   tests whose one-run-only verdict multisets differ: 23 (0 new tests, 0 gone, 23 in both)
+     tests/test_model.py::test_cdf_is_monotone_hypothesis: {'verified': 54} -> {'verified': 64}
+     tests/test_optimizer.py::TestOptimizeReproducibility::test_recorded_seed_replays_restarts[None-True-trust-constr]: {'rejected': 4} -> {'rejected': 6}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[False-False-exponential-CensoringType.LEFT]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[False-False-exponential-CensoringType.RIGHT]: {'rejected': 4} -> {'rejected': 3}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[False-False-min_extreme_value-CensoringType.NONE]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[False-False-min_extreme_value-CensoringType.RIGHT]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[False-False-normal-CensoringType.INTERVAL]: {'rejected': 4} -> {'rejected': 3}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[False-True-exponential-CensoringType.RIGHT]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[False-True-logistic-CensoringType.NONE]: {'rejected': 4} -> {'rejected': 3}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[False-True-min_extreme_value-CensoringType.RIGHT]: {'rejected': 4} -> {'rejected': 3}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[False-True-normal-CensoringType.RIGHT]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-False-exponential-CensoringType.INTERVAL]: {'rejected': 4} -> {'rejected': 3}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-False-exponential-CensoringType.RIGHT]: {'rejected': 4} -> {'rejected': 3}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-False-logistic-CensoringType.LEFT]: {'rejected': 4} -> {'rejected': 3}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-True-exponential-CensoringType.INTERVAL]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-True-logistic-CensoringType.INTERVAL]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-True-logistic-CensoringType.RIGHT]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-True-min_extreme_value-CensoringType.LEFT]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-True-min_extreme_value-CensoringType.RIGHT]: {'rejected': 4} -> {'rejected': 3}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-True-normal-CensoringType.INTERVAL]: {'rejected': 3} -> {'rejected': 4}
+     tests/test_optimizer.py::test_trust_constr_objective_hessian[True-True-normal-CensoringType.NONE]: {'rejected': 4} -> {'rejected': 3}
+     tests/test_optimizer_search.py::test_explicit_none_seed_draws_and_records_on_a_truncated_fit: {'verified': 28} -> {'verified': 27}
+     tests/test_optimizer_search.py::test_recorded_seed_of_unseeded_search_replays[trust-constr]: {'verified': 26} -> {'verified': 24}
+
+## strict: 621 keys before, 634 after, 618 shared
+   one run only: 3 before, 16 after
+   tests whose one-run-only verdict multisets differ: 15 (12 new tests, 3 gone, 0 in both)
+
+## accept: 435 keys before, 441 after, 435 shared
+   one run only: 0 before, 6 after
+   tests whose one-run-only verdict multisets differ: 2 (2 new tests, 0 gone, 0 in both)
+
+K3 (suite): PASS

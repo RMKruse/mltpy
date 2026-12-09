@@ -150,15 +150,15 @@ def _on_kink(design: O.Design | O.InteractionDesign, theta: Any) -> int:
     return int(np.sum(np.abs(S._exact_h(design, theta)) <= 1e-12))
 
 
-# On these two designs the checker's kink certificate is not asserted: at
-# |h| ~ 1e-16 the oracle's h and the library's can round to opposite signs,
-# and the certificate then reports a smooth-gradient disagreement of 2 w ∇h
-# (ADR 0017's sign rule, a test-side limitation recorded in
-# research/kink-polish/). What the polish itself guarantees is asserted: every
-# solver reaches the same vertex, with rows held on the kink.
+# On these two designs the oracle's h and the library's can round to opposite
+# signs at |h| ~ 1e-16; the certificate's roundoff rule (ADR 0017, amendment
+# of 2026-12-09, #275) takes the library's sign there, so every solver's
+# vertex is certified.
 
 
-def test_scaled_kink_fit_reaches_the_same_vertex_on_every_solver() -> None:
+def test_scaled_kink_fit_reaches_the_same_vertex_on_every_solver(
+    gate_calls: list[tuple[Any, ...]],
+) -> None:
     y, x = _latent(1, 100)
     support = (0.95 * float(y.min()), 1.05 * float(y.max()))
     design = O.Design(
@@ -166,6 +166,7 @@ def test_scaled_kink_fit_reaches_the_same_vertex_on_every_solver() -> None:
     )
     values = []
     for solver in SOLVERS:
+        gate_calls.clear()
         r = _fit(
             solver,
             basis=BernsteinBasis(4, support),
@@ -176,12 +177,14 @@ def test_scaled_kink_fit_reaches_the_same_vertex_on_every_solver() -> None:
         )
         assert "kink rows" in r.solver_message
         assert _on_kink(design, r.theta) == 3
+        out = _judge(design, r.theta, gate_calls)
+        assert (out["kink"]["verdict"], out["kink"]["reasons"]) == ("certified", [])
         values.append(-r.log_likelihood / y.size)
     assert max(values) - min(values) <= 1e-12
 
 
 def test_interaction_kink_fit_reaches_the_same_vertex_on_every_solver(
-    polish_problems: list[PolishProblem],
+    polish_problems: list[PolishProblem], gate_calls: list[tuple[Any, ...]]
 ) -> None:
     y, x = _latent(3, 100)
     support = (0.95 * float(y.min()), 1.05 * float(y.max()))
@@ -193,10 +196,13 @@ def test_interaction_kink_fit_reaches_the_same_vertex_on_every_solver(
     values = []
     for solver in SOLVERS:
         polish_problems.clear()
+        gate_calls.clear()
         r = _fit(solver, basis=basis, y=y, X=xs, censoring=CensoringType.NONE)
         assert polish_problems and all(p.kink is not None for p in polish_problems)
         assert "kink rows" in r.solver_message
         assert _on_kink(design, r.theta) == 3
+        out = _judge(design, r.theta, gate_calls)
+        assert (out["kink"]["verdict"], out["kink"]["reasons"]) == ("certified", [])
         values.append(-r.log_likelihood / y.size)
     assert max(values) - min(values) <= 1e-12
 

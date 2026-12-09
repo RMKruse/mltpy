@@ -1077,8 +1077,17 @@ Richardson stencil (step 1e-3) would cross. For `QuadraticKink` it is
    its own gradient gate (which a kink point may fail);
 2. the oracle's smooth gradient against the library gradient less each kink
    row's `sign(hᵢ) wᵢ∇hᵢ/W`, atol 1e-7 / rtol 1e-6. The library's Laplace
-   score is `np.sign(h)`, 0 at h = 0. The oracle's h decides the sign, so a row
-   whose library h rounds to the other sign fails here: conservative;
+   score is `np.sign(h)`, 0 at h = 0, and the oracle's h decides the sign.
+   Only where that fails is the sign of a *roundoff row* left open (#275):
+   a row with `|hᵢ| ≤ 2γ_m (|∇hᵢ|·|θ| + |cᵢ|)`, `m = 2·len(θ) + 10`, `cᵢ` the
+   row's constant (offset, or `QuadraticKink.c`), within which the library's
+   h and the oracle's can round to opposite sides of 0. One HiGHS MILP
+   (`_roundoff_agreement`) picks the library's signs σᵢ ∈ {−1, 0, 1} on those
+   rows that minimise the scaled gap, and the gate is rerun with them.
+   Integer σ forgives only another rounding of the sign: a library error
+   along `∇hᵢ` that is not a sign still fails. The signs are recorded
+   (`roundoff_rows`, `roundoff_sigma`, `roundoff_err_max`); the BVLS below
+   is unchanged;
 3. primal ≤ 1e-8;
 4. one BVLS solve against the smooth gradient over `[Cᵀ | J_activeᵀ |
    −(wᵢ∇hᵢ/W)ᵀ]` with λ free, μ ≥ 0 and s ∈ [−1, 1]: stationarity ≤ 1e-6,
@@ -1095,8 +1104,8 @@ the box and sign bounds), the rank, t* where MFCQ was needed, `kink_sum` and
 
 **Calibration and holdout** (`tests/test_solver_checker.py`,
 `research/kink-certificate/`): K1 as pre-registered, plus the gates' adversaries
-(a wrong value, a wrong smooth gradient, a library sign of +1 at h = 0, an
-infeasible kink point, opposing constraint rows, duplicate active bounds under
+(a wrong value, a wrong smooth gradient, a wrong library sign off roundoff,
+a library term of 2 w∇h on roundoff, an infeasible kink point, opposing constraint rows, duplicate active bounds under
 MFCQ, a pinned row). On the 118-design holdout K2 and K3 pass. Of the
 lower held candidates on 41 truncated fits, 14 certify. The rest lie short of
 the kink, or fail by the oracle's Richardson step error near the C¹ truncation

@@ -40,7 +40,7 @@ from typing import Any
 import _likelihood_oracle as O
 import numpy as np
 from numpy.typing import NDArray
-from scipy.optimize import linprog, lsq_linear
+from scipy.optimize import Bounds, LinearConstraint, linprog, lsq_linear, milp
 
 type Arr = NDArray[np.float64]
 type Objective = Callable[[Arr], tuple[float, Arr]]
@@ -757,6 +757,7 @@ def _kink_rows(prob: Problem, theta: Arr) -> tuple[list[str], Record]:
         rows = w_all > 0
         h = d.a[rows] @ theta - d.c[rows]
         Jh = d.a[rows]
+        constant = np.abs(d.c[rows])
         Wd = prob.W
     else:
         rows = w_all > 0
@@ -764,6 +765,7 @@ def _kink_rows(prob: Problem, theta: Arr) -> tuple[list[str], Record]:
             rows &= np.isfinite(d.exact)
         h = np.real(O.kink_h(d, theta, rows)).astype(np.float64)
         Jh = O.kink_jacobian(d, theta, rows)
+        constant = np.zeros(h.size) if d.offset is None else np.abs(d.offset[rows])
         Wd = d.W
     w = w_all[rows]
     near = ~(np.abs(h) > max(SLACK_THRESHOLDS))  # a NaN h is not off the kink
@@ -789,7 +791,52 @@ def _kink_rows(prob: Problem, theta: Arr) -> tuple[list[str], Record]:
         G_all = O.grad_richardson(
             lambda t: O.mean_nll_smooth(d, t, rows), np.asarray(theta, np.float64)
         )
-    return [], {"h": h, "Jh": Jh, "w": w, "W": Wd, "movable": movable, "G_all": G_all}
+    # The sign of h is unresolved where |h| is within rounding of 0 on either
+    # side: γ_m bounds a length-m sum of products, |∇hᵢ|·|θ| + |constant|
+    # bounds its absolute terms (the scaling column only adds to it), and the
+    # factor 2 adds the library's error to the oracle's (#275).
+    m_eps = (2 * theta.size + 10) * np.finfo(float).eps
+    roundoff = 2 * m_eps / (1 - m_eps) * (np.abs(Jh) @ np.abs(theta) + constant)
+    return [], {
+        "h": h,
+        "Jh": Jh,
+        "w": w,
+        "W": Wd,
+        "movable": movable,
+        "G_all": G_all,
+        "roundoff": roundoff,
+    }
+
+
+def _roundoff_agreement(
+    diff: Arr, k: Arr, sign: Arr, scale: Arr
+) -> tuple[Arr, Arr] | None:
+    """The library's signs on roundoff rows that best explain a gradient gap.
+
+    ``diff`` is the library's smooth gradient less the oracle's, both taken
+    with the oracle's sign ``sign`` on the roundoff rows ``k`` (rows wᵢ∇hᵢ/W).
+    The library carries its own ``np.sign`` value σᵢ in place of sign(hᵢ)
+    there, so ``diff ≈ Σ (σᵢ − sign(hᵢ)) kᵢ``. One HiGHS MILP finds
+    σ ∈ {−1, 0, 1} minimising ``max |diff + Σ sign(hᵢ) kᵢ − Σ σᵢ kᵢ| / scale``.
+    Integer σ forgives only another rounding of the sign; any other gradient
+    error along kᵢ stays visible. Returns σ and the remaining gap, or
+    ``None`` when the MILP fails.
+    """
+    r, n = k.shape
+    target = (diff + sign @ k) / scale
+    K = (k / scale).T
+    # Variables (σ, t): minimise t subject to |target − K σ| <= t.
+    rows = np.block([[K, -np.ones((n, 1))], [-K, -np.ones((n, 1))]])
+    res = milp(
+        np.r_[np.zeros(r), 1.0],
+        integrality=np.r_[np.ones(r), 0.0],
+        bounds=Bounds(np.r_[-np.ones(r), 0.0], np.r_[np.ones(r), np.inf]),
+        constraints=LinearConstraint(rows, -np.inf, np.r_[target, -target]),
+    )
+    if res.status != 0 or res.x is None or not np.isfinite(res.x).all():
+        return None
+    sigma = np.clip(np.round(res.x[:r]), -1.0, 1.0)
+    return sigma, diff - (sigma - sign) @ k
 
 
 def _s_dimension(M: Arr, start: int) -> int:
@@ -829,6 +876,7 @@ def _kink_verdict(prob: Problem, theta: Arr, strict: Record) -> Record:
     h, Jh, w, Wd = data["h"], data["Jh"], data["w"], data["W"]
     k = w[:, None] * Jh / Wd  # rows wᵢ ∇hᵢ / W on the F scale
     signed = np.sign(h)[:, None] * k
+    roundoff = np.abs(h) <= data["roundoff"]
     try:
         _, g_lib = prob.f_lib(theta)
     except Exception as exc:
@@ -855,7 +903,8 @@ def _kink_verdict(prob: Problem, theta: Arr, strict: Record) -> Record:
         B = data["G_all"] + signed[~kink].sum(axis=0)
         # The library gradient carries sign(hᵢ) wᵢ ∇hᵢ for each kink row, with
         # np.sign(0) = 0 at h = 0 (likelihood._score); the oracle's sign is
-        # used, so a row whose library h rounds to the other sign fails here.
+        # used, so a row whose library h rounds to the other sign fails here
+        # unless |h| is within rounding of 0 (the integer σ fallback below).
         A = G_lib - signed[kink].sum(axis=0)
         err = np.abs(A - B)
         tol = GATES["grad_atol"] + GATES["grad_rtol"] * np.maximum(np.abs(A), np.abs(B))
@@ -866,7 +915,27 @@ def _kink_verdict(prob: Problem, theta: Arr, strict: Record) -> Record:
             "grad_err_max": float(err.max(initial=0.0)),
         }
         per[key] = row
-        if not (np.isfinite(A).all() and np.isfinite(B).all() and np.all(err <= tol)):
+        finite = bool(np.isfinite(A).all() and np.isfinite(B).all())
+        agree = finite and bool(np.all(err <= tol))
+        if finite and not agree and roundoff.any():
+            # Where |h| is within rounding of 0 the library's sign is
+            # unresolved: accept any np.sign value σ ∈ {−1, 0, 1} in its
+            # place. This runs only where the oracle's sign fails (#275).
+            scale = GATES["grad_atol"] + GATES["grad_rtol"] * np.abs(B)
+            fit = _roundoff_agreement(A - B, k[roundoff], np.sign(h[roundoff]), scale)
+            if fit is not None:
+                sigma, gap = fit
+                A_sigma = B + gap
+                tol = GATES["grad_atol"] + GATES["grad_rtol"] * np.maximum(
+                    np.abs(A_sigma), np.abs(B)
+                )
+                agree = bool(np.all(np.abs(gap) <= tol))
+                row.update(
+                    roundoff_rows=np.flatnonzero(roundoff),
+                    roundoff_sigma=sigma,
+                    roundoff_err_max=float(np.max(np.abs(gap), initial=0.0)),
+                )
+        if not agree:
             grad_fail.append(key)
             continue
         if rec["primal_viol"] > GATES["primal"]:
@@ -957,7 +1026,12 @@ def certify_kink(prob: Problem, theta: Arr) -> Record:
 
     - same-parameter F agreement (≤ 1e-9) and agreement of the smooth
       gradients: the oracle's ``∇F_smooth`` over τ's kink set against the
-      library gradient less each kink row's ``sign(hᵢ) wᵢ∇hᵢ/W``;
+      library gradient less each kink row's ``sign(hᵢ) wᵢ∇hᵢ/W``. On a
+      *roundoff row*, ``|hᵢ| <= 2γ_m (|∇hᵢ|·|θ| + |cᵢ|)`` with
+      ``m = 2·len(θ) + 10`` and cᵢ the row's constant (offset), the two
+      sides' h can round to opposite signs, so where the oracle's sign fails
+      the gate the library may carry any σᵢ ∈ {−1, 0, 1} there (one MILP): its
+      gradient must be the oracle's with some such signs;
     - primal feasibility (≤ 1e-8);
     - one BVLS solve for (λ free, μ >= 0, s ∈ [−1, 1]) against
       ``∇F_smooth``, with stationarity ≤ 1e-6, dual ≤ 1e-8 and
@@ -969,7 +1043,7 @@ def certify_kink(prob: Problem, theta: Arr) -> Record:
     or duplicate kink rows leave s non-unique but its set compact. There is
     no kink complementarity gate, since ``Σ wᵢ|hᵢ|/W <= τ``. The s values, how
     many lie strictly inside (−1, 1), the dimension of the s-set (``s_dim``),
-    the rank and t* are diagnostics.
+    the rank, t* and the roundoff rows' σ are diagnostics.
 
     The oracle's ``∇F_smooth`` over τ's kink set is evaluated as Richardson of
     ``F_smooth`` over every positive-weight exact row, plus each non-kink

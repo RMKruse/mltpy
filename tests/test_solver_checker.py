@@ -1661,29 +1661,66 @@ GRAD_FAILS = "smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06
 
 
 @pytest.mark.parametrize(
-    "fault,reason",
+    "fault,t,reason",
     [
-        ("value", "same-parameter NLL mismatch"),
-        ("smooth_gradient", GRAD_FAILS),
-        # The library's sign at h = 0 is np.sign(0) = 0 (likelihood._score);
-        # a library that took +1 there disagrees with the oracle's sign.
-        ("sign_at_zero", GRAD_FAILS),
+        ("value", 0.0, "same-parameter NLL mismatch"),
+        ("smooth_gradient", 0.0, GRAD_FAILS),
+        # Off roundoff the library's sign is resolved: at h = 1e-9 a library
+        # that took -1 disagrees with the oracle's sign (#275).
+        ("wrong_sign", 1e-9, GRAD_FAILS),
+        # On roundoff σ is boxed: a library term of 2 w ∇h is no sign.
+        ("beyond_box", 0.0, GRAD_FAILS),
     ],
 )
-def test_kink_oracle_agreement_gates(fault: str, reason: str) -> None:
+def test_kink_oracle_agreement_gates(fault: str, t: float, reason: str) -> None:
     definition = abs_plus_linear(0.5)
     prob = kink_problem(definition)
 
-    def library(t: S.Arr) -> tuple[float, S.Arr]:
-        value, grad = definition.objective(t)
+    def library(theta: S.Arr) -> tuple[float, S.Arr]:
+        value, grad = definition.objective(theta)
         if fault == "value":
             return value + 1e-6, grad
         if fault == "smooth_gradient":
             return value, grad + 1e-5
-        return value, grad + np.where(t == 0, 1.0, 0.0)
+        if fault == "wrong_sign":
+            return value, grad - 2 * np.sign(theta)
+        return value, grad + 2.0
 
-    out = S.certify_kink(replace(prob, f_lib=library), np.zeros(1))
+    out = S.certify_kink(replace(prob, f_lib=library), np.full(1, t))
     assert (out["verdict"], out["reasons"]) == ("not certified", [reason])
+
+
+@pytest.mark.parametrize("sign", [-1.0, 1.0])
+@pytest.mark.parametrize("ulps", [0, 1, -1])
+def test_library_sign_on_a_roundoff_row_is_unresolved(sign: float, ulps: int) -> None:
+    """|t − c| + 0.5 t at |h| within rounding: any library sign certifies (#275).
+
+    The library may round h to the other side of 0 than the oracle, or take
+    a sign at h = 0 where the oracle takes np.sign(0) = 0; its gradient then
+    still lies in the oracle's Clarke subdifferential, with σ its sign.
+    """
+    c = 1.0
+    definition = S.QuadraticKink(
+        np.zeros((1, 1)), np.array([0.5]), np.ones((1, 1)), np.array([c]), np.ones(1)
+    )
+    theta = np.array([np.nextafter(c, c + ulps) if ulps else c])
+    h = float((definition.a @ theta - definition.c)[0])
+    assert 0 <= abs(h) <= 2.3e-16 and np.sign(h) == np.sign(ulps)
+
+    def library(t: S.Arr) -> tuple[float, S.Arr]:
+        value, _ = definition.objective(t)
+        return value, np.array([0.5 + sign])
+
+    prob = replace(kink_problem(definition), f_lib=library)
+    out = S.certify_kink(prob, theta)
+    assert (out["verdict"], out["reasons"]) == ("certified", [])
+    for row in out["per_threshold"].values():
+        if sign == np.sign(h):  # the oracle's own sign: no fallback runs
+            assert "roundoff_sigma" not in row
+        else:
+            assert_allclose(row["roundoff_sigma"], [sign])
+            assert row["roundoff_err_max"] <= 1e-15
+        assert_allclose(row["s"], [-0.5])
 
 
 def test_kink_primal_gate() -> None:
