@@ -418,3 +418,37 @@ decision. On the profile calls of the inference test files (151 calls),
 every call whose `vcov()` is neither refused nor ridged returns the same
 intervals bit for bit. Evidence: `research/profile-refused-seed/`
 (implementation section).
+
+## Amendment (2026-12-10, [#276](https://github.com/RMKruse/mltpy/issues/276)) — a warning on Laplace kink fits
+
+Decided with RMKruse.
+
+13. **Laplace kink fits warn.** On a fit with base distribution `laplace` and a
+    positive-weight exact row, `vcov()` and every consumer of the covariance
+    (`standard_errors()`, Wald `confint()`, `sandwich_vcov()`, `sandwich_se()`,
+    `wald_test()`, `confband()`) emit one `UserWarning` per call. It says that
+    the Hessian omits the exact rows' `|h|` terms, so the standard errors are
+    not valid, and it points to `confint(type="profile")`. It does not depend
+    on whether the fit is verified or lies on the kink, and it comes in
+    addition to R's ridge warning. The returned numbers, the refusal and the
+    ridge do not change, so they stay R's. Profile `confint()` does not warn,
+    because it uses the covariance only as a bracket seed.
+
+**Why.** The exact rows' `−log f(h) = log 2 + |h|` has zero second derivative
+almost everywhere, so the observed Hessian carries none of their information
+about β. On exact unscaled data that leaves the ridge, with a standard error
+of 1000. With censored rows the matrix can be regular and the numbers look
+plausible. Nine untruncated n = 100 development fits have both quantities. The
+standard errors of β are 1.9 to 5.8 times the profile interval's half-width over
+1.96 on the seven regular ones, and over 4000 times on the two ridged ones.
+Today the unverified-fit warning covers these fits by accident. ADR 0018 removes
+it, so this warning lands first.
+
+**Considered and rejected:**
+- *Refusing.* That departs from R, which returns the numbers.
+- *A score-based covariance, `(Σ sᵢsᵢᵀ)⁻¹`.* It is a new estimator and needs its
+  own decision. It is outside the optimizer-correctness umbrella.
+- *Silence.* The numbers are wrong on verified fits too.
+
+Evidence: `research/kink-library-gate/`. Implementation: [Warn that vcov() is
+not valid on Laplace fits with exact rows](https://github.com/RMKruse/mltpy/issues/278).

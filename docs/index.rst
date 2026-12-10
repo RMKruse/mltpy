@@ -62,6 +62,7 @@ observations. The methodology is described in Hothorn, Kneib & Bühlmann
    adr/0015-mfcq-library-gate
    adr/0016-trust-constr-fallback-walled-exponential
    adr/0017-kink-certificate
+   adr/0018-kink-certificate-library-gate
 
 .. toctree::
    :maxdepth: 1

@@ -242,14 +242,15 @@ __init__.py     sole public surface
 
 ## Where the detail lives
 
-- `docs/adr/0001`–`0017`: interaction basis, scaling, scaling × interaction,
+- `docs/adr/0001`–`0018`: interaction basis, scaling, scaling × interaction,
   auglag stall, exponential support rule, objective translation invariance,
   truncated search default, auglag active-set polish, convex KKT certificate
   for test-side acceptance, fixed-coefficient inference, MFCQ certificate for
   test-side acceptance, trust-constr initial barrier and active-set polish,
   data-driven start for truncated fits, singular Hessians and R's ridge, MFCQ
   in the library gate, trust-constr fallback for walled exponential auglag
-  fits, kink certificate for test-side acceptance of Laplace kink points.
+  fits, kink certificate for test-side acceptance of Laplace kink points, kink
+  certificate in the library gate (decided; not yet implemented).
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API, the exponential per-path map and
   test-side acceptance (strict verdict, convex KKT certificate, MFCQ

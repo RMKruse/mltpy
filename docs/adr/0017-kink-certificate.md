@@ -222,3 +222,20 @@ lowest-held points from 107 / 109 / 93 to 114 / 116 / 99. In the suite,
 no shared checker verdict moves (618 strict and 435 `accept` keys); the keys in one run only are the reparametrised agreement-gate test and the new tests, and the scaled and interaction tests' six points are certified The scaled and interaction
 tests of `test_optimizer_kink_polish.py` now assert certification. The
 library is unchanged. Evidence: `research/kink-roundoff/`.
+
+## Amendment (2026-12-10, [#276](https://github.com/RMKruse/mltpy/issues/276)) — library adoption
+
+Decided with RMKruse. The library gate will issue the kink certificate, so a
+kink point that passes is `verified`: [ADR 0018](0018-kink-certificate-library-gate.md).
+When its implementation lands, it supersedes Decision 6 (the near-kink label)
+and Decision 9 (no library certificate). The test-side certificate stays the
+independent check.
+
+**Decision 5's step.** At the 545 distinct kink-verified points of #276's
+development run, the oracle's Richardson step of 1e-3 can cross the C¹
+truncation and censoring kinks of nearby rows. Its largest gap to the
+library's smooth gradient is 2.6e-6, and 112 points exceed 1e-7. With a step of
+1e-4 the largest gap is 2.6e-8. This is the checker's error, and it makes the
+certificate refuse 14 of the 340 verified returns. The step is corrected
+test-side before adoption, in [Kink certificate checker: a gradient step that
+stays off nearby kinks](https://github.com/RMKruse/mltpy/issues/277).

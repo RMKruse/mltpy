@@ -1,0 +1,52 @@
+
+== auglag 118
+ verdict off->on Counter({('inconclusive', 'verified'): 112, ('verified', 'verified'): 6})
+ better 6 worse>1e-9 3
+   worse trunc_right_n100_o4_s0_w0_t1_seed20 5.27e-04 inconclusive 3 -> verified 0 gap best 5.3e-04 (was 0.0e+00)
+   worse trunc_right_n100_o4_s0_w0_t1_seed25 2.87e-06 inconclusive 3 -> verified 0 gap best 2.9e-06 (was 0.0e+00)
+   worse trunc_right_n100_o4_s0_w0_t1_seed16 1.63e-03 inconclusive 3 -> verified 0 gap best 1.6e-03 (was 0.0e+00)
+ gap>1e-4 off/on 6 3
+ retries off/on 336 0  time ratio med 0.57 total 0.6
+ flaw off/on 6 0
+ distinct>=2 off/on 0 22 strata on Counter({'truncated': 19, 'truncated_weighted': 3})
+ lib verified vs checker accepted (on) Counter({('verified', True, 'certified'): 114, ('verified', False, 'not certified'): 4})
+   mismatch trunc_exact_n100_o4_s0_w0_t1_seed14 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [3.7372866700143004e-07, 3.7372866700143004e-07, 3.7372866700143004e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n1000_o4_s0_w0_t1_seed14 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.326506005024184e-07, 1.326506005024184e-07, 1.326506005024184e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n1000_o4_s0_w0_t1_seed21 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.197060779834381e-07, 1.197060779834381e-07, 1.197060779834381e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n1000_o4_s0_w1_t1_seed17 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.6743649723822973e-07, 1.6743649723822973e-07, 1.6743649723822973e-07] [['inconclusive', 'pass']] inconclusive
+ smooth-verified in band, kink gate: Counter()
+
+== slsqp 118
+ verdict off->on Counter({('inconclusive', 'verified'): 107, ('verified', 'verified'): 11})
+ better 11 worse>1e-9 3
+   worse trunc_right_n100_o4_s0_w0_t1_seed23 8.45e-06 inconclusive 3 -> verified 0 gap best 8.5e-06 (was 0.0e+00)
+   worse trunc_exact_n100_o4_s0_w0_t1_seed19 6.64e-06 inconclusive 3 -> verified 0 gap best 6.6e-06 (was 6.7e-16)
+   worse trunc_right_n1000_o4_s0_w0_t1_seed26 2.99e-06 inconclusive 3 -> verified 0 gap best 3.0e-06 (was 0.0e+00)
+ gap>1e-4 off/on 13 3
+ retries off/on 322 0  time ratio med 0.65 total 0.67
+ flaw off/on 11 0
+ distinct>=2 off/on 0 37 strata on Counter({'truncated': 30, 'truncated_weighted': 7})
+ lib verified vs checker accepted (on) Counter({('verified', True, 'certified'): 112, ('verified', False, 'not certified'): 6})
+   mismatch trunc_exact_n1000_o4_s0_w1_t1_seed13 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.4773050092194324e-07, 1.4773050092194324e-07, 1.4773050092194324e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_exact_n100_o4_s0_w0_t1_seed14 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [3.7372860769643856e-07, 3.7372860769643856e-07, 3.7372860769643856e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n1000_o4_s0_w0_t1_seed14 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.3265061118354453e-07, 1.3265061118354453e-07, 1.3265061118354453e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n100_o4_s0_w0_t1_seed20 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.1334764989682708e-06, 1.1334764989682708e-06, 1.1334764989682708e-06] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n1000_o4_s0_w0_t1_seed21 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.197063702849943e-07, 1.197063702849943e-07, 1.197063702849943e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n1000_o4_s0_w1_t1_seed17 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.674364098385242e-07, 1.674364098385242e-07, 1.674364098385242e-07] [['inconclusive', 'pass']] inconclusive
+ smooth-verified in band, kink gate: Counter()
+
+== trust-constr 118
+ verdict off->on Counter({('inconclusive', 'verified'): 80, ('verified', 'verified'): 24, ('rejected', 'rejected'): 14})
+ better 24 worse>1e-9 2
+   worse trunc_right_n1000_o4_s0_w0_t1_seed13 8.51e-09 inconclusive 3 -> verified 0 gap best 8.5e-09 (was 2.2e-16)
+   worse trunc_exact_n100_o4_s0_w0_t1_seed24 1.11e-04 inconclusive 3 -> verified 0 gap best 1.1e-04 (was 0.0e+00)
+ gap>1e-4 off/on 41 18
+ retries off/on 293 46  time ratio med 0.63 total 0.71
+ flaw off/on 24 0
+ distinct>=2 off/on 0 37 strata on Counter({'truncated': 34, 'truncated_weighted': 3})
+ lib verified vs checker accepted (on) Counter({('verified', True, 'certified'): 100, ('rejected', False, 'out of class'): 14, ('verified', False, 'not certified'): 4})
+   mismatch trunc_exact_n100_o4_s0_w0_t1_seed14 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [3.7372862667084394e-07, 3.7372862667084394e-07, 3.7372862667084394e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n1000_o4_s0_w0_t1_seed14 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.3265060033696915e-07, 1.3265060033696915e-07, 1.3265060033696915e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n1000_o4_s0_w0_t1_seed21 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.1970620370405256e-07, 1.1970620370405256e-07, 1.1970620370405256e-07] [['inconclusive', 'pass']] inconclusive
+   mismatch trunc_right_n1000_o4_s0_w1_t1_seed17 verified not certified ['smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06'] [1.6743633575780868e-07, 1.6743633575780868e-07, 1.6743633575780868e-07] [['inconclusive', 'pass']] inconclusive
+ smooth-verified in band, kink gate: Counter()
