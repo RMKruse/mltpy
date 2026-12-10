@@ -754,10 +754,7 @@ def test_profile_ci_inner_failure_under_parm_explicit_raises(
 # ---------------------------------------------------------------------------
 
 PROFILE_SOLVERS = ["auglag", "slsqp", "trust-constr"]
-KINK_REASON = (
-    "unverified: Laplace exact-row kink or unresolved roundoff; smooth gate "
-    "inapplicable and no nonsmooth first-order check is available"
-)
+KINK_REASON = "kink certificate: pass/fail depends on activity threshold"
 
 
 def _boxcox_for_profile(solver):
@@ -901,7 +898,7 @@ def test_profile_inner_failure_message_carries_verdict_and_solver_message(
     text = str(excinfo.value)
     assert excinfo.value.j == 1
     assert "verdict 'inconclusive'" in text
-    assert "Laplace exact-row kink" in text
+    assert "kink certificate: pass/fail depends" in text
     assert "solver message:" in text
 
 
@@ -1059,10 +1056,14 @@ def test_profile_pinned_fit_gives_interval():
 
 @pytest.mark.filterwarnings("ignore:Hessian is not invertible:UserWarning")
 @pytest.mark.parametrize("solver", PROFILE_SOLVERS)
-def test_profile_laplace_kink_refits_fail_before_interval(solver):
-    """Laplace on five exact points: L1-type minimisers put pinned refits on
-    an exact-row kink (or numerically beside one), which the gate cannot
-    certify.  No endpoint is built from them on any solver."""
+def test_profile_laplace_kink_refits_give_an_interval(solver):
+    """Laplace on five exact points: pinned refits land on an exact-row kink,
+    where the kink certificate verifies them (ADR 0018, Decision 8). The
+    endpoints solve 2(ℓ̂ − ℓ_p(v)) = χ²₁(0.95) for a profile likelihood
+    computed here from the closed form h = θ₀(1 − y) + θ₁ y."""
+    from scipy.optimize import minimize_scalar
+    from scipy.stats import chi2
+
     from mltpy import OptimizerConfig
 
     y = np.array([0.1, 0.3, 0.45, 0.7, 0.9])
@@ -1072,17 +1073,33 @@ def test_profile_laplace_kink_refits_fail_before_interval(solver):
         base_distribution="laplace",
         optimizer_config=OptimizerConfig(solver=solver, random_state=0),
     ).fit(y)
-    with pytest.raises(RuntimeError, match=r"inner-fit failure for parameter 1"):
-        model.confint(level=0.95, type="profile", parm=[1])
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", ConvergenceWarning)
+    assert model.result_.verification["certificate"] == "kink"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ConvergenceWarning)
         ci = model.confint(level=0.95, type="profile")
-    assert np.isnan(ci).all()
-    assert all(
-        "unverified" in str(w.message)
-        for w in caught
-        if w.category is ConvergenceWarning
-    )
+
+    def profile(j, v):
+        # Convex in the free coefficient: θ₀ < θ₁ bounds it on one side.
+        def nll(t):
+            lo, hi = (v, t) if j == 0 else (t, v)
+            h = lo * (1 - y) + hi * y
+            return float(np.sum(np.log(2) + np.abs(h)) - y.size * np.log(hi - lo))
+
+        span = (v + 1e-9, v + 60.0) if j == 0 else (v - 60.0, v - 1e-9)
+        # The minimum may sit on a kink, so search the breakpoints too.
+        kinks = -v * (1 - y) / y if j == 0 else -v * y / (1 - y)
+        breaks = [t for t in kinks if span[0] < t < span[1]]
+        smooth = minimize_scalar(
+            nll, bounds=span, method="bounded", options={"xatol": 1e-12}
+        )
+        return -min([smooth.fun, *map(nll, breaks)])
+
+    crit = float(chi2.ppf(0.95, df=1))
+    ll_hat = float(model.result_.log_likelihood)
+    for j in (0, 1):
+        assert ci[j, 0] < model.theta_[j] < ci[j, 1]
+        for v in ci[j]:
+            assert 2 * (ll_hat - profile(j, float(v))) == pytest.approx(crit, abs=1e-6)
 
 
 def test_profile_refits_warm_start_from_mle_with_pin(monkeypatch):

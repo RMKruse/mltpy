@@ -45,8 +45,8 @@ excluded. `_candidate_rank` orders verified candidates first, then finite,
 feasible but unverified candidates, using original NLL within each class.
 Backend results and raw statuses are kept separately from verification.
 
-Only verified convergence ends failure retries early. Raw success, including an
-inconclusive rank or Laplace-kink certificate, consumes the remaining attempts.
+Only verified convergence ends failure retries early. Raw success with a
+`rejected` or `inconclusive` certificate consumes the remaining attempts.
 The budgets are unchanged. If none verifies, the best finite, feasible point is
 returned with `converged=False`; if none is usable, `RuntimeError` names the
 attempt count and last failure. There is no fallback fitted solution. The
@@ -247,8 +247,9 @@ threshold, recorded as `verification["constraint_qualification"]` (ADR 0015):
 The MFCQ path is open to every objective smooth on its feasible set (ADR 0011's
 class). `_verify_point(smooth_class=False)` keeps the rank veto for
 exponential ordinal cutpoints (`Polr(distribution="exponential")`), whose
-support rows do not keep them off the h = 0 kink; a Laplace kink point keeps
-it too, and its `unverified:` override wins anyway. The floor, LP and row
+support rows do not keep them off the h = 0 kink. A Laplace point on
+the kink is judged by the kink certificate (below), which has its own
+constraint qualification. The floor, LP and row
 normalisation are the library's own: they equal the test checker's values
 (`MFCQ_FLOOR`, `LP_OPTIONS`) but are not shared, so the test-side certificate
 stays independent. The composition mirrors the checker's `accept` minus the
@@ -295,37 +296,55 @@ fits) matches `c430653`; the unequal-pins fit `{2: 2.3, 3: 2.5}`, whose row
 verdict, reason and raw/normalised residual evidence. A backend failure may
 verify, and a backend success may fail verification. The production gate uses library
 derivatives; the separately maintained, calibrated test oracle checks their
-mathematical validity. This is smooth first-order convergence, not full audit
-acceptance, second-order sufficiency or global optimality. Laplace movable
-positive-weight exact rows at zero or within the floating-point summation error
-bound make smooth verification inapplicable. Zero-weight rows, transformations
-fixed by pins and censored zero endpoints alone do not create that obstacle.
-The library has no nonsmooth first-order check at such a kink. The test checker
-has one, the kink certificate (ADR 0017; see Test-side acceptance), which the
-library gate does not issue. So a finite, feasible point is returned unverified
-(`converged=False`, verdict `inconclusive`, a
-reason starting `unverified:`) with its raw status kept and a
-`ConvergenceWarning` from `fit()`. The smooth evidence stays in `verification`
-but certifies nothing: `sign(0)=0` can make it reject a true minimum
-(`|t| + 0.5t`) or accept through a chosen zero slope. A primal violation above
-`1e-8` is still `rejected`. Some Laplace fits that reported success before
-v0.6.0 now report unconverged.
+mathematical validity. This is first-order convergence, not full audit
+acceptance, second-order sufficiency or global optimality.
 
-Beyond the roundoff band, a point with a movable, positive-weight exact row at
-`|h| ≤ 1e-6` (`laplace_near_kink`, `NEAR_KINK_BAND`) is a kink point at the
-kink certificate's widest threshold. There a smooth-gate `rejected` (feasible,
-failing the first-order gates at every threshold) is reported as
-`inconclusive`, reason `unverified: Laplace exact-row kink; …`, because that
-failure does not show the point fails the nonsmooth conditions: at
-`|h| = 1e-11` the smooth gradient carries `sign(h) w∇h`, which a kink weight
-in `[−1, 1]` may replace (ADR 0017, Decision 6; #267 saw 29 such points). The
-roundoff override wins where both apply. `verified`, a threshold-dependent
-`inconclusive` and an infeasible `rejected` never move, and neither does the
-restart ranking, which separates only `verified` from the rest. In the suite at
-`fa10eee` the label moves 91 gate calls, all in two Laplace kink tests (profile
-refits on the kink, and a refit at an infeasible pin), and nothing else
-(`research/kink-certificate/suite_diff.py`).
-Profile refits at such a kink are inner-fit failures (see Confidence intervals).
+**Kink certificate (ADR 0018, #279).** On a Laplace kink fit the smooth gate
+does not apply where a movable positive-weight exact row sits at `h = 0`:
+`sign(0) = 0` can make it reject a true minimum (`|t| + 0.5t`) or accept
+through a chosen zero slope. The library then issues the kink certificate
+(`_convergence.verify_kink`). `optimizer._verify_point` takes a `KinkGate`, the
+fit's kink candidates (`_kink.laplace_kink_rows`, the polish's own) with
+`∇F_s`, the gradient of the smooth part (`_LAPLACE_SMOOTH_OPS`). It is built
+whatever `config.polish` is. `kink_point` evaluates the candidates: `h`,
+`w∇h/W`, which rows are movable (`∇h` non-zero on a free coefficient) and which
+signs are unresolved (`|h|` within `LaplaceKinkRows.roundoff`, the γ_m bound on
+its summation error). A feasible point with a finite NLL is judged in this
+order:
+
+1. An unresolved row with `|h| > 1e-8` makes it `inconclusive`, with a reason
+   starting `unverified: unresolved roundoff`. Both gates need that row's sign.
+2. A smooth pass with every sign resolved is `verified`, as before.
+3. Any other point with a kink row at τ = 1e-6 gets the certificate's verdict.
+4. Any other point keeps the smooth verdict.
+
+At τ ∈ {1e-8, 1e-7, 1e-6} the kink rows are the movable candidates with
+`|h| ≤ τ`. The smooth gradient is `∇F_s + Σ sign(hᵢ) wᵢ∇hᵢ/W` over the other
+candidates, whose signs step 1 has settled. One BVLS solve fits it over
+`[Cᵀ | J_activeᵀ | −(wᵢ∇hᵢ/W)ᵀ]` with kink weights in `[−1, 1]`, under the
+smooth gate's residual tolerances. A constraint qualification is needed on the
+constraint rows only: LICQ, or at a threshold where it fails MFCQ with
+`t* ≥ _MFCQ_FLOOR` and independent equality rows. All gates passing is
+`verified`. Residual gates failing at every τ under a constraint qualification
+is `rejected`. Mixed thresholds, no constraint qualification or a failed solve
+is `inconclusive`. Unlike the smooth gate, which calls every rank-deficient
+failure `inconclusive`, this one rejects a failure at every τ under MFCQ,
+as ADR 0018, Decision 5 says.
+
+The record has `certificate = "kink"` (absent on a smooth verdict), and per
+threshold `kink_rows` (observation indices), `kink_weights`, `ranks` and, where
+LICQ failed, `t_star` and `lp_status`. A row that pins make constant is not a
+candidate. Its `|h|` term's gradient is dropped from `∇F_s` too: it lies in the
+span of the pin rows, whose multipliers are free, so every residual is the
+same and only `lambda_eq` differs. Zero-weight rows and censored zero endpoints
+are never candidates.
+
+No consumer distinguishes the certificates. A kink-verified start ends the
+failure retries, ranks with smooth verified points by F, counts towards
+`CompetingSolutionsWarning` and passes the profile-refit gate. Nothing is
+shared with the test checker's kink certificate (Test-side acceptance), which
+stays the independent check. The covariance of a kink fit stays invalid,
+verified or not, and warns (ADR 0014, Decision 13).
 
 Raw auglag diagnostics describe the returned θ (#204). `_kkt_state` is the
 single evaluation used both by the outer loop and by `auglag_reevaluate`. It
@@ -659,8 +678,9 @@ A refit's likelihood is used only if it is finite and the refit is
 `converged=True` with a `verified` certificate. The gate includes the pin as an
 equality row: auglag carries it as a row and SciPy eliminates it, so on every
 solver a pin the refit could not honour is a primal violation. A missing or
-inconclusive certificate (a Laplace kink, for example) is a failure. There is
-no separate KKT threshold or pin-drift tolerance.
+inconclusive certificate is a failure. A refit on a Laplace kink counts when
+the kink certificate verifies it (ADR 0018, Decision 8). There is no separate
+KKT threshold or pin-drift tolerance.
 
 The profile fails when:
 
@@ -980,7 +1000,7 @@ rows through log f = −h. Out of class are:
 - a positive-weight exact Laplace row with |h| ≤ 1e-8 (the kink of #205, in
   the band of `KINK_BAND`), with scaling and offset included in h. Censored
   Laplace terms are continuously differentiable at h = 0 and stay in class, as
-  in the library's `laplace_differentiable`;
+  in the library's `_kink.laplace_kink_rows`;
 - exponential ordinal cutpoints, which no support row keeps on one side of the
   kink.
 
@@ -1126,9 +1146,9 @@ near the C¹ truncation and censored Laplace terms (1.1e-7 to 1.1e-6).
 
 **Limitations.** First-order only: a certified point is directional
 stationary, not a claim of a local or global minimum, and there is no
-second-order gate (ADR 0017, Decision 7). The library issues no kink
-certificate (Decision 9); its only change is the near-kink label under
-Solver dispatch above.
+second-order gate (ADR 0017, Decision 7). The library gate issues its own
+kink certificate since ADR 0018 (Solver dispatch above). The two share no code
+and no constants, so this one stays an independent check.
 
 ### The oracle at the exponential support kink (ADR 0011, #235)
 

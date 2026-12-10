@@ -1,4 +1,4 @@
-"""Laplace kink candidates for the kink-aware active-set polish (ADR 0008).
+"""Laplace kink candidates for the polish and the library gate (ADRs 0008, 0018).
 
 On a *Laplace kink fit* (``GLOSSARY.md``) every positive-weight exact row
 ``i`` contributes ``w_i |h_i(θ)|`` to the negative log-likelihood, which is
@@ -6,7 +6,8 @@ not differentiable at ``h_i = 0``. The rows whose ``h_i`` depends on a free
 coefficient are the *kink candidates*: the rows the polish may hold at
 ``h_i = 0`` as *kink rows* (ADR 0008, amendment of 2026-12-08, Decisions 1–3;
 ADR 0017, Decision 3). A row that pins make constant is not a candidate. Its
-``|h|`` term is a constant of the fit.
+``|h|`` term is a constant of the fit. The library gate's kink certificate
+(ADR 0018) reads its kink rows from the same candidates.
 
 Transformation
 --------------
@@ -63,8 +64,8 @@ class LaplaceKinkRows:
         ``w_i / W``: the candidates' weights on ``F``'s mean-weight scale.
     rows:
         The candidates' indices into the fit's observations.
-    n_params:
-        Length of θ.
+    free:
+        Mask over θ of the coefficients the fit's pins leave free.
     """
 
     B: Mat
@@ -73,7 +74,12 @@ class LaplaceKinkRows:
     offset: Vec
     weights: Vec
     rows: NDArray[np.intp]
-    n_params: int
+    free: NDArray[np.bool_]
+
+    @property
+    def n_params(self) -> int:
+        """Length of θ."""
+        return int(self.free.size)
 
     @property
     def curved(self) -> bool:
@@ -96,6 +102,26 @@ class LaplaceKinkRows:
         if self.S is not None:
             blocks.append(0.5 * (h0 * f)[:, None] * self.S)
         return h, np.hstack(blocks)
+
+    def roundoff(self, theta: Vec) -> Vec:
+        """Bound on the rounding error of each candidate's ``h(θ)``.
+
+        ``γ_m = mε / (1 − mε)`` bounds the relative error of a length-m sum
+        of products, applied to the sum of absolute terms
+        ``|B_i|·|θ_b| f_i + |x_i|·|β| + |offset_i|``. ``m = 2·len(θ) + 10``
+        covers the scaling factor's extra operations. Where ``|h_i|`` is
+        within it, the sign of ``h_i`` is unresolved.
+        """
+        p, q = self.B.shape[1], self.X.shape[1]
+        _, f = self._parts(theta)
+        size = np.abs(theta)
+        terms = (
+            (np.abs(self.B) @ size[:p]) * f
+            + np.abs(self.X) @ size[p : p + q]
+            + np.abs(self.offset)
+        )
+        m_eps = (2 * theta.size + 10) * np.finfo(np.float64).eps
+        return np.asarray(m_eps / (1 - m_eps) * terms, dtype=np.float64)
 
     def hessian(self, theta: Vec, v: Vec) -> Mat:
         """``Σ_i v_i ∇²h_i(θ)``; zero without scaling."""
@@ -216,5 +242,5 @@ def laplace_kink_rows(
         offset=off[movable],
         weights=w[idx][movable],
         rows=idx[movable],
-        n_params=n_params,
+        free=free,
     )

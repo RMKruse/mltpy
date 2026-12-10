@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-07
 
-**Status:** Accepted
+**Status:** Accepted; Decisions 6 and 9 superseded by [ADR 0018](0018-kink-certificate-library-gate.md) on 2026-12-10
 
 **Contract:** the resolution of [Can a Clarke-stationarity certificate accept Laplace kink points?](https://github.com/RMKruse/mltpy/issues/268), on the discovery evidence of [Should restart ranking on Laplace kink fits compare F before verification?](https://github.com/RMKruse/mltpy/issues/267) (`research/laplace-kink-ranking/`)
 
@@ -77,8 +77,9 @@ rows and pins.
    analytic in θ. The gradient-agreement gate compares the oracle's smooth
    part with the library gradient less the kink rows' `wᵢ sign(hᵢ) ∇hᵢ`. As in
    ADR 0011, Decision 1, nothing here depends on library code.
-6. **The library's near-kink label.** Today's roundoff override stays. In
-   addition, a smooth-gate `rejected` at a point with a movable,
+6. **The library's near-kink label.** *(Superseded by ADR 0018.)* Today's
+   roundoff override stays. In addition, a smooth-gate `rejected` at a point
+   with a movable,
    positive-weight exact Laplace row at `|h| ≤ 1e-6` becomes
    `unverified: Laplace exact-row kink`. `verified` and `inconclusive` never
    move, and neither does the restart ranking. A smooth pass in the band is
@@ -94,8 +95,9 @@ rows and pins.
    [resolution of #268](https://github.com/RMKruse/mltpy/issues/268). They
    are validity gates; the certificate's power is recorded but is not a gate.
    If K1–K3 pass, the certificate is adopted test-side whatever its power.
-9. **Library reporting is unchanged** beyond Decision 6. The library gate
-   issues no kink certificate; whether it should is a later decision, as the
+9. *(Superseded by ADR 0018.)* **Library reporting is unchanged** beyond
+   Decision 6. The library gate issues no kink certificate; whether it
+   should is a later decision, as the
    MFCQ certificate's was (ADR 0015).
 
 ## Considered options
@@ -227,9 +229,9 @@ library is unchanged. Evidence: `research/kink-roundoff/`.
 
 Decided with RMKruse. The library gate will issue the kink certificate, so a
 kink point that passes is `verified`: [ADR 0018](0018-kink-certificate-library-gate.md).
-When its implementation lands, it supersedes Decision 6 (the near-kink label)
-and Decision 9 (no library certificate). The test-side certificate stays the
-independent check.
+Its implementation ([#279](https://github.com/RMKruse/mltpy/issues/279),
+2026-12-10) supersedes Decision 6 (the near-kink label) and Decision 9 (no
+library certificate). The test-side certificate stays the independent check.
 
 **Decision 5's step.** At the 545 distinct kink-verified points of #276's
 development run, the oracle's Richardson step of 1e-3 can cross the C¹

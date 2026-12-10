@@ -119,9 +119,12 @@ def test_convex_lad_mle_is_reached_and_certified(
     )
     assert_allclose(r.theta, theta_star, rtol=1e-12, atol=1e-12)
     assert "kink rows" in r.solver_message
-    # The library reports a point on the kink as unverified (ADR 0017,
-    # Decision 6); the test checker certifies it.
-    assert r.verification["verdict"] == "inconclusive"
+    # The library issues the kink certificate (ADR 0018), and the test checker
+    # certifies the same point.
+    assert r.converged and r.n_restarts == 0
+    assert r.verification["certificate"] == "kink"
+    for row in r.verification["per_threshold"].values():
+        assert row["kink_rows"].tolist() == rows.tolist()
     design = O.Design(
         "laplace", 1, (0.0, 1.0), LAD_Y.copy(), LAD_Y.copy(), LAD_Y.copy(),
         X=LAD_X[:, None],

@@ -1,122 +1,101 @@
-"""Solver-independent smooth first-order gate (the calibrated audit protocol).
+"""Solver-independent first-order gate (the calibrated audit protocol).
 
-The library supplies its unpenalised value/gradient; independent mathematical
-oracles stay in tests. This is neither full audit acceptance nor optimality.
+:func:`verify` is the smooth gate. :func:`verify_kink` is the kink certificate
+for points of a Laplace kink fit on ``h = 0`` (ADR 0018). The library supplies
+its unpenalised value/gradient; independent mathematical oracles stay in tests.
+This is neither full audit acceptance nor optimality.
 """
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import linprog, lsq_linear
 
-from mltpy._kink import positive_exact_rows
-from mltpy.basis import BernsteinBasis, InteractionBasis
+from mltpy._kink import LaplaceKinkRows
 from mltpy.constraints import ConstraintMatrices
-from mltpy.variables import CensoredData
 
 # Heterogeneous certificate evidence: arrays, scalars and per-threshold records.
 type Verification = dict[str, Any]
 
 
-# A smooth-gate rejection within this |h| of a Laplace kink is reported
-# unverified, not rejected (ADR 0017, Decision 6): the widest activity threshold.
-NEAR_KINK_BAND = 1e-6
+@dataclass(frozen=True, eq=False)
+class KinkGate:
+    """What the gate needs to judge the points of a Laplace kink fit.
 
-
-def _laplace_exact_rows(
-    theta: NDArray[np.float64],
-    basis: BernsteinBasis | InteractionBasis,
-    y: NDArray[np.float64] | CensoredData,
-    X: NDArray[np.float64] | None,
-    weights: NDArray[np.float64] | None,
-    offset: NDArray[np.float64] | None,
-    scaling: NDArray[np.float64] | None,
-    pins: dict[int, float],
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.bool_]]:
-    """h, its summation error bound and movability at positive-weight exact rows.
-
-    A row is movable when its h depends on a coefficient ``pins`` leaves free.
+    Parameters
+    ----------
+    rows:
+        The fit's kink candidates: the positive-weight exact rows whose ``h``
+        depends on a free coefficient.
+    smooth_gradient:
+        ``∇F_s(θ)`` on the mean-weight scale, the gradient of the objective
+        with every positive-weight exact row's ``|h|`` term dropped. A row
+        outside ``rows`` is constant on the pins, so its term's gradient lies
+        in the span of the pin rows, whose multipliers are free. Dropping it
+        changes no stationarity residual.
     """
-    exact = y.exact if isinstance(y, CensoredData) else y
-    keep = positive_exact_rows(y, weights)
-    if not np.any(keep):
-        empty = np.zeros(0)
-        return empty, empty, np.zeros(0, dtype=np.bool_)
-    x = X[keep] if X is not None else None
-    if isinstance(basis, InteractionBasis):
-        if x is None:
-            raise ValueError("InteractionBasis requires X for Laplace verification")
-        B = basis.evaluate(exact[keep], x)
-        p = basis.n_params
-    else:
-        B = basis.evaluate(exact[keep])
-        p = basis.order + 1
-    q = x.shape[1] if x is not None and not isinstance(basis, InteractionBasis) else 0
-    fac = np.ones(int(keep.sum()))
-    if scaling is not None:
-        fac = np.exp(0.5 * (scaling[keep] @ theta[p + q :]))
-    terms = B * theta[:p] * fac[:, None]
-    h = (B @ theta[:p]) * fac
-    J = B * fac[:, None]
-    if q and x is not None:
-        h += x @ theta[p : p + q]
-        terms = np.column_stack([terms, x * theta[p : p + q]])
-        J = np.column_stack([J, x])
-    if scaling is not None:
-        J = np.column_stack([J, 0.5 * ((B @ theta[:p]) * fac)[:, None] * scaling[keep]])
-    if offset is not None:
-        h += offset[keep]
-        terms = np.column_stack([terms, offset[keep]])
-    free = [j for j in range(theta.size) if j not in pins]
-    movable = np.any(J[:, free] != 0, axis=1)
-    # gamma_m bounds rounding in a length-m sum; extra operations cover scaling.
-    m_eps = (2 * theta.size + 10) * np.finfo(float).eps
-    error = m_eps / (1 - m_eps) * np.abs(terms).sum(axis=1)
-    return h, error, movable
+
+    rows: LaplaceKinkRows
+    smooth_gradient: Callable[[NDArray[np.float64]], NDArray[np.float64]]
 
 
-def laplace_differentiable(
-    theta: NDArray[np.float64],
-    basis: BernsteinBasis | InteractionBasis,
-    y: NDArray[np.float64] | CensoredData,
-    X: NDArray[np.float64] | None,
-    weights: NDArray[np.float64] | None,
-    offset: NDArray[np.float64] | None,
-    scaling: NDArray[np.float64] | None,
-    pins: dict[int, float],
-) -> bool:
-    """Only movable, positive-weight exact-row |h| terms have first-order kinks.
+@dataclass(frozen=True, eq=False)
+class KinkPoint:
+    """The kink candidates of one fit, evaluated at a point.
 
-    Zero CDF/survival endpoints are first-order smooth. Near-zero cancellation
-    within a floating-point summation error bound leaves regularity unresolved.
+    Parameters
+    ----------
+    h:
+        ``h_i(θ)``.
+    terms:
+        ``w_i ∇h_i(θ) / W``, one row per candidate: the gradient of its
+        ``|h|`` term up to its sign (off the kink) or its weight in
+        ``[−1, 1]`` (on it).
+    movable:
+        Whether ``∇h_i(θ)`` is non-zero on a free coefficient. Any other row
+        is a constant, not a kink (ADR 0017, Decision 3).
+    unresolved:
+        Movable rows whose ``h_i`` is within its rounding error of 0, so that
+        its sign is unknown. A NaN ``h_i`` counts: nothing shows it off 0.
+    rows:
+        The candidates' indices into the fit's observations.
     """
-    h, error, movable = _laplace_exact_rows(
-        theta, basis, y, X, weights, offset, scaling, pins
+
+    h: NDArray[np.float64]
+    terms: NDArray[np.float64]
+    movable: NDArray[np.bool_]
+    unresolved: NDArray[np.bool_]
+    rows: NDArray[np.intp]
+
+    @property
+    def unresolved_off_kink(self) -> bool:
+        """Whether an unresolved row is not a kink row at every threshold."""
+        return bool(np.any(self.unresolved & ~(np.abs(self.h) <= _THRESHOLDS[0])))
+
+    @property
+    def has_kink_row(self) -> bool:
+        """Whether some row is a kink row at the widest threshold."""
+        return bool(np.any(self.movable & (np.abs(self.h) <= _THRESHOLDS[-1])))
+
+
+def kink_point(rows: LaplaceKinkRows, theta: NDArray[np.float64]) -> KinkPoint:
+    """Evaluate the kink candidates ``rows`` at ``theta``.
+
+    Zero CDF and survival endpoints of censored or truncated rows are
+    first-order smooth, so only exact rows are candidates.
+    """
+    h, jac = rows(theta)
+    movable = np.any(jac[:, rows.free] != 0, axis=1)
+    return KinkPoint(
+        h=h,
+        terms=rows.weights[:, None] * jac,
+        movable=movable,
+        unresolved=movable & ~(np.abs(h) > rows.roundoff(theta)),
+        rows=rows.rows,
     )
-    return bool(np.all(np.abs(h[movable]) > error[movable]))
-
-
-def laplace_near_kink(
-    theta: NDArray[np.float64],
-    basis: BernsteinBasis | InteractionBasis,
-    y: NDArray[np.float64] | CensoredData,
-    X: NDArray[np.float64] | None,
-    weights: NDArray[np.float64] | None,
-    offset: NDArray[np.float64] | None,
-    scaling: NDArray[np.float64] | None,
-    pins: dict[int, float],
-) -> bool:
-    """Whether a movable, positive-weight exact row has ``|h| <= NEAR_KINK_BAND``.
-
-    Such a row is a kink row at the widest activity threshold of the test
-    checker's kink certificate (ADR 0017, Decisions 3 and 6). A NaN h counts
-    as near the kink: nothing shows it away from it.
-    """
-    h, _, movable = _laplace_exact_rows(
-        theta, basis, y, X, weights, offset, scaling, pins
-    )
-    return bool(np.any(~(np.abs(h[movable]) > NEAR_KINK_BAND)))
 
 
 type _Rows = tuple[
@@ -179,6 +158,24 @@ def primal_violation(
     return float(max(np.max(-g, initial=0.0), np.max(np.abs(eq), initial=0.0)))
 
 
+def _primal_record(
+    raw: NDArray[np.float64],
+    g: NDArray[np.float64],
+    eq_raw: NDArray[np.float64],
+    eq: NDArray[np.float64],
+) -> Verification:
+    """The row values of a certificate and their largest normalised violation."""
+    return {
+        "primal_violation": float(
+            max(np.max(-g, initial=0.0), np.max(np.abs(eq), initial=0.0))
+        ),
+        "raw_slack": raw,
+        "raw_equality": eq_raw,
+        "normalized_slack": g,
+        "normalized_equality": eq,
+    }
+
+
 _THRESHOLDS = (1e-8, 1e-7, 1e-6)
 # ADR 0015: the library's own MFCQ margin floor and LP tolerances. They equal
 # the test checker's values (ADR 0011) but are deliberately not shared with it.
@@ -202,16 +199,28 @@ def _residuals(
     n_eq: int,
     g: NDArray[np.float64],
     active: NDArray[np.bool_],
+    kink: NDArray[np.float64] | None = None,
 ) -> Verification:
-    """BVLS multipliers and the first-order residual gates at one threshold."""
+    """BVLS multipliers and the first-order residual gates at one threshold.
+
+    ``kink`` holds the kink rows' ``w_i ∇h_i / W`` (ADR 0018). Each adds a
+    column ``−w_i ∇h_i / W`` whose multiplier, the row's weight, is bounded in
+    ``[−1, 1]``; ``gradient`` then excludes those rows' ``|h|`` terms.
+    """
+    n_rows = M.shape[1]
+    lower = np.r_[np.full(n_eq, -np.inf), np.zeros(int(active.sum()))]
+    upper = np.full(n_rows, np.inf)
+    if kink is not None:
+        M = np.hstack([M, -kink.T])
+        lower = np.r_[lower, np.full(kink.shape[0], -1.0)]
+        upper = np.r_[upper, np.ones(kink.shape[0])]
     z = np.zeros(M.shape[1])
     if M.shape[1]:
-        lower = np.r_[np.full(n_eq, -np.inf), np.zeros(int(active.sum()))]
-        sol = lsq_linear(M, gradient, bounds=(lower, np.inf), method="bvls", tol=1e-14)
+        sol = lsq_linear(M, gradient, bounds=(lower, upper), method="bvls", tol=1e-14)
         if not sol.success or not np.isfinite(sol.x).all():
             raise RuntimeError("BVLS multiplier refit failed")
         z = sol.x
-    mu = z[n_eq:]
+    mu = z[n_eq:n_rows]
     stationarity = float(np.max(np.abs(gradient - M @ z)))
     dual = float(np.max(-mu, initial=0.0))
     comp = float(np.abs(mu * g[active]).sum())
@@ -222,6 +231,7 @@ def _residuals(
         "active": np.flatnonzero(active),
         "lambda_eq": z[:n_eq],
         "mu_ineq": mu,
+        **({} if kink is None else {"kink_weights": z[n_rows:]}),
         "pass": stationarity <= 1e-6 and dual <= 1e-8 and comp <= 1e-6,
     }
 
@@ -269,6 +279,32 @@ def _mfcq_margin(
     return float(np.min(J_active @ d)), 0
 
 
+def _equality_null_space(
+    C: NDArray[np.float64],
+) -> tuple[list[int], bool, NDArray[np.float64]]:
+    """Ranks of the equality and pin rows, their independence, and null space."""
+    n_eq, n = C.shape
+    if not n_eq:
+        return [0, 0, 0], True, np.eye(n)
+    ranks = _ranks(C.T)
+    independent = all(rank == n_eq for rank in ranks)
+    return ranks, independent, np.linalg.svd(C)[2][ranks[0] :].T
+
+
+def _margin_failures(per: dict[str, Verification]) -> list[str]:
+    """Why the recorded MFCQ margins do not qualify, one entry per cause."""
+    margins = {tau: row["t_star"] for tau, row in per.items() if "t_star" in row}
+    # t* is NaN only when the LP failed (an empty active set gives inf).
+    failed = [tau for tau, t in margins.items() if np.isnan(t)]
+    low = [tau for tau, t in margins.items() if t < _MFCQ_FLOOR]
+    out = []
+    if failed:
+        out.append(f"MFCQ LP failed at tau = {', '.join(failed)}")
+    if low:
+        out.append(f"MFCQ margin t* < {_MFCQ_FLOOR:g} at tau = {', '.join(low)}")
+    return out
+
+
 def _verify_mfcq(
     rec: Verification,
     gradient: NDArray[np.float64],
@@ -283,12 +319,7 @@ def _verify_mfcq(
     else is ``inconclusive``, with every failure named in the reason.
     """
     n_eq = C.shape[0]
-    eq_ranks = _ranks(C.T) if n_eq else [0, 0, 0]
-    independent = all(rank == n_eq for rank in eq_ranks)
-    if n_eq:
-        Z = np.linalg.svd(C)[2][eq_ranks[0] :].T
-    else:
-        Z = np.eye(C.shape[1])
+    eq_ranks, independent, Z = _equality_null_space(C)
     margins: dict[bytes, tuple[float, int | None]] = {}
     per: dict[str, Verification] = {}
     try:
@@ -317,18 +348,9 @@ def _verify_mfcq(
         failures.append(f"first-order gates fail at tau = {', '.join(failed)}")
     if not independent:
         failures.append("equality and pin rows are linearly dependent")
-    # t* is NaN only when the LP failed (an empty active set gives inf).
-    lp_failed = [tau for tau, row in per.items() if np.isnan(row["t_star"])]
-    if lp_failed:
-        failures.append(f"MFCQ LP failed at tau = {', '.join(lp_failed)}")
-    low = [
-        tau
-        for tau, row in per.items()
-        if tau not in lp_failed and not row["t_star"] >= _MFCQ_FLOOR
-    ]
-    if low:
-        failures.append(f"MFCQ margin t* < {_MFCQ_FLOOR:g} at tau = {', '.join(low)}")
-    mfcq = independent and not lp_failed and not low
+    low_margin = _margin_failures(per)
+    failures += low_margin
+    mfcq = independent and not low_margin
     return {
         **rec,
         "per_threshold": per,
@@ -403,15 +425,8 @@ def verify(
     except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
         return {"verdict": "inconclusive", "reason": f"constraint check failed: {exc}"}
 
-    primal = float(max(np.max(-g, initial=0.0), np.max(np.abs(eq), initial=0.0)))
-    rec: Verification = {
-        "primal_violation": primal,
-        "raw_slack": raw,
-        "raw_equality": eq_raw,
-        "normalized_slack": g,
-        "normalized_equality": eq,
-    }
-    if primal > 1e-8:
+    rec = _primal_record(raw, g, eq_raw, eq)
+    if rec["primal_violation"] > 1e-8:
         return {**rec, "verdict": "rejected", "reason": "primal violation > 1e-8"}
     if gradient.shape != theta.shape or not np.isfinite(gradient).all():
         return {
@@ -459,4 +474,125 @@ def verify(
             "inconclusive": "pass/fail depends on activity threshold",
             "rejected": "first-order gates fail at every activity threshold",
         }[verdict],
+    }
+
+
+def verify_kink(
+    theta: NDArray[np.float64],
+    smooth_gradient: NDArray[np.float64],
+    point: KinkPoint,
+    cm: ConstraintMatrices,
+    anchor: NDArray[np.float64],
+) -> Verification:
+    """The kink certificate at a point of a Laplace kink fit (ADR 0018).
+
+    Parameters
+    ----------
+    theta:
+        The point. Its original NLL must be finite; :func:`verify` checks that.
+    smooth_gradient:
+        ``∇F_s(θ)``, on the mean-weight scale (:class:`KinkGate`).
+    point:
+        The kink candidates at ``theta``. No unresolved row may lie beyond
+        ``|h| = 1e-8`` (``point.unresolved_off_kink``), so that a row whose
+        sign is used has a known one.
+    cm, anchor:
+        As for :func:`verify`.
+
+    Returns
+    -------
+    Verification
+        The fields of :func:`verify`, with ``certificate = "kink"`` and, per
+        threshold, the kink rows (``kink_rows``, observation indices) and
+        their weights (``kink_weights``). The verdict is:
+
+        - ``verified``: the residual gates pass and a constraint qualification
+          holds at every threshold;
+        - ``rejected``: the point is infeasible, or the residual gates fail at
+          every threshold under a constraint qualification;
+        - ``inconclusive``: anything else.
+
+    Notes
+    -----
+    With ``F = F_s + Σ w_i|h_i| / W``, each ``h_i`` continuously
+    differentiable, F is Clarke regular (Clarke 1983, Theorem 2.3.10), so
+
+        0 = ∇F_s + Σ_{not kink} sign(h_i) w_i∇h_i/W
+              + Σ_{kink} s_i w_i∇h_i/W − Cᵀλ − J_activeᵀμ,
+        s_i ∈ [−1, 1], μ ≥ 0,
+
+    is directional stationarity, ``F′(θ; d) ≥ 0`` for every feasible d (ADR
+    0017). The kink rows at threshold τ are the movable candidates with
+    ``|h_i| ≤ τ``. The constraint qualification is on the constraint rows
+    only: LICQ, or MFCQ with ``t* ≥ 1e-3`` at a threshold where LICQ fails.
+    Kink rows need none, because their weights are bounded. This is
+    first-order evidence only.
+    """
+    raw, g, J, eq_raw, eq, C = _canonical_rows(theta, cm, anchor)
+    rec = {**_primal_record(raw, g, eq_raw, eq), "certificate": "kink"}
+    if rec["primal_violation"] > 1e-8:
+        return {**rec, "verdict": "rejected", "reason": "primal violation > 1e-8"}
+    if smooth_gradient.shape != theta.shape or not (
+        np.isfinite(smooth_gradient).all() and np.isfinite(point.terms).all()
+    ):
+        return {
+            **rec,
+            "verdict": "inconclusive",
+            "reason": "kink certificate: nonfinite or misaligned smooth gradient",
+        }
+
+    n_eq = C.shape[0]
+    per: dict[str, Verification] = {}
+    margins: dict[bytes, tuple[float, int | None]] = {}
+    independent = True
+    try:
+        for tau in _THRESHOLDS:
+            on = point.movable & (np.abs(point.h) <= tau)
+            gradient = smooth_gradient + np.sign(point.h[~on]) @ point.terms[~on]
+            active = g <= tau
+            M = np.hstack([C.T, J[active].T])
+            ranks = _ranks(M)
+            row = {
+                **_residuals(M, gradient, n_eq, g, active, point.terms[on]),
+                "kink_rows": point.rows[on],
+                "ranks": ranks,
+            }
+            if any(rank != M.shape[1] for rank in ranks):
+                key = active.tobytes()
+                if key not in margins:  # one LP per distinct active set
+                    _, independent, Z = _equality_null_space(C)
+                    margins[key] = _mfcq_margin(J[active], Z, identity=not n_eq)
+                row["t_star"], row["lp_status"] = margins[key]
+            per[f"{tau:g}"] = row
+    except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
+        return {
+            **rec,
+            "verdict": "inconclusive",
+            "reason": f"kink certificate: multiplier check failed: {exc}",
+        }
+
+    unqualified = _margin_failures(per)
+    if not independent:
+        unqualified.insert(0, "equality and pin rows are linearly dependent")
+    failed = [tau for tau, row in per.items() if not row["pass"]]
+    qualification: str | None = "MFCQ" if margins else "LICQ"
+    if unqualified:
+        qualification = None
+        verdict = "inconclusive"
+        reason = "no constraint qualification: " + "; ".join(unqualified)
+        if failed:
+            reason += f"; first-order gates fail at tau = {', '.join(failed)}"
+    elif not failed:
+        verdict, reason = "verified", "all first-order gates pass"
+    elif len(failed) < len(per):
+        verdict, reason = "inconclusive", "pass/fail depends on activity threshold"
+    else:
+        verdict = "rejected"
+        reason = "first-order gates fail at every activity threshold"
+    return {
+        **rec,
+        "per_threshold": per,
+        "constraint_qualification": qualification,
+        "verdict": verdict,
+        "reason": f"kink certificate: {reason}",
     }

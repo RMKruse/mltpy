@@ -12,7 +12,6 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from numpy.typing import NDArray
 
-from mltpy._convergence import _laplace_exact_rows
 from mltpy._kink import LaplaceKinkRows, laplace_kink_rows
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.variables import CensoredData
@@ -33,6 +32,19 @@ def design() -> dict[str, Vec]:
     }
 
 
+def _closed_form_h(
+    theta: Vec, B: Vec, X: Vec, offset: Vec, S: Vec | None = None
+) -> Vec:
+    """h_i = (B_i θ_b) exp(0.5 s_i γ) + x_i β + offset_i, row by row."""
+    p, q = B.shape[1], X.shape[1]
+    out = np.empty(len(B))
+    for i in range(len(B)):
+        factor = 1.0 if S is None else np.exp(0.5 * float(S[i] @ theta[p + q :]))
+        shift = float(X[i] @ theta[p : p + q])
+        out[i] = float(B[i] @ theta[:p]) * factor + shift + offset[i]
+    return out
+
+
 def _complex_step_jacobian(kink: LaplaceKinkRows, theta: Vec) -> Vec:
     """∂h/∂θ by complex step, column by column (h is analytic in θ)."""
     p, q = kink.B.shape[1], kink.X.shape[1]
@@ -47,7 +59,7 @@ def _complex_step_jacobian(kink: LaplaceKinkRows, theta: Vec) -> Vec:
     return np.column_stack(cols)
 
 
-def test_shift_rows_match_the_gate_definition(design: dict[str, Vec]) -> None:
+def test_shift_rows_match_the_closed_form(design: dict[str, Vec]) -> None:
     basis = BernsteinBasis(3, (0.0, 1.0))
     theta = np.array([-1.0, -0.2, 0.4, 1.1, 0.3, -0.5])
     kink = laplace_kink_rows(
@@ -56,11 +68,11 @@ def test_shift_rows_match_the_gate_definition(design: dict[str, Vec]) -> None:
     assert kink is not None
     assert not kink.curved
     h, J = kink(theta)
-    h_gate, _, movable = _laplace_exact_rows(
-        theta, basis, design["y"], design["X"], None, design["offset"], None, {}
+    expected = _closed_form_h(
+        theta, basis.evaluate(design["y"]), design["X"], design["offset"]
     )
-    assert movable.all()
-    assert_allclose(h, h_gate, rtol=1e-14, atol=1e-15)
+    assert_allclose(h, expected, rtol=1e-14, atol=1e-15)
+    assert kink.n_params == 6 and kink.free.all()
     assert_allclose(J, _complex_step_jacobian(kink, theta), rtol=1e-14, atol=1e-15)
     assert_array_equal(kink.hessian(theta, np.ones(h.size)), np.zeros((6, 6)))
     assert_allclose(kink.weights, design["w"])
@@ -74,10 +86,10 @@ def test_scaled_rows_jacobian_and_curvature(design: dict[str, Vec]) -> None:
     )
     assert kink is not None and kink.curved
     h, J = kink(theta)
-    h_gate, _, _ = _laplace_exact_rows(
-        theta, basis, design["y"], design["X"], None, design["offset"], design["S"], {}
+    h_expected = _closed_form_h(
+        theta, basis.evaluate(design["y"]), design["X"], design["offset"], design["S"]
     )
-    assert_allclose(h, h_gate, rtol=1e-14, atol=1e-15)
+    assert_allclose(h, h_expected, rtol=1e-14, atol=1e-15)
     assert_allclose(J, _complex_step_jacobian(kink, theta), rtol=1e-13, atol=1e-15)
     # Σ v_i ∇²h_i by complex step on vᵀJ.
     v = np.linspace(-1.0, 1.0, h.size)
@@ -109,10 +121,45 @@ def test_interaction_rows_use_the_tensor_design(design: dict[str, Vec]) -> None:
     assert kink.X.shape == (design["y"].size, 0)
     h, J = kink(theta)
     assert_allclose(J, basis.evaluate(design["y"], x))
-    h_gate, _, _ = _laplace_exact_rows(
-        theta, basis, design["y"], x, None, None, None, {}
+    n = design["y"].size
+    expected = _closed_form_h(
+        theta, basis.evaluate(design["y"], x), np.zeros((n, 0)), np.zeros(n)
     )
-    assert_allclose(h, h_gate, rtol=1e-14, atol=1e-15)
+    assert_allclose(h, expected, rtol=1e-14, atol=1e-15)
+
+
+@pytest.mark.parametrize("scaled", [False, True])
+def test_roundoff_bounds_the_rounding_error(
+    design: dict[str, Vec], scaled: bool
+) -> None:
+    """γ_m Σ|terms| by its formula, and no smaller than the true error."""
+    from fractions import Fraction
+
+    basis = BernsteinBasis(3, (0.0, 1.0))
+    theta = np.array([-1e6, -0.2, 0.4, 1e6, 0.3, -0.5] + ([0.7] if scaled else []))
+    S = design["S"] if scaled else None
+    kink = laplace_kink_rows(
+        basis, design["y"], design["X"], design["w"], design["offset"], S, {}
+    )
+    assert kink is not None
+    bound = kink.roundoff(theta)
+    f = np.ones(kink.rows.size) if S is None else np.exp(0.5 * S[:, 0] * 0.7)
+    terms = (
+        np.abs(kink.B * theta[:4] * f[:, None]).sum(axis=1)
+        + np.abs(kink.X * theta[4:6]).sum(axis=1)
+        + np.abs(kink.offset)
+    )
+    m_eps = (2 * theta.size + 10) * np.finfo(float).eps
+    assert_allclose(bound, m_eps / (1 - m_eps) * terms, rtol=1e-14)
+    if not scaled:  # exact rational arithmetic on the stored rows
+        h, _ = kink(theta)
+        for i in range(h.size):
+            row = [*kink.B[i], *kink.X[i]]
+            exact = sum(
+                (Fraction(a) * Fraction(t) for a, t in zip(row, theta, strict=True)),
+                Fraction(kink.offset[i]),
+            )
+            assert abs(Fraction(h[i]) - exact) <= Fraction(bound[i])
 
 
 def test_only_positive_weight_exact_rows_are_candidates(design: dict[str, Vec]) -> None:

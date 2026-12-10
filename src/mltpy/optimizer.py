@@ -39,11 +39,13 @@ from mltpy._auglag import (
     auglag_reevaluate,
 )
 from mltpy._convergence import (
+    KinkGate,
+    KinkPoint,
     Verification,
-    laplace_differentiable,
-    laplace_near_kink,
+    kink_point,
     primal_violation,
     verify,
+    verify_kink,
 )
 from mltpy._kink import LaplaceKinkRows, laplace_kink_rows
 from mltpy._polish import PolishProblem, PolishResult, active_set_polish
@@ -616,9 +618,10 @@ class OptimizationResult:
         Log-likelihood value at the optimum (i.e. ``−nll``).
     converged:
         Whether the returned point passes the solver-independent smooth
-        first-order gate, regardless of raw backend success. A Laplace fit
-        with a movable, positive-weight exact row at ``h = 0`` sits on a kink
-        that no available check can certify, so it is ``False`` there.
+        first-order gate, regardless of raw backend success. At a point of a
+        Laplace fit with a movable, positive-weight exact row at ``h = 0``, a
+        kink of the likelihood, the kink certificate takes the place of the
+        smooth gate (ADR 0018).
     n_iter:
         Number of iterations used by the final (best) solver run; 0 when every
         coefficient is fixed and no solver ran.
@@ -698,7 +701,11 @@ class OptimizationResult:
         ``"LICQ"`` (full-rank active Jacobian) or, where that fails,
         ``"MFCQ"`` (independent equality and pin rows and an LP margin
         ``t* ≥ 1e-3``, with ``t_star`` per threshold; ADR 0015). It is
-        ``None`` on a rank-deficient point where MFCQ fails too. This checks
+        ``None`` on a rank-deficient point where MFCQ fails too.
+        ``certificate`` is ``"kink"`` where the kink certificate gave the
+        verdict (ADR 0018), and is absent elsewhere. Each threshold then also
+        records ``kink_rows``, the observations it held at ``h = 0``, and
+        ``kink_weights``, their multipliers in ``[−1, 1]``. This checks
         the library likelihood; independent model calibration lives in the
         test suite.
     search:
@@ -748,64 +755,75 @@ def _verify_point(
     anchor: NDArray[np.float64],
     weight_sum: float,
     *,
-    nonsmooth: bool = False,
-    near_kink: bool = False,
+    kink: KinkGate | None = None,
     smooth_class: bool = True,
 ) -> Verification:
     """Verify a candidate in the original model coordinates and likelihood.
 
     ``smooth_class=False`` marks an objective that may not be smooth on its
     feasible set (exponential ordinal cutpoints); such a fit keeps the gate's
-    rank veto (ADR 0015, Decision 4). A ``nonsmooth`` point (a Laplace kink)
-    is outside the class too, and its override below wins in any case.
+    rank veto (ADR 0015, Decision 4).
 
-    ``near_kink`` marks a point with a movable, positive-weight exact Laplace
-    row at ``|h| <= 1e-6``. There a smooth-gate ``rejected`` is reported as
-    ``inconclusive`` (unverified), because the gate's failure does not show
-    that the point fails the nonsmooth first-order conditions (ADR 0017,
-    Decision 6). Only that verdict moves: an infeasible point stays
-    ``rejected``, and ``verified`` and ``inconclusive`` are kept.
+    ``kink`` is given on a Laplace kink fit (ADR 0018). A feasible point there
+    is judged in this order:
+
+    1. A movable exact row whose sign is unresolved at roundoff although its
+       ``|h|`` exceeds 1e-8 makes the point ``inconclusive``. The smooth gate
+       needs that sign, and so does the kink certificate.
+    2. A point that passes the smooth gate, with every sign resolved, is
+       ``verified``.
+    3. Any other point with a movable exact row at ``|h| <= 1e-6`` gets the
+       kink certificate's verdict (:func:`~mltpy._convergence.verify_kink`).
+    4. Every other point keeps the smooth gate's verdict.
     """
+    at: KinkPoint | None = None
     try:
         value, grad = objective(theta)
+        if kink is not None:
+            at = kink_point(kink.rows, theta)
+        unresolved = at is not None and bool(np.any(at.unresolved))
         evidence = verify(
             theta,
             value,
             grad / weight_sum,
             cm,
             anchor,
-            mfcq=smooth_class and not nonsmooth,
+            mfcq=smooth_class and not unresolved,
         )
     except (InfeasibleParameterError, FloatingPointError, LinAlgError) as exc:
-        evidence = {
+        return {
             "verdict": "rejected",
             "reason": f"original NLL/gradient failed: {exc}",
         }
-    if nonsmooth and evidence.get("primal_violation", np.inf) <= 1e-8:
-        evidence = {
-            **evidence,
-            "verdict": "inconclusive",
-            "reason": (
-                "unverified: Laplace exact-row kink or unresolved roundoff; "
-                "smooth gate inapplicable and no nonsmooth first-order check "
-                "is available"
-            ),
-        }
-    elif (
-        near_kink
-        and evidence["verdict"] == "rejected"
-        and evidence.get("primal_violation", np.inf) <= 1e-8
+    if (
+        kink is None
+        or at is None
+        or not evidence.get("primal_violation", np.inf) <= 1e-8
     ):
-        evidence = {
+        return evidence
+    if at.unresolved_off_kink:
+        return {
             **evidence,
             "verdict": "inconclusive",
             "reason": (
-                "unverified: Laplace exact-row kink; a positive-weight exact row "
-                "lies within 1e-6 of h = 0, where the failed smooth gates do not "
-                "apply and no nonsmooth first-order check is available"
+                "unverified: unresolved roundoff at a Laplace exact row; the "
+                "sign of its h is unknown although |h| > 1e-8, so neither the "
+                "smooth gate nor the kink certificate applies"
             ),
         }
-    return evidence
+    if evidence["verdict"] == "verified" and not unresolved:
+        return evidence
+    if not at.has_kink_row:
+        return evidence
+    try:
+        smooth = kink.smooth_gradient(theta)
+    except (InfeasibleParameterError, FloatingPointError, LinAlgError) as exc:
+        return {
+            **evidence,
+            "verdict": "inconclusive",
+            "reason": f"kink certificate: smooth gradient failed: {exc}",
+        }
+    return verify_kink(theta, smooth, at, cm, anchor)
 
 
 class _NoUsableCandidate(RuntimeError):
@@ -2994,6 +3012,30 @@ def _optimize(
                 linear_start[list(pins)] = list(pins.values())
                 theta_init = data_driven
 
+    # ADR 0018: the gate judges the points of a Laplace kink fit with the
+    # kink certificate where the smooth gate does not apply, whatever
+    # ``config.polish`` is. ADR 0008, amendment of 2026-12-08: the fit's polish
+    # is the kink-aware one on the same candidates and smooth part.
+    kink_rows: LaplaceKinkRows | None = None
+    kink_gate: KinkGate | None = None
+    if base_distribution == "laplace":
+        obj_weights, _ = _solver_weights(weights, n)
+        kink_rows = laplace_kink_rows(basis, y, X, obj_weights, offset, scaling, pins)
+        if kink_rows is not None:
+            smooth_part = _shift_polish_problem(
+                basis,
+                y,
+                X,
+                censoring,
+                dist,
+                obj_weights,
+                offset,
+                scaling,
+                cm,
+                kink_rows,
+            ).fun
+            kink_gate = KinkGate(kink_rows, lambda t: smooth_part(t)[1])
+
     def verification(t: NDArray[np.float64]) -> Verification:
         return _verify_point(
             t,
@@ -3001,12 +3043,7 @@ def _optimize(
             cm,
             anchor,
             float(n if weights is None else weights.sum()),
-            nonsmooth=base_distribution == "laplace"
-            and not laplace_differentiable(
-                t, basis, y, X, weights, offset, scaling, pins
-            ),
-            near_kink=base_distribution == "laplace"
-            and laplace_near_kink(t, basis, y, X, weights, offset, scaling, pins),
+            kink=kink_gate,
             # Exponential ordinal cutpoints have no support row keeping them
             # off the h = 0 kink (ADR 0015, Decision 4).
             smooth_class=not (
@@ -3047,15 +3084,8 @@ def _optimize(
         perturbed=perturbed,
         weight_sum=float(n if weights is None else weights.sum()),
     )
-    # ADR 0008, amendment of 2026-12-08: a Laplace kink fit's polish is the
-    # kink-aware one, on every usable attempt of every solver.
-    kink = (
-        laplace_kink_rows(
-            basis, y, X, _solver_weights(weights, n)[0], offset, scaling, pins
-        )
-        if base_distribution == "laplace" and config.polish
-        else None
-    )
+    # Every usable attempt of every solver gets the kink-aware polish.
+    kink = kink_rows if config.polish else None
 
     if config.solver == "auglag":
         # ADR 0016: a walled fit whose auglag search verifies nothing, or
@@ -3717,13 +3747,16 @@ def _optimize_interaction(
     )
     # ADR 0008, amendment of 2026-12-08: on a Laplace kink fit every solver
     # polishes every usable attempt with the kink-aware polish, whose
-    # objective is the smooth part F_s (ADR 0017, Decision 5).
+    # objective is the smooth part F_s (ADR 0017, Decision 5). The gate's kink
+    # certificate uses the same candidates and smooth part, whatever
+    # ``config.polish`` is (ADR 0018).
     kink = (
         laplace_kink_rows(basis, y, X, obj_weights, offset, scaling, {})
-        if dist.kind == "laplace" and config.polish
+        if dist.kind == "laplace"
         else None
     )
     kink_problem: PolishProblem | None = None
+    kink_gate: KinkGate | None = None
     if kink is not None:
 
         def smooth_fun(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
@@ -3747,15 +3780,17 @@ def _optimize_interaction(
                 scaling=scaling,
             )
 
-        kink_problem = PolishProblem(
-            fun=smooth_fun,
-            hess=smooth_hess,
-            A=cm.A_ineq,
-            b=cm.b_ineq,
-            C=cm.C_eq,
-            d=cm.d_eq,
-            kink=kink,
-        )
+        kink_gate = KinkGate(kink, lambda t: smooth_fun(t)[1])
+        if config.polish:
+            kink_problem = PolishProblem(
+                fun=smooth_fun,
+                hess=smooth_hess,
+                A=cm.A_ineq,
+                b=cm.b_ineq,
+                C=cm.C_eq,
+                d=cm.d_eq,
+                kink=kink,
+            )
 
     def original(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         return _interaction_nll_and_grad(
@@ -3791,12 +3826,7 @@ def _optimize_interaction(
             cm,
             theta_init,
             obj_scale,
-            nonsmooth=dist.name == "laplace"
-            and not laplace_differentiable(
-                t, basis, y, X, weights, offset, scaling, {}
-            ),
-            near_kink=dist.name == "laplace"
-            and laplace_near_kink(t, basis, y, X, weights, offset, scaling, {}),
+            kink=kink_gate,
         )
 
     if config.solver == "auglag":

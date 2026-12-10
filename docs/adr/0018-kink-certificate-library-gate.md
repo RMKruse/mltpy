@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-10
 
-**Status:** Accepted; adoption waits on the pre-registered holdout below
+**Status:** Accepted and adopted; the pre-registered holdout passed on 2026-12-10
 
 **Contract:** the resolution of [Should the library gate issue the kink certificate?](https://github.com/RMKruse/mltpy/issues/276), decided with RMKruse on 2026-12-10, on the discovery evidence of `research/kink-library-gate/`
 
@@ -146,3 +146,71 @@ failure retry used to find a lower point and no longer runs.
 - ADR 0017's Decisions 6 and 9 are superseded once the implementation lands.
 - `CLAUDE.md`'s invariants, `docs/dev/implementation-notes.md` and
   `CHANGELOG.md` change with the implementation, not with this decision.
+
+## Implementation record (2026-12-10, [#279](https://github.com/RMKruse/mltpy/issues/279))
+
+Implemented as decided: `_convergence.verify_kink`, with `KinkGate` (the fit's
+kink candidates and `∇F_s`) handed to `optimizer._verify_point` on the shift and
+interaction paths, whatever `config.polish` is. The near-kink label
+(`laplace_near_kink`) and the old roundoff override are gone.
+
+Evaluation details, none of which changes a verdict the decisions name:
+
+- *Rows that pins make constant.* Decision 3's gradient includes their
+  `sign(hᵢ) wᵢ∇hᵢ/W`. The gate leaves it out. It lies in the span of the pin
+  rows, whose multipliers are free, so every residual is the same and only the
+  recorded `lambda_eq` differs.
+- *Failure under MFCQ.* Decision 5 says both that the verdicts follow the
+  smooth gate's rules and that a failure at every threshold is `rejected`. They
+  differ at a rank-deficient point where MFCQ holds, which the smooth gate calls
+  `inconclusive`. The explicit sentence is followed: such a point is `rejected`.
+  Without a constraint qualification it is `inconclusive`, whatever the
+  residuals say. The choice affects no ranking, since both verdicts rank alike.
+  Every point returned on either holdout qualifies under LICQ, and no held
+  point lacked a constraint qualification.
+- *The constraint qualification is read per threshold*, LICQ or else MFCQ, as
+  in ADR 0017, Decision 4.
+
+**Gates**, on the fresh holdout (118 designs × 3 solvers, seeds from 43 on). The
+smoke fit ran on every stratum on both trees first, the development run raised
+no question of reading, and the library did not change after the fresh run.
+
+| Gate | Result |
+|---|---|
+| L1 | 336 verified returns and 334 verified lowest held points; the test checker accepts all of them. **Pass** |
+| L2 | Verified returns more than 1e-6 above a checker-certified held point: 40 → 0. **Pass** |
+| L3 | 6 returns rise, by 1.7e-8 to 8.1e-3, each on a fit whose 3 failure retries no longer run. Returns more than 1e-4 above the best: auglag 12 → 4, SLSQP 12 → 3, trust-constr 43 → 25. **Pass** |
+| L4 | No point leaves `verified` (2,859 shared holdout candidates, 12,199 shared suite points). All 1,278 non-kink fits of the two corpora are bit-identical. **Pass** |
+| Cost | Median ratio per solver × stratum 0.27–0.89. **Pass** |
+
+**Recorded.**
+
+- Verified returns go from 42 to 336 of 354: auglag 8 → 118 and SLSQP 11 → 118
+  of 118, trust-constr 23 → 100. Of the other 18 trust-constr returns, 17 have
+  no kink row within 1e-6 and one is rejected by the certificate; the checker
+  accepts none of them.
+- Failure retries go from 952 to 56.
+- On the two corpora, 5 of 204 kink fits move by more than 6.3e-9 nats, all
+  upwards (by 3.6e-6 to 10.9 nats: `results/identity.txt`).
+- `CompetingSolutionsWarning` would fire on 96 of 210 truncated fits, none
+  before.
+- Profile intervals (16 shift designs, n = 100): every side was `nan`, or the
+  call raised. Now every side is finite on 15 designs with auglag and 12 with
+  trust-constr, the two agreeing to 1.1e-13 on the 12 designs both complete.
+  The other 5 calls, all on truncated fits, raise: 2 "better solution found"
+  (the fit is not the best point of its likelihood) and 3 the bare
+  `ValueError` of [#280](https://github.com/RMKruse/mltpy/issues/280), which 2
+  raised before. A profile call takes about three times as long (median 35 s
+  against 11 s on auglag, 23 s against 7 s on trust-constr, on a shared
+  machine), because it no longer stops at the first failed refit.
+- The largest rise under L3, 8.1e-3 (SLSQP), is five times the development
+  run's largest. The search ends on a verified vertex, and a retry used to find
+  a lower one.
+
+**Limitation.** On two fresh trust-constr fits the verified return still lies
+0.047–0.050 and 0.032–0.035 above held points. Both fits return the same point
+on the base tree. The polish of those starts stopped early (iteration limit or
+line search), the lowest about 1e-4 short of the kink, so nothing certifies
+them, and L2 does not count them.
+
+Evidence: `research/kink-library-gate/`.

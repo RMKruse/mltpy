@@ -39,3 +39,46 @@ cd research/kink-library-gate && python summarise.py   # results/summary.txt
   with every interval finite. trust-constr: 0 → 10 of 16, and
   `confint(type="profile")` raises a bare `ValueError` on 3 (off) and 4 (on)
   truncated designs, because a refit pinned next to θ̂ lands in another basin.
+
+# Implementation: development, holdout and bit-identity (#279)
+
+Evidence for [Library gate issues the kink certificate, with a pre-registered
+holdout](https://github.com/RMKruse/mltpy/issues/279) under ADR 0018's
+Pre-registration. **L1–L4 and the cost gate pass on the fresh holdout, so the
+certificate is adopted.** The gates' numbers are in ADR 0018's implementation
+record and `results/summary_fresh.txt`.
+
+Measured on `v0.6.0` at `ddbbcec` (base) and the same tree plus this change
+(`optimizer.py` sha256 `6a16417b…`, `_convergence.py` `1c008110…`, `_kink.py`
+`50edf79b…`). Environment, threads and seed as above; the two trees ran
+interleaved, four shards each.
+
+- `holdout.py`: #274's harness with the pre-registered seeds, the fields the
+  gates need, and the checker's judgement of every held point below a verified
+  return (L2).
+- `judge.py`: L1–L3, the holdout half of L4, the cost gate and the recorded
+  quantities.
+- `suite_l4.py`: L4 on the suite, from `research/kink-certificate/suite_log.py`.
+- `profiles.py`: profile intervals on 16 designs (recorded, not gated).
+- L4's corpora use `research/kink-polish/identity.py` and
+  `compare_identity.py`.
+
+```
+PYTHONPATH=<tree>/src python holdout.py --seeds fresh --smoke      # each tree
+PYTHONPATH=<tree>/src python holdout.py --seeds {dev,fresh} \
+    --out results/{dev,fresh}_{change,base}_i.jsonl --shard i/4
+python judge.py "results/fresh_change_*" "results/fresh_base_*"
+PYTHONPATH=<tree>/src python ../kink-polish/identity.py {shift,interaction} \
+    OUT_i.jsonl --shard i/4                                        # each tree
+PYTHONPATH=<tree>/src python profiles.py results/profiles_<tree>.jsonl
+```
+
+The development run (`results/summary_dev.txt`) reproduces the prototype: 340
+verified returns of 354, the same 8 rises, and 41 → 0 returns above a certified
+held point. It passed every gate and raised no question of reading.
+
+`results/identity.txt` and `results/suite_l4.txt` hold L4's other two parts, and
+`results/profiles_{base,change}.jsonl.gz` the profile intervals.
+
+`prototype.py` and `inference.py` patch the gate as it was at `4dc47de` and do
+not run on later trees.

@@ -14,9 +14,8 @@ The returned point passes all applicable smooth feasibility, stationarity,
 multiplier-sign and complementarity checks at every activity threshold, and its
 active rows meet a constraint qualification at every threshold, with
 inconclusive checks excluded. At a point on the kink of a Laplace kink fit the
-kink certificate takes the place of the smooth checks (ADR 0018, from its
-implementation on). This is neither full audit acceptance nor a claim of local or
-global optimality.
+kink certificate takes the place of the smooth checks (ADR 0018). This is
+neither full audit acceptance nor a claim of local or global optimality.
 _Avoid_: Raw solver success, accepted solution
 
 **Constraint qualification**:
@@ -139,13 +138,13 @@ _Avoid_: SLSQP polish (the active-set polish is the polish)
 **Laplace kink fit**:
 A Laplace fit with at least one positive-weight exact row, so its likelihood
 has `|h|` kinks and its point can lie on `h = 0`, where the smooth first-order
-checks do not apply and the kink certificate does. Censored and truncated Laplace terms are continuously differentiable,
-so a censored-only Laplace fit is not a kink fit. A kink fit is judged by its
-objective against other routes, not by verification alone: a verified point can
-lie above a lower one in another basin. Until the library gate issues the kink
-certificate (ADR 0018), that can even be a kink point the same search found. Its
-Hessian omits the exact rows' `|h|` terms, so its standard errors are not valid
-(ADR 0014, Decision 13).
+checks do not apply and the kink certificate does. Censored and truncated
+Laplace terms are continuously differentiable, so a censored-only Laplace fit is
+not a kink fit. A kink fit is judged by its objective against other routes, not
+by verification alone: a verified point can lie above a lower one in another
+basin that the search did not find. Its Hessian omits the exact rows' `|h|`
+terms, so its standard errors are not valid, verified or not (ADR 0014,
+Decision 13).
 _Avoid_: Laplace fit (when meaning only those with exact rows), nonsmooth fit
 
 **Inconclusive solution validity**:
@@ -192,9 +191,9 @@ with each kink row's weight in `[−1, 1]`, and the constraint rows satisfy a
 constraint qualification. The objective is regular there, so this is the
 strongest first-order condition, that no feasible direction decreases it. Like
 the MFCQ certificate it is first-order evidence, not a claim of local or
-global optimality, and dependent kink rows do not void it. Under ADR 0018 the
-library gate accepts the same evidence as verified first-order convergence, and
-the test-side certificate is its independent check.
+global optimality, and dependent kink rows do not void it. The library gate
+accepts the same evidence as verified first-order convergence (ADR 0018); the
+test-side certificate is its independent check.
 _Avoid_: Clarke certificate, nonsmooth certificate
 
 **Fixed coefficient**:

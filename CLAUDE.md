@@ -82,7 +82,7 @@ basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
                 Intercept, OneHot, Interaction (a(y) ⊗ b(x))
 constraints.py  monotonicity / boundary / scaled-support constraints
 likelihood.py   (negative_)log_likelihood + gradients, _get_dist
-_kink.py        Laplace kink rows for the kink-aware polish (ADR 0008)
+_kink.py        Laplace kink rows for the polish and the gate (ADRs 0008, 0018)
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
 optimizer.py    OptimizerConfig, optimize()
@@ -122,15 +122,22 @@ __init__.py     sole public surface
   (full-rank active Jacobian, checked first and unchanged) or, only where it
   fails, MFCQ (independent equality and pin rows, LP margin t* ≥ 1e-3). A
   rank-deficient point without MFCQ is `inconclusive`. Exponential ordinal
-  cutpoints and Laplace kinks keep the rank veto. The floor and LP are the
+  cutpoints keep the rank veto. The floor and LP are the
   library's own, never shared with `tests/_solver_checker.py` (ADR 0015).
-- **Laplace near-kink label** (ADR 0017, Decision 6): a feasible smooth-gate
-  `rejected` at a point with a movable, positive-weight exact Laplace row at
-  `|h| ≤ 1e-6` (`laplace_near_kink`) is reported `inconclusive`
-  (`unverified: Laplace exact-row kink; …`). The roundoff override
-  (`laplace_differentiable`) wins where both apply. `verified`, any other
-  `inconclusive`, an infeasible `rejected` and the restart ranking never move.
-  The library issues no kink certificate; `certify_kink` is test-side only.
+- **Kink certificate** (ADR 0018, `_convergence.verify_kink`): on a Laplace
+  fit with a positive-weight exact row, a feasible point that does not pass
+  the smooth gate and has a movable, positive-weight exact row at
+  `|h| ≤ 1e-6` gets the kink certificate's verdict, whatever `config.polish`
+  is. At each activity threshold τ such rows with `|h| ≤ τ` are kink rows,
+  with weights in `[−1, 1]`; the rest keep their signed gradient on top of the
+  smooth part `_LAPLACE_SMOOTH_OPS`. `verified` needs the residual gates and
+  LICQ, else MFCQ, on the constraint rows only, at every τ. Residual failure
+  at every τ is `rejected`; mixed thresholds, no constraint qualification or
+  a failed solve is `inconclusive`. A movable row whose sign is unresolved at
+  roundoff makes the point `inconclusive` if its `|h| > 1e-8`, and otherwise
+  bars a smooth pass. `verification["certificate"] == "kink"` marks the
+  verdict; no consumer reads it. First-order only, and it does not certify
+  the covariance. Nothing is shared with the test side's `certify_kink`.
 - **auglag** (the default solver): a stall above the absolute projected
   stationarity/gap tolerance is nonconvergence (ADR 0006). Fitted-value parity
   alone does not establish convergence.
@@ -254,7 +261,7 @@ __init__.py     sole public surface
   data-driven start for truncated fits, singular Hessians and R's ridge, MFCQ
   in the library gate, trust-constr fallback for walled exponential auglag
   fits, kink certificate for test-side acceptance of Laplace kink points, kink
-  certificate in the library gate (decided; not yet implemented).
+  certificate in the library gate.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API, the exponential per-path map and
   test-side acceptance (strict verdict, convex KKT certificate, MFCQ

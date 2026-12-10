@@ -8,6 +8,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **Laplace fits on a kink are verified by a kink certificate** (ADR 0018).
+  A Laplace fit with a positive-weight exact row usually has its best point
+  on the kink `h = 0`, where the smooth first-order gate does not apply, so
+  it was reported unconverged however good it was. The library now checks
+  such a point against the nonsmooth first-order conditions, with each kink
+  row's weight in `[−1, 1]`. Intentional changes on these fits:
+  - A point that passes is `verified`, with `converged=True` and no
+    `ConvergenceWarning`. `verification["certificate"]` is `"kink"`, and each
+    threshold records `kink_rows` and `kink_weights`.
+  - A point that fails at every threshold is `rejected`. It was
+    `inconclusive`, with a reason starting `unverified: Laplace exact-row
+    kink`, which no longer occurs.
+  - A verified kink point competes by its likelihood. A fit can no longer
+    return a smooth verified point above a lower certified kink point that
+    its own search found, as 40 of 354 holdout fits did.
+  - Failure retries no longer run once a kink point is verified. Most such
+    fits are faster (median time ratio 0.27–0.89 by solver and design type).
+    A few truncated fits return a lower likelihood, because a retry used to
+    find a better vertex: 6 of 354, by at most 8.1e-3 per unit weight.
+    `search_budget` searches more widely.
+  - `CompetingSolutionsWarning` now fires on many truncated kink fits (96 of
+    210 on the holdout).
+  - Profile `confint()` gives finite intervals on most of these fits, where
+    every side was `nan` (15 of 16 designs on auglag, 12 of 16 on
+    trust-constr). On a truncated fit that is not the best point of its
+    likelihood it can now raise "better solution found" instead.
+
+  On a fresh pre-registered holdout (118 designs × 3 solvers), verified
+  returns go from 42 to 336, and the independent test checker accepts every
+  one. Standard errors on these fits stay invalid, verified or not, and
+  `vcov()` still warns. Every other fit is unchanged bit for bit. (#279)
+
 - **`vcov()` warns on Laplace fits with exact rows** (ADR 0014, Decision
   13). On an exact row the Laplace `−log f(h) = log 2 + |h|` has no
   curvature, so the Hessian omits those terms and the standard errors are
@@ -41,8 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   fits. On the convex LAD test design, every solver now returns the exact
   MLE, an LP vertex. Returned points that the test checker's kink
   certificate accepts rise from 15 to 105 on auglag, 74 to 103 on SLSQP
-  and 20 to 70 on trust-constr. Their library verdict stays `inconclusive`
-  (near-kink label). Censored-only Laplace fits and every other fit are
+  and 20 to 70 on trust-constr. The library verifies such points since
+  #279 (above). Censored-only Laplace fits and every other fit are
   unchanged bit for bit (the test suite, #180's 302 shift designs and #255's
   192 interaction configurations). (#274)
 
@@ -75,13 +107,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   activity threshold, with a movable, positive-weight exact Laplace row at
   `|h| ≤ 1e-6`, is now reported with verdict `inconclusive` and a reason
   starting `unverified: Laplace exact-row kink;`, where it was `rejected`.
+  The library's own kink certificate (#279, above) has since replaced this
+  label.
   The smooth gate's failure there does not show that the point fails the
   nonsmooth first-order conditions. No other verdict moves, `converged` and
   the restart ranking are unchanged, and the fitted points are bit for bit
   the same. The test suite gains a *kink certificate*, a Clarke-stationarity
   check at Laplace kink points, validated on a pre-registered 118-design
-  holdout (`research/kink-certificate/`). The library does not issue it.
-  (#271)
+  holdout (`research/kink-certificate/`). (#271)
 
 - **Profile intervals where `vcov()` is refused or ridge-regularised**
   (ADR 0014, Decisions 11–12). Profile `confint()` seeded its bracket with

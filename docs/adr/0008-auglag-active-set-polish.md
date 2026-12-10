@@ -242,6 +242,8 @@ points?](https://github.com/RMKruse/mltpy/issues/268). It also settles the
 
 **Consequence.** Until then, a truncated kink fit can return a verified point
 above a lower kink point it already found, on every solver, with no warning.
+(Resolved on 2026-12-10: the library gate issues the kink certificate, [ADR
+0018](0018-kink-certificate-library-gate.md), and the ranking is unchanged.)
 
 ## Amendment (2026-12-08, [#273](https://github.com/RMKruse/mltpy/issues/273)) — kink rows in the active-set polish
 

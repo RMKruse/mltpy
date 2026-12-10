@@ -1,0 +1,62 @@
+354 fits on each tree
+raised: none | checker errors: none
+
+L1: 340 verified returns, 340 verified lowest held points;
+    refused by the checker: 0
+
+L2: verified returns > 1e-6 above a checker-certified held point: base 41, change 0 []
+    verified returns > 1e-6 above any held point: base 41, change 0
+
+L3: returned F rises > 1e-9: 8; without fewer retries: []
+    auglag       trunc_right_n100_o4_s0_w0_t1_seed16        +1.63e-03  retries 3 -> 0, inconclusive -> verified, above best 0.0e+00 -> 1.6e-03
+    auglag       trunc_right_n100_o4_s0_w0_t1_seed20        +5.27e-04  retries 3 -> 0, inconclusive -> verified, above best 0.0e+00 -> 5.3e-04
+    trust-constr trunc_exact_n100_o4_s0_w0_t1_seed24        +1.11e-04  retries 3 -> 0, inconclusive -> verified, above best 0.0e+00 -> 1.1e-04
+    slsqp        trunc_right_n100_o4_s0_w0_t1_seed23        +8.45e-06  retries 3 -> 0, inconclusive -> verified, above best 0.0e+00 -> 8.5e-06
+    slsqp        trunc_exact_n100_o4_s0_w0_t1_seed19        +6.64e-06  retries 3 -> 0, inconclusive -> verified, above best 6.7e-16 -> 6.6e-06
+    slsqp        trunc_right_n1000_o4_s0_w0_t1_seed26       +2.99e-06  retries 3 -> 0, inconclusive -> verified, above best 0.0e+00 -> 3.0e-06
+    auglag       trunc_right_n100_o4_s0_w0_t1_seed25        +2.87e-06  retries 3 -> 0, inconclusive -> verified, above best 0.0e+00 -> 2.9e-06
+    trust-constr trunc_right_n1000_o4_s0_w0_t1_seed13       +8.51e-09  retries 3 -> 0, inconclusive -> verified, above best 2.2e-16 -> 8.5e-09
+    auglag       > 1e-4 above the best: 6 -> 3; F falls: 6
+    slsqp        > 1e-4 above the best: 13 -> 3; F falls: 11
+    trust-constr > 1e-4 above the best: 41 -> 18; F falls: 24
+
+L4: 2874 shared candidates; moves {'inconclusive -> rejected': 983, 'inconclusive -> verified': 1376}; lost: []
+
+Cost: median wall-time ratio change / base
+    auglag       convex               0.35  (n = 18, max 0.49)
+    auglag       interaction          0.33  (n = 12, max 0.46)
+    auglag       scaled               0.30  (n = 18, max 0.43)
+    auglag       truncated            0.61  (n = 60, max 0.99)
+    auglag       truncated_weighted   0.73  (n = 10, max 0.99)
+    slsqp        convex               0.33  (n = 18, max 0.50)
+    slsqp        interaction          0.34  (n = 12, max 0.53)
+    slsqp        scaled               0.34  (n = 18, max 0.46)
+    slsqp        truncated            0.67  (n = 60, max 1.08)
+    slsqp        truncated_weighted   0.74  (n = 10, max 1.19)
+    trust-constr convex               0.32  (n = 18, max 0.41)
+    trust-constr interaction          0.29  (n = 12, max 0.42)
+    trust-constr scaled               0.32  (n = 18, max 1.24)
+    trust-constr truncated            0.72  (n = 60, max 1.04)
+    trust-constr truncated_weighted   0.89  (n = 10, max 1.23)
+
+Recorded, not gated
+  auglag: verdicts {'inconclusive -> verified': 112, 'verified -> verified': 6}
+    verified by stratum: {'truncated': '5 -> 60 of 60', 'truncated_weighted': '1 -> 10 of 10', 'scaled': '0 -> 18 of 18', 'convex': '0 -> 18 of 18', 'interaction': '0 -> 12 of 12'}
+    retries: 336 0
+    competing solutions (truncated): 0 -> 22 of 70
+    certificate, cq: {'kink/LICQ': 118}
+    checker-accepted but unverified returns: []
+  slsqp: verdicts {'inconclusive -> verified': 107, 'verified -> verified': 11}
+    verified by stratum: {'truncated': '10 -> 60 of 60', 'truncated_weighted': '1 -> 10 of 10', 'scaled': '0 -> 18 of 18', 'convex': '0 -> 18 of 18', 'interaction': '0 -> 12 of 12'}
+    retries: 322 0
+    competing solutions (truncated): 0 -> 37 of 70
+    certificate, cq: {'kink/LICQ': 118}
+    checker-accepted but unverified returns: []
+  trust-constr: verdicts {'inconclusive -> verified': 80, 'verified -> verified': 24, 'rejected -> rejected': 14}
+    verified by stratum: {'truncated': '21 -> 54 of 60', 'truncated_weighted': '3 -> 8 of 10', 'scaled': '0 -> 12 of 18', 'convex': '0 -> 18 of 18', 'interaction': '0 -> 12 of 12'}
+    retries: 293 46
+    competing solutions (truncated): 0 -> 37 of 70
+    certificate, cq: {'kink/LICQ': 104, 'None/LICQ': 14}
+    checker-accepted but unverified returns: []
+
+L1: PASS, L2: PASS, L3: PASS, L4 (holdout): PASS, Cost: PASS
