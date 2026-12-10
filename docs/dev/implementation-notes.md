@@ -537,6 +537,18 @@ regulariser: where `vcov()` is ridged or refused, `_profile_seed_se` returns
 `None` and both sides start from `1e-4·max(1, |θ̂_j|)`, with no ridge warning
 (ADR 0014, Decisions 11–12, #266).
 
+**Laplace kink fits warn (ADR 0014, Decision 13, #278).** On an exact row
+`−log f(h) = log 2 + |h|` has zero second derivative off `h = 0`, so the
+Hessian carries none of that term's information and the standard errors are
+not valid, whether or not `H` is singular and whatever the verdict. On a
+Laplace fit with a positive-weight exact row (`_kink.positive_exact_rows`),
+`vcov`, `standard_errors`, Wald `confint`, `sandwich_vcov`, `sandwich_se`,
+`wald_test` and `confband` each emit one `UserWarning` per call
+(`_warn_if_laplace_kink_fit`), in addition to the unverified-fit warning, the
+ridge warning and the refusal. The numbers stay R's. It points to profile
+`confint()`, which does not emit it; on `InteractionBasis` models it says that
+profile intervals are not supported.
+
 **The bordered form in factored evaluation (ADR 0014, #252 / #254).** Where
 `K = [[H, A_aᵀ], [A_a, 0]]` passes R's test, `_bordered_vcov` returns its
 top-left block as `Z (ZᵀHZ)⁻¹ Zᵀ`, with `Z` the last `n − m` columns of the

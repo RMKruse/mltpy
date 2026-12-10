@@ -113,6 +113,32 @@ class LaplaceKinkRows:
         return H
 
 
+def positive_exact_rows(
+    y: NDArray[np.float64] | CensoredData, weights: NDArray[np.float64] | None
+) -> NDArray[np.bool_]:
+    """Mask of the exact rows of positive weight.
+
+    A Laplace fit with at least one such row is a *Laplace kink fit*
+    (``GLOSSARY.md``): its likelihood has ``|h|`` terms.
+
+    Parameters
+    ----------
+    y:
+        Responses; the exact rows of a :class:`~mltpy.variables.CensoredData`
+        are those with a finite ``exact`` value.
+    weights:
+        Observation weights on any scale, or ``None`` for unit weights.
+
+    Returns
+    -------
+    NDArray[np.bool_]
+        One entry per row of ``y``.
+    """
+    exact = y.exact if isinstance(y, CensoredData) else y
+    keep = np.isfinite(exact)
+    return keep if weights is None else keep & (weights > 0)
+
+
 def laplace_kink_rows(
     basis: BernsteinBasis | InteractionBasis,
     y: NDArray[np.float64] | CensoredData,
@@ -157,7 +183,7 @@ def laplace_kink_rows(
         raise ValueError(
             f"Expected solver_weights of shape {exact.shape}; got {w.shape}."
         )
-    keep = np.isfinite(exact) & (w > 0)
+    keep = positive_exact_rows(y, w)
     if not np.any(keep):
         return None
     idx = np.flatnonzero(keep)

@@ -452,3 +452,20 @@ it, so this warning lands first.
 
 Evidence: `research/kink-library-gate/`. Implementation: [Warn that vcov() is
 not valid on Laplace fits with exact rows](https://github.com/RMKruse/mltpy/issues/278).
+
+**Implementation record (2026-12-10, [#278](https://github.com/RMKruse/mltpy/issues/278)).**
+Decision 13 is implemented in `model._warn_if_laplace_kink_fit`. Each of the
+seven entry points calls it once, right after the unverified-fit warning and
+before the covariance is built, so it also precedes a refusal. Calls between
+the entry points go through the private implementations and stay silent, and
+the stack level names the caller. The condition is the glossary's *Laplace
+kink fit*. `_kink.positive_exact_rows` now defines its rows once, for the
+warning, the kink-aware polish and the library gate. The condition does not
+ask whether a row is movable, so a fit whose pins make every exact row
+constant warns too. On an `InteractionBasis` model the text says that profile
+`confint()` does not support such models, instead of recommending it. The tram
+and `Polr` summaries need no rule, because none of them offers a Laplace base.
+Returned values, refusals and ridge warnings are bit for bit those of
+`85b274e` on 12 Laplace kink fits (shift, mixed right-censored, scaled and
+interaction designs on every solver), over every entry point and `regularize`
+mode.

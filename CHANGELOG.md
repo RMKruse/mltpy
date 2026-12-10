@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **`vcov()` warns on Laplace fits with exact rows** (ADR 0014, Decision
+  13). On an exact row the Laplace `−log f(h) = log 2 + |h|` has no
+  curvature, so the Hessian omits those terms and the standard errors are
+  not valid, even where the matrix is regular and the numbers look
+  plausible. On such a fit, with at least one positive-weight exact row,
+  `vcov()`, `standard_errors()`, Wald `confint()`, `sandwich_vcov()`,
+  `sandwich_se()`, `wald_test()` and `confband()` now each emit one
+  `UserWarning` per call, whether or not the fit is verified. It points to
+  `confint(type="profile")`, which does not emit it. It comes in addition
+  to the unverified-fit warning, R's ridge warning and the refusal. No
+  returned value changes, so the numbers stay R's. Censored-only Laplace
+  fits, fits whose exact rows all have zero weight, and every other base
+  distribution do not warn. (#278)
+
 - **Laplace kink fits are polished onto the kink** (ADR 0008, amendment of
   2026-12-08). On a Laplace fit with a positive-weight exact row, every
   usable attempt of every solver is polished with kink rows held at

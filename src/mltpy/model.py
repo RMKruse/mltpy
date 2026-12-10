@@ -31,6 +31,7 @@ from scipy.optimize import brentq
 from scipy.special import comb, log_ndtr
 from scipy.stats import chi2, norm
 
+from mltpy._kink import positive_exact_rows
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.constraints import ConstantRowError
 from mltpy.likelihood import (
@@ -1019,6 +1020,41 @@ class ConditionalTransformationModel:
         warnings.warn(
             f"theta_ is an unverified fit ({detail}). {consequence}",
             ConvergenceWarning,
+            stacklevel=3,
+        )
+
+    def _is_laplace_kink_fit(self) -> bool:
+        """Whether the fit is Laplace with a positive-weight exact row."""
+        return (
+            self.base_distribution == "laplace"
+            and self._y_train_ is not None
+            and bool(np.any(positive_exact_rows(self._y_train_, self._weights_train_)))
+        )
+
+    def _warn_if_laplace_kink_fit(self, method: str) -> None:
+        """Emit one :class:`UserWarning` if the Hessian omits ``|h|`` terms.
+
+        ADR 0014, Decision 13: on an exact row ``-log f(h) = log 2 + |h|`` has
+        zero second derivative off ``h = 0``, so the Hessian carries none of
+        that term's information, whatever the verdict of the fit. Called
+        like :meth:`_warn_if_unverified`, once by each public entry point that
+        uses the covariance for inference; profile intervals use it only as a
+        bracket seed and do not call this.
+        """
+        if not self._is_laplace_kink_fit():
+            return
+        if isinstance(self.basis, InteractionBasis):
+            advice = (
+                'confint(type="profile") does not use the Hessian, but it does '
+                "not support InteractionBasis models."
+            )
+        else:
+            advice = 'Use confint(type="profile"), which does not rely on the Hessian.'
+        warnings.warn(
+            "theta_ is a Laplace fit with exact rows, whose |h| terms the "
+            f"Hessian omits, so the standard errors behind `{method}` are not "
+            f"valid. {advice}",
+            UserWarning,
             stacklevel=3,
         )
 
@@ -2202,6 +2238,12 @@ class ConditionalTransformationModel:
             ``False``), naming the verdict and reason of its final
             certificate, before any refusal. A returned matrix is unchanged.
         UserWarning
+            Once per call on a Laplace fit with a positive-weight exact row,
+            verified or not: the Hessian omits the ``|h|`` terms of those
+            rows, so the standard errors are not valid (ADR 0014, Decision
+            13). A returned matrix is unchanged. For intervals, use
+            ``confint(type="profile")``.
+        UserWarning
             "Hessian is not invertible, an approximation is used" when R's
             ridge fallback is returned.
 
@@ -2276,12 +2318,13 @@ class ConditionalTransformationModel:
         """
         self._check_is_fitted()
         self._warn_if_unverified("vcov")
+        self._warn_if_laplace_kink_fit("vcov")
         return self._vcov(regularize)
 
     def _vcov(
         self, regularize: str | None, *, refuse_ridge: bool = False
     ) -> NDArray[np.float64]:
-        """:meth:`vcov` without the unverified-fit warning, for internal callers.
+        """:meth:`vcov` without the per-call fit warnings, for internal callers.
 
         The single path every covariance consumer takes, so each inherits R's
         refusal (ADR 0014, Decision 8): a strictly negative diagonal entry
@@ -2687,13 +2730,19 @@ class ConditionalTransformationModel:
             Once per call on an unverified fit (``result_.converged`` is
             ``False``), naming the verdict and reason of its final
             certificate. The returned values are unchanged.
+        UserWarning
+            Once per call on a Laplace fit with a positive-weight exact row,
+            verified or not: the Hessian omits the ``|h|`` terms of those
+            rows, so the standard errors are not valid (ADR 0014, Decision
+            13). The returned values are unchanged.
         """
         self._check_is_fitted()
         self._warn_if_unverified("standard_errors")
+        self._warn_if_laplace_kink_fit("standard_errors")
         return self._standard_errors(regularize)
 
     def _standard_errors(self, regularize: str | None) -> NDArray[np.float64]:
-        """:meth:`standard_errors` without the unverified-fit warning.
+        """:meth:`standard_errors` without the per-call fit warnings.
 
         :meth:`_vcov` has refused any negative diagonal entry, so the square
         root is real.
@@ -2817,13 +2866,19 @@ class ConditionalTransformationModel:
             Once per call on an unverified fit (``result_.converged`` is
             ``False``), naming the verdict and reason of its final
             certificate. The returned matrix is unchanged.
+        UserWarning
+            Once per call on a Laplace fit with a positive-weight exact row,
+            verified or not: the Hessian omits the ``|h|`` terms of those
+            rows, so the standard errors are not valid (ADR 0014, Decision
+            13). The returned matrix is unchanged.
         """
         self._check_is_fitted()
         self._warn_if_unverified("sandwich_vcov")
+        self._warn_if_laplace_kink_fit("sandwich_vcov")
         return self._sandwich_vcov(regularize)
 
     def _sandwich_vcov(self, regularize: str | None) -> NDArray[np.float64]:
-        """:meth:`sandwich_vcov` without the unverified-fit warning."""
+        """:meth:`sandwich_vcov` without the per-call fit warnings."""
         self._check_is_fitted()
         bread = self._vcov(regularize)
         ef = self.estfun()
@@ -2867,9 +2922,15 @@ class ConditionalTransformationModel:
             Once per call on an unverified fit (``result_.converged`` is
             ``False``), naming the verdict and reason of its final
             certificate. The returned values are unchanged.
+        UserWarning
+            Once per call on a Laplace fit with a positive-weight exact row,
+            verified or not: the Hessian omits the ``|h|`` terms of those
+            rows, so the standard errors are not valid (ADR 0014, Decision
+            13). The returned values are unchanged.
         """
         self._check_is_fitted()
         self._warn_if_unverified("sandwich_se")
+        self._warn_if_laplace_kink_fit("sandwich_se")
         diag = np.diag(self._sandwich_vcov(regularize))
         if np.any(diag < 0):
             msg = (
@@ -2968,6 +3029,11 @@ class ConditionalTransformationModel:
             Once per call on an unverified fit (``result_.converged`` is
             ``False``), naming the verdict and reason of its final
             certificate. The returned result is unchanged.
+        UserWarning
+            Once per call on a Laplace fit with a positive-weight exact row,
+            verified or not: the Hessian omits the ``|h|`` terms of those
+            rows, so the standard errors are not valid (ADR 0014, Decision
+            13). The returned result is unchanged.
         """
         self._check_is_fitted()
         if self.theta_ is None:
@@ -2988,6 +3054,7 @@ class ConditionalTransformationModel:
                 raise ValueError(f"r has {r_vec.size} elements but R has {k} rows.")
         self._check_restrictions_on_free(R)
         self._warn_if_unverified("wald_test")
+        self._warn_if_laplace_kink_fit("wald_test")
         if vcov == "information":
             V = self._vcov(regularize)
         else:
@@ -3222,6 +3289,12 @@ class ConditionalTransformationModel:
             may be wider than at a verified maximum.  Nothing is refused
             and the returned intervals are unchanged.  Under ``parm=None``,
             profile bracket and inner-fit failures warn separately.
+        UserWarning
+            For ``type="wald"``, once per call on a Laplace fit with a
+            positive-weight exact row, verified or not: the Hessian omits the
+            ``|h|`` terms of those rows, so the standard errors are not valid
+            (ADR 0014, Decision 13).  The returned intervals are unchanged.
+            ``type="profile"`` does not emit it.
 
         Notes
         -----
@@ -3288,6 +3361,7 @@ class ConditionalTransformationModel:
             return out
 
         self._warn_if_unverified("confint")
+        self._warn_if_laplace_kink_fit("confint")
         if np.any(free_rows):
             se = self._standard_errors("active")
             z = float(norm.ppf(0.5 * (1.0 + level)))
@@ -3940,6 +4014,11 @@ class ConditionalTransformationModel:
             Once per call on an unverified fit (``result_.converged`` is
             ``False``), naming the verdict and reason of its final
             certificate. The returned band is unchanged.
+        UserWarning
+            Once per call on a Laplace fit with a positive-weight exact row,
+            verified or not: the Hessian omits the ``|h|`` terms of those
+            rows, so the standard errors are not valid (ADR 0014, Decision
+            13). The returned band is unchanged.
 
         Notes
         -----
@@ -4040,6 +4119,7 @@ class ConditionalTransformationModel:
             _validate_offset(offset, m) if offset is not None else None
         )
         self._warn_if_unverified("confband")
+        self._warn_if_laplace_kink_fit("confband")
         V = self._vcov("active")
 
         B = self.basis.evaluate(y_arr)  # (m, p)

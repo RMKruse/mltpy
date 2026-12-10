@@ -10,6 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import linprog, lsq_linear
 
+from mltpy._kink import positive_exact_rows
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.constraints import ConstraintMatrices
 from mltpy.variables import CensoredData
@@ -38,9 +39,7 @@ def _laplace_exact_rows(
     A row is movable when its h depends on a coefficient ``pins`` leaves free.
     """
     exact = y.exact if isinstance(y, CensoredData) else y
-    keep = np.isfinite(exact)
-    if weights is not None:
-        keep &= weights > 0
+    keep = positive_exact_rows(y, weights)
     if not np.any(keep):
         empty = np.zeros(0)
         return empty, empty, np.zeros(0, dtype=np.bool_)

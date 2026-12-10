@@ -206,6 +206,10 @@ __init__.py     sole public surface
   the refusal: where `_vcov` raises `_VcovRefusedError`, or with
   `refuse_ridge=True` `_VcovRidgedError` for R's ridge, the bracket is
   seeded with `1e-4·max(1, |θ̂_j|)` and nothing warns (Decisions 11–12).
+  On a Laplace fit with a positive-weight exact row (`positive_exact_rows`)
+  the Hessian omits the `|h|` terms, so every public covariance consumer,
+  but not profile `confint()`, emits one `UserWarning` per call whatever
+  the verdict; numbers, ridge and refusal do not change (Decision 13).
 - **Fixed coefficients** (set by `lower`, `upper` or `fixed_params`, plus
   any basis coefficient squeezed between two equal ones, Decision 9, plus,
   on a fit with exponential support rows and a pin, any coefficient whose
