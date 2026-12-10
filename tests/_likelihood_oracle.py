@@ -26,6 +26,9 @@ For the kink certificate (ADR 0017, Decision 5), ``mean_nll_smooth`` is the
 objective with the ``|h|`` term of each exact Laplace row in a caller-given
 kink set removed (its ``-log h'`` stays), and ``kink_jacobian`` is the
 complex-step Jacobian of h at those rows, h being analytic in θ.
+``grad_nll_smooth`` is the complex-step gradient of the former when no ``|h|``
+term is left: a censored or truncated Laplace term is C¹ in h and analytic on
+either side of 0, and is evaluated on the side h lies on.
 """
 
 from __future__ import annotations
@@ -135,6 +138,15 @@ def _feasible_side(value: CArr, extension: CArr) -> CArr:
     return cast(CArr, np.real(value) + (extension - np.real(extension)))
 
 
+def _branch_abs(h: CArr) -> CArr:
+    """|h| on the side Re h lies on: -h below 0, else h; analytic there.
+
+    Bit for bit ``np.abs`` on real input. ``np.abs`` of a complex h is its
+    modulus, which drops a complex step.
+    """
+    return np.where(np.real(h) < 0, -h, h)
+
+
 def logpdf(h: CArr, link: str) -> CArr:
     if link == "normal":
         return cast(CArr, -0.5 * h * h - 0.5 * np.log(2 * np.pi))
@@ -174,7 +186,7 @@ def logcdf(h: CArr, link: str) -> CArr:
             return np.where(hr > 0, _log1mexp(-np.where(hr > 0, h, 1.0)), -np.inf)
     if link == "laplace":
         return np.where(
-            np.real(h) <= 0, h - np.log(2.0), np.log1p(-0.5 * np.exp(-np.abs(h)))
+            np.real(h) <= 0, h - np.log(2.0), np.log1p(-0.5 * np.exp(-_branch_abs(h)))
         )
     if link == "cauchy":
         return np.log(0.5 + np.arctan(h) / np.pi)
@@ -196,7 +208,9 @@ def logsf(h: CArr, link: str) -> CArr:
         return np.where(_in_kink_band(h), _feasible_side(value, -h), value)
     if link == "laplace":
         return np.where(
-            np.real(h) >= 0, -h - np.log(2.0), np.log1p(-0.5 * np.exp(-np.abs(h)))
+            np.real(h) >= 0,
+            -h - np.log(2.0),
+            np.log1p(-0.5 * np.exp(-_branch_abs(h))),
         )
     if link == "cauchy":
         return np.log(0.5 - np.arctan(h) / np.pi)
@@ -632,13 +646,47 @@ def mean_nll_smooth(d: Design | InteractionDesign, theta: CArr, kink: Kink) -> S
     so F_smooth = F - sum_{i in kink} w_i |h_i| / W. It is evaluated by
     dropping the term, never by subtracting it; every other term stays,
     including the kink rows' -log h' and any truncation correction. The
-    caller passes ``kink`` in. F_smooth is smooth near a point whose kink rows
-    are all in ``kink``, so differentiate it with ``grad_richardson``. An
-    empty set is ``mean_nll`` (``InteractionDesign.F``) bit for bit.
+    caller passes ``kink`` in. F_smooth is C¹ near a point whose kink rows are
+    all in ``kink``; ``grad_nll_smooth`` differentiates it. An empty set is
+    ``mean_nll`` (``InteractionDesign.F``) bit for bit.
     """
     if isinstance(d, InteractionDesign):
         return _weighted_mean_nll(d.rows(theta, kink), d.weights, d.W)
     return _weighted_mean_nll(row_loglik(d, theta, kink), d.weights, d.W)
+
+
+def grad_nll_smooth(d: Design | InteractionDesign, theta: Arr, kink: Kink) -> Arr:
+    """∇F_smooth by complex step, every positive-weight ``|h|`` term dropped.
+
+    ``kink`` must hold every positive-weight exact row (``ValueError``
+    otherwise). What is left is ``-log h'``, analytic, and the censored and
+    truncated Laplace terms. Those are C¹ in h, with a jump in the second
+    derivative at h = 0, and analytic on either side of it. The complex step
+    stays at θ and takes the side each h lies on; at h = 0 both sides have the
+    same derivative. So it has no truncation error (O(step²) = 1e-60) and no
+    subtractive cancellation, where a central difference whose stencil crosses
+    such an h = 0 errs by O(step) (ADR 0017, amendment of 2026-12-10).
+    """
+    if d.link != "laplace":
+        raise ValueError(
+            f"grad_nll_smooth needs the Laplace base, received link {d.link!r}"
+        )
+    n = len(d.a) if isinstance(d, InteractionDesign) else d.n
+    exact = (
+        np.ones(n, dtype=np.bool_)
+        if isinstance(d, InteractionDesign)
+        else np.isfinite(d.exact)
+    )
+    left = exact & ~_kink_mask(kink, n, d.link, exact)
+    if d.weights is not None:
+        left &= d.weights != 0
+    if left.any():
+        raise ValueError(
+            "a complex step loses the derivative of |h|: positive-weight exact "
+            f"rows {np.flatnonzero(left).tolist()} are outside the kink set"
+        )
+    theta = np.asarray(theta, dtype=np.float64)
+    return grad_complex_step(lambda t: mean_nll_smooth(d, t, kink), theta)
 
 
 def kink_h(d: Design | InteractionDesign, theta: CArr, kink: Kink) -> CArr:

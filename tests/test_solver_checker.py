@@ -1335,6 +1335,7 @@ def test_nonzero_offset_exponential_interval_points_are_mfcq_certified() -> None
 # ---------------------------------------------------------------------------
 
 KINK_FAILS = "first-order gates fail at tau = 1e-08, 1e-07, 1e-06"
+GRAD_FAILS = "smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06"
 
 
 def kink_problem(
@@ -1551,6 +1552,104 @@ def test_laplace_row_forced_onto_the_kink_off_the_optimum_is_not_certified(
         assert tau_row["kink"].tolist() == [row]
 
 
+def c1_kink_problem(kind: str, h_c1: float) -> tuple[S.Problem, S.Arr]:
+    """A kink vertex beside a term whose endpoint sits at h = ``h_c1``.
+
+    Order 1 on (0, 1) at θ = (-2, 2), so h0(y) = 4y - 2. Offsets put two exact
+    rows of weight 8 on h = 0; their ∇h span R², so the s that cancel the rest
+    of the gradient are unique and lie inside (-1, 1). The third row has its
+    censoring or truncation bound 0.4 at h = ``h_c1``.
+    """
+    theta = np.array([-2.0, 2.0])
+    exact = np.array([0.1, 0.9, 0.2 if kind == "trunc_right" else 0.6])
+    lower, upper = exact.copy(), exact.copy()
+    tl, tu = np.full(3, -np.inf), np.full(3, np.inf)
+    offset = np.array([1.6, -1.6, h_c1 + 0.4])
+    w = np.array([8.0, 8.0, 1.0])
+    if kind == "trunc_left":
+        tl[2] = 0.4
+    elif kind == "trunc_right":
+        tu[2] = 0.4
+    else:
+        exact[2] = np.nan
+        lower[2], upper[2] = 0.4, np.inf if kind == "right" else 0.7
+    d = O.Design(
+        "laplace", 1, (0.0, 1.0), exact, lower, upper,
+        offset=offset, weights=w, tl=tl, tu=tu,
+    )  # fmt: skip
+    data = CensoredData(
+        exact=exact, lower=lower, upper=upper, trunc_lower=tl, trunc_upper=tu
+    )
+    censoring = {
+        "right": CensoringType.RIGHT,
+        "interval": CensoringType.INTERVAL,
+    }.get(kind, CensoringType.NONE)
+    basis = BernsteinBasis(1, (0.0, 1.0))
+
+    def library(t: S.Arr) -> tuple[float, S.Arr]:
+        value, grad = cast(
+            tuple[float, S.Arr],
+            negative_log_likelihood(
+                t, basis, data, censoring=censoring, gradient=True,
+                base_distribution="laplace", weights=w, offset=offset,
+            ),
+        )  # fmt: skip
+        return float(value), grad
+
+    def F(t: O.CArr) -> O.Scalar:
+        return O.mean_nll(d, t)
+
+    def independent(t: S.Arr) -> tuple[float, S.Arr]:
+        return float(np.real(F(t))) * d.W, O.grad_richardson(F, t) * d.W
+
+    prob = S.Problem(
+        d.W, library, independent, np.array([[-1.0, 1.0]]), np.zeros(1),
+        np.zeros((0, 2)), np.zeros(0), np.array([-1.0, 1.0]), definition=d,
+    )  # fmt: skip
+    return prob, theta
+
+
+@pytest.mark.parametrize("kind", ["trunc_left", "trunc_right", "right", "interval"])
+@pytest.mark.parametrize("h_c1", [-3e-4, 3e-4])
+def test_kink_point_beside_a_c1_kink_is_certified(
+    kind: str, h_c1: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The oracle's smooth gradient crosses no nearby C¹ kink (#277).
+
+    At these points the replaced rule, Richardson at step 1e-3, failed the
+    gradient-agreement gate and nothing else, while the library was right.
+    """
+    prob, theta = c1_kink_problem(kind, h_c1)
+    out = S.accept(prob, theta)
+    kink = out["kink"]
+    assert (kink["verdict"], kink["reasons"]) == ("certified", [])
+    assert out["accepted"]
+    for row in kink["per_threshold"].values():
+        assert row["kink"].tolist() == [0, 1]
+        assert np.all(np.abs(row["s"]) < 1)
+        assert row["grad_err_max"] <= 1e-12
+
+    def off(error: S.Arr) -> S.Problem:
+        def library(t: S.Arr) -> tuple[float, S.Arr]:
+            value, grad = prob.f_lib(t)
+            return value, grad + prob.W * error
+
+        return replace(prob, f_lib=library)
+
+    # The gate is no looser here: an error of 1e-5 still fails, and so does
+    # one just above the tolerance (atol 1e-7 + rtol 1e-6 on |G| < 1).
+    for error in (np.array([1e-5, 0.0]), np.array([0.0, -1e-5]), np.full(2, 1.2e-6)):
+        bad = S.certify_kink(off(error), theta)
+        assert (bad["verdict"], bad["reasons"]) == ("not certified", [GRAD_FAILS])
+
+    def richardson(d: O.Design, t: S.Arr, rows: O.Kink) -> S.Arr:
+        return O.grad_richardson(lambda u: O.mean_nll_smooth(d, u, rows), t)
+
+    monkeypatch.setattr(O, "grad_nll_smooth", richardson)
+    old = S.certify_kink(prob, theta)
+    assert (old["verdict"], old["reasons"]) == ("not certified", [GRAD_FAILS])
+
+
 # ---------------------------------------------------------------------------
 # Kink certificate: class, oracle gates and constraint qualification
 # ---------------------------------------------------------------------------
@@ -1655,9 +1754,6 @@ def test_nonfinite_point_is_not_certified() -> None:
         "verdict": "not certified",
         "reasons": ["nonfinite returned parameters"],
     }
-
-
-GRAD_FAILS = "smooth gradient disagrees with oracle at tau = 1e-08, 1e-07, 1e-06"
 
 
 @pytest.mark.parametrize(

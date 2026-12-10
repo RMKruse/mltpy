@@ -239,3 +239,36 @@ library's smooth gradient is 2.6e-6, and 112 points exceed 1e-7. With a step of
 certificate refuse 14 of the 340 verified returns. The step is corrected
 test-side before adoption, in [Kink certificate checker: a gradient step that
 stays off nearby kinks](https://github.com/RMKruse/mltpy/issues/277).
+
+**Decision 5's evaluation, corrected (2026-12-10,
+[#277](https://github.com/RMKruse/mltpy/issues/277)).** The oracle now takes
+`∇F_smooth` by complex step (`grad_nll_smooth`), not by a smaller Richardson
+step. Once every `|h|` term is dropped, what remains is `−log h′`, which is
+analytic, and the censored and truncated Laplace terms, which are C¹ in h and
+analytic on either side of h = 0. The oracle evaluates them on the side h lies
+on; at h = 0 both sides have the same derivative. The derivative therefore has
+no truncation error (O(step²) = 1e-60), no subtractive cancellation and no
+stencil to cross a kink. A central difference always has one: its error beside
+such a kink is proportional to the step, and shrinking the step trades it for
+roundoff of order ε/step. Nothing is taken from library code, and every gate
+and tolerance is unchanged. The oracle refuses the complex step
+(`ValueError`) if a positive-weight exact row's `|h|` is still in the function,
+since its derivative would be lost silently.
+
+- **Considered: Richardson at 1e-4.** Rejected. It passes all 545 points at
+  2.6e-8, a quarter of the 1e-7 gate, but the margin depends on the design: the
+  error grows with a row's weight share and `|∇h|²`.
+- **Holdouts.** On #274's development and fresh holdouts (2 × 354 fits, each
+  replayed bit for bit), the largest gap falls from 1.1e-6 to 1.9e-15, outside
+  the sign flips of the roundoff rule. The only moves are 13 + 6 returned and
+  14 + 7 lowest-held points, all truncated, each `not certified → certified`.
+  No strict, convex or MFCQ verdict moves and no certification is lost. Kink-certified
+  returns go from 108 / 102 / 76 to 112 / 107 / 80 on development and from
+  112 / 110 / 76 to 115 / 112 / 77 on fresh (auglag, SLSQP, trust-constr). No
+  judged point now fails the gradient-agreement gate.
+- **Library adoption.** On #276's prototype run, the checker accepts all 340
+  verified returns, where it refused 14.
+- **Suite.** No shared checker verdict moves (634 strict and 441 `accept`
+  keys).
+
+Evidence: `research/kink-gradient-step/`.

@@ -737,8 +737,8 @@ def _kink_rows(prob: Problem, theta: Arr) -> tuple[list[str], Record]:
     Returns out-of-class reasons (empty when in class) and, in class, every
     positive-weight exact row's h, ∇h (complex step) and weight, whether the
     row is movable, the weight sum, and the oracle's
-    ``∇F_smooth`` over *all* those rows, by ``grad_richardson`` (ADR 0017,
-    Decision 5).
+    ``∇F_smooth`` over *all* those rows, by complex step (ADR 0017, amendment
+    of 2026-12-10).
     """
     d = prob.definition
     if d is None:
@@ -788,9 +788,7 @@ def _kink_rows(prob: Problem, theta: Arr) -> tuple[list[str], Record]:
     if isinstance(d, QuadraticKink):
         G_all = (d.H @ theta + d.g) / prob.W
     else:
-        G_all = O.grad_richardson(
-            lambda t: O.mean_nll_smooth(d, t, rows), np.asarray(theta, np.float64)
-        )
+        G_all = O.grad_nll_smooth(d, theta, rows)
     # The sign of h is unresolved where |h| is within rounding of 0 on either
     # side: γ_m bounds a length-m sum of products, |∇hᵢ|·|θ| + |constant|
     # bounds its absolute terms (the scaling column only adds to it), and the
@@ -1045,12 +1043,12 @@ def certify_kink(prob: Problem, theta: Arr) -> Record:
     many lie strictly inside (−1, 1), the dimension of the s-set (``s_dim``),
     the rank, t* and the roundoff rows' σ are diagnostics.
 
-    The oracle's ``∇F_smooth`` over τ's kink set is evaluated as Richardson of
+    The oracle's ``∇F_smooth`` over τ's kink set is evaluated as that of
     ``F_smooth`` over every positive-weight exact row, plus each non-kink
-    row's ``sign(hᵢ) wᵢ∇hᵢ/W`` by complex step. The two are equal wherever
-    those rows have h ≠ 0, and the first is smooth whatever the other rows'
-    distance from their kinks, which a Richardson stencil (step 1e-3) would
-    otherwise cross.
+    row's ``sign(hᵢ) wᵢ∇hᵢ/W``. The two are equal wherever those rows have
+    h ≠ 0. Both parts are complex steps, so no finite-difference stencil
+    crosses a nearby row's kink or the h = 0 of a censored or truncated term,
+    where the second derivative jumps.
 
     Notes
     -----

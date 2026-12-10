@@ -810,6 +810,175 @@ def test_smooth_gradient_on_the_kink(seed: int, weighted: bool, h_kink: float) -
         assert full_error > 1e-5
 
 
+LAPLACE_H = (-800.0, -30.0, -1.0, -3e-4, -1e-12, 0.0, 1e-12, 3e-4, 1.0, 30.0, 800.0)
+
+
+def laplace_tail(h: O.Arr) -> tuple[O.Arr, O.Arr]:
+    """log F and (log F)' of the Laplace distribution, written branch by branch."""
+    tail = 0.5 * np.exp(-np.abs(h))
+    return (
+        np.where(h <= 0, h - np.log(2.0), np.log1p(-tail)),
+        np.where(h <= 0, 1.0, tail / (1.0 - tail)),
+    )
+
+
+def test_laplace_tail_complex_step_is_the_branch_derivative() -> None:
+    """Censored Laplace terms: C¹ at h = 0, and analytic on either branch."""
+    h = np.array(LAPLACE_H)
+    value, slope = laplace_tail(h)
+    step = 1e-30
+    for fun, x, sign in ((O.logcdf, h, 1.0), (O.logsf, -h, -1.0)):
+        assert_allclose(np.real(fun(x, "laplace")), value, rtol=1e-15, atol=0)
+        got = np.imag(fun(x + 1j * step, "laplace")) / step
+        assert_allclose(got, sign * slope, rtol=1e-14, atol=0)
+
+
+def test_laplace_interval_complex_step_is_the_closed_form() -> None:
+    """d log P / dh_hi = f(hi) / P and d log P / dh_lo = -f(lo) / P."""
+    grid = np.array((-30.0, -1.0, -3e-4, 0.0, 3e-4, 1.0, 30.0))
+    lo, hi = (a.ravel() for a in np.meshgrid(grid, grid))
+    lo, hi = lo[lo < hi], hi[lo < hi]
+    same = lo * hi >= 0
+    inner = np.where(np.abs(lo) < np.abs(hi), np.abs(lo), np.abs(hi))
+    P = np.where(
+        same,
+        -0.5 * np.exp(-inner) * np.expm1(-(hi - lo)),
+        -0.5 * (np.expm1(lo) + np.expm1(-hi)),
+    )
+    step = 1e-30
+    d_lo = np.imag(O.log_interval(lo + 1j * step, hi + 0j, "laplace")) / step
+    d_hi = np.imag(O.log_interval(lo + 0j, hi + 1j * step, "laplace")) / step
+    assert_allclose(d_lo, -0.5 * np.exp(-np.abs(lo)) / P, rtol=1e-11, atol=1e-25)
+    assert_allclose(d_hi, 0.5 * np.exp(-np.abs(hi)) / P, rtol=1e-11, atol=1e-25)
+
+
+@pytest.mark.parametrize("kind", SMOOTH_KINDS)
+@pytest.mark.parametrize("seed", (0, 1, 2))
+def test_smooth_gradient_agrees_with_small_step_richardson(
+    kind: SmoothKind, seed: int
+) -> None:
+    """Every design kind: the complex step against a stencil too short to matter."""
+    d, theta, _ = smooth_case(kind, seed)
+    every = (
+        np.ones(len(d.a), bool)
+        if isinstance(d, O.InteractionDesign)
+        else np.isfinite(d.exact)
+    )
+
+    def smooth(t: O.CArr) -> O.Scalar:
+        return O.mean_nll_smooth(d, t, every)
+
+    got = O.grad_nll_smooth(d, theta, every)
+    assert_allclose(got, O.grad_richardson(smooth, theta, 1e-5), rtol=0, atol=2e-9)
+
+
+C1Kind = Literal["trunc_left", "trunc_right", "trunc_both", "right", "left", "interval"]
+C1_KINDS: tuple[C1Kind, ...] = (
+    "trunc_left",
+    "trunc_right",
+    "trunc_both",
+    "right",
+    "left",
+    "interval",
+)
+
+
+def c1_kink_design(kind: C1Kind, h_c1: float) -> tuple[O.Design, O.Arr, O.Arr]:
+    """Two exact rows on h = 0 and one term with an endpoint at h = ``h_c1``.
+
+    Order 1 on (0, 1) with θ = (-1, 1), so h0(y) = 2y - 1 and the offsets place
+    every h. Returns the design, θ and the gradient of F_smooth over the exact
+    rows, in closed form.
+    """
+    theta = np.array([-1.0, 1.0])
+    exact = np.array([0.3, 0.7, 0.5])
+    lower, upper = exact.copy(), exact.copy()
+    tl, tu = np.full(3, -np.inf), np.full(3, np.inf)
+    offset = np.array([0.4, -0.4, 0.0])
+    end = 0.4  # the endpoint placed at h_c1; h0(0.4) = -0.2
+    offset[2] = h_c1 + 0.2
+    if kind.startswith("trunc"):
+        if kind != "trunc_right":
+            tl[2] = end
+        if kind == "trunc_right":
+            exact[2] = lower[2] = upper[2] = 0.2
+            tu[2] = end
+        if kind == "trunc_both":
+            tu[2] = 0.9
+    else:
+        exact[2] = np.nan
+        lower[2] = -np.inf if kind == "left" else end
+        upper[2] = {"right": np.inf, "left": end, "interval": 0.8}[kind]
+    w = np.array([8.0, 8.0, 1.0])
+    d = O.Design(
+        "laplace", 1, (0.0, 1.0), exact, lower, upper,
+        offset=offset, weights=w, tl=tl, tu=tu,
+    )  # fmt: skip
+
+    def row(y: float) -> O.Arr:
+        return np.array([1.0 - y, y])
+
+    def density(y: float) -> float:
+        return float(0.5 * np.exp(-abs(2 * y - 1 + offset[2])))
+
+    def cdf(y: float) -> float:
+        h = 2 * y - 1 + offset[2]
+        return float(0.5 * np.exp(h) if h <= 0 else 1 - 0.5 * np.exp(-h))
+
+    # -log h' of each exact row, h' = θ1 - θ0 = 2.
+    grad = np.zeros(2)
+    for i in np.flatnonzero(np.isfinite(exact)):
+        grad -= w[i] * np.array([-1.0, 1.0]) / 2.0
+    a, b = (tl[2], tu[2]) if kind.startswith("trunc") else (lower[2], upper[2])
+    F_a, F_b = (cdf(a) if a > -np.inf else 0.0), (cdf(b) if b < np.inf else 1.0)
+    score = np.zeros(2)
+    if b < np.inf:
+        score += density(b) * row(b) / (F_b - F_a)
+    if a > -np.inf:
+        score -= density(a) * row(a) / (F_b - F_a)
+    # A truncation correction enters the NLL with +log P, a censored term -log P.
+    grad += score if kind.startswith("trunc") else -score
+    return d, theta, grad / d.W
+
+
+@pytest.mark.parametrize("kind", C1_KINDS)
+@pytest.mark.parametrize("h_c1", (-3e-4, -1e-9, 0.0, 1e-9, 3e-4))
+def test_smooth_gradient_beside_c1_kinks(kind: C1Kind, h_c1: float) -> None:
+    """A censoring or truncation endpoint near h = 0 costs no accuracy (#277).
+
+    The term is C¹ there with a jump in its second derivative. A central
+    difference whose stencil crosses it errs by O(step); a complex step stays
+    at θ. Richardson at 1e-3 is the rule it replaces.
+    """
+    d, theta, expected = c1_kink_design(kind, h_c1)
+    exact = np.isfinite(d.exact)
+
+    def smooth(t: O.CArr) -> O.Scalar:
+        return O.mean_nll_smooth(d, t, exact)
+
+    assert_allclose(O.grad_nll_smooth(d, theta, exact), expected, rtol=0, atol=1e-14)
+    if abs(h_c1) == 3e-4:
+        old = np.max(np.abs(O.grad_richardson(smooth, theta) - expected))
+        assert 2e-7 < old < 1e-4
+
+
+def test_smooth_gradient_refuses_an_abs_term_left_in() -> None:
+    """A complex step loses the derivative of |h|, so every such row must go."""
+    d, theta = laplace_shift(np.random.default_rng(12), weighted=True)
+    rows = np.flatnonzero(np.isfinite(d.exact))
+    assert d.weights is not None
+    assert d.weights[0] == 0.0  # a zero-weight row may stay out of the set
+    O.grad_nll_smooth(d, theta, rows[1:])
+    with pytest.raises(ValueError, match=r"exact rows \[1\].*outside the kink set"):
+        O.grad_nll_smooth(d, theta, np.delete(rows, 1))
+    inter, t = laplace_interaction(np.random.default_rng(13))
+    with pytest.raises(ValueError, match="outside the kink set"):
+        O.grad_nll_smooth(inter, t, ())
+    d.link = "normal"
+    with pytest.raises(ValueError, match="Laplace base, received link 'normal'"):
+        O.grad_nll_smooth(d, theta, ())
+
+
 @pytest.mark.parametrize("ns", (0, 1, 2))
 def test_shift_kink_jacobian_closed_form(ns: int) -> None:
     """∇h = (B_i f_i, X_i, 0.5 Xs_i (B_i θ_b) f_i), f_i = exp(0.5 Xs_i γ)."""

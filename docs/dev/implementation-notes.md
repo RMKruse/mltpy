@@ -1064,12 +1064,13 @@ certificates judge it. `QuadraticKink` is out of class for the convex
 certificate, and for the MFCQ certificate only on its kink (|h| ≤ 1e-8).
 
 **The oracle's smooth gradient.** At τ it is `∇F_smooth` over τ's kink set,
-evaluated as Richardson of `mean_nll_smooth` over *every* positive-weight exact
-row, plus each non-kink row's `sign(hᵢ) wᵢ∇hᵢ/W` by complex step
-(`kink_jacobian`). The two are equal wherever those rows have h ≠ 0. The second
-form is smooth whatever the other rows' distance from their kinks, which a
-Richardson stencil (step 1e-3) would cross. For `QuadraticKink` it is
-`(Hθ + g)/W`, in closed form.
+evaluated as that of `mean_nll_smooth` over *every* positive-weight exact row
+(`grad_nll_smooth`), plus each non-kink row's `sign(hᵢ) wᵢ∇hᵢ/W`
+(`kink_jacobian`). The two are equal wherever those rows have h ≠ 0. Both parts
+are complex steps, so there is no finite-difference stencil to cross a nearby
+row's kink, or the h = 0 of a censored or truncated Laplace term, where the
+second derivative jumps (#277). For `QuadraticKink` it is `(Hθ + g)/W`, in
+closed form.
 
 **Gates**, at every τ; a failure anywhere is `not certified`:
 
@@ -1108,9 +1109,8 @@ the box and sign bounds), the rank, t* where MFCQ was needed, `kink_sum` and
 a library term of 2 w∇h on roundoff, an infeasible kink point, opposing constraint rows, duplicate active bounds under
 MFCQ, a pinned row). On the 118-design holdout K2 and K3 pass. Of the
 lower held candidates on 41 truncated fits, 14 certify. The rest lie short of
-the kink, or fail by the oracle's Richardson step error near the C¹ truncation
-and censored Laplace terms (1.1e-7 to 1.1e-6, which falls below 4.3e-8 at step
-1e-4).
+the kink, or failed by the step error of the Richardson rule used until #277,
+near the C¹ truncation and censored Laplace terms (1.1e-7 to 1.1e-6).
 
 **Limitations.** First-order only: a certified point is directional
 stationary, not a claim of a local or global minimum, and there is no
@@ -1168,7 +1168,19 @@ rows may be members and contribute nothing.
   designs `F_smooth = F − Σ_{i∈K} wᵢ|hᵢ| / W`, but the oracle drops the term
   rather than subtract it. An empty `K` gives `mean_nll` (or
   `InteractionDesign.F`) bit for bit. Near a point whose kink rows are all in
-  `K`, `F_smooth` is smooth, so `grad_richardson` differentiates it.
+  `K`, `F_smooth` is C¹.
+- `grad_nll_smooth(d, θ, K)` is `∇F_smooth` by complex step (#277). `K` must
+  hold every positive-weight exact row, since a complex step loses the
+  derivative of a remaining `|h|`; otherwise it raises. What is left is
+  `−log h′`, analytic, and the censored and truncated Laplace terms, which are
+  C¹ in h and analytic on either side of h = 0. `logcdf` and `logsf` write
+  `|h|` as `±h` on the side h lies on, bit for bit `np.abs` on real input, so
+  the complex step takes that side's derivative; at h = 0 the two agree. It has
+  no truncation error (O(step²) = 1e-60) and no subtractive cancellation. A
+  central difference whose stencil crosses such an h = 0 errs by O(step):
+  Richardson at step 1e-3 was off by up to 2.6e-6, against a gate of 1e-7.
+  `logpdf` keeps `np.abs`, and Laplace stays outside `ANALYTIC`: the gradient
+  of the full F is still Richardson's.
 - `kink_jacobian(d, θ, K)` is the `|K| × len(θ)` matrix of `∇hᵢ` by complex
   step, since h is analytic in θ on every design the oracle covers. `kink_h`
   gives the h values themselves.
@@ -1184,4 +1196,9 @@ Calibration in `tests/test_likelihood_oracle.py` covers:
   0 and cannot tell the two apart;
 - the complex-step Jacobian against its closed form (scaled shift and
   interaction) to 1e-12;
+- the complex-step derivatives of the Laplace tails and intervals against
+  their closed forms, on both sides of h = 0 and at it, and `grad_nll_smooth`
+  against the closed-form gradient to 1e-14 with a truncation or censoring
+  endpoint at |h| of 0, 1e-9 and 3e-4, where Richardson at 1e-3 is off by more
+  than 2e-7;
 - zero-weight rows and malformed kink sets.
