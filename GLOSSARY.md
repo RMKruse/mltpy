@@ -218,6 +218,14 @@ interval never leaves it. A coefficient on an end of its feasible range is
 still estimated unless the range is a single point.
 _Avoid_: Profile bound, parameter bounds
 
+**Profile jump**:
+A value of a profiled coefficient at which the computed profile likelihood is
+discontinuous, because the pinned refits on its two sides reach different local
+maxima. It belongs to the search, not to the model: the profile over all maxima
+is continuous. A jump over the critical value is not an endpoint, and that side
+of the interval is an inner-fit failure.
+_Avoid_: Kink (of the likelihood), discontinuity of the likelihood
+
 **Refused covariance**:
 A covariance matrix with a strictly negative diagonal entry, the case in which
 R `mlt` stops with "Hessian is not invertible". No inference is computed from

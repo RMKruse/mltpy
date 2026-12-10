@@ -63,6 +63,7 @@ observations. The methodology is described in Hothorn, Kneib & Bühlmann
    adr/0016-trust-constr-fallback-walled-exponential
    adr/0017-kink-certificate
    adr/0018-kink-certificate-library-gate
+   adr/0019-profile-basin-jumps
 
 .. toctree::
    :maxdepth: 1

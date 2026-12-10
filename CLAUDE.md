@@ -178,6 +178,14 @@ __init__.py     sole public surface
   failure, no `max_iter` budget left, or more than 1000 rows
   (`_refinement_skips`, shared with `_scipy_polish`). Interaction
   support-row designs stay on BFGS (ADR 0012).
+- **Warm starts and profile jumps** (ADR 0012, Decision 10; ADR 0019): on
+  trust-constr a caller's `theta_start` (profile refits only), polished on its
+  active set, competes with attempt 0's point: a better certificate class, or
+  an NLL lower by more than 1e-8 per unit weight. Profile `confint()` treats as
+  inner-fit failures a refit at `θ̂_j` more than 1e-4 nats per unit weight short
+  of ℓ̂ (or with `f > 0`), and a root where `f` jumps: `f < −0.1` just inside
+  it, on a bracket about 1e-9 wide. Smaller jumps and jumps before the root
+  stay silent (documented).
 - **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is
@@ -253,7 +261,7 @@ __init__.py     sole public surface
 
 ## Where the detail lives
 
-- `docs/adr/0001`–`0018`: interaction basis, scaling, scaling × interaction,
+- `docs/adr/0001`–`0019`: interaction basis, scaling, scaling × interaction,
   auglag stall, exponential support rule, objective translation invariance,
   truncated search default, auglag active-set polish, convex KKT certificate
   for test-side acceptance, fixed-coefficient inference, MFCQ certificate for
@@ -261,7 +269,8 @@ __init__.py     sole public surface
   data-driven start for truncated fits, singular Hessians and R's ridge, MFCQ
   in the library gate, trust-constr fallback for walled exponential auglag
   fits, kink certificate for test-side acceptance of Laplace kink points, kink
-  certificate in the library gate.
+  certificate in the library gate, profile intervals on likelihoods with several
+  maxima.
 - `docs/dev/implementation-notes.md`: solver dispatch, the tram / Polr /
   profile-CI details, the scaling API, the exponential per-path map and
   test-side acceptance (strict verdict, convex KKT certificate, MFCQ

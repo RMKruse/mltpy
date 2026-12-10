@@ -552,3 +552,33 @@ follow-up asked whether kink fits alone should move to BFGS.
   [Should restart ranking on Laplace kink fits compare F before
   verification?](https://github.com/RMKruse/mltpy/issues/267), which this
   decision does not settle.
+
+## Amendment (2026-12-10, [#280](https://github.com/RMKruse/mltpy/issues/280)) — a caller's warm start competes
+
+SciPy starts trust-constr's slacks at `max(−1.5·c, 1)`. At a start with active
+rows (`c = 0`) the barrier problem is infeasible by 1 per active row, and the
+iterate travels several units to restore it. On a likelihood with several
+maxima it can then converge in another one. Profile refits start from θ̂, which
+usually has tied rows; pinned at θ̂ itself they ended up to 11.8 nats below ℓ̂
+on truncated Laplace fits.
+
+10. **The caller's start competes with attempt 0's point.** With a caller's
+    `theta_start` (profile refits only), the start is polished on its active
+    set as Decision 3 and ADR 0008 do, kink-aware on a Laplace kink fit. It
+    replaces trust-constr's point when it is in a better certificate class, or
+    in the same class with an original NLL lower by more than 1e-8 per unit
+    weight. The raw status stays trust-constr's. With `polish=False` the
+    unpolished start competes. Package starts, exploration starts and failure
+    retries are unchanged, and so are auglag and SLSQP.
+
+The margin keeps refits that stay in their basin bit for bit: on untruncated
+fits trust-constr agrees with the start's basin to 5e-11 nats at n = 100, and
+the losses start at 5e-3. Within the search, a verified warm start also ends
+the failure retries.
+
+Changing SciPy's slack start was rejected: it is a line in a private function.
+So were a smaller trust radius, which does not stop the loss, and running
+every refit on auglag, which overrides the user's solver.
+
+Evidence: `research/profile-basin-jump/` (`mechanism.py`, `scope.py`) and
+ADR 0019.

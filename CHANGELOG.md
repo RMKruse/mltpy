@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **Profile intervals no longer fail or end at a jump between two maxima**
+  (ADR 0019; ADR 0012, Decision 10). This concerns fits whose likelihood has
+  several local maxima, in practice truncated Laplace fits.
+  - `confint(type="profile")` with `solver="trust-constr"` could raise a bare
+    `ValueError: f(a) and f(b) must have different signs`, or return an
+    endpoint on top of the estimate. A refit pinned at the fitted value left
+    the fitted maximum, because SciPy starts every slack at 1 or more. The
+    refit's warm start now competes with trust-constr's point. On four
+    truncated designs this completes 9 interval sides and corrects 14.
+  - A refit at the fitted value that still falls short of the fitted
+    log-likelihood is an inner-fit failure.
+  - On every solver, auglag included, the root search could end at a jump of
+    the profile, where refits on the two sides reach different maxima. The
+    endpoint was too close to the estimate, once 0.54 instead of 2.64. Such a
+    side is now an inner-fit failure: `nan` with a `ConvergenceWarning` for
+    `parm=None`, `RuntimeError` for an explicit `parm`. **Intervals that were
+    finite can therefore become `nan`**: 4 of 54 sides on auglag, 7 of 56 on
+    SLSQP and 8 of 44 on trust-constr.
+  - Jumps of at most 0.1 in the likelihood ratio, and jumps before the
+    endpoint, are not detected. Their endpoints were at most 4.6 % of the
+    half-width too close to the estimate on these designs.
+
+  Profiles of untruncated fits do not change. (#280)
+
 - **Laplace fits on a kink are verified by a kink certificate** (ADR 0018).
   A Laplace fit with a positive-weight exact row usually has its best point
   on the kink `h = 0`, where the smooth first-order gate does not apply, so

@@ -656,6 +656,20 @@ with `search_budget=1`, whatever the fit's budget, and runs no multistart
 beyond the configured failure retries. Endpoints are
 therefore local to the fitted basin (#207).
 
+**Several maxima (ADR 0019, #280).** trust-constr does not keep a warm start
+with active rows: SciPy's slack start `max(−1.5·c, 1)` makes it infeasible by 1
+per active row. So on trust-constr `_warm_start_competes` polishes the caller's
+start and lets it compete with attempt 0's point (ADR 0012, Decision 10), with
+a margin of 1e-8 per unit weight that keeps same-basin refits bit for bit.
+auglag and SLSQP return to θ̂ on their own.
+
+A refit at another `v` can still change basin, on every solver, and `f` jumps
+there. `_check_profile_crossing` reads `f` just inside brentq's root. Below
+−0.1, after a finer bracket has ruled out a steep continuous profile, the side
+is an inner-fit failure. A jump of at most 0.1 and a jump before the root stay
+silent. The witness is `trunc_exact_n100_o4_s0_w0_t1_seed43` on auglag: θ₂'s
+lower end is 6.620, and a search with more starts gives 6.551.
+
 When the pin breaks a constraint row (θ_j pinned past a neighbour), that start
 is replaced by `_project_shift_start`, the projection exploration starts use:
 pins exact, θ_b sorted and clipped to the pin envelope. A start that satisfies
@@ -694,6 +708,9 @@ The profile fails when:
   message in the diagnostic (#230). `ValueError`, `TypeError` (pin conflicts,
   bad input) and `NotImplementedError` (pins on an `InteractionBasis`)
   propagate unchanged;
+- the refit at `θ̂_j` falls more than `_PROFILE_BETTER_TOL` per unit of total
+  weight short of `ℓ̂`, or so far that `f(θ̂_j) > 0`, or the profile jumps over
+  zero at the root (ADR 0019): an inner-fit failure too;
 - a verified refit's log-likelihood exceeds `ℓ̂` by more than
   `_PROFILE_BETTER_TOL = 1e-4` nats per unit of total weight, "better solution
   found". This raises `RuntimeError` for any `parm`, because every interval's
@@ -701,7 +718,7 @@ The profile fails when:
   pinned near `θ̂` on the R-parity fixtures exceed `ℓ̂` by at most about 2e-10
   per observation.
 
-With an explicit `parm`, the first two failures are raised as `RuntimeError`
+With an explicit `parm`, the first three failures are raised as `RuntimeError`
 naming the parameter and side; a refit with no usable candidate has the
 optimiser's error as `__cause__`.
 

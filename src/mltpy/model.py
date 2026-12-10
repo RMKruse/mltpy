@@ -284,7 +284,9 @@ class _ProfileInnerFailure(Exception):
     the checked problem (a pin the refit could not honour is a primal
     violation there). Missing or inconclusive certificates count as failures.
     So does a refit whose optimiser raises :class:`RuntimeError` because no
-    attempt is usable; the failure is then chained from that error.
+    attempt is usable; the failure is then chained from that error.  The root
+    search raises it too, for a refit at ``θ̂_j`` that leaves the fitted basin
+    and for a root where the profile jumps (ADR 0019).
 
     Caught in :meth:`_profile_root` and translated to the user-facing
     behaviour documented on :meth:`confint` (``ConvergenceWarning`` +
@@ -3155,7 +3157,16 @@ class ConditionalTransformationModel:
           unverified or has no usable candidate (an "inner-fit failure",
           including a pin the refit could not honour and a refit whose
           optimiser raises :class:`RuntimeError` because no attempt is
-          finite and feasible).  When ``parm is None`` (you asked for every
+          finite and feasible).  Two more are inner-fit failures on a
+          likelihood with several local maxima, such as a truncated fit's
+          (ADR 0019): the refit at :math:`\\hat\\theta_j` falls short of
+          :math:`\\hat\\ell` by more than :math:`10^{-4}` nats per unit of
+          total weight, or the profile jumps over the critical value, since
+          refits on the two sides of the jump reach different maxima and it
+          is not an endpoint.  A jump of the likelihood ratio by at most 0.1
+          at the endpoint, or one before it, is not detected: the endpoint
+          is then local, and can lie slightly too close to
+          :math:`\\hat\\theta_j`.  When ``parm is None`` (you asked for every
           parameter) each failure emits a :class:`ConvergenceWarning`
           naming the parameter and writes ``±np.inf`` (bracket) or
           ``np.nan`` (inner fit) to that row, so one un-identified
@@ -3389,6 +3400,10 @@ class ConditionalTransformationModel:
     # relative to max(1, |θ̂_j|).
     _PROFILE_END_TOL: float = 1e-8
     _PROFILE_ZERO_SE_STEP: float = 1e-4
+    # ADR 0019: f below minus this just inside a root, on the likelihood-ratio
+    # scale (3.84 at level 0.95), marks a jump between local maxima, not a
+    # crossing. |f| at the healthy roots of the suite stays below 4e-4.
+    _PROFILE_JUMP_TOL: float = 0.1
 
     def _profile_base_config(self) -> OptimizerConfig:
         """The configuration profile refits copy: the fit's, or the default."""
@@ -3486,6 +3501,12 @@ class ConditionalTransformationModel:
         lower = float(pins[max(left)]) if left else None
         upper = float(pins[min(right)]) if right else None
         return lower, upper
+
+    def _total_weight(self) -> float:
+        """Total training weight ``W``, the number of rows without weights."""
+        if self._weights_train_ is None:
+            return float(self.n_obs_ or 0)
+        return float(np.sum(self._weights_train_))
 
     def _profile_loglik_at(self, j: int, v: float) -> float:
         """Maximised log-likelihood with ``theta_[j]`` pinned to ``v``.
@@ -3626,11 +3647,7 @@ class ConditionalTransformationModel:
         # Decision 10 of #184: a verified refit beating the MLE beyond the
         # competing-minima gap invalidates every interval's reference.
         ll_hat = float(self.result_.log_likelihood)
-        total_weight = (
-            float(self.n_obs_ or 0)
-            if self._weights_train_ is None
-            else float(np.sum(self._weights_train_))
-        )
+        total_weight = self._total_weight()
         excess = ll - ll_hat
         if excess > self._PROFILE_BETTER_TOL * total_weight:
             raise RuntimeError(
@@ -3699,6 +3716,9 @@ class ConditionalTransformationModel:
         theta_hat = self.theta_
         ll_hat = float(self.result_.log_likelihood)
         crit = float(chi2.ppf(level, df=1))
+
+        # #280: a refit at θ̂_j this far below ℓ̂ has left θ̂'s basin.
+        shortfall_tol = self._PROFILE_BETTER_TOL * self._total_weight()
 
         feasible_range = self._profile_rows() is not None
         out = np.empty((idx.size, 2), dtype=np.float64)
@@ -3769,6 +3789,7 @@ class ConditionalTransformationModel:
                     side=cast("Literal['lower', 'upper']", side),
                     strict=strict,
                     bound=bound,
+                    anchor_max=min(0.0, 2.0 * shortfall_tol - crit),
                 )
         return out
 
@@ -3801,6 +3822,7 @@ class ConditionalTransformationModel:
         side: Literal["lower", "upper"],
         strict: bool = True,
         bound: float | None = None,
+        anchor_max: float = 0.0,
     ) -> float:
         """Adaptive bracket then ``brentq`` for one side of one parameter.
 
@@ -3816,7 +3838,10 @@ class ConditionalTransformationModel:
         failure at a bisection point is an inner-fit failure.  When
         ``anchor`` already lies on ``bound`` (or past it by rounding),
         ``bound`` is returned without evaluating ``f``.  None of these
-        warns.  If no sign change is observed within the bracket budget the
+        warns.  ``f(anchor) > anchor_max`` means the refit at ``θ̂_j`` left
+        its basin; that, and a root where ``f`` jumps
+        (:meth:`_check_profile_crossing`), is an inner-fit failure
+        (ADR 0019).  If no sign change is observed within the bracket budget the
         behaviour splits on ``strict``:
 
         * ``strict=True`` (caller passed ``parm=[j]``) — raise
@@ -3828,6 +3853,14 @@ class ConditionalTransformationModel:
           ``-np.inf`` (lower side) or ``np.inf`` (upper side), so a
           single un-bracketable parameter does not abort the whole call.
         """
+        # brentq evaluates both ends of its bracket again.
+        known: dict[float, float] = {}
+
+        def f_known(v: float) -> float:
+            if v not in known:
+                known[v] = f(v)
+            return known[v]
+
         sign = -1.0 if side == "lower" else 1.0
         if bound is not None and sign * (bound - anchor) <= 0.0:
             # ADR 0010 Decision 6: θ̂_j sits on its fixed neighbour, so the
@@ -3851,7 +3884,7 @@ class ConditionalTransformationModel:
                 if bound is not None and sign * (endpoint - bound) >= 0.0:
                     endpoint, at_bound = float(bound), True
             try:
-                f_end = f(endpoint)
+                f_end = f_known(endpoint)
             except _ProfileInnerFailure as exc:
                 if at_bound:
                     # #262: the refit at the end failed, as where it forces
@@ -3888,9 +3921,81 @@ class ConditionalTransformationModel:
             return -np.inf if side == "lower" else np.inf
         lo, hi = (endpoint, anchor) if side == "lower" else (anchor, endpoint)
         try:
-            return float(brentq(f, lo, hi, xtol=self._PROFILE_BRENTQ_XTOL))
+            f_anchor = f_known(anchor)
+            if f_anchor > anchor_max:
+                raise _ProfileInnerFailure(
+                    j=j,
+                    diagnostic=(
+                        f"the verified refit at the fitted value "
+                        f"theta[{j}]={anchor:.6g} does not reach the fitted "
+                        f"log-likelihood (likelihood-ratio excess {f_anchor:.6g} "
+                        f"over the critical value, expected at most "
+                        f"{anchor_max:.6g}): it left the fitted basin"
+                    ),
+                )
+            root = float(brentq(f_known, lo, hi, xtol=self._PROFILE_BRENTQ_XTOL))
+            self._check_profile_crossing(f_known, known, root, anchor=anchor, j=j)
+            return root
         except _ProfileInnerFailure as exc:
             return self._handle_inner_failure(exc, side=side, strict=strict)
+
+    def _check_profile_crossing(
+        self,
+        f: Callable[[float], float],
+        known: dict[float, float],
+        root: float,
+        *,
+        anchor: float,
+        j: int,
+    ) -> None:
+        """Refuse a root where ``f`` jumps over zero (ADR 0019).
+
+        Where the pinned likelihood has several local maxima, refits on the
+        two sides of some ``v`` can settle in different ones.  ``f`` then
+        jumps there, and ``brentq`` converges onto the jump, which lies closer
+        to ``θ̂_j`` than the crossing of the better maximum.
+
+        ``known`` holds every evaluated ``f``.  The test is the inner side's
+        ``f ≤ 0`` next to the root, the distance the better maximum still has
+        to its own crossing: brentq returns the end of its last bracket with
+        the smaller ``|f|``, so a jump from −3 to 0.05 looks like a crossing
+        at the root itself.  ``f ≥ −_PROFILE_JUMP_TOL`` there passes with no
+        further refit.  A lower value is also what a continuous but steep
+        ``f`` leaves at brentq's absolute tolerance, so the bracket is shrunk
+        about a thousandfold first; only what survives is a jump.
+
+        Raises
+        ------
+        _ProfileInnerFailure
+            If ``f`` jumps at ``root``, or a refit of the finer search fails.
+        """
+
+        def nearest(v: float) -> tuple[float, float]:
+            inner = min((u for u in known if known[u] <= 0.0), key=lambda u: abs(u - v))
+            outer = min((u for u in known if known[u] > 0.0), key=lambda u: abs(u - v))
+            return inner, outer
+
+        inner, outer = nearest(root)
+        if known[inner] >= -self._PROFILE_JUMP_TOL:
+            return
+        xtol = max(
+            1e-3 * min(self._PROFILE_BRENTQ_XTOL, abs(outer - anchor)),
+            4.0 * float(np.finfo(np.float64).eps) * max(1.0, abs(root)),
+        )
+        inner, outer = nearest(float(brentq(f, inner, outer, xtol=xtol)))
+        if known[inner] >= -self._PROFILE_JUMP_TOL:
+            return
+        raise _ProfileInnerFailure(
+            j=j,
+            diagnostic=(
+                f"the profile jumps at theta[{j}]={inner:.6g}: the likelihood "
+                f"ratio minus its critical value goes from {known[inner]:.3g} to "
+                f"{known[outer]:.3g} there, so pinned refits on the two sides "
+                f"reach different local maxima and this is not an endpoint "
+                f"(expected at least -{self._PROFILE_JUMP_TOL:g} before the "
+                f"crossing)"
+            ),
+        )
 
     def _handle_inner_failure(
         self,

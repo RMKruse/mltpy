@@ -104,6 +104,12 @@ _POLISH_NLL_TOL = 1e-12
 # the #210 corpus loses feasibility.
 _TRUST_CONSTR_BARRIER = 1e-6
 
+# How far, per unit weight, the polished warm start must beat trust-constr's
+# point in original NLL to replace it within one certificate class (ADR 0012,
+# Decision 10). Points of one basin agree to about 1e-12 per unit weight, and
+# the basin losses of #280 start at 5e-5.
+_WARM_START_NLL_TOL = 1e-8
+
 
 # ---------------------------------------------------------------------------
 # Configuration and result dataclasses
@@ -1283,6 +1289,71 @@ def _polish_scipy_attempt(
     out.message = f"{head}; {_polish_stage(polished)} moved θ by {step:.2e} (max abs)."
     out.raw_status = result.raw_status if staged else getattr(result, "status", None)
     out.raw_success = bool(result.raw_success if staged else result.success)
+    return out
+
+
+def _warm_start_competes(
+    result: Any,
+    start: NDArray[np.float64],
+    problem: PolishProblem | None,
+    *,
+    true_nll: Callable[[NDArray[np.float64]], float],
+    verification_fn: Callable[[NDArray[np.float64]], Verification],
+    weight_sum: float,
+    to_full: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+    to_free: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+) -> Any:
+    """Let a caller's warm start compete with trust-constr's point (#280).
+
+    trust-constr does not keep a warm start: SciPy starts every slack at
+    ``max(-1.5·c, 1)``, so at a start with active rows (``c = 0``) its barrier
+    problem begins infeasible by 1 per active row, and restoring that moves θ
+    by several units, into another basin where the likelihood has one. So the
+    start itself, polished on its active set where ``problem`` is given
+    (ADR 0008), competes as a local candidate (ADR 0012, Decision 10).
+
+    It replaces ``result`` when it is in a better :func:`_candidate_rank`
+    class, or in the same class with an original NLL lower by more than
+    ``_WARM_START_NLL_TOL`` per unit weight, so refits that stay in the basin
+    are returned bit for bit. The raw status stays trust-constr's, and the
+    message names the stage.
+    """
+    local = OptimizeResult(result)
+    local.x = to_free(start)
+    if problem is not None:
+        local = _polish_scipy_attempt(
+            local,
+            problem,
+            solver="trust-constr",
+            true_nll=true_nll,
+            verification_fn=verification_fn,
+            weight_sum=weight_sum,
+            to_full=to_full,
+            to_free=to_free,
+        )
+
+    def rank(x: NDArray[np.float64]) -> tuple[int, float]:
+        theta = to_full(np.asarray(x, dtype=np.float64))
+        if not np.all(np.isfinite(theta)):
+            return (2, np.inf)
+        try:
+            return _candidate_rank(true_nll(theta), verification_fn(theta))
+        except _SCORING_ERRORS:
+            return (2, np.inf)
+
+    ours, theirs = rank(local.x), rank(result.x)
+    if ours[0] > theirs[0] or (
+        ours[0] == theirs[0]
+        and not ours[1] < theirs[1] - weight_sum * _WARM_START_NLL_TOL
+    ):
+        return result
+    out = OptimizeResult(result)
+    out.x = local.x
+    out.raw_status = getattr(result, "raw_status", getattr(result, "status", None))
+    out.raw_success = bool(getattr(result, "raw_success", result.success))
+    staged = hasattr(result, "raw_status")
+    head = str(result.message) if staged else f"trust-constr: {result.message}"
+    out.message = f"{head}; replaced by the polished warm start."
     return out
 
 
@@ -2761,7 +2832,8 @@ def _optimize(
     linear start, which ignores ``fixed_params`` (#246). The verification
     anchor stays the default start, so certificates do not depend on where a
     fit started. Profile-likelihood refits use this to warm-start from the
-    MLE.
+    MLE. On trust-constr, which does not keep a start with active rows, the
+    polished start competes with attempt 0's point (ADR 0012, Decision 10).
 
     Raises
     ------
@@ -3179,6 +3251,7 @@ def _optimize(
             retry_start=feasible_start,
             forced=frozenset(forced),
             kink=kink,
+            warm_start=theta_start is not None,
         )
 
     result.random_seed = random_seed
@@ -3213,6 +3286,7 @@ def _optimize_scipy(
     retry_start: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None,
     forced: frozenset[int] = frozenset(),
     kink: LaplaceKinkRows | None = None,
+    warm_start: bool = False,
 ) -> OptimizationResult:
     """SLSQP / trust-constr optimisation path for the shift basis.
 
@@ -3229,7 +3303,9 @@ def _optimize_scipy(
     against the gate's tolerance. ``kink`` holds the kink candidates of a
     Laplace kink fit: every usable attempt then gets the SLSQP refinement
     where it runs, and the kink-aware active-set polish from its result
-    (ADR 0008, amendment of 2026-12-08, Decision 4).
+    (ADR 0008, amendment of 2026-12-08, Decision 4). ``warm_start`` marks
+    ``theta_init`` as the caller's: on trust-constr it then competes with
+    attempt 0's point (:func:`_warm_start_competes`; ADR 0012, Decision 10).
     """
     # This path only ever runs for the two scipy solvers; narrow the type so
     # the overloaded ``build_constraints`` matches (auglag is dispatched away
@@ -3509,6 +3585,21 @@ def _optimize_scipy(
             lambda t: verification_fn(_full_theta(t)),
         )
 
+    def _run_warm(theta_try_full: NDArray[np.float64]) -> Any:
+        result = _run(theta_try_full)
+        if not np.array_equal(theta_try_full, theta_init):
+            return result  # a failure retry, not the caller's start
+        return _warm_start_competes(
+            result,
+            theta_try_full,
+            polish_problem if kink_problem is None else kink_problem,
+            true_nll=true_nll,
+            verification_fn=verification_fn,
+            weight_sum=weight_sum,
+            to_full=_full_theta,
+            to_free=_free_theta,
+        )
+
     def _full_theta(x: NDArray[np.float64]) -> NDArray[np.float64]:
         # Reduction path returns the optimum on the free subvector; lift it
         # back to the full layout (fixed entries restored to their pinned
@@ -3575,7 +3666,7 @@ def _optimize_scipy(
         theta_init,
         config,
         _perturb,
-        _run,
+        _run_warm if warm_start and solver == "trust-constr" else _run,
         lambda r: bool(r.success),
         lambda r: true_nll(_full_theta(r.x)),
         verification_fn=lambda r: verification_fn(_full_theta(r.x)),
