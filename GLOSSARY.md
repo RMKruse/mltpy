@@ -218,6 +218,13 @@ interval never leaves it. A coefficient on an end of its feasible range is
 still estimated unless the range is a single point.
 _Avoid_: Profile bound, parameter bounds
 
+**Inner-fit failure**:
+A side of a profile interval that gets no endpoint because a pinned refit it
+rests on cannot be trusted: the refit fails, or a profile jump stands where the
+endpoint should be. It says the endpoint is unknown. It does not say that the
+interval is unbounded on that side.
+_Avoid_: Infinite endpoint, open side
+
 **Profile jump**:
 A value of a profiled coefficient at which the computed profile likelihood is
 discontinuous, because the pinned refits on its two sides reach different local

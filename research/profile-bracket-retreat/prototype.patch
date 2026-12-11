@@ -1,0 +1,38 @@
+--- a/src/mltpy/model.py
++++ b/src/mltpy/model.py
+@@ -3873,11 +3873,11 @@
+         # The last bracket point with f ≤ 0, and whether the refit at the
+         # bound failed, so the search bisects between that point and it.
+         inner = anchor
+-        retreating = False
++        failed = None
+         for k in range(1, self._PROFILE_BRACKET_MAX_DOUBLINGS + 1):
+             at_bound = False
+-            if retreating and bound is not None:
+-                endpoint = 0.5 * (inner + float(bound))
++            if failed is not None:
++                endpoint = 0.5 * (inner + failed)
+             else:
+                 mult = self._PROFILE_BRACKET_INIT * (2.0 ** (k - 1))
+                 widest_mult = mult
+@@ -3887,12 +3887,18 @@
+             try:
+                 f_end = f_known(endpoint)
+             except _ProfileInnerFailure as exc:
+-                if at_bound:
++                if not at_bound:
++                    try:
++                        if f_known(anchor) > anchor_max:
++                            raise exc
++                    except _ProfileInnerFailure as exc2:
++                        return self._handle_inner_failure(exc2, side=side, strict=strict)
++                if True:
+                     # #262: the refit at the end failed, as where it forces
+                     # every coefficient onto a point with no finite
+                     # likelihood. The end is not an endpoint; the search
+                     # bisects inward for a sign change instead.
+-                    retreating = True
++                    failed = endpoint
+                     continue
+                 return self._handle_inner_failure(exc, side=side, strict=strict)
+             if abs(f_end) > best_abs_f:

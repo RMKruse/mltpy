@@ -3,7 +3,9 @@
 **Date:** 2026-12-10
 
 **Status:** Accepted and implemented; amended 2026-12-11 (continuation rejected,
-limits re-measured)
+limits re-measured) and again 2026-12-11 (the bracket search retreats from a
+failed point; implementation pending in
+[Profile search retreats from a failed bracket point](https://github.com/RMKruse/mltpy/issues/286))
 
 **Contract:** [Profile confint() raises a bare ValueError when a pinned refit lands in another basin](https://github.com/RMKruse/mltpy/issues/280). Decision 3 was taken with RMKruse on 2026-12-10, on the evidence of `research/profile-basin-jump/`
 
@@ -169,3 +171,81 @@ Laplace base: all four other bases showed them on at least one solver.
 Evidence: `research/profile-continuation/`, code `40c9a57`. The measurement also
 found a SciPy `ValueError` that leaves profile `confint()` on trust-constr
 ([#282](https://github.com/RMKruse/mltpy/issues/282)).
+
+## Second amendment of 2026-12-11: the bracket search retreats from a failed point
+
+**Contract:** [Should the profile search retreat when a far bracket refit fails?](https://github.com/RMKruse/mltpy/issues/285),
+decided with RMKruse on 2026-12-11. Implementation:
+[Profile search retreats from a failed bracket point](https://github.com/RMKruse/mltpy/issues/286).
+
+**Problem.** The search starts at θ̂_j ± 3·se_j. Where the standard error is
+large against the profile, the log-likelihood there is thousands below ℓ̂ and
+the pinned refit fails. The side was then given up, although its endpoint
+exists. Only a failed refit at the end of the feasible range made the search
+bisect inward (ADR 0010, implementation record of #262).
+
+**Decision.**
+
+5. **A failed bracket point is retreated from.** The next point bisects between
+   the failed point and the last one with `f ≤ 0`, at first θ̂_j. The search
+   bisects for the rest of its budget: a later failure moves the outer point in,
+   and `f ≤ 0` moves the inner point out. This is one rule with the retreat from
+   the end of the feasible range, and it replaces ADR 0010's "a failure at a
+   bisection point is an inner-fit failure".
+6. **Every inner-fit failure is eligible, but only in the bracket search:** no
+   usable candidate, unverified, and an infeasible pin. The refit at θ̂_j must
+   succeed first (Decision 2); otherwise the side fails as before. A failure
+   inside the root search, a jump (Decision 3) and "better solution found" stay
+   as they are.
+7. **An endpoint needs a verified point with `f > 0` closer to θ̂_j than every
+   failed point.** The root search runs between θ̂_j and that point, so no failed
+   refit lies between θ̂_j and an endpoint that is returned. That is the evidence
+   that the failures lay beyond the endpoint. It needs no concavity. The jump
+   check runs unchanged.
+8. **A retreat that finds no such point is an inner-fit failure, never `±inf`.**
+   The side is `nan` with a `ConvergenceWarning`, or raises for an explicit
+   `parm`, and the message names a failed refit. `±inf` would claim that the
+   search saw no sign change, and hide the failure. This includes the retreat
+   from the end of the range, whose exhausted budget gave `±inf` until now.
+   `±inf` remains for a search without any failed refit.
+9. **The budget stays** at `_PROFILE_BRACKET_MAX_DOUBLINGS = 24` points, shared by
+   doublings and bisections. A successful retreat does not warn: its endpoint
+   comes from verified refits, like any other.
+
+**Alternatives.**
+
+- *A closer first point,* by a smaller multiple of the SE or a capped step. It
+  avoids failures instead of recovering from them, but moves the last digits of
+  every interval, and a fixed multiple is still wrong somewhere: recovered
+  endpoints lie from 0.02 SE outward.
+- *Keep the rule.* Rejected: it loses endpoints that exist.
+- *A lower cap on failed points.* It would save time only on flat sides, for a
+  new constant. Recovered sides had up to 8 failed points.
+
+**Evidence.** `research/profile-bracket-retreat/`, code `b9cfbb2`: a prototype
+against that code on 410 designs per solver. 80 are the ticket's
+interval-censored extreme-value fits; 330 cover all six bases on interval,
+right-censored, exact, scaled and truncated data at n = 40.
+
+| Interval sides, three solvers | count |
+|---|---|
+| Finite today; bit-identical with the retreat | 15,387; 15,387 |
+| Lost today to a failed bracket point | 1,647 |
+| … recovered | 1,468 |
+| … flat: every point that solves has `f ≤ 0` (Decision 8) | 165 |
+| … lost later, 11 to a failed root-search refit and 3 to a jump | 14 |
+
+- On untruncated fits every recovered side is finite on at least two solvers.
+  They agree within 4.1e-7 of the distance to θ̂_j.
+- On truncated fits a 12-start search agrees with 158 of 162 recovered
+  endpoints. The other 4 are short (2.5 %), against 132 of 1,361 endpoints
+  returned today (9.7 %): the known limit above.
+- All 165 flat sides are on truncated fits. The prototype returned `±inf`
+  there, which Decision 8 rules out.
+- Recovered sides needed 1 to 8 failed points and at most 14 bracket points.
+
+**Cost.** Refit time rises by 39 % on the 80 designs and 17 % on the 330 with
+auglag. Flat sides take 2.3 to 2.8 times as long; the worst went from 3.4 s to
+48 s. A refit that cannot succeed is itself expensive on auglag, up to 350 s for
+one pin, because every failure retry runs its full budget. Today's code already
+pays for the first such refit. This is a known limit, not changed here.

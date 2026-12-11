@@ -339,6 +339,11 @@ decisions left open were settled with RMKruse in the implementation session:
   f > 0, and `brentq` runs on that bracket. A failure at a bisection point
   is an inner-fit failure. Every endpoint still comes from a verified
   refit. This applies at every range end, fixed neighbours included.
+  *Extended on 2026-12-11 by ADR 0019, Decisions 5–9;
+  implementation pending in #286:* the search
+  retreats in the same way from any failed bracket point, a failure at a
+  bisection point moves the retreat further in, and a retreat that finds no
+  f > 0 is an inner-fit failure, never `±inf`.
 
 The rounding rule of Decision 11 applies at every end, fixed neighbours
 included. It turns a `ValueError` that escaped `confint()` on a normal fit,
