@@ -1089,6 +1089,39 @@ def _scipy_options(
     return options
 
 
+# The message of numpy's ``asarray_chkfinite``, which SciPy's linear algebra
+# runs on every operand. It has no error class of its own.
+_NONFINITE_OPERAND = "array must not contain infs or NaNs"
+
+
+def _minimize(*args: Any, **kwargs: Any) -> Any:
+    """:func:`scipy.optimize.minimize`, with an overflow as a failed attempt.
+
+    trust-constr has no guard on its own arithmetic. On a far excursion a
+    finite gradient can be large enough (``1e143`` on the witness of #282)
+    that its quasi-Newton matrix and conjugate-gradient products overflow, and
+    the next triangular solve refuses the operand with a bare ``ValueError``.
+    That is a numerical breakdown of one attempt, as a singular matrix is, so
+    it is raised as ``LinAlgError``, which every caller handles already. Any
+    other error, argument errors included, propagates unchanged.
+
+    Raises
+    ------
+    LinAlgError
+        If SciPy's linear algebra meets a non-finite operand; chained from
+        SciPy's error.
+    """
+    try:
+        return minimize(*args, **kwargs)
+    except ValueError as exc:
+        if str(exc) != _NONFINITE_OPERAND:
+            raise
+        raise LinAlgError(
+            f"{kwargs['method']} broke down numerically: its linear algebra "
+            f"expected finite operands, received infs or NaNs"
+        ) from exc
+
+
 def _refinement_skips(result: Any, constraints: Any, config: OptimizerConfig) -> bool:
     """Whether :func:`_scipy_polish` leaves this attempt unrefined.
 
@@ -1149,7 +1182,7 @@ def _scipy_polish(
                     constraint.fun, constraint.lb, constraint.ub, jac=dense_jac
                 )
             polish_constraints.append(constraint)
-        polished = minimize(
+        polished = _minimize(
             obj,
             result.x,
             method="slsqp",
@@ -3517,7 +3550,7 @@ def _optimize_scipy(
                     None,
                     _scipy_options(config, sparse_jacobian=sparse_jacobian),
                 )
-        result = minimize(
+        result = _minimize(
             obj_used,
             theta_try,
             method=config.solver,
@@ -4137,7 +4170,7 @@ def _interaction_scipy(
                     None,
                     _scipy_options(config, sparse_jacobian=sparse_jacobian),
                 )
-        result = minimize(
+        result = _minimize(
             obj,
             theta,
             method=config.solver,

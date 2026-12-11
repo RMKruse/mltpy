@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **An overflow inside SciPy no longer aborts a fit or a profile interval.**
+  With `solver="trust-constr"`, `confint(type="profile")` could raise a bare
+  `ValueError: array must not contain infs or NaNs`, and with `parm=None` it
+  lost every interval. The likelihood was finite throughout: trust-constr's own
+  arithmetic overflowed on a far excursion. `fit()` with `fixed_params` could
+  raise it too. It now counts as a failed attempt on every SciPy path, and the
+  failure retries run. Only if no attempt survives does `fit()` raise
+  `RuntimeError`, and the interval side is an inner-fit failure (`nan` with a
+  `ConvergenceWarning`, or `RuntimeError` for an explicit `parm`). Argument
+  errors still raise `ValueError`, and fits and intervals that completed before
+  do not change. (#282)
+
 - **Profile intervals no longer fail or end at a jump between two maxima**
   (ADR 0019; ADR 0012, Decision 10). This concerns fits whose likelihood has
   several local maxima, in practice truncated fits.

@@ -38,8 +38,14 @@ and a fresh recorded seed. Solver paths read the resolved values only through
 `CompetingSolutionsWarning` when `distinct_verified_objectives ≥ 2`. No start ends exploration
 early. Only when none of them is verified do failure retries go through
 `perturb_fn` up to `max_restarts`. A `LinAlgError` is caught and that attempt
-skipped. Every candidate is rescored using original NLL and
-the independent gate in full model coordinates, including restored pins.
+skipped. SciPy's own arithmetic can also overflow: from a finite gradient of
+3.4e143 on a far excursion, trust-constr's BFGS matrix reaches 2.5e141, its
+conjugate-gradient products overflow, and the next triangular solve raises a
+bare `ValueError("array must not contain infs or NaNs")`. `_minimize` wraps
+every `scipy.optimize.minimize` call in `optimizer.py` and raises exactly that
+message as `LinAlgError`, chained, so the attempt is skipped like any other
+(#282). Every other `ValueError` propagates. Every candidate is rescored using
+original NLL and the independent gate in full model coordinates, including restored pins.
 Candidates with nonfinite original NLL or a failed final feasibility check are
 excluded. `_candidate_rank` orders verified candidates first, then finite,
 feasible but unverified candidates, using original NLL within each class.
@@ -709,7 +715,9 @@ The profile fails when:
   candidate, `_optimize` raises `RuntimeError("… no finite, feasible candidate
   …")` (#217). `_profile_loglik_at` turns any `RuntimeError` from the
   optimiser into the inner-fit failure for `(j, v)`, chained from it, with its
-  message in the diagnostic (#230). `ValueError`, `TypeError` (pin conflicts,
+  message in the diagnostic (#230). An overflow inside SciPy fails only its
+  attempt, so the refit's retries still run, and it is an inner-fit failure
+  only if none survives (#282). `ValueError`, `TypeError` (pin conflicts,
   bad input) and `NotImplementedError` (pins on an `InteractionBasis`)
   propagate unchanged;
 - the refit at `θ̂_j` falls more than `_PROFILE_BETTER_TOL` per unit of total
