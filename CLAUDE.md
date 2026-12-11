@@ -185,7 +185,8 @@ __init__.py     sole public surface
   inner-fit failures a refit at `θ̂_j` more than 1e-4 nats per unit weight short
   of ℓ̂ (or with `f > 0`), and a root where `f` jumps: `f < −0.1` just inside
   it, on a bracket about 1e-9 wide. Smaller jumps and jumps before the root
-  stay silent (documented).
+  stay silent (documented). A refit starts only from θ̂ with entry j pinned;
+  continuation from solved refits was measured and rejected (ADR 0019).
 - **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is

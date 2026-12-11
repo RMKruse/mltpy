@@ -668,7 +668,11 @@ there. `_check_profile_crossing` reads `f` just inside brentq's root. Below
 −0.1, after a finer bracket has ruled out a steep continuous profile, the side
 is an inner-fit failure. A jump of at most 0.1 and a jump before the root stay
 silent. The witness is `trunc_exact_n100_o4_s0_w0_t1_seed43` on auglag: θ₂'s
-lower end is 6.620, and a search with more starts gives 6.551.
+lower end is 6.620, and a search with more starts gives 6.551. Errors are larger
+on small, heavily truncated samples, and not only on the Laplace base.
+Starting each refit from the nearest solved one as well was measured and
+rejected: on auglag it leaves 10 of 13 short sides (ADR 0019, amendment of
+2026-12-11; `research/profile-continuation/`).
 
 When the pin breaks a constraint row (θ_j pinned past a neighbour), that start
 is replaced by `_project_shift_start`, the projection exploration starts use:

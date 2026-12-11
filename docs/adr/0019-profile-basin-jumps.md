@@ -2,7 +2,8 @@
 
 **Date:** 2026-12-10
 
-**Status:** Accepted and implemented
+**Status:** Accepted and implemented; amended 2026-12-11 (continuation rejected,
+limits re-measured)
 
 **Contract:** [Profile confint() raises a bare ValueError when a pinned refit lands in another basin](https://github.com/RMKruse/mltpy/issues/280). Decision 3 was taken with RMKruse on 2026-12-10, on the evidence of `research/profile-basin-jump/`
 
@@ -66,9 +67,10 @@ The check sees only a jump at the root, by more than 0.1. Two cases remain:
   `trunc_exact_n100_o4_s0_w0_t1_seed43` on auglag, θ₂'s lower end, is 6.620,
   where the search with more starts gives 6.551.
 
-On the four truncated designs, the silent errors are at most 4.6 % of the
-interval's half-width, and the endpoint is always too close to θ̂. Intervals on
-truncated Laplace fits are therefore local, and can be slightly narrow.
+The endpoint is too close to θ̂. On the four truncated designs the silent
+errors are at most 4.6 % of the interval's half-width, but that is not a bound:
+they are larger on smaller samples and other bases (amendment below). Intervals
+on truncated fits are therefore local, and can be narrow.
 
 ## Alternatives
 
@@ -76,7 +78,7 @@ truncated Laplace fits are therefore local, and can be slightly narrow.
   solved. A prototype leaves 2 of 54 auglag sides and 3 of 40 trust-constr
   sides with a jump above 0.1, and it repairs the silent witness above. It
   costs 1.6 to 1.8 times the refits on these designs and is a new algorithm on
-  every profile, so it needs its own decision and holdout. Left to the map.
+  every profile. Rejected on 2026-12-11 (amendment below).
 - **Warn and keep the endpoint.** Rejected: it returns a number known to be
   wrong.
 - **Document only.** Rejected: the default solver would keep returning wrong
@@ -118,3 +120,52 @@ shift designs at n = 100 of #279's holdout: 4 truncated, 12 not.
 - The healthy roots of the test suite have `|f| ≤ 3.7e-4` (490 roots).
 - The suite's 160 profile calls (358 rows) are bit-identical, on all three
   solvers.
+
+## Amendment of 2026-12-11: no continuation, and the limits re-measured
+
+**Contract:** [Should profile refits also start from the nearest solved refit?](https://github.com/RMKruse/mltpy/issues/281),
+decided with RMKruse on 2026-12-11. No code changes.
+
+**Decision.** A profile refit keeps its one start, θ̂ with entry j pinned.
+Neither form of continuation is adopted: not on every refit, and not only on a
+side that ends at a jump.
+
+The prototype behind the alternative above had the jump check off and compared
+endpoints only with its own. The new measurement has the check on, adds n = 40
+fits, other bases and scaled fits, and judges each finite endpoint by an auglag
+search from at least 10 starts. An endpoint *agrees* if the likelihood ratio
+there is within 0.1 of its critical value, and is *short* if the search finds a
+better maximum by more than that.
+
+| Truncated Laplace, 128 sides per solver | auglag | SLSQP | trust-constr |
+|---|---|---|---|
+| Sides that end at a jump today | 8 | 10 | 19 |
+| … finite with continuation (agree) | 5 (3) | 6 (5) | 9 (9) |
+| Short sides today | 13 | 11 | 7 |
+| … that agree with continuation on every refit | 3 | 6 | 4 |
+| Finite sides lost with continuation on every refit | 1 | 0 | 6 |
+| Refits, only on a jump | ×1.20 | ×1.17 | ×1.41 |
+| Refits, on every refit | ×1.84 | ×1.70 | ×1.69 |
+
+- **Other truncated fits** (normal, logistic, minimum and maximum extreme
+  value): continuation completes none of the 7 to 8 jump sides per solver. On
+  every refit it repairs 1 or 2 short sides and doubles the refits.
+- **Untruncated scaled fits:** no side jumps or is short, with or without it.
+
+On auglag, the default, continuation on a jump gains 3 correct sides of 128 and
+turns 2 honest `nan` sides into short endpoints. Continuation on every refit
+leaves 10 of the 13 short sides, because it does not reach those maxima. The
+case is better on trust-constr, but not good enough for a second algorithm.
+
+**Limits, corrected.** Where continuation shows the size of a silent error, it
+is up to 7.7 % of the half-width on auglag (minimum extreme value), 26 % on
+SLSQP (Laplace, n = 40) and 2.2 half-widths on trust-constr (logistic: 5.97
+where the search agrees with 9.57). Most short sides are not repaired, so their
+error is not known. In all, the search finds 21 of 221 finite sides short on
+auglag, 17 of 213 on SLSQP and 10 of 170 on trust-constr. Most of these fits are
+small and heavily truncated, chosen to be hard. Jumps are not special to the
+Laplace base: all four other bases showed them on at least one solver.
+
+Evidence: `research/profile-continuation/`, code `40c9a57`. The measurement also
+found a SciPy `ValueError` that leaves profile `confint()` on trust-constr
+([#282](https://github.com/RMKruse/mltpy/issues/282)).

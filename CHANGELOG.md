@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **Profile intervals no longer fail or end at a jump between two maxima**
   (ADR 0019; ADR 0012, Decision 10). This concerns fits whose likelihood has
-  several local maxima, in practice truncated Laplace fits.
+  several local maxima, in practice truncated fits.
   - `confint(type="profile")` with `solver="trust-constr"` could raise a bare
     `ValueError: f(a) and f(b) must have different signs`, or return an
     endpoint on top of the estimate. A refit pinned at the fitted value left
@@ -27,8 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     finite can therefore become `nan`**: 4 of 54 sides on auglag, 7 of 56 on
     SLSQP and 8 of 44 on trust-constr.
   - Jumps of at most 0.1 in the likelihood ratio, and jumps before the
-    endpoint, are not detected. Their endpoints were at most 4.6 % of the
-    half-width too close to the estimate on these designs.
+    endpoint, are not detected. Their endpoints are too close to the
+    estimate: by at most 4.6 % of the half-width on these designs, but by up
+    to 7.7 % (auglag), 26 % (SLSQP) and 2.2 half-widths (trust-constr) on
+    small, heavily truncated samples. Intervals on truncated fits are local.
+    Starting refits from the nearest solved one as well was measured and
+    rejected. (#281)
 
   Profiles of untruncated fits do not change. (#280)
 

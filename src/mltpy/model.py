@@ -3165,8 +3165,9 @@ class ConditionalTransformationModel:
           refits on the two sides of the jump reach different maxima and it
           is not an endpoint.  A jump of the likelihood ratio by at most 0.1
           at the endpoint, or one before it, is not detected: the endpoint
-          is then local, and can lie slightly too close to
-          :math:`\\hat\\theta_j`.  When ``parm is None`` (you asked for every
+          is then local, and lies too close to :math:`\\hat\\theta_j` for the
+          interval over all maxima, sometimes by much on small, heavily
+          truncated samples.  When ``parm is None`` (you asked for every
           parameter) each failure emits a :class:`ConvergenceWarning`
           naming the parameter and writes ``±np.inf`` (bracket) or
           ``np.nan`` (inner fit) to that row, so one un-identified
