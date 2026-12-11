@@ -221,6 +221,11 @@ class OptimizerConfig:
         failure such as ``maxiter``, no budget left, or more than 1000
         rows) gets the active-set polish instead, under the same candidate
         rule; an attempt it refines is not polished (ADR 0012, Decision 6).
+        On a Laplace fit with a positive-weight exact row, every usable
+        attempt of every solver, SLSQP included, gets a kink-aware polish,
+        after any refinement. It can hold exact rows at ``h = 0``, where the
+        ``|h|`` term has a kink, with a bounded multiplier for each (ADR
+        0008, amendment of 2026-12-08).
     fixed_params:
         Optional ``{index: value}`` mapping that pins arbitrary entries of
         the full parameter vector ``[theta_b | beta | gamma]`` at the given
@@ -2786,6 +2791,8 @@ def optimize(
     config:
         Optimisation settings.  Defaults to :class:`OptimizerConfig` with
         all defaults.
+    base_distribution:
+        Base distribution ``F`` of ``h(Y | x)``; default ``"normal"``.
     weights:
         Optional finite, non-negative per-observation weights, shape ``(n,)``,
         with at least one positive entry. Solvers use unit-sum weights;
@@ -2793,6 +2800,9 @@ def optimize(
     offset:
         Optional per-observation offset, shape ``(n,)``.  Added to ``h``
         before distribution calls on every likelihood evaluation.
+    scaling:
+        Optional scaling design, shape ``(n, q_s)``, for the factor
+        ``exp(0.5·x_s·γ)`` on ``h_0(y)`` (ADR 0002).
 
     Returns
     -------
@@ -2813,8 +2823,8 @@ def optimize(
         ``config.random_state`` is a string other than ``"auto"``.
     ValueError
         If ``y`` has no observations (checked first, on every solver and
-        basis path), weights are invalid, ``config.search_budget < 1``, or
-        boundary and
+        basis path), censored rows contradict ``censoring``, weights are
+        invalid, ``config.search_budget < 1``, or boundary and
         fixed-parameter pins are nonfinite, out of range or inconsistent with
         each other or monotonicity; or, as
         :class:`~mltpy.constraints.ConstantRowError`, if the pins violate a
@@ -2826,10 +2836,12 @@ def optimize(
         not.
     NotImplementedError
         For an :class:`~mltpy.basis.InteractionBasis` when ``y`` is a
-        :class:`~mltpy.variables.CensoredData` with censored rows (the
-        interaction likelihood is exact-data only), when ``scaling`` is
-        combined with ``base_distribution="exponential"``, or when
-        ``config.fixed_params`` is set.
+        :class:`~mltpy.variables.CensoredData` with censored rows or
+        truncation bounds (the interaction likelihood is exact-data only),
+        when ``scaling`` is combined with
+        ``base_distribution="exponential"``, or when ``config.fixed_params``,
+        ``config.lower`` or ``config.upper`` is set; and on any basis when
+        ``scaling`` is combined with truncation bounds.
 
     Notes
     -----

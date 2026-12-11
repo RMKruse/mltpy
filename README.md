@@ -86,7 +86,9 @@ print(f"Estimated median: {median:.1f}")
 
 ## Performance
 
-`mltpy.MLT.fit()` is on geometric mean **2.52× the speed of R `mlt::mlt()`** across the 24-cell grid `n ∈ {100, 500, 1000, 5000} × order ∈ {4, 6, 8} × censoring ∈ {none, right}` (median per cell over the converged reps). mltpy is the faster backend in all 24 cells (none 2.38×, right 2.68×). Representative slice at **`order = 6`** (full grid in the report linked below):
+These timings were measured on mltpy 0.3.0 (2026-05-24). The optimizer has changed since, and they have not been repeated, so they do not describe the current release. Thread counts were not normalised between the two stacks.
+
+`mltpy.MLT.fit()` was on geometric mean **2.52× the speed of R `mlt::mlt()`** across the 24-cell grid `n ∈ {100, 500, 1000, 5000} × order ∈ {4, 6, 8} × censoring ∈ {none, right}` (median per cell over the converged reps). mltpy was the faster backend in all 24 cells (none 2.38×, right 2.68×). Representative slice at **`order = 6`** (full grid in the report linked below):
 
 | n | Censoring | Python (median) | R (median) | Speedup |
 |---:|:---|---:|---:|---:|
@@ -220,7 +222,8 @@ model = mltpy.MLT(order=6, support=(0, 1), optimizer_config=cfg)
 | `CensoredData.from_exact(y)` | Wrap an exact (uncensored) array |
 | `CensoringType` | Enum: `NONE` · `LEFT` · `RIGHT` · `INTERVAL` |
 | `OrderedVariable` | Ordered-factor variable for ordinal responses |
-| `OptimizerConfig` | Tune solver, iteration limit, restarts, tolerance, gradient use, `fixed_params` |
+| `OptimizerConfig` | Tune solver, iteration limit, restarts, tolerance, gradient use, `fixed_params`, `search_budget`, `solver_fallback` |
+| `OptimizationResult` · `SearchDiagnostics` | Fit diagnostics in `model.result_`: `converged` is an independent first-order check of the returned point, `raw_success` the solver's own verdict |
 | `AugLagOptions` · `AugLagResult` | Augmented-Lagrangian solver options and result |
 
 **Inference & primitives**
@@ -237,8 +240,9 @@ model = mltpy.MLT(order=6, support=(0, 1), optimizer_config=cfg)
 | Symbol | Description |
 |---|---|
 | `NotFittedError` | Raised by `predict` / `score` / `simulate` before `fit` |
-| `ConvergenceWarning` | Issued when MLE does not fully converge across all restarts |
-| `InfeasibleParameterError` | Raised when a parameter vector violates the monotonicity constraint |
+| `ConvergenceWarning` | Issued when the returned fit is not verified (`result_.converged` is `False`), by inference on such a fit, and for a profile interval side without an endpoint |
+| `CompetingSolutionsWarning` | Issued when a search finds several distinct verified objective values, as truncated fits can |
+| `InfeasibleParameterError` | Raised when the log-likelihood is not finite at a parameter vector, for example where `h` is not increasing |
 
 ### Inference & diagnostics methods
 

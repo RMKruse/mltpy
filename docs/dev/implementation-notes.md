@@ -496,8 +496,9 @@ the duality gap below absolute tolerances `1e-6` and `min(1e-6, outer_tol)`,
 respectively (ADR 0006).
 Fitted-value parity alone does not establish convergence.
 
-The shift-basis optimiser starts from `np.linspace(0, 1, p)`, which is already
-feasible. On failure it restarts from perturbed points projected back onto the
+Unless the data-driven start applies (above), the shift-basis optimiser starts
+from the linear start `np.linspace(0, 1, p)`, lifted onto pins and support rows.
+On failure it restarts from perturbed points projected back onto the
 feasible set.
 
 ## Censoring dispatch (`likelihood.py`)
@@ -596,7 +597,8 @@ squares and cannot go negative. Selection is unchanged in `"active"` and
 
 **Fixed coefficients (ADR 0010, #231).** A coefficient set through
 `OptimizerConfig.lower` (θ[0]), `upper` (θ[order]) or `fixed_params` is fixed:
-not estimated. `fit()` snapshots the indices `optimize()` pins
+not estimated. So is one that those pins squeeze or force onto a single value
+(Decisions 9, 10 and 12, below). `fit()` snapshots the indices `optimize()` pins
 (`optimizer._parameter_pins`, the single source) into `_fixed_idx_`; it is
 empty for an `InteractionBasis`, whose path pins nothing. With `P` selecting
 the free coordinates, `vcov()` returns `V = P (Pᵀ H P)⁻¹ Pᵀ` in every
@@ -638,23 +640,35 @@ feasible for the monotonicity rows. `_profile_root` moves a bracket endpoint
 past `c` onto `c`. If `f(c) ≤ 0`, the endpoint is `c`; otherwise brentq runs on
 `[θ̂_j, c]`. When `θ̂_j` lies on `c`, or past it by rounding, the endpoint is
 `c` without a refit. None of this warns, as for coefficients tied by active
-monotonicity rows. Shift and scaling coefficients have no such bound. Other
-single-coefficient bounds, such as the exponential support floor on θ0, are
-not bracket ends (open on the map).
+monotonicity rows. Shift and scaling coefficients have no such bound
+here. On fits with exponential support rows the bracket ends are instead the
+ends of the coefficient's feasible range (next paragraph but one).
 
 The refit at `v = c` can squeeze free coefficients between two equal fixed
 values: on the #233 witness (θ2 fixed at `c`), pinning θ4 at `c` leaves
 `c ≤ θ3 ≤ c`. Left as two inequality rows, they restrict to `e₃` and `−e₃` on
 the free coordinates, a rank-deficient active Jacobian, and the gate reported
-the refit `inconclusive` on every solver. `_squeezed_pins` pins such
+the refit `inconclusive` on every solver. `_squeezed_coefficients` pins such
 coefficients to `c` as well. This is an exact presolve, like Decision 7: the
-feasible set is unchanged, and #232's presolve then drops the constant rows. A
-user fit with the same squeeze (`fixed_params={2: c, 4: c}`) is not changed
-by this; it stays `inconclusive`
-([#245](https://github.com/RMKruse/mltpy/issues/245)). Profiles of fits without fixed coefficients
+feasible set is unchanged, and #232's presolve then drops the constant rows.
+Since #245 the rule is part of `_parameter_pins`, so a user fit with the same
+squeeze (`fixed_params={2: c, 4: c}`) fixes θ3 too (ADR 0010, Decision 9).
+Profiles of fits without fixed coefficients
 take the old path unchanged: a replay of 21 unpinned fits (63 outputs: θ̂,
 every profile and Wald interval, on all three solvers) is bitwise identical
 to `5056ec4`.
+
+**Feasible range and forced coefficients (ADR 0010 Decisions 10–12, #262,
+#272).** On an exponential fit with support rows, `_range_rows` gives the rows
+that bound a single coefficient: linear ones, or `_ScaledRows` for scaled rows
+with a shift block or an offset. `_feasible_ranges` finds each coefficient's
+minimum and maximum over them, monotonicity and the pins by HiGHS LP; scaled
+rows enter through their linear relaxation, whose ends are valid but may be
+slack. Two callers use it. `_parameter_pins` runs it on fits with at least one
+pin, and pins every coefficient whose range is at most `1e-8·max(1, |c|)` wide
+(`_forced_coefficients`), so the pin set depends on the data there.
+`_profile_bounds` runs it for each profiled coefficient, with or without a pin,
+and the ends are the bracket ends under the rule above.
 
 The R reference (`fixed_coef_*`, lower, upper and interior pins on the #231
 witness) is compared at R's θ̂: R's auglag stops the tied coefficients about
@@ -773,8 +787,14 @@ and `confband` emits one `ConvergenceWarning` naming the verdict and reason
 from `result_.verification`. Nothing is refused and values are unchanged. The
 entry points delegate to private implementations (`_vcov`, `_standard_errors`,
 `_sandwich_vcov`), so calls between them, and the tram and `Polr` `summary()`,
-stay silent. The non-positive-definite `RuntimeError` of `standard_errors()`,
-which Wald and profile intervals reach first, also names the verdict.
+stay silent. The refusal of `_vcov` below also names the verdict.
+
+**The refusal (ADR 0014, Decisions 7–8, #253).** `_vcov` raises a
+`RuntimeError` (`_VcovRefusedError`) when any diagonal entry of the matrix it
+would return is strictly negative, in every `regularize` mode and with no
+tolerance, as R's `vcov.mlt` stops with "Hessian is not invertible". Every
+covariance consumer goes through `_vcov` and inherits it. Profile `confint()`
+is the exception: it only loses its bracket seed (Decision 11, above).
 
 The reference and the refits are treated asymmetrically. θ̂ is feasible, so
 ℓ̂ ≤ ℓ\*, the maximum of the basin the verified refits reach. Then
@@ -787,6 +807,69 @@ raises "better solution found". A gap along j widens the interval, and raises
 too if the root search evaluates a refit near θ\*_j that beats ℓ̂ by more than
 the tolerance. Wald-type outputs are centred on θ̂ and use H(θ̂), so they have
 no such property.
+
+## Intentional differences from R
+
+R `mlt` / `tram` / `alabama` are the reference (R 4.6.1, mlt 1.8.4, tram 1.4.7).
+The differences below are decided, not open discrepancies.
+
+**Solver and status**
+
+- **`converged`.** It reports the library gate's verdict on the returned point,
+  while R's `convergence` reports the backend's. The two can disagree at the
+  same θ. An R point that fails the gates is not a reference: R's stored scaled
+  Cox fit stops about 4e-7 in log-likelihood short of mltpy's (ADR 0008).
+- **Inner solver and polish.** auglag's inner solver is L-BFGS-B, where alabama
+  defaults to BFGS. R has no active-set polish, no trust-constr path and no
+  solver fallback (ADR 0008, 0012, 0016).
+- **Start and search.** R starts every fit from `.mlt_start`. mltpy does so only
+  on truncated fits with exact responses, and sets pins afterwards where R
+  moves fixed coefficients into the offset (ADR 0013). Truncated fits run five
+  starts, so mltpy may reach a strictly higher verified log-likelihood than R
+  (ADR 0007).
+- **No usable point.** `fit()` raises when no attempt ends at a finite, feasible
+  point. R `mlt` has no such check on the point it returns.
+- **Unverified fits.** Inference proceeds, as in R, which never reads
+  `convergence`, but each call warns (#229).
+
+**Model**
+
+- **Exponential base.** mltpy enforces the support rule
+  `h(lower|x_i) ≥ −offset_i`, which raw `mlt()` does not, so the two can have
+  different feasible sets. The R references are explicit-constraint
+  `alabama::auglag` fits (ADR 0005).
+- **Zero-width censored intervals** raise `ValueError`. R's convention for them
+  was never established, and no parity is claimed (#196).
+- **Sign of β.** mltpy always fits `h + x·β`. `tram` fits `h − x·β` for
+  `BoxCox`, `Lm`, `Survreg`, `Lehmann` and `Polr`, so β is negated there, but
+  `h + x·β` for `Coxph` and `Colr`, as does plain `mlt::ctm`, where the signs
+  agree. `Lm.coef_` is on the `lm` scale and sign.
+
+**Inference**
+
+- **Covariance.** The refusal and the ridge are R's. Where the Hessian is
+  singular, mltpy first tries the bordered active-set form, which R lacks (ADR
+  0014). On a Laplace exact row at `h = 0` the Hessian takes `ψ' = 0`, where R
+  takes −1. Laplace fits with exact rows warn; the numbers stay R's.
+- **Fixed coefficients.** They keep zero rows in `vcov()` and an SE of 0, where
+  R drops them. Coefficients that the pins squeeze or force are fixed too; R
+  counts them as free unless they are written into `fixed=`. A violated
+  constant row raises, where R drops it unchecked. With every coefficient fixed,
+  `vcov()` is zero and intervals are `nan`, where R fails (ADR 0010).
+- **Profile intervals.** `profile.tram` profiles `coef(tram)` only, steps by
+  `vcov()` and stops where that does. mltpy profiles every free coefficient,
+  needs no covariance (ADR 0014, Decision 11), ends at the feasible range (ADR
+  0010), and reports a side it cannot trust as `nan` (ADR 0019).
+- **`confband()`** is pointwise; R's is simultaneous.
+
+**Where R is not a valid reference**
+
+- `Hessian()` and `vcov()` of scaled models: R's `optimHess` route ignores
+  `parm`, and the result need not be symmetric (ADR 0003, #127 amendment).
+- The upper tail of ordinal likelihoods (#183, limitation R2).
+- Censored or truncated Laplace likelihoods, which raise an error in mlt 1.8.4.
+
+There the independent oracle in `tests/_likelihood_oracle.py` is the reference.
 
 ## Scaling terms (ADR 0002, ADR 0003)
 
@@ -832,14 +915,13 @@ at fit.
 - **Lifted guards:** the guards in `MLT.__init__`, `optimize()`, the two
   likelihood dispatchers, `hessian` and `score_matrix` no longer block this path.
 - **R parity:** the `stram_bs_bs_normal_*` fixture is wired into
-  `reference/generate_reference.R`. Its ratchet test,
-  `tests/test_interaction_scaling.py::TestStramRParity`, skips until the `.txt`
-  fixtures have been generated under R.
+  `reference/generate_reference.R`, and its `.txt` fixtures are committed
+  (#125). `tests/test_interaction_scaling.py::TestStramRParity` compares them.
 
 ## `base_distribution="exponential"` support rule (ADR 0005)
 
 The rule is `h(lower | x_i) ≥ −offset_i` for every training row. ADR 0005 and its
-amendments (#113–#164) are the record; the notes below are a quick map of where
+amendments (#113–#165, #194) are the record; the notes below are a quick map of where
 the code enforces the rule on each path.
 
 ### Interval rows below the support (#164)
@@ -961,7 +1043,8 @@ clipped-objective descriptions in ADR 0005 are superseded by its #194 amendment.
 The #162 R fixtures remain valid: the affected censored terms are flat in those
 tails, while exact terms stay central. Simulation uniform clipping, finite
 quantile brackets, exponential support conventions and Laplace kink conventions
-are unchanged. Unsupported truncation combinations are separate remediation.
+are unchanged. Truncation combined with scaling or with an `InteractionBasis`
+raises `NotImplementedError` before solver setup (#197).
 
 ## Test-side acceptance (ADR 0009, ADR 0011, ADR 0017)
 

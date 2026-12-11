@@ -8,6 +8,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+This section records every intentional change of status, value and error from
+the optimizer audit (#168, #176). Entries are newest first. Where an older entry
+describes an interim state, a later one has replaced it, and the older one
+points to it. The main changes for existing code are:
+
+- **Status.** `converged=True` now means that the returned point passed an
+  independent first-order check. Backend success alone no longer counts, so
+  fits can move in either direction. The backend's own verdict is in
+  `raw_success`, `raw_status` and `solver_message`, the check's in
+  `verification`. (#203, #247, #279)
+- **Values.** The likelihood is evaluated without the ±30 clip and with
+  accurate tails. Truncated fits run a five-start search and may return a
+  different, better θ. Every solver minimises the mean negative
+  log-likelihood, with new default tolerances. Interaction standard errors use
+  the closed-form Hessian, and singular Hessians get R's ridge.
+  (#193, #194, #201, #209, #118, #241)
+- **Errors.** `fit()` raises `RuntimeError` when no attempt is usable, and
+  `vcov()` and its consumers raise where R's `vcov.mlt` refuses. Inputs that
+  were silently ignored or failed late now raise before fitting: empty input,
+  invalid weights, conflicting pins, censored rows that contradict the declared
+  censoring, zero-width censored intervals, truncation with scaling or
+  interaction, and `lower` / `upper` on interaction fits. (#206, #253, #250,
+  #199, #196, #197, #244)
+- **Warnings.** Inference on an unverified fit emits a `ConvergenceWarning`,
+  standard errors of Laplace fits with exact rows a `UserWarning`, and a search
+  that finds several distinct verified objectives a
+  `CompetingSolutionsWarning`. (#229, #278, #209)
+- **Intervals.** Coefficients fixed by pins get zero standard errors and
+  `[nan, nan]` intervals and do not count towards AIC and BIC. A profile
+  interval side without a trustworthy endpoint is `nan`, or raises for an
+  explicit `parm`. (#231, #207, #280, #286)
+
+Intentional differences from R are listed in
+`docs/dev/implementation-notes.md`, "Intentional differences from R".
+
 - **The profile search retreats from a failed bracket point** (ADR 0019,
   Decisions 5–9). The search starts at `θ̂_j ± 3·se_j`. Where the standard
   error is large against the profile, as on interval-censored fits with an
@@ -81,7 +116,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     endpoint on top of the estimate. A refit pinned at the fitted value left
     the fitted maximum, because SciPy starts every slack at 1 or more. The
     refit's warm start now competes with trust-constr's point. On four
-    truncated designs this completes 9 interval sides and corrects 14.
+    truncated designs this completes 9 interval sides and moves 14. A search
+    with more starts completes on 13 of those: 12 move closer to its endpoint,
+    and one moves 9.4e-4 away, inside a jump too small to detect.
   - A refit at the fitted value that still falls short of the fitted
     log-likelihood is an inner-fit failure.
   - On every solver, auglag included, the root search could end at a jump of
@@ -220,8 +257,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   computed there, seeded with `1e-4·max(1, |θ̂_j|)` on both sides (ADR
   0010 Decision 11's zero-SE seed), without the ridge warning. On the
   scaled vertex θ₁–θ₆, both β and γ get finite intervals on every solver,
-  agreeing to 1.8e-9; θ₀ stays an inner-fit failure, since the nonlinear
-  scaled support rows give it no feasible-range end. On the unscaled vertex
+  agreeing to 1.8e-9; θ₀ stayed an inner-fit failure until the scaled support
+  rows gave it a feasible-range end (#272, above). On the unscaled vertex
   the intervals move by at most 2.6e-7, within brentq's `xtol` of 1e-6.
   Standard errors, Wald `confint()`, the sandwich, `wald_test()` and
   `confband()` keep refusing, and every fit whose `vcov()` is `inv(H)` or
@@ -229,20 +266,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   points the χ²₁ calibration is nominal. This differs from
   `tram::profile.tram`, which stops where `vcov.mlt` does. (#266)
 
+- **trust-constr fits without support rows are polished where the SLSQP
+  refinement does not run** (ADR 0012, Decision 6). On fits without
+  exponential support rows, an attempt that the refinement skips now gets the
+  active-set polish inside the attempt: a raw failure such as `maxiter`, no
+  `max_iter` budget left, or more than 1000 constraint rows. It competes under
+  the usual candidate rule, and an attempt the refinement does refine is
+  unchanged.
+  - **Intentional status and value changes.** A fit that stopped at its
+    iteration limit can now be verified, at a higher log-likelihood.
+    `raw_success` keeps the failure. The witness is an interaction fit whose
+    attempts all end on `maxiter`: it was `rejected` and now verifies at
+    auglag's log-likelihood.
+  - On 302 shift designs and 192 interaction configurations every other fit is
+    bit-identical. SLSQP attempts that the refinement skips stay unpolished
+    (Decision 8), Laplace fits with exact rows excepted (#274, above). (#263)
+
 - **Coefficients the pins force onto the support floor are fixed** (ADR
   0010, Decision 10). On an exponential fit with linear support rows and at
   least one pin, a basis or shift coefficient whose feasible range (two
   HiGHS LPs over monotonicity, the support rows and the pins) is at most
   `1e-8·max(1, |c|)` wide is a fixed coefficient, pinned to `c` on every
   solver: its right fixed neighbour's value for a basis coefficient, the
-  range's midpoint for β. γ is never forced. `fixed_params={1: 0.0}` on an
+  range's midpoint for β. γ is forced only on scaled support rows (#272,
+  above). `fixed_params={1: 0.0}` on an
   unconditional exponential fit forces θ0 = 0; `lower=0.0` with covariates
   of both signs and no offset forces β = 0. These fits were `inconclusive`
   on every solver (no interior, so MFCQ fails); they now verify, with
   fewer degrees of freedom, and match R's `mlt(fixed=)` with the forced
   coefficients written out (ℓ −69.3967, df 2). A row only a forced pin
   makes constant is checked at the gate's tolerance 1e-8, not exactly.
-  The pin set now depends on the data. Fits without linear support rows,
+  The pin set now depends on the data. Fits without exponential support rows,
   or without a pin, run no LP and are unchanged bit for bit. The LP costs
   0.2 s at n = 10⁴ and 2.2 s at 10⁵ per derivation, which a pinned fit
   runs twice. (#262)
@@ -264,6 +318,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   every coefficient onto a point with no finite likelihood, makes the
   search bisect inward instead of returning `nan`. R gives no reference.
   (#262)
+
+- **Interaction trust-constr fits use the closed-form Hessian** (ADR 0012,
+  Decision 5). On an `InteractionBasis` without exponential support rows,
+  `solver="trust-constr"` now receives the analytical Hessian and the fixed
+  barrier of 1e-6 instead of SciPy's BFGS approximation. This is an intentional
+  value change at the stopping tolerance: on 160 configurations it matches BFGS
+  on every verdict but one, which it wins, agrees in the verified mean
+  log-likelihood to 1.4e-10, and runs 1.9–3.5 times as fast. Laplace fits, fits
+  with exponential support rows and attempts whose start has an undefined
+  likelihood keep BFGS. (#256)
+
+- **Standard errors on `InteractionBasis` fits use the closed-form observed
+  information** (ADR 0003, #127 amendment). `hessian()` and `hessian_`, and so
+  `vcov()`, every inference method built on it and the active-set polish, took a
+  finite-difference Hessian that failed the independent check, in the `Θγ` and
+  `γγ` blocks of scaled models too. It is now exact for every base distribution
+  the path accepts.
+  - **Standard errors change**, by up to 1.5 % on the fits measured. Where the
+    finite difference was indefinite, the information can now be positive
+    definite.
+  - At R's θ, `hessian()` and its inverse match R's `Hessian()` and `vcov()` to
+    `rtol=1e-6` on unscaled models. On scaled models R's Hessian is not a valid
+    reference, so the test suite checks against its independent oracle instead.
+  - On a Laplace exact row at `h = 0` the Hessian takes `ψ' = 0`, as on the shift
+    path, where R takes −1.
+  - A non-positive `∂h/∂y` on a positive-weight row raises
+    `InfeasibleParameterError`. (#118, #127)
 
 - **`vcov()` refuses where R's `vcov.mlt` refuses, and every consumer
   inherits it** (ADR 0014, Decision 8). `vcov()` returned a matrix with a
@@ -410,6 +491,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     negligible barrier an attempt from a strictly feasible start could end
     outside the support with status 4. BFGS attempts (exponential interval
     censoring, interaction, an undefined start NLL) keep SciPy's default.
+    Interaction fits without support rows have since moved to the exact
+    Hessian (#256, above).
     This is an intentional value change: an exact-Hessian fit can stop at a
     slightly different point, and an explicit `tol` no longer moves the
     barrier.
@@ -422,7 +505,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     as before (raw success, at most 1000 rows). Accepted polishes keep the
     raw status, and their message names both stages; the polished θ can move
     at the gradient tolerance (by at most 1.4e-6 on the frozen interaction
-    cells). Every other SciPy fit is unchanged.
+    cells). Every other SciPy fit was unchanged here; trust-constr fits without
+    support rows got the polish in #263 (above).
   - **Effect.** On the 36 frozen n = 10,000 support-row cells, trust-constr
     returns an accepted point on all 36, where it did on 22 (3 raised). The
     all-active exponential designs of #238, which raised "no finite,
@@ -520,8 +604,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   starts for K > 1 differ from the #208 draws). On the R left-truncated,
   right-censored reference fit every solver matches R's log-likelihood or
   exceeds it. Around the package start SLSQP still misses the lower basin of
-  the audit witness (11 of 100 seeds reach it); this is a recorded limitation,
-  not a tuned seed. On the 62 truncated corpus cases with competing
+  the audit witness (11 of 100 seeds reach it), a limitation that the data-driven start has since
+  removed (#239, above). On the 62 truncated corpus cases with competing
   objectives, misses fall from 19 to 10 (SLSQP), 15 to 9 (trust-constr) and
   35 to 28 (auglag); no case regresses to a worse verified objective or newly
   raises. Peak memory is unchanged and time grows 1.7–8.3×. (#209)
@@ -547,8 +631,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (`converged=True`), with the pin as an equality row, on every solver. Before,
   SLSQP and trust-constr refits were accepted unconditionally, because their
   `kkt_residual` is `None`, and auglag only rejected KKT residuals above 0.1.
-  Missing or inconclusive certificates, including Laplace kinks, are inner-fit
-  failures: a `ConvergenceWarning` and a `nan` endpoint under `parm=None`, or
+  Missing or inconclusive certificates are inner-fit failures (Laplace kinks
+  too, until #279, above): a `ConvergenceWarning` and a `nan` endpoint under `parm=None`, or
   `RuntimeError` for an explicit `parm`. An auglag pin that is not honoured is
   now such a failure, with `nan` instead of `±inf`, as on the SciPy solvers.
   A verified refit that beats the fitted log-likelihood by more than 1e-4 nats
@@ -749,10 +833,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that exact point with the production gate; see the
   [recorded and current-gate replay](research/restart-selection/README.md).
 
-- Laplace fits at a kink are reported unverified. When a movable,
+- Laplace fits at a kink are reported unverified. *(Replaced by the kink
+  certificate, #279, above: such a point can now verify.)* When a movable,
   positive-weight exact row has `h = 0`, or rounding cannot resolve its sign,
-  the smooth gate does not apply, and no nonsmooth check exists yet. A finite,
-  feasible point is then returned with `converged=False`, verdict
+  the smooth gate does not apply, and no nonsmooth check existed at this point.
+  A finite, feasible point was then returned with `converged=False`, verdict
   `inconclusive` and a reason starting `unverified:`. `fit()` emits a
   `ConvergenceWarning` naming the raw solver message and that reason. The
   derivative chosen through `sign(0)=0` never certifies such a point: at
@@ -783,27 +868,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   reported KKT residual, which can be looser than the stale ones did. For
   example, the exponential shift/scale R fixture's NLL-scale stationarity
   residual is 2.8e-5 instead of 2e-7; its multipliers still match R to rtol
-  1e-6. Interaction trust-constr still takes no small initial barrier: as on the
-  shift path, the barrier goes only with the exact Hessian, and on BFGS it left
-  exponential support rows infeasible (NLL 183.5 instead of 3.2 on the audit
-  case). The gate reports that case as unverified. (#204)
+  1e-6. Interaction trust-constr takes no small initial barrier on BFGS: as on
+  the shift path, the barrier goes only with the exact Hessian, and on BFGS it
+  left exponential support rows infeasible (NLL 183.5 instead of 3.2 on the
+  audit case). Interaction fits without support rows use the exact Hessian and
+  its barrier since #256 (above). (#204)
 
 - `OptimizationResult.converged` now describes the returned point's independent
   smooth first-order gate, after polishing, on `F = NLL / sum(weights)`.
   All solvers require finite original likelihood, normalised primal violation
   at most `1e-8`, nonnegative multipliers within `1e-8`, stationarity and summed
   complementarity at most `1e-6` at all three activity thresholds. Dependent or
-  rank-sensitive rows and activity-sensitive results remain inconclusive;
+  rank-sensitive rows and activity-sensitive results remain inconclusive
+  (dependent rows can verify under MFCQ since #247, above);
   the returned parameters are never projected to obtain a pass. Raw success
   can become nonconvergence and raw failure can become verified convergence.
   `raw_success`, `raw_status`, `solver_message` and `verification` keep these
   facts separate, and convergence warnings include the verification reason.
   Movable positive-weight Laplace exact rows at zero (or unresolved rounding
-  cancellation) remain unverified; censored zero endpoints alone do not block
+  cancellation) remain unverified (replaced by #279, above); censored zero endpoints alone do not block
   smooth verification. Fitted values and restart ordering are unchanged. (#203)
   Cox R parity checks use a deterministic, verified SLSQP fit at unchanged
-  tolerances; the seed-sensitive default auglag fit is retained as an explicit
-  rejected-convergence regression.
+  tolerances; the seed-sensitive default auglag fit, rejected at this point,
+  verifies since the active-set polish (#177, above).
 
 - Auglag's stall tolerance no longer grows with `abs(F)`. Adding an objective
   constant cannot make the same nonstationary stall converge. Fit callbacks
@@ -814,12 +901,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   multiplier accuracy after centering; explicit auglag options are unchanged.
   Gradients, Hessians, original-weight likelihood reporting and candidate scores
   retain their units. Stricter stall statuses and changed restarts or estimates
-  are intentional; independent convergence verification remains separate work.
+  are intentional; independent convergence verification is #203 (above).
   ADR 0006 supersedes ADR 0004's objective-magnitude policies. (#202)
   The right-censored exponential shift/scale fixture now passes the independent
   checker, and the exponential-offset fixture matches R from all eleven starts.
-  The exponential interaction fixture passes residual thresholds but remains
-  independently inconclusive because of dependent active rows.
+  The exponential interaction fixture passes residual thresholds; its
+  dependent active rows kept it inconclusive until MFCQ (#247, above).
 
 - Exponential `trust-constr` fits with observation-wise support constraints
   use CSR constraint Jacobians and the `AugmentedSystem` factorization, avoiding
@@ -853,15 +940,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sparse trust-constr weight-sweep parameter drift. Auglag's saved outer
   iterates now prefer feasibility before KKT residual.
   Status compatibility is separate: exponential shift/scale examples (including
-  the right-censored fixture) and the exponential interaction fixture report a rejected auglag
-  stall while retaining their fitted-value comparisons. One exponential
+  the right-censored fixture) and the exponential interaction fixture reported a
+  rejected auglag stall at this point, while retaining their fitted-value
+  comparisons; #202, #177 and #247 (above) have since changed that. One exponential
   start-sensitivity expected failure now passes. Likelihood/parameter parity
   tolerances are unchanged. The exponential no-shift boundary guard now requires
   the ported independent checker's acceptance instead of an exact nonnegative
   floating-point coefficient.
-  Final verification remains a separate fix; translation invariance is covered
-  above.
-  (#201)
+  Final verification (#203) and translation invariance (#202) are covered
+  above. (#201)
 
 - Fits with `random_state=None` now record their freshly drawn seed as
   `OptimizationResult.random_seed` (`model.result_.random_seed`). Reusing it
@@ -885,8 +972,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Scaling with truncation and `InteractionBasis` with truncation now raise
   `NotImplementedError` before solver setup or likelihood evaluation,
-  including derivatives, row scores and inherited tram fits. Explicitly
-  exact truncated observations and interaction with scaling reject too.
+  including derivatives, row scores and inherited tram fits. Truncated
+  observations that are exact, and truncated interaction fits with scaling, are
+  rejected too.
   Unscaled shift truncation and untruncated scaling/interaction remain
   supported. (#197)
 

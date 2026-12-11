@@ -1,6 +1,6 @@
 """Augmented Lagrangian (PHR) optimiser for equality/inequality constraints.
 
-Implements the Penalty-Homotopy-Relaxation (PHR) augmented Lagrangian
+Implements the Powell–Hestenes–Rockafellar (PHR) augmented Lagrangian
 algorithm of Birgin & Martínez (2014).  Equality constraints are linear;
 inequalities are linear rows, optionally followed by a block of smooth
 nonlinear rows (issue #115, ADR 0005 Decision 3):

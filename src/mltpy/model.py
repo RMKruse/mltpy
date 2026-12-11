@@ -240,7 +240,20 @@ class NotFittedError(ValueError):
 
 
 class ConvergenceWarning(UserWarning):
-    """Raised when the optimiser fails to converge within the allowed restarts."""
+    """Raised when a result rests on a point without verified convergence.
+
+    A fit is verified when its returned point passes the library's own
+    first-order check (``result_.converged``), whatever the backend reported.
+    The warning is emitted
+
+    * by :meth:`ConditionalTransformationModel.fit`, when no attempt is
+      verified and the best finite, feasible point is returned;
+    * by each inference call on such a fit (``confint``, ``vcov``,
+      ``standard_errors``, ``sandwich_vcov``, ``sandwich_se``, ``wald_test``,
+      ``confband``), whose values are computed as usual;
+    * by ``confint(type="profile")`` with ``parm=None``, for each interval side
+      without an endpoint (``nan`` or ``±inf``).
+    """
 
 
 class CompetingSolutionsWarning(UserWarning):
@@ -1181,8 +1194,27 @@ class ConditionalTransformationModel:
         ValueError
             If ``y`` has no observations (checked before ``weights``,
             ``offset`` and ``scaling``), contains values outside
-            ``basis.support``, or if ``weights``/``offset`` have the wrong
-            shape or invalid values.
+            ``basis.support``, has censored rows that contradict the model's
+            ``censoring``, or if ``weights``/``offset`` have the wrong
+            shape or invalid values; or if pins in the optimizer config are
+            inconsistent.
+        NotImplementedError
+            For combinations without a likelihood: truncation bounds with
+            ``scaling=`` or an :class:`~mltpy.basis.InteractionBasis`, and
+            censored rows or pins on an ``InteractionBasis``.
+        RuntimeError
+            If no attempt ends at a finite, feasible point. A fit that has one
+            but is not verified is returned with a warning instead.
+
+        Warns
+        -----
+        ConvergenceWarning
+            If the returned point is not verified (``result_.converged`` is
+            ``False``). The message gives the backend's message and the
+            check's reason.
+        CompetingSolutionsWarning
+            If the search finds two or more distinct verified objective
+            values, as truncated fits can (ADR 0007).
         """
         feature_names = _extract_feature_names(X)
         y_clean, X_clean = self._validate_input(y, X)
@@ -2166,10 +2198,11 @@ class ConditionalTransformationModel:
         estimator.
 
         A *fixed coefficient*, one set through ``OptimizerConfig.lower``,
-        ``upper`` or ``fixed_params`` or squeezed by monotonicity between two
-        equal ones (Decision 9), is not estimated: the covariance
-        conditions on it in every ``regularize`` mode, and its row and
-        column are exactly zero (ADR 0010).  Each mode below then acts on
+        ``upper`` or ``fixed_params``, squeezed by monotonicity between two
+        equal ones (Decision 9), or forced onto one value by the pins and the
+        exponential support rows (Decisions 10 and 12), is not estimated: the
+        covariance conditions on it in every ``regularize`` mode, and its row
+        and column are exactly zero (ADR 0010).  Each mode below then acts on
         the free block of ``H``; see Notes.
 
         Parameters
@@ -2710,7 +2743,7 @@ class ConditionalTransformationModel:
 
         Parameters
         ----------
-        regularize : {'active', None}, default 'active'
+        regularize : {'active', 'auglag', None}, default 'active'
             Passed directly to :meth:`vcov`.  See that method's documentation
             for details.
 
@@ -4420,8 +4453,10 @@ class ConditionalTransformationModel:
         ``lower``, ``upper`` or ``fixed_params``; ADR 0010) — matching R's
         ``AIC()``, which takes ``k`` from ``logLik(fit)``'s df, the number
         of coefficients not fixed through ``mlt(fixed=)``.  A coefficient
-        squeezed between two equal fixed ones is fixed too (ADR 0010,
-        Decision 9); R counts it unless it is written into ``fixed=``.
+        squeezed between two equal fixed ones, or forced onto one value by the
+        pins and the exponential support rows, is fixed too (ADR 0010,
+        Decisions 9, 10 and 12); R counts it unless it is written into
+        ``fixed=``.
 
         Examples
         --------

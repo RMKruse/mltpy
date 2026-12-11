@@ -181,7 +181,7 @@ including censored truncated fits.
 
 - **SLSQP limitation retired.** From the data-driven start, SLSQP verifies the
   witness's lower basin in one attempt. Once ADR 0013 is implemented, SLSQP
-  takes the full witness criterion.
+  takes the full witness criterion *(implemented with #239)*.
 - **Two corrections to the #224 evidence.**
   - Its R-start "K = 1" runs were K = 5: `search_budget="auto"` resolves to 5
     on a truncated fit even with an explicit seed.

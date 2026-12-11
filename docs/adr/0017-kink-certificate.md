@@ -6,7 +6,7 @@
 
 **Contract:** the resolution of [Can a Clarke-stationarity certificate accept Laplace kink points?](https://github.com/RMKruse/mltpy/issues/268), on the discovery evidence of [Should restart ranking on Laplace kink fits compare F before verification?](https://github.com/RMKruse/mltpy/issues/267) (`research/laplace-kink-ranking/`)
 
-**Implementation:** [Oracle smooth part and complex-step Jacobian of h on Laplace kink rows](https://github.com/RMKruse/mltpy/issues/270), [Kink certificate in the test checker, with the near-kink library label and a pre-registered holdout](https://github.com/RMKruse/mltpy/issues/271)
+**Implementation:** [Oracle smooth part and complex-step Jacobian of h on Laplace kink rows](https://github.com/RMKruse/mltpy/issues/270), [Kink certificate in the test checker, with the near-kink library label and a pre-registered holdout](https://github.com/RMKruse/mltpy/issues/271), [#275](https://github.com/RMKruse/mltpy/issues/275) (sign at roundoff), [#277](https://github.com/RMKruse/mltpy/issues/277) (complex-step gradient)
 
 ## Context
 

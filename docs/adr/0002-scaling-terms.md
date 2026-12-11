@@ -308,6 +308,9 @@ mltpy parameterises `h + X_d · β`; R `tram::*` parameterises
 `h − X_d · β` (documented for `Polr` and inherited by the rest of the
 `_TramModel` subclasses).  mltpy's `β` is therefore the **negative** of
 R's `β`.
+*(Corrected on 2026-12-11, #261: `tram` 1.4.7 uses `h − X_d · β` for `BoxCox`,
+`Lm`, `Survreg`, `Lehmann` and `Polr` only. `Coxph` and `Colr` use
+`h + X_d · β`, so there mltpy's `β` has R's sign.)*
 
 For the scaling block, R `tram::Lm(..., scale = ~ z)` parameterises
 

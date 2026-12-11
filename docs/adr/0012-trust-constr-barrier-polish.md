@@ -6,7 +6,7 @@
 
 **Contract:** the resolution of [Should trust-constr get the active-set polish and an initial barrier independent of tol?](https://github.com/RMKruse/mltpy/issues/237), on the evidence of `research/trust-constr-support-polish/`
 
-**Implementation:** [trust-constr barrier and active-set polish on support-row fits](https://github.com/RMKruse/mltpy/issues/238)
+**Implementation:** [trust-constr barrier and active-set polish on support-row fits](https://github.com/RMKruse/mltpy/issues/238), [#256](https://github.com/RMKruse/mltpy/issues/256) (Decision 5), [#263](https://github.com/RMKruse/mltpy/issues/263) (Decision 6), [#280](https://github.com/RMKruse/mltpy/issues/280) (Decision 10)
 
 ## Context
 
@@ -85,11 +85,12 @@ Newton iterates leave the support.
 - An attempt that ends infeasible is still not a usable candidate, and the
   polish cannot evaluate F there. The barrier, not the polish, prevents that
   outcome.
-- The interaction polish uses the finite-difference Hessian until P3.
+- The interaction polish uses the finite-difference Hessian until P3. *(Since
+  #118 it uses the closed form.)*
 - **Limitations.**
   - The evidence covers the 36 frozen cells and the suite. The polish was
     not measured on trust-constr fits without support rows, and widening it
-    is a separate question.
+    is a separate question. *(Settled by Decision 6, #258.)*
   - The barrier value has no derivation behind it. A design whose feasible
     starts still lose feasibility at 1e-6 would need a new measurement.
   - R has no trust-constr path, so there is no R reference for either

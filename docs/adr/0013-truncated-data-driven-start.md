@@ -98,7 +98,8 @@ than 0.01 above the best accepted F of the case:
   The cost is one perturbation.
 - **Known gaps, left open on the map.** Censored truncated fits need a Turnbull
   NPMLE in R; for right censoring alone that is Kaplan–Meier. Untruncated scaled
-  fits are non-convex but have no witness of start dependence.
+  fits are non-convex but have no witness of start dependence. *(Ruled out of
+  scope on 2026-12-07; a fresh effort if a witness appears.)*
 
 ## Implementation record (2026-12-04, [#239](https://github.com/RMKruse/mltpy/issues/239))
 

@@ -6,7 +6,7 @@
 
 **Contract:** the resolution of [What should a profile interval be for a coefficient fixed by lower/upper?](https://github.com/RMKruse/mltpy/issues/223); Decision 12 is the resolution of [Should the feasible range and forced coefficients cover the scaled exponential support rows?](https://github.com/RMKruse/mltpy/issues/269)
 
-**Implementation:** [Fixed coefficients are not estimated: pin-aware covariance, nan intervals and free-only degrees of freedom](https://github.com/RMKruse/mltpy/issues/231), [Constraint rows that touch only fixed coefficients are validated and dropped](https://github.com/RMKruse/mltpy/issues/232), [Profile intervals respect fixed coefficients](https://github.com/RMKruse/mltpy/issues/233), [Coefficients forced onto the support floor are fixed, and profiles end at the feasible range](https://github.com/RMKruse/mltpy/issues/262)
+**Implementation:** [Fixed coefficients are not estimated: pin-aware covariance, nan intervals and free-only degrees of freedom](https://github.com/RMKruse/mltpy/issues/231), [Constraint rows that touch only fixed coefficients are validated and dropped](https://github.com/RMKruse/mltpy/issues/232), [Profile intervals respect fixed coefficients](https://github.com/RMKruse/mltpy/issues/233), [Coefficients forced onto the support floor are fixed, and profiles end at the feasible range](https://github.com/RMKruse/mltpy/issues/262), and [#243](https://github.com/RMKruse/mltpy/issues/243) (Decision 8), [#245](https://github.com/RMKruse/mltpy/issues/245) (Decision 9) and [#272](https://github.com/RMKruse/mltpy/issues/272) (Decision 12)
 
 ## Context
 

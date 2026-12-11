@@ -6,7 +6,7 @@
 
 **Contract:** the [#177 decisions](https://github.com/RMKruse/mltpy/issues/177), as revised after the start-sensitivity measurement (#178), with acceptance replaced by the [remediation-plan amendment](https://github.com/RMKruse/mltpy/issues/177#issuecomment-6618235038) (package P9 of [the remediation plan](https://github.com/RMKruse/mltpy/issues/176#issuecomment-6618225674))
 
-**Implementation:** [auglag: polish fits with active inequality or equality rows](https://github.com/RMKruse/mltpy/issues/177)
+**Implementation:** [auglag: polish fits with active inequality or equality rows](https://github.com/RMKruse/mltpy/issues/177), [#228](https://github.com/RMKruse/mltpy/issues/228) (polish inside each attempt), [#274](https://github.com/RMKruse/mltpy/issues/274) (kink rows on Laplace fits)
 
 ## Context
 
@@ -106,7 +106,8 @@ whole suite and changed five of its rules on evidence.
 - **θ moves** by up to about 1e-5 along flat directions. The likelihood
   changes by no more than the feasibility price.
 - **Search diagnostics** keep recording the pre-polish objective of each
-  start.
+  start. *(Superseded by the #228 amendment: they record the attempt's
+  candidate, after the polish.)*
 - **Limitations.**
   - An inconsistent working set, where violated or near-active rows cannot
     all be tight (prototype finding 7), makes the polish decline rather than
@@ -114,9 +115,11 @@ whole suite and changed five of its rules on evidence.
     polishes. Restart selection no longer returns infeasible attempts, which
     were the motivating case.
   - Laplace kinks stop the line search, so no candidate is offered.
+    *(Superseded by the #273 amendment: kink rows enter the working set.)*
   - No second-order check is made.
   - Interaction fits use the finite-difference Hessian until P3 (#118); the
-    polish still converges, but more slowly.
+    polish still converges, but more slowly. *(Since #118 they use the closed
+    form.)*
 - **The truncated witness stays truthful.** Its only usable start lies in a
   valley with reduced curvature 8e-12 and gradient 7e-8. A gradient test at
   the gate's 1e-6 would accept points there. The Newton step never becomes
@@ -390,7 +393,7 @@ the fresh holdout ran.
 **Consequences.** If the holdout passes, unverified returns of kink fits move
 lower and onto the vertex, and returned values change on those fits. Verified
 returns do not move, so #267's flaw remains until the library adopts the kink
-certificate. `docs/dev/implementation-notes.md` and `CLAUDE.md` change with
+certificate *(adopted on 2026-12-10, [ADR 0018](0018-kink-certificate-library-gate.md))*. `docs/dev/implementation-notes.md` and `CLAUDE.md` change with
 the implementation, not with this decision.
 
 ## Implementation record (2026-12-08, [#274](https://github.com/RMKruse/mltpy/issues/274))

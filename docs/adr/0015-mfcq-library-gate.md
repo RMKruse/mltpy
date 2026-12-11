@@ -126,4 +126,5 @@ retries, which run only because the fits never verify.
   use.
 - Unscaled vertex fits report ridge-driven standard errors, about 378 for the
   basis coefficients and 1000 for β at n = 10³. Scaled vertex fits raise the
-  non-positive-definite error. #240 decides what they should report.
+  non-positive-definite error. #240 decides what they should report. *(Decided:
+  they follow R, ADR 0014, Decisions 5–8.)*

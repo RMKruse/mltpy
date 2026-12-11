@@ -143,7 +143,8 @@ failure retry used to find a lower point and no longer runs.
   truncated ones warn of competing solutions instead.
 - A few truncated fits return a higher F than before, because a retry no
   longer runs.
-- ADR 0017's Decisions 6 and 9 are superseded once the implementation lands.
+- ADR 0017's Decisions 6 and 9 are superseded once the implementation lands
+  *(landed with #279)*.
 - `CLAUDE.md`'s invariants, `docs/dev/implementation-notes.md` and
   `CHANGELOG.md` change with the implementation, not with this decision.
 

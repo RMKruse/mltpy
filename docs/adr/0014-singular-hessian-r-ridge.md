@@ -6,7 +6,7 @@
 
 **Contract:** decided with RMKruse on 2026-11-24, recorded on [Singular Hessians follow R's vcov.mlt: solve() test and ridge fallback](https://github.com/RMKruse/mltpy/issues/241)
 
-**Implementation:** [Singular Hessians follow R's vcov.mlt: solve() test and ridge fallback](https://github.com/RMKruse/mltpy/issues/241)
+**Implementation:** [Singular Hessians follow R's vcov.mlt: solve() test and ridge fallback](https://github.com/RMKruse/mltpy/issues/241), [#249](https://github.com/RMKruse/mltpy/issues/249) (Decision 6), [#253](https://github.com/RMKruse/mltpy/issues/253) (Decisions 7–8), [#254](https://github.com/RMKruse/mltpy/issues/254) (Decisions 9–10), [#266](https://github.com/RMKruse/mltpy/issues/266) (Decisions 11–12), [#278](https://github.com/RMKruse/mltpy/issues/278) (Decision 13)
 
 ## Context
 
@@ -80,7 +80,9 @@ negative. On the witness it reports SE ≈ 447 for every coefficient.
   is bit-identical.
 - **Profile intervals on such fits** seed their brackets from the ridge SE.
   The Laplace refits are then mostly inner-fit failures, as before: since
-  #205 a refit on a Laplace kink is unverified.
+  #205 a refit on a Laplace kink is unverified. *(Superseded twice: the bracket
+  no longer uses the ridge SE, Decision 11, and the gate can verify such a
+  refit, ADR 0018.)*
 - **Exact diagonal matrices with a condition number above 4.5e15** are
   singular to R's test although they invert exactly; R refuses them too.
 - **Open:** on unconditional exponential auglag fits the active support row
@@ -414,7 +416,7 @@ stays an inner-fit failure. The scaled support rows are nonlinear, so ADR
 it forces β and γ to 0, an `inconclusive` refit. The acceptance criterion
 "θ₀ finite on both witnesses" was amended with RMKruse on 2026-12-07 to the
 unscaled witness; whether the scaled rows should get an end is a separate
-decision. On the profile calls of the inference test files (151 calls),
+decision *(since taken: ADR 0010, Decision 12, gives θ₀ an end there)*. On the profile calls of the inference test files (151 calls),
 every call whose `vcov()` is neither refused nor ridged returns the same
 intervals bit for bit. Evidence: `research/profile-refused-seed/`
 (implementation section).

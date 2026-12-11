@@ -106,7 +106,9 @@ __init__.py     sole public surface
     partition-of-unity x-bases.
   - γ is unconstrained.
 - **Scaling:** `h = h_0(y)·exp(0.5·x_s·γ) + x_d·β`. The 0.5 is mandatory for R
-  parity. γ matches R's sign; β is negated relative to R, as is `Polr.coef_`.
+  parity. γ matches R's sign. β is negated relative to `tram` where it fits
+  `h − x·β` (`BoxCox`, `Lm`, `Survreg`, `Lehmann`, `Polr` with its `coef_`) and
+  has R's sign for `Coxph`, `Colr` and plain `mlt::ctm`.
 - **Base distributions:** `_get_dist()` is the single source of truth.
 - **Evaluation domain:** evaluate h without clipping using stable log-density,
   log-CDF, log-survival and interval formulas. Values, derivatives and scores

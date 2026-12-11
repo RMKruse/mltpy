@@ -40,7 +40,8 @@ accuracy when a positive-slack row still carries PHR force. The former
 objective-dependent factor is removed, without a new literature attribution.
 A stall above either tolerance returns nonconvergence.
 The solver-independent final convergence gate remains separate work; passing
-this internal stall test alone is not an independent certificate.
+this internal stall test alone is not an independent certificate. *(Since
+delivered: [#203](https://github.com/RMKruse/mltpy/issues/203), extended by ADR 0015 and ADR 0018.)*
 
 Stricter stall classifications, additional restarts and different returned
 parameters are intentional compatibility changes. R stopping flags are not a
@@ -55,7 +56,7 @@ The right-censored exponential shift/scale reference now passes the independent
 checker, and the exponential-offset start-sensitivity fixture passes all eleven
 starts. The exponential interaction fixture passes the numerical residual gates
 but remains independently inconclusive because its active rows are rank
-deficient. These results do not waive independent acceptance or complete the
+deficient. *(It verifies under MFCQ since ADR 0015.)* These results do not waive independent acceptance or complete the
 separate final-verification work.
 
 Regression coverage exercises positive and negative constants, including the
