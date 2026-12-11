@@ -537,7 +537,8 @@ def _log_diff_ndtr(
     use log f(mid) + log(b-a). The relative midpoint error starts at
     (psi**2 + psi')*(b-a)**2/24; a small survival probability alone is never
     a reason to approximate a wide interval. Derivatives use the same rule.
-    Min/max-EV use exact expm1 identities at every width. Exponential support
+    Min/max-EV use exact expm1 identities at every width; a value is -inf only
+    for a zero width or below float64's range. Exponential support
     semantics follow ADR 0005; Laplace kink crossings use their exact
     probability. Infinite endpoints give the one-sided limits.
     """
@@ -567,17 +568,26 @@ def _log_diff_ndtr(
         # At |log P| > 1e6, rounding exp(anchor) before adding the log-width
         # correction can lose more than 1e-9. Keep the intermediate precision
         # only for these rare extreme trial points (the output stays float64).
+        # With anchor <= 0 the magnitude is log_delta's own: log P = log_delta
+        # to float64, and 1-exp(-delta) would round to 0 at 50 digits (#283).
         v = vals[wide]
-        for i in np.flatnonzero(np.isfinite(v) & (np.abs(v) > 1e6) & (w > 0)):
+        extreme = np.isfinite(v) & (np.abs(v) > 1e6) & (anchor > 0)
+        for i in np.flatnonzero(extreme & (w > 0)):
             with localcontext() as ctx:
                 ctx.prec = 50
-                x = Decimal.from_float(float(anchor[i]))
-                width_d = Decimal.from_float(float(hi[i])) - Decimal.from_float(
-                    float(lo[i])
-                )
-                t = x.exp()
-                delta = t * (width_d.exp() - 1)
-                corr = Decimal(0) if delta > 200 else (1 - (-delta).exp()).ln()
+                t = Decimal.from_float(float(anchor[i])).exp()
+                corr = Decimal(0)
+                # delta = t*(exp(width)-1). Above 200 corr is below float64
+                # precision, and log_delta > 6 (delta > 403) settles that
+                # without exp(width), which leaves decimal's exponent range at
+                # widths above about 2.3e6.
+                if log_delta[i] <= 6:
+                    width_d = Decimal.from_float(float(hi[i])) - Decimal.from_float(
+                        float(lo[i])
+                    )
+                    delta = t * (width_d.exp() - 1)
+                    if delta <= 200:
+                        corr = (1 - (-delta).exp()).ln()
                 v[i] = float(-t + corr)
         vals[wide] = v
     else:

@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **Interval log-probabilities are right on extreme extreme-value intervals.**
+  With `base_distribution="min_extreme_value"` or `"max_extreme_value"`, trial
+  points beyond a log-probability of −1e6 are recomputed in 50-digit
+  arithmetic, which failed in two ways:
+  - Intervals wider than about 2.3e6 on the `h` scale raised a bare
+    `decimal.Overflow`. It left `confint(type="profile")`, and with
+    `parm=None` it lost every interval.
+  - Intervals far in the light tail, where the probability itself is below
+    `exp(-1e6)`, returned `-inf` instead of the finite log-probability, so
+    the likelihood called a feasible point infeasible.
+
+  Both now return the correct value. Every value that was finite before is
+  bit-identical. A pinned refit that fails for another reason, such as no
+  feasible solution far from the estimate, stays an inner-fit failure. (#283)
+
 - **An overflow inside SciPy no longer aborts a fit or a profile interval.**
   With `solver="trust-constr"`, `confint(type="profile")` could raise a bare
   `ValueError: array must not contain infs or NaNs`, and with `parm=None` it

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TypedDict, cast
 
 import _likelihood_oracle as O
@@ -9,10 +10,16 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 from scipy.integrate import quad
+from scipy.stats import chi2
 
+from mltpy import (
+    ConditionalTransformationModel,
+    OptimizerConfig,
+)
 from mltpy.basis import BernsteinBasis
 from mltpy.likelihood import (
     BaseDistribution,
+    InfeasibleParameterError,
     _get_dist,
     _log_diff_ndtr,
     hessian,
@@ -224,3 +231,171 @@ def test_narrow_common_shift_derivatives(width: float) -> None:
         rtol=0,
         atol=1e-12,
     )
+
+
+# Extreme-value intervals (min-EV orientation) where |log P| > 1e6 or the width
+# is too large for decimal's default exponent range (#283).  Expected values are
+# -exp(lo) (bc, 60 digits; the upper tail is negligible) or, in the light tail,
+# hi + log(1 - exp(lo - hi)).
+WIDE_EV = [
+    (14.0, 2e6, -1202604.2841647768),
+    (14.0, 3e6, -1202604.2841647768),
+    (14.0, 1e300, -1202604.2841647768),
+    (14.0, 1.7e308, -1202604.2841647768),
+    (13.875, 3e6, -1061294.5558103801),
+    (700.0, 3e6, -1.0142320547350045e304),
+    (-5.0, 3e6, -0.006737946999085467),
+    (-3e6, 14.0, 0.0),
+    (-1.7e308, 14.0, 0.0),
+    (-1000002.0, -1000001.0, -1000001.4586751454),
+    (-3e6, -2e6, -2e6),
+    (-1e308, -2e6, -2e6),
+    (-1.1e300, -1e300, -1e300),
+]
+
+
+@pytest.mark.parametrize("lo,hi,expected", WIDE_EV)
+def test_extreme_value_interval_at_any_width(
+    lo: float, hi: float, expected: float
+) -> None:
+    for link, a, b in (("min_extreme_value", lo, hi), ("max_extreme_value", -hi, -lo)):
+        aa, bb = np.array([a]), np.array([b])
+        got = _log_diff_ndtr(aa, bb, _get_dist(link))
+        assert_allclose(got, [expected], rtol=4e-16, atol=0)
+        assert_allclose(got, O.interval_reference(aa, bb, link), rtol=4e-16, atol=0)
+
+
+@pytest.mark.parametrize("link", ["min_extreme_value", "max_extreme_value"])
+def test_extreme_value_interval_grid(link: str) -> None:
+    """Every pair of endpoints from the whole float64 range."""
+    tail = np.concatenate([np.geomspace(1e-3, 800.0, 40), np.geomspace(1e3, 8e307, 60)])
+    ends = np.concatenate([-tail[::-1], [0.0], tail])
+    i, j = np.triu_indices(len(ends), k=1)
+    a, b = ends[i], ends[j]
+    reference = O.interval_reference(a, b, link)
+    got = _log_diff_ndtr(a, b, _get_dist(link))
+    assert_allclose(got, reference, rtol=1e-13, atol=1e-12)
+    # One value at a time gives the same result.
+    k = np.arange(0, len(a), 97)
+    single = [_log_diff_ndtr(a[m : m + 1], b[m : m + 1], _get_dist(link)) for m in k]
+    np.testing.assert_array_equal(np.concatenate(single), got[k])
+
+
+@pytest.mark.parametrize("width", [1e-9, 1e-3, 1.0, 1e3])
+def test_extreme_value_light_tail(width: float) -> None:
+    """log P passes -1e6 smoothly where P itself is about exp(hi)."""
+    hi = -np.array([9.9e5, 1e6, 1.1e6, 1e7])
+    lo = hi - width
+    expected = hi + np.log(-np.expm1(lo - hi))
+    assert_allclose(_log_diff_ndtr(lo, hi, _get_dist("min_extreme_value")), expected)
+    assert_allclose(_log_diff_ndtr(-hi, -lo, _get_dist("max_extreme_value")), expected)
+
+
+def test_extreme_value_value_outside_float64() -> None:
+    """-exp(lo) below float64's range stays the explicit nonfinite likelihood."""
+    basis = BernsteinBasis(1, (0.0, 1.0))
+    cd = CensoredData.interval_censored(np.array([0.0]), np.array([1.0]))
+    for link, theta in (
+        ("min_extreme_value", [710.0, 3e6]),
+        ("max_extreme_value", [-3e6, -710.0]),
+    ):
+        a, b = np.array(theta[:1]), np.array(theta[1:])
+        assert _log_diff_ndtr(a, b, _get_dist(link))[0] == -np.inf
+        with pytest.raises(InfeasibleParameterError):
+            negative_log_likelihood(
+                np.array(theta),
+                basis,
+                cd,
+                censoring=CensoringType.INTERVAL,
+                base_distribution=cast(BaseDistribution, link),
+            )
+
+
+@pytest.mark.parametrize(
+    "link,theta",
+    [
+        ("min_extreme_value", [14.0, 3e6]),
+        ("max_extreme_value", [-3e6, -14.0]),
+        ("min_extreme_value", [-1000002.0, -1000001.0]),
+        ("max_extreme_value", [1000001.0, 1000002.0]),
+    ],
+)
+def test_extreme_value_derivatives_at_extreme_points(
+    link: str, theta: list[float]
+) -> None:
+    """Value, gradient and Hessian agree at points that raised or gave -inf."""
+    basis = BernsteinBasis(1, (0.0, 1.0))
+    cd = CensoredData.interval_censored(np.array([0.0]), np.array([1.0]))
+    kwargs = LikelihoodArgs(
+        censoring=CensoringType.INTERVAL,
+        base_distribution=cast(BaseDistribution, link),
+    )
+    t = np.array(theta)
+    result = negative_log_likelihood(t, basis, cd, gradient=True, **kwargs)
+    assert isinstance(result, tuple)
+    value, grad = result
+    # Textbook derivatives of -log P in the min-EV orientation (lo, hi).
+    lo, hi = t if link == "min_extreme_value" else -t[::-1]
+    if lo > 0:
+        g, H = np.array([np.exp(lo), 0.0]), np.diag([np.exp(lo), 0.0])
+        expected = np.exp(lo)
+    else:
+        r = 1 / np.expm1(hi - lo)
+        g = np.array([r, -1 - r])
+        H = r * (1 + r) * np.array([[1.0, -1.0], [-1.0, 1.0]])
+        expected = -(hi + np.log(-np.expm1(lo - hi)))
+    if link == "max_extreme_value":
+        g, H = -g[::-1], H[::-1, ::-1]
+    assert_allclose(value, expected, rtol=1e-15)
+    assert_allclose(grad, g, rtol=1e-9, atol=1e-9)
+    assert_allclose(hessian(t, basis, cd, **kwargs), H, rtol=1e-9, atol=1e-9)
+
+
+def gumbel_interval_fit(
+    seed: list[int], margin: float, reflect: bool
+) -> ConditionalTransformationModel:
+    """40 max-EV intervals, or the same likelihood reflected to min-EV."""
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=(40, 1))
+    y = 0.5 * x[:, 0] + rng.gumbel(size=40)
+    sup = (float(y.min() - 1), float(y.max() + 1))
+    w = rng.uniform(0.01, 0.5, size=40)
+    lower, upper = np.maximum(y - w, sup[0] + 1e-9), np.minimum(y + w, sup[1] - margin)
+    if reflect:
+        lower, upper, sup = -upper, -lower, (-sup[1], -sup[0])
+    return ConditionalTransformationModel(
+        BernsteinBasis(order=4, support=sup),
+        base_distribution="min_extreme_value" if reflect else "max_extreme_value",
+        censoring=CensoringType.INTERVAL,
+        optimizer_config=OptimizerConfig(random_state=0),
+    ).fit(CensoredData(exact=np.full(40, np.nan), lower=lower, upper=upper), X=x)
+
+
+@pytest.mark.parametrize(
+    "seed,margin,reflect,parm,expected",
+    [
+        # The reflected fit never overflowed; it gives this interval, negated.
+        ([40, 4, 2], 1e-9, False, 4, [3.19276504, 12.16518379]),
+        # trust-constr never overflowed on the mirror image of this one.
+        ([1, 3, 2], 0.0, True, 0, [-18.2273929, -3.0571145]),
+    ],
+)
+def test_profile_confint_with_wide_trial_points(
+    seed: list[int], margin: float, reflect: bool, parm: int, expected: list[float]
+) -> None:
+    """Refits whose trial intervals are wider than 2.3e6 complete (#283)."""
+    model = gumbel_interval_fit(seed, margin, reflect)
+    interval = model.confint(type="profile", parm=[parm])[0]
+    assert_allclose(interval, expected, rtol=1e-5)
+    assert model.result_ is not None
+    for end in interval:
+        ll = model._profile_loglik_at(parm, float(end))
+        drop = 2 * (model.result_.log_likelihood - ll)
+        assert_allclose(drop, chi2.ppf(0.95, 1), atol=1e-4)
+
+
+def test_issue_283_call_raises_no_decimal_error() -> None:
+    """The reported call; a refit without a solution may still be reported."""
+    model = gumbel_interval_fit([1, 3, 2], 0.0, False)
+    with contextlib.suppress(RuntimeError):
+        model.confint(type="profile", parm=[4])
