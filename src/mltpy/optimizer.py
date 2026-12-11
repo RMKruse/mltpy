@@ -1095,24 +1095,38 @@ _NONFINITE_OPERAND = "array must not contain infs or NaNs"
 
 
 def _minimize(*args: Any, **kwargs: Any) -> Any:
-    """:func:`scipy.optimize.minimize`, with an overflow as a failed attempt.
+    """:func:`scipy.optimize.minimize`, with a breakdown as a failed attempt.
+
+    Two numerical breakdowns of one run leave SciPy as a ``ValueError``. Both
+    are raised as ``LinAlgError``, as a singular matrix is, which every caller
+    handles already.
 
     trust-constr has no guard on its own arithmetic. On a far excursion a
     finite gradient can be large enough (``1e143`` on the witness of #282)
     that its quasi-Newton matrix and conjugate-gradient products overflow, and
     the next triangular solve refuses the operand with a bare ``ValueError``.
-    That is a numerical breakdown of one attempt, as a singular matrix is, so
-    it is raised as ``LinAlgError``, which every caller handles already. Any
-    other error, argument errors included, propagates unchanged.
+
+    trust-constr also keeps the constraints only through its slacks, so an
+    iterate can break monotonicity. The likelihood is undefined there. The
+    objective returns its finite penalty, but the exact Hessian has no value
+    to return and raises ``InfeasibleParameterError`` (#284). The Hessian is
+    the only callback that raises it: the objective catches its own.
+
+    Any other error, argument errors included, propagates unchanged.
 
     Raises
     ------
     LinAlgError
-        If SciPy's linear algebra meets a non-finite operand; chained from
-        SciPy's error.
+        If SciPy's linear algebra meets a non-finite operand, or if the exact
+        Hessian is undefined at an iterate; chained from the original error.
     """
     try:
         return minimize(*args, **kwargs)
+    except InfeasibleParameterError as exc:
+        raise LinAlgError(
+            f"{kwargs['method']} broke down numerically: it expected a defined "
+            f"exact Hessian at every iterate, received none: {exc}"
+        ) from exc
     except ValueError as exc:
         if str(exc) != _NONFINITE_OPERAND:
             raise

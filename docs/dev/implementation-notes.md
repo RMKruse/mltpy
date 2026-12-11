@@ -44,7 +44,14 @@ conjugate-gradient products overflow, and the next triangular solve raises a
 bare `ValueError("array must not contain infs or NaNs")`. `_minimize` wraps
 every `scipy.optimize.minimize` call in `optimizer.py` and raises exactly that
 message as `LinAlgError`, chained, so the attempt is skipped like any other
-(#282). Every other `ValueError` propagates. Every candidate is rescored using
+(#282). It does the same with an `InfeasibleParameterError`, which only the
+exact-Hessian callback can raise there: trust-constr keeps the constraints only
+through its slacks, so an iterate can break monotonicity, where the objective
+returns its finite penalty but no Hessian exists (#284, shift and interaction
+paths). Rerunning such an attempt on BFGS instead was measured on the 130 calls
+(30 profile, 100 `fit()`) that raised the error in a replay. Every verified fit
+was the same, 2 more of 464 profile sides were found, and the calls took 1.5
+times as long, so it was not adopted. Every other `ValueError` propagates. Every candidate is rescored using
 original NLL and the independent gate in full model coordinates, including restored pins.
 Candidates with nonfinite original NLL or a failed final feasibility check are
 excluded. `_candidate_rank` orders verified candidates first, then finite,
@@ -454,7 +461,8 @@ curvature in `h`, and that route landed at a clearly worse `F`
 
 On both paths an attempt starting at an undefined NLL also retains BFGS and its
 original barrier options, so the finite objective penalty can recover from, for
-example, a fixed parameter making the initial derivative zero.
+example, a fixed parameter making the initial derivative zero. Where only a
+later iterate is undefined, the attempt fails and the next one runs (#284).
 
 When observation-wise exponential support rows are present, trust-constr uses
 CSR Jacobians for every constraint block and pins
@@ -715,9 +723,10 @@ The profile fails when:
   candidate, `_optimize` raises `RuntimeError("… no finite, feasible candidate
   …")` (#217). `_profile_loglik_at` turns any `RuntimeError` from the
   optimiser into the inner-fit failure for `(j, v)`, chained from it, with its
-  message in the diagnostic (#230). An overflow inside SciPy fails only its
-  attempt, so the refit's retries still run, and it is an inner-fit failure
-  only if none survives (#282). `ValueError`, `TypeError` (pin conflicts,
+  message in the diagnostic (#230). An overflow inside SciPy, or an exact
+  Hessian undefined at an iterate, fails only its attempt, so the refit's
+  retries still run, and it is an inner-fit failure only if none survives
+  (#282, #284). `ValueError`, `TypeError` (pin conflicts,
   bad input) and `NotImplementedError` (pins on an `InteractionBasis`)
   propagate unchanged;
 - the refit at `θ̂_j` falls more than `_PROFILE_BETTER_TOL` per unit of total

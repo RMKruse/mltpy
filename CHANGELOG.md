@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **An undefined Hessian at a trust-constr iterate no longer aborts a fit or a
+  profile interval.** With `solver="trust-constr"`, `confint(type="profile")`
+  could raise a bare `InfeasibleParameterError: hessian() produced non-finite
+  entries`, and with `parm=None` it lost every interval. An iterate may break
+  the monotonicity constraints, and the likelihood has no Hessian there.
+  `fit()` could raise it too, on interaction models in particular, for example
+  with one large outlier, a scale term and `search_budget=4`. It now counts as
+  a failed attempt, so the other starts and the failure retries run. Only if no
+  attempt survives does `fit()` raise `RuntimeError`, and the interval side is
+  an inner-fit failure (`nan` with a `ConvergenceWarning`, or `RuntimeError`
+  for an explicit `parm`). Argument errors still raise `ValueError`, and fits
+  and intervals that completed before do not change. (#284)
+
 - **Interval log-probabilities are right on extreme extreme-value intervals.**
   With `base_distribution="min_extreme_value"` or `"max_extreme_value"`, trial
   points beyond a log-probability of −1e6 are recomputed in 50-digit
