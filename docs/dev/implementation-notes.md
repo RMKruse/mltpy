@@ -688,6 +688,26 @@ Starting each refit from the nearest solved one as well was measured and
 rejected: on auglag it leaves 10 of 13 short sides (ADR 0019, amendment of
 2026-12-11; `research/profile-continuation/`).
 
+**Failed bracket points (ADR 0019, Decisions 5–9, #286).** Where the SE is
+large against the profile, the refit at `θ̂_j ± 3·se_j` fails although the
+endpoint exists. `_profile_root` then bisects between the failed point and
+the last one with `f ≤ 0`, at first `θ̂_j`. A later failure moves the outer
+point in, `f ≤ 0` moves the inner point out, and `f > 0` hands over to brentq.
+Doublings and bisections share the 24 bracket points. The end of the feasible
+range follows the same rule (#262 had it there only). The first failure
+evaluates `f(θ̂_j)`, which must solve and pass the shortfall test, or the side
+fails with the bracket point's failure. The bracket that brentq gets lies
+inside every failed point, which is the evidence that the failures lay beyond
+the endpoint. Failures during brentq or the finer jump bracket are not
+retreated from. A retreat that uses up its points is an inner-fit failure
+that names the closest failed refit and keeps the optimiser's error as its
+cause. This is typical of a flat side of a truncated fit.
+
+A refit that cannot succeed is expensive on auglag, up to 350 s for one pin,
+because every failure retry runs its full budget, and a retreat can meet
+several. Flat sides take two to three times as long as when the first failure
+ended them. `max_restarts` bounds the retries.
+
 When the pin breaks a constraint row (θ_j pinned past a neighbour), that start
 is replaced by `_project_shift_start`, the projection exploration starts use:
 pins exact, θ_b sorted and clipped to the pin envelope. A start that satisfies
@@ -716,10 +736,12 @@ KKT threshold or pin-drift tolerance.
 
 The profile fails when:
 
-- the bracket does not bracket (`parm is None`: `ConvergenceWarning` and a
-  `±inf` endpoint);
-- a refit is unverified or has no usable candidate, an "inner-fit failure"
-  (`parm is None`: `ConvergenceWarning` and a `nan` endpoint). With no usable
+- the bracket does not bracket although no refit failed (`parm is None`:
+  `ConvergenceWarning` and a `±inf` endpoint);
+- a refit at `θ̂_j` or inside the root search is unverified or has no usable
+  candidate, or the retreat from a failed bracket point finds no `f > 0`, an
+  "inner-fit failure" (`parm is None`: `ConvergenceWarning` and a `nan`
+  endpoint). With no usable
   candidate, `_optimize` raises `RuntimeError("… no finite, feasible candidate
   …")` (#217). `_profile_loglik_at` turns any `RuntimeError` from the
   optimiser into the inner-fit failure for `(j, v)`, chained from it, with its

@@ -10,6 +10,7 @@ bracket point fails (ADR 0019, second amendment of 2026-12-11). Library code
 | `prototype.patch` | The retreat. It returns `±inf` when the retreat uses up its budget; the decision makes that an inner-fit failure. |
 | `condense.py` | One row per side, today and with the retreat. On truncated fits `f_ref` is the likelihood ratio minus its critical value at the endpoint, from the best of 12 auglag starts. |
 | `tabulate.py` | Totals. Output in `results/table.txt`. |
+| `replay.py` | The implementation (#286) against the recorded runs, side by side. Output in `results/replay.txt`. |
 
 Groups, each with auglag, SLSQP and trust-constr:
 

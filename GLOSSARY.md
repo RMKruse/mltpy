@@ -222,7 +222,8 @@ _Avoid_: Profile bound, parameter bounds
 A side of a profile interval that gets no endpoint because a pinned refit it
 rests on cannot be trusted: the refit fails, or a profile jump stands where the
 endpoint should be. It says the endpoint is unknown. It does not say that the
-interval is unbounded on that side.
+interval is unbounded on that side. A failed refit beyond a returned endpoint
+is none: the endpoint does not rest on it.
 _Avoid_: Infinite endpoint, open side
 
 **Profile jump**:

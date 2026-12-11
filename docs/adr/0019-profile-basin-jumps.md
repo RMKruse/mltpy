@@ -4,7 +4,7 @@
 
 **Status:** Accepted and implemented; amended 2026-12-11 (continuation rejected,
 limits re-measured) and again 2026-12-11 (the bracket search retreats from a
-failed point; implementation pending in
+failed point; implemented in
 [Profile search retreats from a failed bracket point](https://github.com/RMKruse/mltpy/issues/286))
 
 **Contract:** [Profile confint() raises a bare ValueError when a pinned refit lands in another basin](https://github.com/RMKruse/mltpy/issues/280). Decision 3 was taken with RMKruse on 2026-12-10, on the evidence of `research/profile-basin-jump/`
@@ -249,3 +249,29 @@ auglag. Flat sides take 2.3 to 2.8 times as long; the worst went from 3.4 s to
 48 s. A refit that cannot succeed is itself expensive on auglag, up to 350 s for
 one pin, because every failure retry runs its full budget. Today's code already
 pays for the first such refit. This is a known limit, not changed here.
+
+### Implementation record (2026-12-11, #286)
+
+Decisions 5–9 are in `_profile_root`. The retreat from the end of the feasible
+range is a case of the same rule. Choices the decisions left open:
+
+- The first failed bracket point evaluates `f(θ̂_j)`. If that refit fails or
+  falls short, the side fails with the bracket point's message, as before.
+- An exhausted retreat names the failed refit closest to `θ̂_j` and is chained
+  from its optimiser error, if it has one.
+
+The implementation was replayed on the 410 designs and three solvers against
+the recorded runs (`research/profile-bracket-retreat/replay.py`, output in
+`results/replay.txt`). All 17,580 sides are as expected:
+
+| Interval sides | count |
+|---|---|
+| Finite before; bit-identical | 15,387 |
+| Recovered; equal to the prototype | 1,468 |
+| Flat; `nan` | 165 |
+| `±inf` after a failed refit at the range end; now `nan` (Decision 8) | 9 |
+| `±inf` without a failed refit; unchanged | 130 |
+| `nan` before and not recovered; unchanged | 421 |
+
+The evidence above does not list the 9 range-end sides. They are three designs,
+all scaled exponential fits, on each solver.

@@ -27,6 +27,7 @@ from mltpy import (
 )
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.likelihood import InfeasibleParameterError
+from mltpy.model import _ProfileInnerFailure
 from mltpy.variables import CensoredData, CensoringType
 
 
@@ -131,21 +132,25 @@ def _break_hessian(
 # ---------------------------------------------------------------------------
 
 
-def test_witness_side_is_an_inner_fit_failure() -> None:
-    """No attempt verifies at the first lower bracket point, on any solver."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        with pytest.raises(RuntimeError, match="inner-fit failure for parameter 5"):
-            _witness("trust-constr").confint(type="profile", parm=[5])
-
-
-def test_witness_intervals_survive_the_lost_side() -> None:
-    """``parm=None`` keeps every other side, and they are right."""
+def test_witness_refit_is_an_inner_fit_failure() -> None:
+    """No attempt verifies at θ₅'s first lower bracket point, on any solver.
+    The refit fails as such, not with the Hessian's error."""
     model = _witness("trust-constr")
-    with pytest.warns(ConvergenceWarning, match=r"pinned refit at theta\[5\]"):
+    se = model._profile_seed_se()
+    assert model.theta_ is not None and se is not None
+    with pytest.raises(_ProfileInnerFailure, match=r"pinned refit at theta\[5\]"):
+        model._profile_loglik_at(5, float(model.theta_[5] - 3 * se[5]))
+
+
+def test_witness_intervals_are_complete() -> None:
+    """``parm=None`` keeps every side, and they are right. θ₂–θ₆'s lower sides
+    were ``nan`` until the search retreated from the failed refit (#286)."""
+    model = _witness("trust-constr")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        warnings.simplefilter("error", ConvergenceWarning)
         intervals = model.confint(type="profile")
-    assert np.isnan(intervals[5, 0])
-    assert np.isfinite(intervals[:, 1]).all()
+    assert np.isfinite(intervals).all()
     reference = _witness("auglag")
     assert reference.result_ is not None
     ll_hat = reference.result_.log_likelihood

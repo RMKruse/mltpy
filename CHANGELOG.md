@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Optimizer correctness
 
+- **The profile search retreats from a failed bracket point** (ADR 0019,
+  Decisions 5–9). The search starts at `θ̂_j ± 3·se_j`. Where the standard
+  error is large against the profile, as on interval-censored fits with an
+  extreme-value base, the pinned refit fails there, and `confint(type="profile")`
+  gave the side up although its endpoint exists. It now bisects between the
+  failed point and the last one below the critical value.
+  - **Sides that were `nan`, or raised for an explicit `parm`, are now mostly
+    finite**: 1,468 of 1,647 on 410 designs and three solvers. An endpoint is
+    returned only where every failed refit lies beyond it, and without a
+    warning.
+  - A retreat that finds no crossing is an inner-fit failure: `nan` with a
+    `ConvergenceWarning`, or `RuntimeError` for an explicit `parm`. This is
+    typical of truncated fits whose likelihood ratio levels off below the
+    critical value. After a failed refit at the end of the feasible range such
+    a side **was `±inf` and is now `nan`** (9 sides on the same designs). `±inf` remains for a search in
+    which no refit failed.
+  - Every endpoint that was finite is bit-identical. A failure at `θ̂_j` or
+    inside the root search, a jump, and "better solution found" behave as
+    before.
+  - Calls with failed bracket points take longer: refit time rises by 39 %
+    and 17 % on the two groups of designs with auglag, and two to three times
+    on a flat side. A refit that cannot succeed is expensive on auglag, up to
+    350 s for one pin, because every failure retry runs its full budget.
+    `max_restarts` bounds the retries. (#286)
+
 - **An undefined Hessian at a trust-constr iterate no longer aborts a fit or a
   profile interval.** With `solver="trust-constr"`, `confint(type="profile")`
   could raise a bare `InfeasibleParameterError: hessian() produced non-finite

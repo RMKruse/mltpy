@@ -187,6 +187,14 @@ __init__.py     sole public surface
   it, on a bracket about 1e-9 wide. Smaller jumps and jumps before the root
   stay silent (documented). A refit starts only from θ̂ with entry j pinned;
   continuation from solved refits was measured and rejected (ADR 0019).
+- **Profile bracket search** (ADR 0019, Decisions 5–9): a failed bracket
+  point, whatever the inner-fit failure, makes the search bisect between it
+  and the last point with `f ≤ 0`, at first θ̂_j, whose refit must succeed.
+  Doublings and bisections share 24 points. So no failed refit lies between
+  θ̂_j and a returned endpoint, and a successful retreat does not warn. A
+  retreat that finds no `f > 0` is an inner-fit failure; `±inf` means that
+  no refit failed. A failure inside the root search and "better solution
+  found" are never retreated from.
 - **Exponential base:** the support rule is `h(lower|x_i) ≥ −offset_i`
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is
@@ -251,7 +259,7 @@ __init__.py     sole public surface
   when the likelihood ratio at `c` is below χ²₁. θ̂_j past an end by at most
   `1e-8·max(1, |c|)` starts the search from it, a zero SE on an end seeds
   the far side with `1e-4·max(1, |θ̂_j|)`, and a failed refit at an end makes
-  the search bisect inward; `wald_test()` refuses a row on
+  the search bisect inward, as at any bracket point (ADR 0019); `wald_test()` refuses a row on
   fixed coefficients only; `n_free_params_`, AIC and BIC exclude them. A
   constraint row whose non-zeros all fall on fixed coefficients is checked
   at their values (`ConstantRowError`, a `ValueError`, before solver setup)

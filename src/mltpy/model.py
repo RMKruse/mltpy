@@ -285,10 +285,13 @@ class _ProfileInnerFailure(Exception):
     violation there). Missing or inconclusive certificates count as failures.
     So does a refit whose optimiser raises :class:`RuntimeError` because no
     attempt is usable; the failure is then chained from that error.  The root
-    search raises it too, for a refit at ``θ̂_j`` that leaves the fitted basin
-    and for a root where the profile jumps (ADR 0019).
+    search raises it too, for a refit at ``θ̂_j`` that leaves the fitted basin,
+    for a root where the profile jumps, and for a retreat from a failed
+    bracket point that finds no sign change (ADR 0019).
 
-    Caught in :meth:`_profile_root` and translated to the user-facing
+    Caught in :meth:`_profile_root`.  At a bracket point it makes the search
+    retreat toward ``θ̂_j`` (ADR 0019, Decision 5).  Where the side cannot be
+    completed it is translated to the user-facing
     behaviour documented on :meth:`confint` (``ConvergenceWarning`` +
     ``NaN`` endpoint under ``parm=None``, or ``RuntimeError`` under explicit
     ``parm=[j]``).  Never reaches end users.
@@ -3153,11 +3156,21 @@ class ConditionalTransformationModel:
           A missing or inconclusive certificate is a failure.
 
           Two failure modes can occur per parameter: (i) the adaptive
-          bracket fails to span a sign change, or (ii) a pinned refit is
-          unverified or has no usable candidate (an "inner-fit failure",
+          bracket fails to span a sign change although every refit
+          succeeds, or (ii) an "inner-fit failure": the endpoint rests on a
+          pinned refit that is unverified or has no usable candidate,
           including a pin the refit could not honour and a refit whose
           optimiser raises :class:`RuntimeError` because no attempt is
-          finite and feasible).  Two more are inner-fit failures on a
+          finite and feasible.  A refit that fails at a *bracket* point,
+          often because :math:`3\\,s_j` is far beyond the endpoint, does not
+          end the search: it bisects between that point and the last one
+          below the critical value (ADR 0019, Decisions 5–9), so an endpoint
+          is returned, without a warning, only where every failed refit lies
+          beyond it.  The side is an inner-fit failure if the refit at
+          :math:`\\hat\\theta_j` fails, if one fails between two bracket
+          ends, or if the retreat finds no point above the critical value
+          within the bracket budget, as on a flat side of a truncated fit.
+          Two more are inner-fit failures on a
           likelihood with several local maxima, such as a truncated fit's
           (ADR 0019): the refit at :math:`\\hat\\theta_j` falls short of
           :math:`\\hat\\ell` by more than :math:`10^{-4}` nats per unit of
@@ -3175,7 +3188,10 @@ class ConditionalTransformationModel:
           explicit sequence the same failures raise :class:`RuntimeError`
           naming the parameter and side, so you can debug the request; a
           refit with no usable candidate is chained from the optimiser's
-          error (``__cause__``).
+          error (``__cause__``).  A refit that cannot succeed is expensive,
+          because every failure retry runs its full budget: one pin has taken
+          up to 350 s with ``solver="auglag"``, and a retreat can meet
+          several.  ``OptimizerConfig(max_restarts=...)`` bounds the retries.
 
           A verified refit whose log-likelihood exceeds :math:`\\hat\\ell`
           by more than :math:`10^{-4}` nats per unit of total weight means
@@ -3243,9 +3259,8 @@ class ConditionalTransformationModel:
         |\\hat\\theta_j|)`.  If the refit at an end fails, as where the pins
         force every coefficient onto a point with no finite likelihood, the
         end is not an endpoint and the search bisects inward for the sign
-        change.  The nonlinear scaled support rows contribute no end.  R
-        gives no reference: ``tram``'s ``profile.tram`` profiles only
-        ``coef(tram)``.
+        change, as from any failed bracket point.  R gives no reference:
+        ``tram``'s ``profile.tram`` profiles only ``coef(tram)``.
 
         Parameters
         ----------
@@ -3312,7 +3327,9 @@ class ConditionalTransformationModel:
         -----
         The profile bracket starts at :math:`\\hat\\theta_j \\pm 3\\,s_j`, with
         :math:`s_j` the standard error from ``vcov(regularize="active")``,
-        and doubles the multiplier.  Where :meth:`vcov` refuses its matrix
+        and doubles the multiplier until the likelihood ratio passes its
+        critical value or a refit fails; after a failure it bisects toward
+        :math:`\\hat\\theta_j`, 24 points in all.  Where :meth:`vcov` refuses its matrix
         for a negative diagonal entry, or returns R's ridge
         :math:`(H + \\lambda I)^{-1}`, the profile interval is still
         computed: it is the likelihood-ratio set and needs no positive
@@ -3678,7 +3695,9 @@ class ConditionalTransformationModel:
 
         by :func:`scipy.optimize.brentq`.  The bracket is grown adaptively:
         starting at ``θ̂_j ± 3·se_j``, the multiplier doubles up to 24
-        times until ``f`` changes sign.  ``se_j`` is
+        times until ``f`` changes sign.  Where a bracket refit fails, the
+        remaining steps bisect back toward ``θ̂_j`` (ADR 0019, Decisions
+        5–9).  ``se_j`` is
         :meth:`_profile_seed_se`'s, or ``1e-4·max(1, |θ̂_j|)`` where
         :meth:`vcov` is refused or ridged (ADR 0014, Decision 12).  Failure
         to bracket within the widest multiplier raises :class:`RuntimeError` naming the
@@ -3831,19 +3850,26 @@ class ConditionalTransformationModel:
         end of the parameter space on this side (:meth:`_profile_bounds`),
         or ``None``.  A bracket endpoint past it is moved onto it; if
         ``f(bound) ≤ 0`` there, ``bound`` is returned, since the
-        likelihood-ratio set ends at the parameter space.  If the refit at
-        ``bound`` fails, as where the pins force every coefficient onto a
-        point with no finite likelihood, ``bound`` is not an endpoint: the
-        remaining steps bisect between the last point with ``f ≤ 0`` and
-        ``bound`` until ``f > 0``, and ``brentq`` runs on that bracket; a
-        failure at a bisection point is an inner-fit failure.  When
-        ``anchor`` already lies on ``bound`` (or past it by rounding),
-        ``bound`` is returned without evaluating ``f``.  None of these
-        warns.  ``f(anchor) > anchor_max`` means the refit at ``θ̂_j`` left
-        its basin; that, and a root where ``f`` jumps
-        (:meth:`_check_profile_crossing`), is an inner-fit failure
-        (ADR 0019).  If no sign change is observed within the bracket budget the
-        behaviour splits on ``strict``:
+        likelihood-ratio set ends at the parameter space.  When ``anchor``
+        already lies on ``bound`` (or past it by rounding), ``bound`` is
+        returned without evaluating ``f``.
+
+        If the refit at a bracket point fails, at ``bound`` or short of it,
+        the remaining steps bisect between the failed point and the last one
+        with ``f ≤ 0``, at first ``anchor``: a further failure moves the
+        outer point in, ``f ≤ 0`` moves the inner point out, and ``f > 0``
+        ends the search (ADR 0019, Decisions 5–9).  ``brentq`` then runs
+        between ``anchor`` and that point, so every failed point lies beyond
+        the root.  The retreat needs a valid refit at ``anchor``; without one
+        the side fails with the bracket point's failure.  A retreat that uses
+        up the bracket budget is an inner-fit failure naming its last failed
+        refit, for either ``strict``.  None of the successful cases warns.
+
+        ``f(anchor) > anchor_max`` means the refit at ``θ̂_j`` left its
+        basin; that, a refit that fails during ``brentq``, and a root where
+        ``f`` jumps (:meth:`_check_profile_crossing`) are inner-fit failures
+        (ADR 0019).  If no refit fails and no sign change is observed within
+        the bracket budget, the behaviour splits on ``strict``:
 
         * ``strict=True`` (caller passed ``parm=[j]``) — raise
           :class:`RuntimeError` with the largest ``|f|`` observed and the
@@ -3862,6 +3888,20 @@ class ConditionalTransformationModel:
                 known[v] = f(v)
             return known[v]
 
+        def check_anchor() -> None:
+            f_anchor = f_known(anchor)
+            if f_anchor > anchor_max:
+                raise _ProfileInnerFailure(
+                    j=j,
+                    diagnostic=(
+                        f"the verified refit at the fitted value "
+                        f"theta[{j}]={anchor:.6g} does not reach the fitted "
+                        f"log-likelihood (likelihood-ratio excess {f_anchor:.6g} "
+                        f"over the critical value, expected at most "
+                        f"{anchor_max:.6g}): it left the fitted basin"
+                    ),
+                )
+
         sign = -1.0 if side == "lower" else 1.0
         if bound is not None and sign * (bound - anchor) <= 0.0:
             # ADR 0010 Decision 6: θ̂_j sits on its fixed neighbour, so the
@@ -3870,14 +3910,15 @@ class ConditionalTransformationModel:
         best_abs_f = -np.inf
         endpoint = anchor
         widest_mult = 0.0
-        # The last bracket point with f ≤ 0, and whether the refit at the
-        # bound failed, so the search bisects between that point and it.
+        # ADR 0019 Decision 5: the last bracket point with f ≤ 0, and the last
+        # one whose refit failed, with its failure. Once a refit has failed,
+        # the search bisects between the two.
         inner = anchor
-        retreating = False
+        failed: tuple[float, _ProfileInnerFailure] | None = None
         for k in range(1, self._PROFILE_BRACKET_MAX_DOUBLINGS + 1):
             at_bound = False
-            if retreating and bound is not None:
-                endpoint = 0.5 * (inner + float(bound))
+            if failed is not None:
+                endpoint = 0.5 * (inner + failed[0])
             else:
                 mult = self._PROFILE_BRACKET_INIT * (2.0 ** (k - 1))
                 widest_mult = mult
@@ -3887,14 +3928,16 @@ class ConditionalTransformationModel:
             try:
                 f_end = f_known(endpoint)
             except _ProfileInnerFailure as exc:
-                if at_bound:
-                    # #262: the refit at the end failed, as where it forces
-                    # every coefficient onto a point with no finite
-                    # likelihood. The end is not an endpoint; the search
-                    # bisects inward for a sign change instead.
-                    retreating = True
-                    continue
-                return self._handle_inner_failure(exc, side=side, strict=strict)
+                if failed is None:
+                    # Decision 6: without a valid refit at θ̂_j there is
+                    # nothing to retreat to, and the side fails with this
+                    # point's failure.
+                    try:
+                        check_anchor()
+                    except _ProfileInnerFailure:
+                        return self._handle_inner_failure(exc, side=side, strict=strict)
+                failed = endpoint, exc
+                continue
             if abs(f_end) > best_abs_f:
                 best_abs_f = abs(f_end)
             if f_end > 0.0:
@@ -3905,6 +3948,21 @@ class ConditionalTransformationModel:
                 return endpoint
             inner = endpoint
         else:
+            if failed is not None:
+                # Decision 8: ±inf would hide the failed refits.
+                last = failed[1]
+                exhausted = _ProfileInnerFailure(
+                    j=j,
+                    diagnostic=(
+                        f"a bracket refit failed, and no point closer to "
+                        f"theta[{j}]={anchor:.6g} reached the likelihood-ratio "
+                        f"critical value within "
+                        f"{self._PROFILE_BRACKET_MAX_DOUBLINGS} bracket steps; "
+                        f"the closest failure: {last.diagnostic}"
+                    ),
+                )
+                exhausted.__cause__ = last.__cause__
+                return self._handle_inner_failure(exhausted, side=side, strict=strict)
             msg = (
                 f"Profile-CI bracket search for parameter {j} on the "
                 f"{side} side did not change sign after "
@@ -3922,18 +3980,7 @@ class ConditionalTransformationModel:
             return -np.inf if side == "lower" else np.inf
         lo, hi = (endpoint, anchor) if side == "lower" else (anchor, endpoint)
         try:
-            f_anchor = f_known(anchor)
-            if f_anchor > anchor_max:
-                raise _ProfileInnerFailure(
-                    j=j,
-                    diagnostic=(
-                        f"the verified refit at the fitted value "
-                        f"theta[{j}]={anchor:.6g} does not reach the fitted "
-                        f"log-likelihood (likelihood-ratio excess {f_anchor:.6g} "
-                        f"over the critical value, expected at most "
-                        f"{anchor_max:.6g}): it left the fitted basin"
-                    ),
-                )
+            check_anchor()
             root = float(brentq(f_known, lo, hi, xtol=self._PROFILE_BRENTQ_XTOL))
             self._check_profile_crossing(f_known, known, root, anchor=anchor, j=j)
             return root
