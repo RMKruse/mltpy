@@ -2,7 +2,8 @@
 
 Counts every distinct array the caller-weight design and its solver-weight
 ``reweighted`` copy hold (shared arrays once), excluding the caller's own
-``y``, ``X``, ``weights``, ``offset`` and ``scaling``.
+``y``, ``X``, ``weights``, ``offset`` and ``scaling`` and the whole weight
+vectors the truncation rows refer to (the fit holds both anyway).
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ def _arrays(obj: Any, seen: dict[int, int]) -> None:
                 obj, likelihood._CensoredDesign
             ):
                 continue
+            if f.name == "weights" and isinstance(obj, likelihood._TruncRows):
+                continue  # the whole weight vector, which the fit holds anyway
             _arrays(getattr(obj, f.name), seen)
 
 

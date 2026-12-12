@@ -1324,8 +1324,9 @@ Intentional differences from R are listed in
   - The public likelihood, score and Hessian functions behave as before.
   - Numerical output is identical, checked bit for bit on a 77-case corpus.
   - Fits are 24–32% faster on 2,000–5,000-row right-censored, interval and
-    truncated workloads, and their peak memory does not change.
-  - Costs: a fit keeps about 50–90 bytes per row while it runs.
+    truncated workloads. Peak memory does not change, except for a 3% rise
+    on the truncated workload.
+  - Costs: a fit keeps about 50–100 bytes per row while it runs.
   (#220)
 
 ## [0.4.0] — 2026-05-25

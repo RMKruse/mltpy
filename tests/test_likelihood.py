@@ -2,22 +2,36 @@
 
 from __future__ import annotations
 
+import gc
 import warnings
+from collections.abc import Callable, Iterator
+from typing import Any  # heterogeneous case records
 
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from numpy.testing import assert_array_equal
+from numpy.typing import NDArray
 from scipy.optimize import check_grad
 
+from mltpy import likelihood
 from mltpy.basis import BernsteinBasis
 from mltpy.likelihood import (
     _VALID_BASE_DISTRIBUTIONS,
+    _CensoredDesign,
     _get_dist,
+    _Groups,
+    _hessian_from_dist,
     _log_diff_ndtr,
+    _log_likelihood_from_dist,
+    _negative_log_likelihood_from_dist,
+    _Point,
     log_likelihood,
     negative_log_likelihood,
 )
+from mltpy.optimizer import OptimizerConfig, _solver_weights, optimize
+from mltpy.tram import Coxph
 from mltpy.variables import CensoredData, CensoringType
 
 # ---------------------------------------------------------------------------
@@ -757,33 +771,39 @@ class TestLogLikelihoodTruncation:
         from mltpy.likelihood import (
             _LOG_FLOAT_MAX,
             _NORM_OPS,
+            _Bounds,
+            _Point,
+            _Rows,
             _truncation_weights,
             _TruncContext,
+            _TruncRows,
         )
 
         p_dim = 2
         h = np.array([0.0])
         B = np.ones((1, p_dim))
         empty_mask = np.array([False])
-        ctx = _TruncContext(
+        no_rows = _Rows(np.zeros(0, dtype=np.intp), None, None, None, None)
+        rows = _TruncRows(
             n=1,
             both=np.array([True]),
             only_hi=empty_mask,
             only_lo=empty_mask,
+            window=_Bounds(h, h, _Rows(np.array([0]), None, None, None, None)),
+            upper_only=_Point(np.zeros(0), no_rows),
+            lower_only=_Point(np.zeros(0), no_rows),
+            weights=None,
+        )
+        ctx = _TruncContext(
+            rows=rows,
             B_lo_b=B,
             B_hi_b=B,
             h_lo_b=h,
             h_hi_b=h,
-            X_b=None,
             B_hi_o=np.zeros((0, p_dim)),
             h_hi_o=np.zeros(0),
-            X_only_hi=None,
             B_lo_o=np.zeros((0, p_dim)),
             h_lo_o=np.zeros(0),
-            X_only_lo=None,
-            w_both=None,
-            w_only_hi=None,
-            w_only_lo=None,
         )
         w_lo_b, w_hi_b, _, _ = _truncation_weights(ctx, _NORM_OPS)
 
@@ -1616,3 +1636,431 @@ class TestPpfLogP:
                 canonical.ppf_log_p(np.array([-2.0, -0.1])),
                 rtol=0,
             )
+
+
+# ---------------------------------------------------------------------------
+# Censored design (#220)
+#
+# A shift fit prepares its censoring-group masks and row slices once, in a
+# _CensoredDesign, and its closures pass it to the likelihood, gradient and
+# Hessian dispatchers. The results must be identical (assert_array_equal, not
+# allclose) to evaluating without it, and the design must not outlive the fit.
+# ---------------------------------------------------------------------------
+
+DESIGN_N = 60
+DESIGN_KINDS = [
+    "exact_array",
+    "exact_cd",
+    "right",
+    "left",
+    "interval",
+    "interval_only",
+    "left_truncated",
+    "right_truncated",
+    "two_sided_truncated",
+]
+DESIGN_DISTS = ["normal", "logistic", "min_extreme_value", "exponential", "laplace"]
+
+
+def _design_response(kind: str, rng: np.random.Generator) -> tuple[Any, CensoringType]:
+    y = np.sort(rng.uniform(0.1, 0.9, DESIGN_N))
+    flag = rng.uniform(size=DESIGN_N) < 0.3
+    if kind == "exact_array":
+        return y, CensoringType.NONE
+    if kind == "exact_cd":
+        return CensoredData.from_exact(y), CensoringType.NONE
+    if kind == "right":
+        return CensoredData.right_censored(y, flag), CensoringType.RIGHT
+    if kind == "left":
+        return CensoredData.left_censored(y, flag), CensoringType.LEFT
+    if kind in ("interval", "two_sided_truncated"):
+        pick = rng.choice(4, size=DESIGN_N)
+        exact = np.where(pick == 0, y, np.nan)
+        lower = np.where(pick == 2, -np.inf, np.where(pick == 3, y - 0.05, y))
+        upper = np.where(pick == 1, np.inf, np.where(pick == 3, y + 0.05, y))
+        if kind == "interval":
+            return CensoredData(exact, lower, upper), CensoringType.INTERVAL
+        tl = np.where(np.isfinite(lower), lower - 0.04, -np.inf)
+        tu = np.where(np.isfinite(upper), upper + 0.04, np.inf)
+        tl[rng.uniform(size=DESIGN_N) < 0.3] = -np.inf
+        tu[rng.uniform(size=DESIGN_N) < 0.3] = np.inf
+        return CensoredData(exact, lower, upper, tl, tu), CensoringType.INTERVAL
+    if kind == "interval_only":
+        return CensoredData.interval_censored(y - 0.05, y + 0.05), (
+            CensoringType.INTERVAL
+        )
+    if kind == "left_truncated":
+        tl = np.where(rng.uniform(size=DESIGN_N) < 0.3, -np.inf, y - 0.08)
+        return CensoredData.left_truncated(y, tl, flag), CensoringType.RIGHT
+    if kind == "right_truncated":
+        cd = CensoredData.left_censored(y, flag)
+        tu = np.where(rng.uniform(size=DESIGN_N) < 0.3, np.inf, y + 0.08)
+        return CensoredData(cd.exact, cd.lower, cd.upper, trunc_upper=tu), (
+            CensoringType.LEFT
+        )
+    raise AssertionError(kind)
+
+
+def _design_case(
+    kind: str, *, zero_weights: bool, offset: bool, scaling: bool, seed: int = 3
+) -> dict[str, Any]:
+    rng = np.random.default_rng(seed)
+    y, censoring = _design_response(kind, rng)
+    X = rng.normal(size=(DESIGN_N, 2))
+    weights: NDArray[np.float64] | None = None
+    if zero_weights:
+        weights = rng.uniform(0.5, 2.0, DESIGN_N)
+        weights[rng.choice(DESIGN_N, size=DESIGN_N // 6, replace=False)] = 0.0
+    q_s = 1 if scaling else 0
+    theta = np.r_[np.linspace(0.2, 2.2, 6), 0.3, -0.2, [0.25] * q_s]
+    return {
+        "theta": theta,
+        "basis": BernsteinBasis(5, (0.0, 1.0)),
+        "y": y,
+        "X": X,
+        "censoring": censoring,
+        "weights": weights,
+        "offset": rng.normal(scale=0.1, size=DESIGN_N) if offset else None,
+        "scaling": X[:, :1].copy() if scaling else None,
+    }
+
+
+def _design_variant_iter() -> Iterator[Any]:
+    for kind in DESIGN_KINDS:
+        truncated = "truncated" in kind
+        for zero_weights in (False, True):
+            for offset in (False, True):
+                # Scaling is not supported with truncation.
+                for scaling in (False,) if truncated else (False, True):
+                    yield pytest.param(
+                        kind,
+                        zero_weights,
+                        offset,
+                        scaling,
+                        id=f"{kind}-w{zero_weights:d}-o{offset:d}-s{scaling:d}",
+                    )
+
+
+def _design_variants() -> list[Any]:
+    return list(_design_variant_iter())
+
+
+def _design_outcome(fn: Callable[[], Any]) -> Any:
+    """``fn()``, or the type and message of the error it raises."""
+    try:
+        return fn()
+    except (ValueError, RuntimeError) as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
+def _design_evaluate(
+    case: dict[str, Any], dist: str, design: _CensoredDesign | None
+) -> list[Any]:
+    """NLL and gradient, value-only NLL and ℓ, and the Hessian (or errors)."""
+    ops = _get_dist(dist)
+    args = (case["theta"], case["basis"], case["y"], case["X"], case["censoring"])
+    kw = {k: case[k] for k in ("weights", "offset", "scaling")}
+    return [
+        _design_outcome(
+            lambda: _negative_log_likelihood_from_dist(
+                *args, True, ops, **kw, design=design
+            )
+        ),
+        _design_outcome(
+            lambda: _negative_log_likelihood_from_dist(
+                *args, False, ops, **kw, design=design
+            )
+        ),
+        _design_outcome(
+            lambda: _log_likelihood_from_dist(*args, ops, **kw, design=design)
+        ),
+        _design_outcome(lambda: _hessian_from_dist(*args, ops, **kw, design=design)),
+    ]
+
+
+def _assert_design_identical(got: list[Any], expected: list[Any]) -> None:
+    for g, e in zip(got, expected, strict=True):
+        if isinstance(e, tuple):
+            assert isinstance(g, tuple)
+            for gi, ei in zip(g, e, strict=True):
+                assert_array_equal(gi, ei)
+        else:
+            assert_array_equal(g, e)
+
+
+def _design_x_slices(design: _CensoredDesign) -> list[Any]:
+    """The ``X`` slice of every group the design prepared, in a fixed order."""
+    rows = design.rows
+    if isinstance(rows, _Point):
+        groups: list[Any] = [rows]
+    else:
+        groups = [rows.exact, rows.censored]
+        if rows.interval is not None:
+            groups += [rows.interval.both, rows.interval.only_hi, rows.interval.only_lo]
+    if design.truncation is not None:
+        t = design.truncation
+        groups += [t.window, t.upper_only, t.lower_only]
+    return [g.rows.X for g in groups if g is not None]
+
+
+def _build_design(case: dict[str, Any]) -> _CensoredDesign:
+    return _CensoredDesign.build(
+        case["y"],
+        case["censoring"],
+        case["X"],
+        case["weights"],
+        case["offset"],
+        case["scaling"],
+    )
+
+
+@pytest.mark.parametrize("dist", DESIGN_DISTS)
+@pytest.mark.parametrize(
+    ("kind", "zero_weights", "offset", "scaling"), _design_variants()
+)
+def test_design_reproduces_the_unprepared_evaluation(
+    kind: str, zero_weights: bool, offset: bool, scaling: bool, dist: str
+) -> None:
+    case = _design_case(kind, zero_weights=zero_weights, offset=offset, scaling=scaling)
+    expected = _design_evaluate(case, dist, None)
+    _assert_design_identical(
+        _design_evaluate(case, dist, _build_design(case)), expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "zero_weights", "offset", "scaling"), _design_variants()
+)
+def test_reweighted_design_reproduces_the_solver_weights(
+    kind: str, zero_weights: bool, offset: bool, scaling: bool
+) -> None:
+    """The unit-sum solver weights share the caller's masks and slices."""
+    case = _design_case(kind, zero_weights=zero_weights, offset=offset, scaling=scaling)
+    design = _build_design(case)
+    n = case["X"].shape[0]
+    obj_weights, _ = _solver_weights(case["weights"], n)
+    obj_case = {**case, "weights": obj_weights}
+    reweighted = design.reweighted(obj_weights)
+    shared = zip(_design_x_slices(reweighted), _design_x_slices(design), strict=True)
+    assert all(a is b for a, b in shared)
+    _assert_design_identical(
+        _design_evaluate(obj_case, "normal", reweighted),
+        _design_evaluate(obj_case, "normal", None),
+    )
+
+
+def test_reweighting_to_other_positive_rows_builds_afresh() -> None:
+    case = _design_case("right", zero_weights=True, offset=True, scaling=False)
+    design = _build_design(case)
+    other = np.ones(DESIGN_N)
+    reweighted = design.reweighted(other)
+    rebuilt = zip(_design_x_slices(reweighted), _design_x_slices(design), strict=True)
+    assert all(a is not b for a, b in rebuilt)
+    expected = _design_evaluate({**case, "weights": other}, "logistic", None)
+    _assert_design_identical(
+        _design_evaluate({**case, "weights": other}, "logistic", reweighted), expected
+    )
+
+
+@pytest.mark.parametrize("field", ["weights", "offset", "X", "y"])
+def test_design_refuses_inputs_it_was_not_built_from(field: str) -> None:
+    case = _design_case("left_truncated", zero_weights=True, offset=True, scaling=False)
+    design = _build_design(case)
+    other = dict(case)
+    value = case[field]
+    other[field] = (
+        CensoredData(value.exact, value.lower, value.upper, value.trunc_lower)
+        if field == "y"
+        else value.copy()
+    )
+    ops = _get_dist("normal")
+    expected = f"{field}: expected the object this _CensoredDesign was built from"
+    with pytest.raises(ValueError, match=expected):
+        _negative_log_likelihood_from_dist(
+            other["theta"],
+            other["basis"],
+            other["y"],
+            other["X"],
+            other["censoring"],
+            True,
+            ops,
+            weights=other["weights"],
+            offset=other["offset"],
+            design=design,
+        )
+
+
+def test_design_of_one_observation() -> None:
+    case = _design_case("right", zero_weights=False, offset=True, scaling=True)
+    one = {
+        **case,
+        "y": CensoredData.right_censored(np.array([0.4]), np.array([True])),
+        "X": case["X"][:1],
+        "offset": case["offset"][:1],
+        "scaling": case["scaling"][:1],
+    }
+    _assert_design_identical(
+        _design_evaluate(one, "normal", _build_design(one)),
+        _design_evaluate(one, "normal", None),
+    )
+
+
+def test_design_raises_as_the_unprepared_evaluation_does() -> None:
+    """An infeasible θ raises the same error with a design as without one."""
+    case = _design_case("interval", zero_weights=True, offset=False, scaling=False)
+    case["theta"] = case["theta"].copy()
+    case["theta"][2] = -5.0  # breaks monotonicity: h' < 0 on exact rows
+    expected = _design_evaluate(case, "normal", None)
+    assert isinstance(expected[0], str)
+    _assert_design_identical(
+        _design_evaluate(case, "normal", _build_design(case)), expected
+    )
+
+
+# ---------------------------------------------------------------------------
+# Fits: one preparation per fit, released when it returns
+# ---------------------------------------------------------------------------
+
+
+def _counting_calls(
+    monkeypatch: pytest.MonkeyPatch, owner: Any, name: str
+) -> Callable[[], int]:
+    calls = [0]
+    original = getattr(owner, name)
+
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        calls[0] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, wrapped)
+    return lambda: calls[0]
+
+
+DESIGN_FITS = [
+    pytest.param("right", "min_extreme_value", "auglag", id="right-auglag"),
+    pytest.param("interval", "logistic", "trust-constr", id="interval-trust-constr"),
+    pytest.param("left", "normal", "slsqp", id="left-slsqp"),
+    pytest.param("left_truncated", "normal", "auglag", id="truncated-auglag-K5"),
+    pytest.param("exact_cd", "laplace", "auglag", id="laplace-kink-auglag"),
+    pytest.param("exact_array", "laplace", "trust-constr", id="laplace-trust-constr"),
+]
+
+
+@pytest.mark.parametrize(("kind", "dist", "solver"), DESIGN_FITS)
+def test_a_fit_slices_its_rows_once(
+    monkeypatch: pytest.MonkeyPatch, kind: str, dist: str, solver: str
+) -> None:
+    case = _design_case(kind, zero_weights=True, offset=True, scaling=False)
+    slices = _counting_calls(monkeypatch, likelihood, "_slice_optional")
+    _build_design(case)
+    per_build = slices()
+    builds = _counting_calls(monkeypatch, _CensoredDesign, "build")
+    trunc_builds = _counting_calls(monkeypatch, likelihood._TruncRows, "build")
+    before = slices()
+    optimize(
+        case["basis"],
+        case["y"],
+        case["X"],
+        case["censoring"],
+        OptimizerConfig(solver=solver, random_state=0),
+        dist,
+        weights=case["weights"],
+        offset=case["offset"],
+    )
+    assert builds() == 1
+    assert slices() - before == per_build
+    assert trunc_builds() == int(kind == "left_truncated")
+
+
+def _live_designs() -> list[object]:
+    gc.collect()
+    return [o for o in gc.get_objects() if isinstance(o, _CensoredDesign)]
+
+
+def test_nothing_holds_the_design_after_a_fit() -> None:
+    case = _design_case("right", zero_weights=True, offset=True, scaling=False)
+    assert _live_designs() == []
+    result = optimize(
+        case["basis"],
+        case["y"],
+        case["X"],
+        case["censoring"],
+        OptimizerConfig(random_state=0),
+        "min_extreme_value",
+        weights=case["weights"],
+        offset=case["offset"],
+    )
+    assert _live_designs() == []
+    assert not any(isinstance(v, _CensoredDesign) for v in vars(result).values())
+
+
+def test_nothing_holds_the_design_after_a_model_fit() -> None:
+    rng = np.random.default_rng(5)
+    t = rng.exponential(size=80) + 0.1
+    X = rng.normal(size=(80, 2))
+    y = CensoredData.right_censored(t, rng.uniform(size=80) < 0.3)
+    model = Coxph(order=4, support=(0.0, float(t.max()) + 0.1)).fit(y, X)
+    assert _live_designs() == []
+    assert not any(isinstance(v, _CensoredDesign) for v in vars(model).values())
+
+
+def test_interval_design_whose_censored_rows_all_have_zero_weight() -> None:
+    case = _design_case("interval", zero_weights=False, offset=True, scaling=False)
+    cd = case["y"]
+    weights = np.where(cd.is_exact_mask, 1.0, 0.0)
+    case["weights"] = weights
+    design = _build_design(case)
+    assert isinstance(design.rows, _Groups)
+    assert design.rows.interval is None
+    _assert_design_identical(
+        _design_evaluate(case, "normal", design), _design_evaluate(case, "normal", None)
+    )
+
+
+@pytest.mark.parametrize(
+    ("built", "used"),
+    [("none", "none"), ("none", "array"), ("array", "none")],
+)
+def test_reweighting_between_unit_and_array_weights(built: str, used: str) -> None:
+    """``None`` (unit weights) and a positive array share every row."""
+    case = _design_case(
+        "two_sided_truncated", zero_weights=False, offset=True, scaling=False
+    )
+    positive = np.random.default_rng(8).uniform(0.5, 2.0, DESIGN_N)
+    design = _build_design({**case, "weights": None if built == "none" else positive})
+    target = None if used == "none" else positive / positive.sum()
+    reweighted = design.reweighted(target)
+    shared = zip(_design_x_slices(reweighted), _design_x_slices(design), strict=True)
+    assert all(a is b for a, b in shared)
+    other = {**case, "weights": target}
+    _assert_design_identical(
+        _design_evaluate(other, "normal", reweighted),
+        _design_evaluate(other, "normal", None),
+    )
+
+
+def test_censored_groups_refuse_the_exact_path() -> None:
+    case = _design_case("right", zero_weights=False, offset=False, scaling=False)
+    with pytest.raises(ValueError, match="censoring: expected CensoringType.RIGHT"):
+        likelihood._censored_groups(
+            case["y"], CensoringType.NONE, case["X"], None, None, None
+        )
+
+
+def test_reweighting_rebuilds_where_rescaling_zeroes_a_weight() -> None:
+    """A subnormal weight divided by the weight sum rounds to zero."""
+    case = _design_case("right", zero_weights=False, offset=True, scaling=False)
+    weights = np.ones(DESIGN_N)
+    weights[0] = 5e-324
+    case["weights"] = weights
+    obj_weights, _ = _solver_weights(weights, DESIGN_N)
+    assert obj_weights[0] == 0.0
+    design = _build_design(case)
+    reweighted = design.reweighted(obj_weights)
+    rebuilt = zip(_design_x_slices(reweighted), _design_x_slices(design), strict=True)
+    assert all(a is not b for a, b in rebuilt)
+    obj_case = {**case, "weights": obj_weights}
+    _assert_design_identical(
+        _design_evaluate(obj_case, "normal", reweighted),
+        _design_evaluate(obj_case, "normal", None),
+    )

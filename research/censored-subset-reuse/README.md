@@ -8,13 +8,15 @@ are in [`tables.md`](tables.md).
 ## What changed
 
 A shift fit builds one `likelihood._CensoredDesign` in `_optimize_held`. It
-holds the censoring groups' positive-weight masks and their slices of the
-response bounds, `X`, `offset`, `scaling` and `weights`, plus the truncation
-rows. It reaches the fit's objective, true NLL, polish, Hessian, gate and kink
-closures as an argument. The solver-weight closures use
-`design.reweighted(obj_weights)`, which shares the slices and re-slices only
-the weights. Called without a design, the kernels build the same groups per
-call, with the same masks and slicing expressions as before.
+holds the rows the kernels evaluate (a `_Point` on the exact path, else the
+censoring `_Groups`): each group's positive-weight rows and their slices of
+the response bounds, `X`, `offset`, `scaling` and `weights`, plus the
+truncation rows (`_TruncRows`). It reaches the fit's objective, true NLL,
+polish, Hessian, gate and kink closures as an argument. The solver-weight
+closures use `design.reweighted(obj_weights)`, which shares the slices and
+re-slices only the weights; it builds afresh only where rescaling rounded a
+subnormal weight to zero. Called without a design, the dispatchers build the
+same rows per call, with the same masks and slicing expressions as before.
 
 ## Reproduce
 
@@ -30,7 +32,9 @@ PYTHONPATH=src $PY research/censored-subset-reuse/design_bytes.py
 ```
 
 `run_all.sh` runs one process per (workload, mode, revision) and is
-resumable; delete `results/` for a clean run.
+resumable; delete `results/` for a clean run. A JSON's `revision` is `HEAD`
+when it ran: the "after" files ran on the uncommitted tree that the review
+fixes of #220 committed, on top of the `revision` they name.
 
 - **Environment:** Apple arm64, 15 CPUs, 24 GiB, macOS 26.6.2, Python 3.13.13,
   NumPy 2.5.4, SciPy 1.18.1. `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
@@ -81,8 +85,8 @@ All 979 arrays are identical under `np.array_equal`
 | workload | before | after | change |
 |---|---:|---:|---:|
 | `coxph_right_5000` | 254 ms | 172 ms | −32% |
-| `boxcox_interval_5000` | 603 ms | 459 ms | −24% |
-| `coxph_truncated_2000` | 638 ms | 458 ms | −28% |
+| `boxcox_interval_5000` | 603 ms | 458 ms | −24% |
+| `coxph_truncated_2000` | 638 ms | 455 ms | −29% |
 
 The 7 reps of each cell lie within 3% of their median.
 
@@ -114,23 +118,29 @@ of truncation rows each for the eager `hessian_` and score matrix.
 
 `_build_truncation_context` still runs once per evaluation, because `B` and
 `h` at the bounds depend on θ. Its cumulative time halves, from 163 ms to
-83 ms.
+78 ms.
 
 ### 4. Memory (table C)
 
-The traced peak of one fit is unchanged to within 0.01 MiB (1.16–2.64 MiB).
-Before, every evaluation allocated the same slices again, so they were
-already part of the peak. The design now holds one copy for the whole fit.
+The traced peak of one fit is unchanged to within 0.01 MiB (1.73–2.64 MiB) on
+the right-censored and interval fits. Before, every evaluation allocated the
+same slices again, so they were already part of the peak. The design now
+holds one copy for the whole fit. The truncated fit's peak rises by 0.03 MiB
+(1.16 to 1.19 MiB, +3%): its truncation subsets now also keep their row
+indices for the whole fit, which `reweighted` uses to slice the solver
+weights.
 
 `design_bytes.py` counts the arrays that the caller-weight design and its
 solver-weight copy hold: slices, row indices and the two weight slices.
-Shared arrays are counted once, and the caller's own arrays are excluded.
+Shared arrays are counted once. The caller's own arrays and the whole weight
+vectors the truncation rows refer to are excluded, as the fit holds them
+anyway.
 
 | workload | n | bytes held |
 |---|---:|---:|
 | `coxph_right_5000` | 5,000 | 240,000 (48 per row) |
 | `boxcox_interval_5000` | 5,000 | 256,320 (51 per row) |
-| `coxph_truncated_2000` | 2,000 | 182,000 (91 per row) |
+| `coxph_truncated_2000` | 2,000 | 198,000 (99 per row) |
 
 Per row, each group holds one float64 for each of the following:
 
@@ -143,7 +153,7 @@ Per row, each group holds one float64 for each of the following:
 
 Truncated fits add the same for their truncation subsets. It lasts
 only as long as the fit and is released when the fit returns
-(`tests/test_likelihood_censored_design.py` checks with `gc` that no design
+(`tests/test_likelihood.py` checks with `gc` that no design
 survives a fit).
 
 ### 5. Interaction with the Bernstein holder (#219)
@@ -161,8 +171,9 @@ done here.
 
 ## Tradeoff
 
-A fit keeps about 50–90 bytes per row for its whole duration (0.18–0.26 MiB
+A fit keeps about 50–100 bytes per row for its whole duration (0.19–0.24 MiB
 here) and in exchange skips 2,000–15,000 mask and slice operations. Its traced
-peak does not change, and it is 24–32% faster on these workloads. Profile
+peak does not change (+3% on the truncated fit), and it is 24–32% faster on
+these workloads. Profile
 `confint` builds one design per refit, as each refit is a separate
 `_optimize` call.

@@ -130,16 +130,18 @@ __init__.py     sole public surface
   warnings.
 - **Censored row groups** (#220): every shift `_optimize_held` call (so each
   profile refit and the ADR 0016 fallback too) builds one
-  `likelihood._CensoredDesign`: the censoring groups'
-  positive-weight masks and their slices of the bounds, `X`, `offset`,
-  `scaling` and `weights`, plus the truncation rows. It reaches every
-  evaluation of that fit (objective, true NLL, polish, Hessian, gate, kink)
-  only through the fit's closures, never a cache, model or result. The
-  solver-weight closures use `design.reweighted(obj_weights)`, which shares
-  the slices and re-slices only the weights. The dispatchers check every
-  input against the design by identity. Without a design, the kernels build
-  the same groups per call. A new fit-like path that evaluates the
-  likelihood repeatedly passes a design.
+  `likelihood._CensoredDesign`: the evaluated rows (a `_Point` on the exact
+  path, else the censoring `_Groups`), each group's positive-weight rows and
+  their slices of the bounds, `X`, `offset`, `scaling` and `weights`, plus
+  the truncation rows. It reaches every evaluation of that fit (objective,
+  true NLL, polish, Hessian, gate, kink) only through the fit's closures,
+  never a cache, model or result. The solver-weight closures use
+  `design.reweighted(obj_weights)`: it shares the slices and re-slices only
+  the weights, or rebuilds where rescaling zeroed a subnormal weight. The
+  dispatchers check every input against the design by identity
+  (`ValueError`). Without a design, the dispatchers build the same rows per
+  call. A new fit-like path that evaluates the likelihood repeatedly passes
+  a design.
 - **Library gate** (`_convergence.verify`): `verified` needs the residual
   gates and a constraint qualification at every activity threshold: LICQ
   (full-rank active Jacobian, checked first and unchanged) or, only where it
