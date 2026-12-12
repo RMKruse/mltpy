@@ -1131,6 +1131,15 @@ Intentional differences from R are listed in
 
 ### Fixed
 
+- `Polr.score()` takes the same ordinal labels as `Polr.fit()` (a sequence,
+  an ndarray or a pandas ordered `Categorical`/`Series`) and encodes them
+  with the fitted levels. It used to inherit the continuous `score()`, which
+  sent raw labels to `OrdinalBasis` and failed for every label type. On the
+  training data, with the same weights and offset, it returns the fitted
+  log-likelihood; on new data it matches R `logLik(<Polr>, newdata =, w =)`
+  at R's coefficients to `rtol=1e-6` for the logistic, probit and cloglog
+  links. A label outside the fitted levels raises a `ValueError` naming `y`
+  and the levels. (#292)
 - Shift-path `Survreg` (log-time `LogBernsteinBasis`):
   `residuals(type="score")` failed on a bare `assert`, and
   `fitted_transformation()` raised a `NotImplementedError` that called the

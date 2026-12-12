@@ -4216,3 +4216,49 @@ cat(sprintf(paste0("forced_scaled_coef ref: theta %s, logLik %.10f, df %d ",
                    "(auglag logLik %.10f, %d Newton steps)\n"),
             paste(format(theta_fs, digits = 10), collapse = " "), ll_fs,
             as.integer(df_fs), as.numeric(logLik(fit_fs)), it))
+
+# ---------------------------------------------------------------------------
+# Polr log-likelihood on new data — issue #292
+#
+# Refits tram::Polr per link on data_polr (the Polr block above, so its
+# coefficients are those in polr_<link>_theta.txt) and evaluates
+# logLik(fit, newdata = nd) and logLik(fit, newdata = nd, w = w_nd) at the
+# fitted coefficients on an independent sample nd. Writes:
+#   reference/polr_newdata_y.txt  — character labels of nd
+#   reference/polr_newdata_X.txt  — model.matrix(~ x1 + x2 - 1, nd), row-major
+#   reference/polr_newdata_w.txt  — weights w_nd
+#   reference/polr_<link>_newdata_loglik.txt — logLik without, then with, w_nd
+# ---------------------------------------------------------------------------
+
+.seed_polr_nd <- .Random.seed
+set.seed(292)
+n_nd_polr <- 40
+nd_polr <- data.frame(
+  y  = factor(sample(levels_polr, n_nd_polr, replace = TRUE),
+              levels = levels_polr, ordered = TRUE),
+  x1 = rnorm(n_nd_polr),
+  x2 = rbinom(n_nd_polr, 1, 0.5)
+)
+w_nd_polr <- round(runif(n_nd_polr, 0.5, 2), 3)
+.Random.seed <- .seed_polr_nd
+X_nd_polr <- model.matrix(~ x1 + x2 - 1, data = nd_polr)
+
+writeLines(as.character(nd_polr$y),
+           con = file.path(out_dir, "polr_newdata_y.txt"))
+writeLines(sprintf("%.17g", flatten_row_major(X_nd_polr)),
+           con = file.path(out_dir, "polr_newdata_X.txt"))
+writeLines(sprintf("%.17g", w_nd_polr),
+           con = file.path(out_dir, "polr_newdata_w.txt"))
+
+for (link_polr in c("logistic", "probit", "cloglog")) {
+  fit_nd_polr <- tram::Polr(y ~ x1 + x2, data = data_polr, method = link_polr)
+  ll_nd_polr <- c(
+    as.numeric(logLik(fit_nd_polr, newdata = nd_polr)),
+    as.numeric(logLik(fit_nd_polr, newdata = nd_polr, w = w_nd_polr))
+  )
+  writeLines(sprintf("%.17g", ll_nd_polr),
+             con = file.path(out_dir,
+                             sprintf("polr_%s_newdata_loglik.txt", link_polr)))
+  cat(sprintf("Polr %-9s newdata ref: n=%d, ll=%.6f, weighted ll=%.6f\n",
+              link_polr, n_nd_polr, ll_nd_polr[1], ll_nd_polr[2]))
+}

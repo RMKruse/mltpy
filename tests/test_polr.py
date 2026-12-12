@@ -369,3 +369,146 @@ class TestPolrReference:
         )
         proba_py = m.predict_proba(fixture_data["X"])
         np.testing.assert_allclose(proba_py, proba_r, atol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# Polr.score — labels encoded with the fitted levels (#292)
+# ---------------------------------------------------------------------------
+
+
+def _int_labels(base: int, n: int = 120, seed: int = 21) -> tuple:
+    rng = np.random.default_rng(seed)
+    y = rng.integers(base, base + 4, size=n)
+    X = rng.standard_normal((n, 2))
+    return y, X
+
+
+class TestPolrScore:
+    @pytest.mark.parametrize("base", [0, 1])
+    def test_integer_labels_training_score_equals_fitted_loglik(self, base):
+        y, X = _int_labels(base)
+        m = Polr().fit(y, X)
+        np.testing.assert_allclose(m.score(y, X), m.result_.log_likelihood, rtol=1e-10)
+
+    def test_string_labels_training_score_equals_fitted_loglik(self):
+        y, X, levels = _make_synthetic_polr(seed=22)
+        m = Polr().fit(y, X)
+        np.testing.assert_allclose(m.score(y, X), m.result_.log_likelihood, rtol=1e-10)
+
+    def test_pandas_categorical_training_score_equals_fitted_loglik(self):
+        pd = pytest.importorskip("pandas")
+        y_raw, X, _ = _make_synthetic_polr(seed=23)
+        y = pd.Categorical(y_raw, categories=["L3", "L1", "L2"], ordered=True)
+        m = Polr().fit(y, X)
+        assert m.levels_ == ("L3", "L1", "L2")
+        ll = m.result_.log_likelihood
+        np.testing.assert_allclose(m.score(y, X), ll, rtol=1e-10)
+        np.testing.assert_allclose(m.score(pd.Series(y), X), ll, rtol=1e-10)
+        # A Categorical with other categories is matched by label value.
+        y_other = pd.Categorical(y_raw, categories=["L1", "L2", "L3", "L9"])
+        np.testing.assert_allclose(m.score(y_other, X), ll, rtol=1e-10)
+        np.testing.assert_allclose(m.score(list(y_raw), X), ll, rtol=1e-10)
+
+    def test_weights_and_offset_training_score_equals_fitted_loglik(self):
+        y, X, levels = _make_synthetic_polr(seed=24)
+        rng = np.random.default_rng(24)
+        w = rng.uniform(0.2, 3.0, size=len(y))
+        w[:5] = 0.0
+        o = rng.normal(scale=0.5, size=len(y))
+        m = Polr(levels=levels).fit(y, X, weights=w, offset=o)
+        ll = m.result_.log_likelihood
+        np.testing.assert_allclose(m.score(y, X, weights=w, offset=o), ll, rtol=1e-10)
+        assert abs(m.score(y, X) - ll) > 1e-3
+
+    def test_no_covariates_score(self):
+        y, _, levels = _make_synthetic_polr(q=0, seed=25)
+        m = Polr(levels=levels).fit(y)
+        np.testing.assert_allclose(m.score(y), m.result_.log_likelihood, rtol=1e-10)
+
+    def test_single_observation_matches_predict_proba(self):
+        y, X, levels = _make_synthetic_polr(seed=26)
+        m = Polr(levels=levels).fit(y, X)
+        k = levels.index(y[0])
+        expected = np.log(m.predict_proba(X[:1])[0, k])
+        np.testing.assert_allclose(m.score(y[:1], X[:1]), expected, rtol=1e-10)
+
+    def test_far_tail_row_is_finite_in_log_space(self):
+        """A lowest-level row with x'β = -800: log F, not log(0) (logistic)."""
+        y, X, levels = _make_synthetic_polr(seed=27)
+        m = Polr(levels=levels).fit(y, X)
+        target = -800.0
+        X_far = (target * m.coef_ / (m.coef_ @ m.coef_))[None, :]
+        eta = m.cutpoints_[0] + target
+        expected = eta - np.log1p(np.exp(eta))  # log of the logistic CDF
+        np.testing.assert_allclose(m.score([levels[0]], X_far), expected, rtol=1e-10)
+
+    def test_unknown_label_raises_naming_y_and_levels(self):
+        y, X, levels = _make_synthetic_polr(seed=28)
+        m = Polr(levels=levels).fit(y, X)
+        y_bad = y.copy().astype(object)
+        y_bad[3] = "L9"
+        with pytest.raises(ValueError, match=r"^y .*\('L1', 'L2', 'L3'\)"):
+            m.score(y_bad, X)
+
+    def test_integer_labels_not_shifted(self):
+        """1-based codes are labels, not positions: 0 is unknown after a fit on 1..4."""
+        y, X = _int_labels(1)
+        m = Polr().fit(y, X)
+        with pytest.raises(ValueError, match=r"^y .*\(1, 2, 3, 4\)"):
+            m.score(np.array([0, 1]), X[:2])
+
+    def test_before_fit_raises(self):
+        with pytest.raises(mltpy.NotFittedError):
+            Polr(levels=["a", "b"]).score(["a", "b"])
+
+    @pytest.mark.parametrize("with_x", [False, True])
+    def test_empty_y_raises(self, with_x):
+        y, X, levels = _make_synthetic_polr(seed=29)
+        m = Polr(levels=levels).fit(y, X if with_x else None)
+        X_empty = np.zeros((0, X.shape[1])) if with_x else None
+        with pytest.raises(ValueError, match="at least one observation"):
+            m.score([], X_empty)
+
+    @pytest.mark.parametrize(
+        ("kwarg", "match"),
+        [("X", "X"), ("weights", "weights"), ("offset", "offset")],
+    )
+    def test_shape_mismatch_raises(self, kwarg, match):
+        y, X, levels = _make_synthetic_polr(seed=30)
+        m = Polr(levels=levels).fit(y, X)
+        bad = {"X": X[:-1], "weights": np.ones(len(y) - 1), "offset": np.zeros(3)}
+        kwargs = {"X": X, kwarg: bad[kwarg]}
+        with pytest.raises(ValueError, match=match):
+            m.score(y, **kwargs)
+
+
+_POLR_NEWDATA_REFS_AVAILABLE = (
+    REFERENCE_DIR / "polr_logistic_newdata_loglik.txt"
+).exists()
+
+
+@pytest.mark.skipif(
+    not _POLR_NEWDATA_REFS_AVAILABLE,
+    reason="Polr newdata references missing; run Rscript reference/generate_reference.R",
+)
+class TestPolrScoreReference:
+    """Polr.score on new data vs R ``logLik(<Polr>, newdata = nd, w = w)``."""
+
+    @pytest.mark.parametrize(("r_label", "py_dist"), _POLR_DISTRIBUTIONS)
+    @pytest.mark.parametrize("weighted", [False, True])
+    def test_newdata_loglik_matches_r(self, r_label, py_dist, weighted):
+        levels = ("low", "mid", "high")
+        y_train = (REFERENCE_DIR / "polr_y.txt").read_text().split()
+        X_train = np.loadtxt(REFERENCE_DIR / "polr_X.txt").reshape(len(y_train), -1)
+        y_new = (REFERENCE_DIR / "polr_newdata_y.txt").read_text().split()
+        X_new = np.loadtxt(REFERENCE_DIR / "polr_newdata_X.txt").reshape(len(y_new), -1)
+        w_new = np.loadtxt(REFERENCE_DIR / "polr_newdata_w.txt")
+        ll_r = np.loadtxt(REFERENCE_DIR / f"polr_{r_label}_newdata_loglik.txt")
+        theta_r = np.loadtxt(REFERENCE_DIR / f"polr_{r_label}_theta.txt")
+
+        m = Polr(levels=levels, distribution=py_dist).fit(y_train, X_train)
+        # Evaluate at R's coefficients; mltpy's β is negated (h + xβ).
+        K = len(levels)
+        m.theta_ = np.concatenate([theta_r[: K - 1], -theta_r[K - 1 :]])
+        result = m.score(y_new, X_new, weights=w_new if weighted else None)
+        np.testing.assert_allclose(result, ll_r[int(weighted)], rtol=1e-6, atol=1e-10)

@@ -1625,6 +1625,83 @@ class Polr(ConditionalTransformationModel):
         super().fit(cd, X=X, weights=weights, offset=offset)
         return self
 
+    def score(  # type: ignore[override]
+        self,
+        y: Sequence[Any] | NDArray[Any],
+        X: NDArray[np.float64] | None = None,
+        weights: NDArray[np.float64] | None = None,
+        offset: NDArray[np.float64] | None = None,
+    ) -> float:
+        """Log-likelihood of ordinal labels at the fitted parameters.
+
+        Higher is better; this is not the negative log-likelihood.
+
+        Parameters
+        ----------
+        y:
+            Ordered categorical response, in any form :meth:`fit` accepts:
+            a pandas ordered ``Categorical``/``Series`` or a sequence of
+            hashable labels.  Labels are encoded against the fitted
+            :attr:`levels_`, never re-inferred from ``y``; a pandas
+            ``Categorical`` is matched by label value, whatever its
+            categories.
+        X:
+            Optional covariate matrix of shape ``(n, q)``.  Must be supplied
+            iff the model was fitted with covariates.
+        weights:
+            Optional non-negative per-observation weights of shape ``(n,)``.
+        offset:
+            Optional fixed linear predictor offset of shape ``(n,)``.
+
+        Returns
+        -------
+        float
+            The weighted sum of observation log-likelihoods.
+
+        Raises
+        ------
+        NotFittedError
+            If called before :meth:`fit`.
+        ValueError
+            If ``y`` holds a label that is not among the fitted levels, if
+            ``y`` is empty, or if ``X``, ``weights`` or ``offset`` do not
+            match ``y`` in length.
+
+        Notes
+        -----
+        An observation of level ``k`` contributes
+
+        .. math::
+
+            \\ell_i = w_i \\log\\bigl(F(\\theta_k + x_i^\\top\\beta + o_i)
+            - F(\\theta_{k-1} + x_i^\\top\\beta + o_i)\\bigr),
+
+        with ``θ_0 = −∞`` and ``θ_K = +∞``, evaluated in log space as in
+        :meth:`fit`.  On the training data, with the same weights and
+        offset, this is the fitted log-likelihood (R ``logLik(<Polr>)``);
+        on new data it is R ``logLik(<Polr>, newdata = nd, w = w)``.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from mltpy import Polr
+        >>> rng = np.random.default_rng(0)
+        >>> y = rng.choice(["low", "mid", "high"], size=100)
+        >>> X = rng.standard_normal((100, 1))
+        >>> m = Polr(levels=["low", "mid", "high"]).fit(y, X)
+        >>> bool(np.isclose(m.score(y, X), m.result_.log_likelihood))
+        True
+        """
+        self._check_is_fitted()
+        levels = self.levels_
+        try:
+            _, cd = OrderedVariable.from_labels(y, levels)
+        except ValueError as exc:
+            raise ValueError(
+                f"y must hold only the fitted levels {levels!r}; {exc}"
+            ) from exc
+        return super().score(cd, X=X, weights=weights, offset=offset)
+
     def predict(
         self,
         *args: Any,
