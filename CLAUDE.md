@@ -119,6 +119,15 @@ __init__.py     sole public surface
 - **Quantiles:** found by bisection. The bracket is the ends of θ_b (shift) or
   h(a, x), h(b, x) per row (interaction). `simulate()` clips the uniform draws
   to `(1e-10, 1 − 1e-10)`.
+- **Bernstein caches** (#219): `fit`, `confint` and `_optimize` (so also
+  `optimize`) open a per-call `ContextVar` holder
+  (`basis._bernstein_design_holder`; the outermost call owns it) for their
+  `(B, dB)` entries and never read or write the global cache. The global assembled LRU, which serves everything else,
+  holds at most 64 MiB of arrays plus key bytes and at most 32 entries, under
+  a lock; there is no raw cache. Cached and held arrays are read-only. A new
+  entry point that evaluates the likelihood repeatedly must open the holder,
+  in a `with` block, not as a decorator: a decorator frame moves `stacklevel`
+  warnings.
 - **Library gate** (`_convergence.verify`): `verified` needs the residual
   gates and a constraint qualification at every activity threshold: LICQ
   (full-rank active Jacobian, checked first and unchanged) or, only where it

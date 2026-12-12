@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol, cast, runtime_checkable
 
@@ -88,89 +92,135 @@ class XBasisLike(Protocol):
 # Private helper
 # ---------------------------------------------------------------------------
 
-# Content-keyed cache for the Bernstein design matrix.  The matrix depends only
-# on the normalised evaluation points ``t`` and the degree ``k`` — never on the
-# transformation coefficients ``θ`` — yet the optimiser evaluates the
-# likelihood (and hence ``_bernstein_matrix``) hundreds of times per fit at a
-# *fixed* ``t``.  Recomputing the ``t**i`` power on an ``(n, k+1)`` array each
-# time dominates fit cost (≈ 75 % in profiling); caching on the byte content of
-# ``t`` makes the second-and-subsequent evaluations a dict lookup.  This is the
-# Python analogue of R ``mlt`` precomputing the model matrix once.
+# Assembled Bernstein results ``(B, dB)`` are memoised on content.  Both
+# matrices depend only on ``y`` and the basis, never on the coefficients ``θ``,
+# yet a fit evaluates the likelihood hundreds of times at a *fixed* ``y``;
+# building ``B`` (the ``t**i`` power on an ``(n, k+1)`` array) and ``dB`` on
+# every call would dominate fit cost.  This is the Python analogue of R ``mlt``
+# precomputing the model matrix once.
 #
-# The key is ``(k, t.tobytes())`` — collision-free (full content) rather than a
-# hash.  The cache is bounded (LRU eviction) so distinct datasets / response
-# slices across many fits cannot grow it without limit.  Stored matrices are
-# marked read-only so an accidental in-place write fails loudly instead of
-# silently corrupting every cache consumer (design matrices are read-only by
-# construction in this codebase — all consumers do matmuls / fancy reads).
-_BERNSTEIN_CACHE_MAXSIZE = 64
-_bernstein_cache: OrderedDict[tuple[int, bytes], NDArray[np.float64]] = OrderedDict()
-
-# Content-keyed cache for the *assembled* Bernstein result ``(B, dB)``.  The
-# inner :data:`_bernstein_cache` above memoises the raw power op, but the
-# optimiser's hot path (:meth:`BernsteinBasis.evaluate_with_derivative`, called
-# ~130×/fit at a fixed ``y``) still re-runs the support scan in
-# ``_normalize_and_validate_support`` and rebuilds ``dB`` via ``np.pad`` +
-# subtract on *every* call — even though both ``B`` and ``dB`` depend only on
-# ``y`` and the basis, never on the coefficients ``θ``.  Caching the assembled
-# pair collapses normalise + B + dB into a single dict lookup on a hit.
-#
-# The key is ``(order, support, y.tobytes())`` — full content, collision-free.
+# The key is ``(order, support, y.tobytes())``: full content, collision-free.
 # Content keying (not ``id``) is required because the censored paths slice
-# ``cd.exact[mask]`` into fresh arrays each call with stable *content*.  Both
-# stored matrices are read-only so an accidental in-place write fails loudly.
-# ``maxsize`` is smaller than the inner cache because each entry holds two
-# matrices (≈ 2× ``B``); realistic fits touch only a handful of distinct ``y``.
+# ``cd.exact[mask]`` into fresh arrays each call with stable content.  Stored
+# matrices are read-only, so an accidental in-place write fails loudly instead
+# of corrupting every later consumer.  Two stores hold such entries (#219):
+#
+# * **The per-call holder** (:data:`_bernstein_fit_holder`).  ``fit``,
+#   ``confint`` and ``_optimize`` (so also ``optimize``) open it through
+#   :func:`_bernstein_design_holder`; the outermost call owns it and drops it
+#   when it returns, also on an exception.  While it is open,
+#   :meth:`BernsteinBasis.evaluate_with_derivative` reads and writes only the
+#   holder, so a fit never touches the global cache and retains nothing
+#   afterwards.  It has no bound: a training design larger than the global
+#   budget is held whole for the duration of the call.  A ``ContextVar``, so
+#   concurrent fits in different threads never share or clear each other's
+#   holder; it needs no lock.
+# * **The global LRU** (:data:`_bernstein_assembled_cache`), which serves
+#   everything outside a holder lifetime: prediction, ``score``,
+#   ``residuals``, ``confband`` and the public likelihood functions.  It is
+#   bounded by retained payload, ``B.nbytes + dB.nbytes + len(y_bytes)`` per
+#   entry (Python object overhead and the order/support key parts are not
+#   counted), at :data:`_BERNSTEIN_ASSEMBLED_CACHE_MAXBYTES`, and by entry count
+#   at :data:`_BERNSTEIN_ASSEMBLED_CACHE_MAXSIZE` (each entry carries a few
+#   hundred uncounted bytes, so many tiny entries could otherwise hold several
+#   times the budget).  An insert evicts the oldest entries until both bounds
+#   hold; an entry larger than the byte budget is returned but not stored, and
+#   leaves the cache untouched.  :data:`_bernstein_assembled_cache_lock` covers
+#   lookup, the recency refresh and insert + evict; builds run outside it.  A
+#   thread whose insert finds the key already present returns the stored pair
+#   and discards its own, so bytes are never counted twice.
+_BERNSTEIN_ASSEMBLED_CACHE_MAXBYTES = 64 * 2**20
 _BERNSTEIN_ASSEMBLED_CACHE_MAXSIZE = 32
-_bernstein_assembled_cache: OrderedDict[
-    tuple[int, tuple[float, float], bytes],
-    tuple[NDArray[np.float64], NDArray[np.float64]],
-] = OrderedDict()
+
+_AssembledKey = tuple[int, tuple[float, float], bytes]
+_AssembledPair = tuple[NDArray[np.float64], NDArray[np.float64]]
+
+_bernstein_assembled_cache: OrderedDict[_AssembledKey, _AssembledPair] = OrderedDict()
+_bernstein_assembled_cache_nbytes = 0
+_bernstein_assembled_cache_lock = threading.Lock()
+
+_bernstein_fit_holder: ContextVar[dict[_AssembledKey, _AssembledPair] | None] = (
+    ContextVar("_bernstein_fit_holder", default=None)
+)
 
 
-def _bernstein_matrix(t: NDArray[np.float64], k: int) -> NDArray[np.float64]:
-    """Evaluate the (n, k+1) Bernstein basis matrix at normalised t ∈ [0, 1].
+def _assembled_entry_nbytes(key: _AssembledKey, pair: _AssembledPair) -> int:
+    """Retained payload of one global entry: both matrices and the y bytes."""
+    return pair[0].nbytes + pair[1].nbytes + len(key[2])
 
-    B[j, i] = C(k, i) · t[j]^i · (1 − t[j])^(k − i)
 
-    Uses ``scipy.special.comb`` (exact=False) for vectorised float binomials.
-    Fully vectorised — no Python loop over observations.  Results are memoised
-    on ``(k, t.tobytes())`` (see :data:`_bernstein_cache`) because ``t`` is
-    fixed across the many likelihood evaluations of a single fit.
-
-    Parameters
-    ----------
-    t:
-        Normalised evaluation points, shape (n,).  The caller is responsible
-        for validating that all entries lie in ``[0, 1]``.
-    k:
-        Polynomial degree.  Returns k+1 basis functions.
-
-    Returns
-    -------
-    NDArray of shape (n, k+1).  Read-only (do not mutate in place).
-    """
-    t = np.ascontiguousarray(t, dtype=float)
-    key = (k, t.tobytes())
-    cached = _bernstein_cache.get(key)
-    if cached is not None:
-        # Refresh LRU recency.  Guard the (non-atomic) get-then-move against a
-        # concurrent eviction of this key from another thread, which would
-        # otherwise raise KeyError; the cached matrix is still valid to return.
-        try:
-            _bernstein_cache.move_to_end(key)
-        except KeyError:
-            pass
+def _assembled_cache_get(key: _AssembledKey) -> _AssembledPair | None:
+    """Look ``key`` up in the global LRU and refresh its recency on a hit."""
+    with _bernstein_assembled_cache_lock:
+        cached = _bernstein_assembled_cache.get(key)
+        if cached is not None:
+            _bernstein_assembled_cache.move_to_end(key)
         return cached
-    out = _bernstein_matrix_uncached(t, k)
-    _bernstein_cache[key] = out
-    if len(_bernstein_cache) > _BERNSTEIN_CACHE_MAXSIZE:
-        _bernstein_cache.popitem(last=False)
-    return out
+
+
+def _assembled_cache_put(key: _AssembledKey, pair: _AssembledPair) -> _AssembledPair:
+    """Store ``pair`` in the global LRU within both bounds; return what to use.
+
+    An entry larger than the byte budget is returned without being stored.  If
+    another thread stored ``key`` meanwhile, its pair is returned instead and
+    ``pair`` is discarded.
+    """
+    global _bernstein_assembled_cache_nbytes
+    size = _assembled_entry_nbytes(key, pair)
+    if size > _BERNSTEIN_ASSEMBLED_CACHE_MAXBYTES:
+        return pair
+    with _bernstein_assembled_cache_lock:
+        existing = _bernstein_assembled_cache.get(key)
+        if existing is not None:
+            _bernstein_assembled_cache.move_to_end(key)
+            return existing
+        _bernstein_assembled_cache[key] = pair
+        _bernstein_assembled_cache_nbytes += size
+        while (
+            _bernstein_assembled_cache_nbytes > _BERNSTEIN_ASSEMBLED_CACHE_MAXBYTES
+            or len(_bernstein_assembled_cache) > _BERNSTEIN_ASSEMBLED_CACHE_MAXSIZE
+        ):
+            old_key, old_pair = _bernstein_assembled_cache.popitem(last=False)
+            _bernstein_assembled_cache_nbytes -= _assembled_entry_nbytes(
+                old_key, old_pair
+            )
+        return pair
+
+
+def _clear_bernstein_assembled_cache() -> None:
+    """Empty the global LRU and reset its byte counter (used by tests)."""
+    global _bernstein_assembled_cache_nbytes
+    with _bernstein_assembled_cache_lock:
+        _bernstein_assembled_cache.clear()
+        _bernstein_assembled_cache_nbytes = 0
+
+
+@contextmanager
+def _bernstein_design_holder() -> Iterator[None]:
+    """Open the per-call holder for the duration of a fit-like call.
+
+    The outermost call owns the holder and drops it when it returns, also on
+    an exception; nested calls reuse it and leave it in place.  Open it in a
+    ``with`` block, not as a decorator: a decorator adds a ``contextlib``
+    frame, which moves every ``stacklevel`` warning raised inside the call.
+    """
+    if _bernstein_fit_holder.get() is not None:
+        yield
+        return
+    token = _bernstein_fit_holder.set({})
+    try:
+        yield
+    finally:
+        _bernstein_fit_holder.reset(token)
 
 
 def _bernstein_matrix_uncached(t: NDArray[np.float64], k: int) -> NDArray[np.float64]:
-    """Build read-only Bernstein values without retaining one-use points."""
+    """Evaluate the read-only (n, k+1) Bernstein matrix at normalised ``t``.
+
+    ``B[j, i] = C(k, i) · t[j]^i · (1 − t[j])^(k − i)``, with float binomials
+    from ``scipy.special.comb``.  Never cached itself: the assembled
+    ``(B, dB)`` entries of :meth:`BernsteinBasis.evaluate_with_derivative` are.
+    """
     i = np.arange(k + 1, dtype=float)  # shape (k+1,)
     binom = comb(k, i, exact=False)  # shape (k+1,)
     # Broadcasting: t[:, None] × i[None, :] → (n, k+1)
@@ -260,10 +310,10 @@ class BernsteinBasis:
 
         Notes
         -----
-        Shares the assembled ``(B, dB)`` cache with
-        :meth:`evaluate_with_derivative` (see :data:`_bernstein_assembled_cache`):
-        the returned ``B`` is memoised on ``y`` content, and this call warms the
-        paired ``dB`` so a later derivative evaluation is a single dict lookup.
+        Served by :meth:`evaluate_with_derivative`, so ``B`` comes from the
+        same memoised ``(B, dB)`` entry (the per-call holder inside a fit, the
+        byte-bounded global cache otherwise), and this call warms the paired
+        ``dB`` so a later derivative evaluation is a single lookup.
         """
         B, _ = self.evaluate_with_derivative(y)
         return B
@@ -298,7 +348,10 @@ class BernsteinBasis:
 
         Returns
         -------
-        NDArray of shape (n, self.order+1).
+        NDArray of shape (n, self.order+1).  For ``order=1`` the array is
+        read-only (do not mutate in place): it is the ``dB`` of the memoised
+        :meth:`evaluate_with_derivative` entry.  For ``order=2`` it is a fresh,
+        uncached array.
 
         Raises
         ------
@@ -310,32 +363,22 @@ class BernsteinBasis:
         if order not in (1, 2):
             raise ValueError(f"order must be 1 or 2, got {order}")
 
+        if order == 1:
+            return self.evaluate_with_derivative(y)[1]
+
         k = self.order
         a, b = self.support
         t = _normalize_and_validate_support(y, self.support)
         n = len(t)
-
-        if order == 1:
-            if k == 0:
-                return np.zeros((n, 1))
-            # B_{k-1}(t): shape (n, k)
-            B_low = _bernstein_matrix(t, k - 1)
-            # Zero-pad to (n, k+2): B_{-1,k-1} = 0, B_{k,k-1} = 0
-            B_pad = np.pad(B_low, ((0, 0), (1, 1)))
-            # result[:, i] = k * (B_pad[:, i] - B_pad[:, i+1])
-            result = k * (B_pad[:, :-1] - B_pad[:, 1:])
-            return result / (b - a)
-
-        else:  # order == 2
-            if k <= 1:
-                return np.zeros((n, k + 1))
-            # B_{k-2}(t): shape (n, k-1)
-            B_low = _bernstein_matrix(t, k - 2)
-            # Zero-pad to (n, k+3): two zeros on each side
-            B_pad = np.pad(B_low, ((0, 0), (2, 2)))
-            # result[:, i] = k(k-1) * (B_pad[:,i] - 2*B_pad[:,i+1] + B_pad[:,i+2])
-            result = k * (k - 1) * (B_pad[:, :-2] - 2 * B_pad[:, 1:-1] + B_pad[:, 2:])
-            return result / (b - a) ** 2
+        if k <= 1:
+            return np.zeros((n, k + 1))
+        # B_{k-2}(t): shape (n, k-1)
+        B_low = _bernstein_matrix_uncached(t, k - 2)
+        # Zero-pad to (n, k+3): two zeros on each side
+        B_pad = np.pad(B_low, ((0, 0), (2, 2)))
+        # result[:, i] = k(k-1) * (B_pad[:,i] - 2*B_pad[:,i+1] + B_pad[:,i+2])
+        result = k * (k - 1) * (B_pad[:, :-2] - 2 * B_pad[:, 1:-1] + B_pad[:, 2:])
+        return result / (b - a) ** 2
 
     def evaluate_with_derivative(
         self, y: NDArray[np.float64]
@@ -362,44 +405,47 @@ class BernsteinBasis:
         Notes
         -----
         The assembled ``(B, dB)`` pair is memoised on ``(order, support,
-        y.tobytes())`` (see :data:`_bernstein_assembled_cache`); a repeated call
-        with the same ``y`` content is a single dict lookup that skips the
-        support scan and the ``dB`` rebuild entirely.
+        y.tobytes())``; a repeated call with the same ``y`` content is a single
+        lookup that skips the support scan and both builds.  Inside a fit-like
+        call (``fit``, ``confint``, ``optimize``) the pair lives in the
+        per-call holder and is dropped when the call returns; otherwise it
+        lives in the global cache, an LRU bounded at 64 MiB of retained arrays
+        and key bytes and at 32 entries.  An entry larger than that budget is
+        returned without being stored.  Values are identical either way.
         """
         key = (
             self.order,
             self.support,
             np.ascontiguousarray(y, dtype=float).tobytes(),
         )
-        cached = _bernstein_assembled_cache.get(key)
+        holder = _bernstein_fit_holder.get()
+        if holder is not None:
+            held = holder.get(key)
+            if held is None:
+                held = self._assemble(y)
+                holder[key] = held
+            return held
+        cached = _assembled_cache_get(key)
         if cached is not None:
-            # Refresh LRU recency, guarding the (non-atomic) get-then-move
-            # against a concurrent eviction by another thread (see
-            # :func:`_bernstein_matrix`).
-            try:
-                _bernstein_assembled_cache.move_to_end(key)
-            except KeyError:
-                pass
             return cached
+        return _assembled_cache_put(key, self._assemble(y))
 
+    def _assemble(self, y: NDArray[np.float64]) -> _AssembledPair:
+        """Build the read-only ``(B, dB)`` pair at ``y`` without any cache."""
         k = self.order
         a, b = self.support
         t = _normalize_and_validate_support(y, self.support)
         n = len(t)
-        B = _bernstein_matrix(t, k)
+        B = _bernstein_matrix_uncached(t, k)
         if k == 0:
             dB = np.zeros((n, 1))
         else:
-            B_low = _bernstein_matrix(t, k - 1)
+            B_low = _bernstein_matrix_uncached(t, k - 1)
             B_pad = np.pad(B_low, ((0, 0), (1, 1)))
             dB = k * (B_pad[:, :-1] - B_pad[:, 1:]) / (b - a)
-        # B is already read-only (from _bernstein_matrix); dB is freshly built.
+        # B is already read-only (from _bernstein_matrix_uncached).
         dB.flags.writeable = False
-        result = (B, dB)
-        _bernstein_assembled_cache[key] = result
-        if len(_bernstein_assembled_cache) > _BERNSTEIN_ASSEMBLED_CACHE_MAXSIZE:
-            _bernstein_assembled_cache.popitem(last=False)
-        return result
+        return B, dB
 
     def integrate(self, y: NDArray[np.float64]) -> NDArray[np.float64]:
         """Running integral of each basis function from a to y.
@@ -518,7 +564,7 @@ class LogBernsteinBasis:
         return self._log_basis.evaluate(np.log(y_arr))
 
     def _evaluate_uncached(self, y: NDArray[np.float64]) -> NDArray[np.float64]:
-        """Value-only log-time evaluation without either Bernstein cache."""
+        """Value-only log-time evaluation without the Bernstein caches."""
         y_arr = np.atleast_1d(np.asarray(y, dtype=float))
         if y_arr.ndim != 1:
             raise ValueError(f"y must be 1-D, got shape {y_arr.shape}")

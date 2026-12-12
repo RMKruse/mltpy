@@ -1275,6 +1275,29 @@ Intentional differences from R are listed in
   decomposition. All three solvers match it at logLik `rtol=1e-6`. With
   `offset=None` nothing changes. Recorded as an amendment to ADR 0005. (#160)
 
+### Performance
+
+- **The Bernstein cache is bounded by retained bytes.** Before, 32 different
+  10⁵-row prediction batches left 561.52 MiB of cached arrays at order 6 and
+  1.55 GiB at order 20, because the two global caches were capped only by entry
+  count. Now:
+  - The raw design-matrix cache is gone.
+  - The assembled `(B, dB)` cache is an LRU of at most 64 MiB of arrays and
+    key bytes, and 32 entries. An entry larger than that is returned without
+    being stored.
+  - A module lock covers lookup, insert and eviction, so the bound holds under
+    threads.
+  - `fit`, `confint`, `optimize` and `_optimize` keep their training design in
+    a per-call holder instead. A fit never touches the global cache, leaves
+    nothing behind, and is not slowed by the bound, even when its design is
+    larger than 64 MiB.
+  - Numerical output is unchanged everywhere.
+  - Costs: `score()` or `residuals()` on the training data after a fit, and
+    each profile `confint`, build the design once more.
+  - `BernsteinBasis.derivative(y, order=1)` now returns the cached read-only
+    `dB`, with values identical to before.
+  (#219)
+
 ## [0.4.0] — 2026-05-25
 
 ### Performance

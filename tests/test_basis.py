@@ -281,6 +281,16 @@ class TestEvaluateWithDerivative:
 
 
 class TestAssembledCache:
+    """The global LRU, outside any fit (the per-call holder: test_basis_cache)."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_cache(self):
+        from mltpy.basis import _clear_bernstein_assembled_cache
+
+        _clear_bernstein_assembled_cache()
+        yield
+        _clear_bernstein_assembled_cache()
+
     def test_repeated_equal_content_y_returns_same_objects(self):
         """evaluate_with_derivative memoizes the assembled (B, dB) on y content:
         a fresh-but-equal array (the censored ``cd.exact[mask]`` slice pattern)
@@ -339,12 +349,17 @@ class TestAssembledCache:
         from mltpy.basis import _BERNSTEIN_ASSEMBLED_CACHE_MAXSIZE as maxsize
         from mltpy.basis import _bernstein_assembled_cache as cache
 
-        cache.clear()
         b = make_basis(order=3)
         for i in range(maxsize + 5):
             # Distinct length → distinct content, all within [0, 1].
             b.evaluate_with_derivative(np.linspace(0.0, 1.0, 10 + i))
         assert len(cache) == maxsize
+        # The byte counter tracks the entries exactly (#219).
+        import mltpy.basis as basis_mod
+
+        retained = sum(B.nbytes + dB.nbytes + len(k[2]) for k, (B, dB) in cache.items())
+        assert basis_mod._bernstein_assembled_cache_nbytes == retained
+        assert retained <= basis_mod._BERNSTEIN_ASSEMBLED_CACHE_MAXBYTES
 
     def test_lru_recency_protects_accessed_entry(self):
         """A cache hit refreshes recency (move_to_end), so a recently-touched
@@ -352,7 +367,6 @@ class TestAssembledCache:
         from mltpy.basis import _BERNSTEIN_ASSEMBLED_CACHE_MAXSIZE as maxsize
         from mltpy.basis import _bernstein_assembled_cache as cache
 
-        cache.clear()
         b = make_basis(order=3)
 
         def key_for(y: np.ndarray) -> tuple:

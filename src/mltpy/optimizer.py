@@ -49,7 +49,12 @@ from mltpy._convergence import (
 )
 from mltpy._kink import LaplaceKinkRows, laplace_kink_rows
 from mltpy._polish import PolishProblem, PolishResult, active_set_polish
-from mltpy.basis import BernsteinBasis, InteractionBasis, OrdinalBasis
+from mltpy.basis import (
+    BernsteinBasis,
+    InteractionBasis,
+    OrdinalBasis,
+    _bernstein_design_holder,
+)
 from mltpy.constraints import (
     ConstraintMatrices,
     MonotonicityConstraint,
@@ -2868,6 +2873,40 @@ def optimize(
 
 
 def _optimize(
+    basis: BernsteinBasis | InteractionBasis,
+    y: NDArray[np.float64] | CensoredData,
+    X: NDArray[np.float64] | None = None,
+    censoring: CensoringType = CensoringType.NONE,
+    config: OptimizerConfig | None = None,
+    base_distribution: BaseDistribution = "normal",
+    weights: NDArray[np.float64] | None = None,
+    offset: NDArray[np.float64] | None = None,
+    scaling: NDArray[np.float64] | None = None,
+    *,
+    theta_start: NDArray[np.float64] | None = None,
+) -> OptimizationResult:
+    """:func:`_optimize_held` inside the per-call Bernstein design holder.
+
+    :func:`optimize` goes through here, so a direct optimizer call holds its
+    design too; ``fit`` and ``confint`` open the holder first, and this
+    reuses it (#219).
+    """
+    with _bernstein_design_holder():
+        return _optimize_held(
+            basis,
+            y,
+            X,
+            censoring,
+            config,
+            base_distribution,
+            weights,
+            offset,
+            scaling,
+            theta_start=theta_start,
+        )
+
+
+def _optimize_held(
     basis: BernsteinBasis | InteractionBasis,
     y: NDArray[np.float64] | CensoredData,
     X: NDArray[np.float64] | None = None,

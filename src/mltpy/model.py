@@ -32,7 +32,7 @@ from scipy.special import comb, log_ndtr
 from scipy.stats import chi2, norm
 
 from mltpy._kink import positive_exact_rows
-from mltpy.basis import BernsteinBasis, InteractionBasis
+from mltpy.basis import BernsteinBasis, InteractionBasis, _bernstein_design_holder
 from mltpy.constraints import ConstantRowError
 from mltpy.likelihood import (
     _EXPON_SUPPORT_TOL,
@@ -1216,149 +1216,156 @@ class ConditionalTransformationModel:
             If the search finds two or more distinct verified objective
             values, as truncated fits can (ADR 0007).
         """
-        feature_names = _extract_feature_names(X)
-        y_clean, X_clean = self._validate_input(y, X)
-        n = int(y_clean.n) if isinstance(y_clean, CensoredData) else len(y_clean)
-        weights_clean, offset_clean = _validate_weights_offset(weights, offset, n)
-        if self.scaling is not None and self.scaling.shape[0] != n:
-            raise ValueError(
-                f"scaling has {self.scaling.shape[0]} rows but y has {n} "
-                "observations; both must match."
+        with _bernstein_design_holder():
+            feature_names = _extract_feature_names(X)
+            y_clean, X_clean = self._validate_input(y, X)
+            n = int(y_clean.n) if isinstance(y_clean, CensoredData) else len(y_clean)
+            weights_clean, offset_clean = _validate_weights_offset(weights, offset, n)
+            if self.scaling is not None and self.scaling.shape[0] != n:
+                raise ValueError(
+                    f"scaling has {self.scaling.shape[0]} rows but y has {n} "
+                    "observations; both must match."
+                )
+
+            if self.scaling is not None and isinstance(self.basis, InteractionBasis):
+                # ADR 0003 Decision 7 — mirror R tram's stram "highly experimental"
+                # warning for the combined non-proportional, heteroskedastic CTM.
+                warnings.warn(
+                    "scaling= with InteractionBasis is an experimental path; "
+                    "validate against your use case (mirrors R tram's stram "
+                    "warning).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+            censoring_arg = (
+                CensoringType.NONE if self.censoring is None else self.censoring
+            )
+            result = optimize(
+                self.basis,
+                y_clean,
+                X=X_clean,
+                censoring=censoring_arg,
+                config=self.optimizer_config,
+                base_distribution=self.base_distribution,
+                weights=weights_clean,
+                offset=offset_clean,
+                scaling=self.scaling,
             )
 
-        if self.scaling is not None and isinstance(self.basis, InteractionBasis):
-            # ADR 0003 Decision 7 — mirror R tram's stram "highly experimental"
-            # warning for the combined non-proportional, heteroskedastic CTM.
-            warnings.warn(
-                "scaling= with InteractionBasis is an experimental path; "
-                "validate against your use case (mirrors R tram's stram "
-                "warning).",
-                UserWarning,
-                stacklevel=2,
+            if not result.converged:
+                verification = (
+                    f" Final verification: {result.verification['reason']}."
+                    if result.verification is not None
+                    else ""
+                )
+                warnings.warn(
+                    f"Optimization did not converge after {result.n_restarts} "
+                    f"restarts. Solver message: {result.solver_message}.{verification} "
+                    "The result is the best found, but may not be the MLE.",
+                    ConvergenceWarning,
+                    stacklevel=2,
+                )
+            _warn_competing_solutions(
+                result, float(n if weights_clean is None else np.sum(weights_clean))
             )
 
-        censoring_arg = CensoringType.NONE if self.censoring is None else self.censoring
-        result = optimize(
-            self.basis,
-            y_clean,
-            X=X_clean,
-            censoring=censoring_arg,
-            config=self.optimizer_config,
-            base_distribution=self.base_distribution,
-            weights=weights_clean,
-            offset=offset_clean,
-            scaling=self.scaling,
-        )
-
-        if not result.converged:
-            verification = (
-                f" Final verification: {result.verification['reason']}."
-                if result.verification is not None
-                else ""
+            self.theta_ = result.theta
+            self.result_ = result
+            self.is_fitted_ = True
+            self._A_ineq_ = result.constraint_A_ineq
+            self._C_eq_ = result.constraint_C_eq
+            self.n_obs_ = (
+                int(y_clean.n) if isinstance(y_clean, CensoredData) else len(y_clean)
             )
-            warnings.warn(
-                f"Optimization did not converge after {result.n_restarts} "
-                f"restarts. Solver message: {result.solver_message}.{verification} "
-                "The result is the best found, but may not be the MLE.",
-                ConvergenceWarning,
-                stacklevel=2,
+            # ADR 0010: the coefficients optimize() pinned are fixed, not
+            # estimated; snapshot them, since optimizer_config stays mutable.
+            if self.optimizer_config is None or isinstance(
+                self.basis, InteractionBasis
+            ):
+                fixed: list[int] = []
+            else:
+                # Decisions 10 and 12: on a fit with exponential support rows
+                # the pins can force further coefficients, as optimize() derived
+                # them.
+                rows = self._support_range_rows(
+                    X_clean, offset_clean, int(result.theta.size)
+                )
+                fixed = sorted(
+                    _parameter_pins(self.optimizer_config, self.basis.order + 1, rows)
+                )
+            self._fixed_idx_ = np.array(fixed, dtype=np.intp)
+            self.n_free_params_ = int(result.theta.size) - len(fixed)
+
+            # Feature names for the covariate block of theta_.
+            if X_clean is not None:
+                q = X_clean.shape[1]
+                if feature_names is None:
+                    feature_names = [f"X{j + 1}" for j in range(q)]
+                self.feature_names_in_ = feature_names
+            else:
+                self.feature_names_in_ = None
+
+            # Observed information and score matrix — computed eagerly so that
+            # later mutations of the caller's ``y``/``X`` cannot affect
+            # ``vcov()`` or ``estfun()`` results.  Failures here indicate a real
+            # modelling problem (degenerate basis, constraint-binding fit);
+            # surface them.
+            self.weights_ = weights_clean
+            self.offset_ = offset_clean
+
+            self.hessian_ = _hessian(
+                self.theta_,
+                self.basis,
+                y_clean,
+                X_clean,
+                censoring_arg,
+                base_distribution=self.base_distribution,
+                weights=weights_clean,
+                offset=offset_clean,
+                scaling=self.scaling,
             )
-        _warn_competing_solutions(
-            result, float(n if weights_clean is None else np.sum(weights_clean))
-        )
-
-        self.theta_ = result.theta
-        self.result_ = result
-        self.is_fitted_ = True
-        self._A_ineq_ = result.constraint_A_ineq
-        self._C_eq_ = result.constraint_C_eq
-        self.n_obs_ = (
-            int(y_clean.n) if isinstance(y_clean, CensoredData) else len(y_clean)
-        )
-        # ADR 0010: the coefficients optimize() pinned are fixed, not
-        # estimated; snapshot them, since optimizer_config stays mutable.
-        if self.optimizer_config is None or isinstance(self.basis, InteractionBasis):
-            fixed: list[int] = []
-        else:
-            # Decisions 10 and 12: on a fit with exponential support rows
-            # the pins can force further coefficients, as optimize() derived
-            # them.
-            rows = self._support_range_rows(
-                X_clean, offset_clean, int(result.theta.size)
+            self._estfun_cache_ = _score_matrix(
+                self.theta_,
+                self.basis,
+                y_clean,
+                X_clean,
+                censoring_arg,
+                base_distribution=self.base_distribution,
+                weights=weights_clean,
+                offset=offset_clean,
+                scaling=self.scaling,
             )
-            fixed = sorted(
-                _parameter_pins(self.optimizer_config, self.basis.order + 1, rows)
+
+            # Snapshot the training response and covariates for diagnostics
+            # (residuals()).  Defensive copies so caller mutations of the
+            # original ``y``/``X`` cannot leak into later diagnostic calls.
+            if isinstance(y_clean, CensoredData):
+                self._y_train_ = CensoredData(
+                    exact=y_clean.exact.copy(),
+                    lower=y_clean.lower.copy(),
+                    upper=y_clean.upper.copy(),
+                    trunc_lower=(
+                        y_clean.trunc_lower.copy()
+                        if y_clean.trunc_lower is not None
+                        else None
+                    ),
+                    trunc_upper=(
+                        y_clean.trunc_upper.copy()
+                        if y_clean.trunc_upper is not None
+                        else None
+                    ),
+                )
+            else:
+                self._y_train_ = y_clean.copy()
+            self._X_train_ = X_clean.copy() if X_clean is not None else None
+            self._weights_train_ = (
+                weights_clean.copy() if weights_clean is not None else None
             )
-        self._fixed_idx_ = np.array(fixed, dtype=np.intp)
-        self.n_free_params_ = int(result.theta.size) - len(fixed)
-
-        # Feature names for the covariate block of theta_.
-        if X_clean is not None:
-            q = X_clean.shape[1]
-            if feature_names is None:
-                feature_names = [f"X{j + 1}" for j in range(q)]
-            self.feature_names_in_ = feature_names
-        else:
-            self.feature_names_in_ = None
-
-        # Observed information and score matrix — computed eagerly so that
-        # later mutations of the caller's ``y``/``X`` cannot affect
-        # ``vcov()`` or ``estfun()`` results.  Failures here indicate a real
-        # modelling problem (degenerate basis, constraint-binding fit);
-        # surface them.
-        self.weights_ = weights_clean
-        self.offset_ = offset_clean
-
-        self.hessian_ = _hessian(
-            self.theta_,
-            self.basis,
-            y_clean,
-            X_clean,
-            censoring_arg,
-            base_distribution=self.base_distribution,
-            weights=weights_clean,
-            offset=offset_clean,
-            scaling=self.scaling,
-        )
-        self._estfun_cache_ = _score_matrix(
-            self.theta_,
-            self.basis,
-            y_clean,
-            X_clean,
-            censoring_arg,
-            base_distribution=self.base_distribution,
-            weights=weights_clean,
-            offset=offset_clean,
-            scaling=self.scaling,
-        )
-
-        # Snapshot the training response and covariates for diagnostics
-        # (residuals()).  Defensive copies so caller mutations of the
-        # original ``y``/``X`` cannot leak into later diagnostic calls.
-        if isinstance(y_clean, CensoredData):
-            self._y_train_ = CensoredData(
-                exact=y_clean.exact.copy(),
-                lower=y_clean.lower.copy(),
-                upper=y_clean.upper.copy(),
-                trunc_lower=(
-                    y_clean.trunc_lower.copy()
-                    if y_clean.trunc_lower is not None
-                    else None
-                ),
-                trunc_upper=(
-                    y_clean.trunc_upper.copy()
-                    if y_clean.trunc_upper is not None
-                    else None
-                ),
+            self._offset_train_ = (
+                offset_clean.copy() if offset_clean is not None else None
             )
-        else:
-            self._y_train_ = y_clean.copy()
-        self._X_train_ = X_clean.copy() if X_clean is not None else None
-        self._weights_train_ = (
-            weights_clean.copy() if weights_clean is not None else None
-        )
-        self._offset_train_ = offset_clean.copy() if offset_clean is not None else None
-        return self
+            return self
 
     def predict(
         self,
@@ -3383,54 +3390,57 @@ class ConditionalTransformationModel:
         >>> ci = model.confint(level=0.95)  # shape (p, 2)
         >>> ci_prof = model.confint(level=0.95, parm=[0], type="profile")
         """
-        self._check_is_fitted()
-        if self.theta_ is None:
-            raise RuntimeError(
-                "Model parameters (theta_) are unexpectedly missing after fitting."
-            )
-        if not (0.0 < level < 1.0):
-            raise ValueError(f"level={level!r} is invalid. Expected: 0 < level < 1.")
-        if type not in ("wald", "profile"):
-            raise ValueError(
-                f"type={type!r} is invalid. Expected one of {{'wald', 'profile'}}."
-            )
-
-        k = self.theta_.size
-        if parm is None:
-            idx = np.arange(k)
-        else:
-            idx = np.asarray(parm, dtype=int).ravel()
-            if idx.size and (idx.min() < 0 or idx.max() >= k):
+        with _bernstein_design_holder():
+            self._check_is_fitted()
+            if self.theta_ is None:
+                raise RuntimeError(
+                    "Model parameters (theta_) are unexpectedly missing after fitting."
+                )
+            if not (0.0 < level < 1.0):
                 raise ValueError(
-                    f"parm contains indices outside [0, {k}). Received: "
-                    f"min={int(idx.min())}, max={int(idx.max())}."
+                    f"level={level!r} is invalid. Expected: 0 < level < 1."
+                )
+            if type not in ("wald", "profile"):
+                raise ValueError(
+                    f"type={type!r} is invalid. Expected one of {{'wald', 'profile'}}."
                 )
 
-        # ADR 0010: a fixed coefficient is not estimated, so its row is
-        # [nan, nan] for both types, with no refit and no warning of its own.
-        fixed = self._fixed_idx_
-        free_rows = (
-            np.ones(idx.size, dtype=bool) if fixed is None else ~np.isin(idx, fixed)
-        )
-        out = np.full((idx.size, 2), np.nan, dtype=np.float64)
+            k = self.theta_.size
+            if parm is None:
+                idx = np.arange(k)
+            else:
+                idx = np.asarray(parm, dtype=int).ravel()
+                if idx.size and (idx.min() < 0 or idx.max() >= k):
+                    raise ValueError(
+                        f"parm contains indices outside [0, {k}). Received: "
+                        f"min={int(idx.min())}, max={int(idx.max())}."
+                    )
 
-        if type == "profile":
-            self._warn_if_unverified("profile")
+            # ADR 0010: a fixed coefficient is not estimated, so its row is
+            # [nan, nan] for both types, with no refit and no warning of its own.
+            fixed = self._fixed_idx_
+            free_rows = (
+                np.ones(idx.size, dtype=bool) if fixed is None else ~np.isin(idx, fixed)
+            )
+            out = np.full((idx.size, 2), np.nan, dtype=np.float64)
+
+            if type == "profile":
+                self._warn_if_unverified("profile")
+                if np.any(free_rows):
+                    out[free_rows] = self._confint_profile(
+                        level=level, idx=idx[free_rows], strict=parm is not None
+                    )
+                return out
+
+            self._warn_if_unverified("confint")
+            self._warn_if_laplace_kink_fit("confint")
             if np.any(free_rows):
-                out[free_rows] = self._confint_profile(
-                    level=level, idx=idx[free_rows], strict=parm is not None
-                )
+                se = self._standard_errors("active")
+                z = float(norm.ppf(0.5 * (1.0 + level)))
+                est = self.theta_[idx[free_rows]]
+                half = z * se[idx[free_rows]]
+                out[free_rows] = np.column_stack((est - half, est + half))
             return out
-
-        self._warn_if_unverified("confint")
-        self._warn_if_laplace_kink_fit("confint")
-        if np.any(free_rows):
-            se = self._standard_errors("active")
-            z = float(norm.ppf(0.5 * (1.0 + level)))
-            est = self.theta_[idx[free_rows]]
-            half = z * se[idx[free_rows]]
-            out[free_rows] = np.column_stack((est - half, est + half))
-        return out
 
     # Adaptive-bracket parameters for the profile-CI root search.  See the
     # docstring on :meth:`_confint_profile` for the algorithm; constants are
