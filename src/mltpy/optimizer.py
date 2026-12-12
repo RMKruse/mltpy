@@ -70,6 +70,7 @@ from mltpy.likelihood import (
     BaseDistribution,
     DistOps,
     InfeasibleParameterError,
+    _CensoredDesign,
     _get_dist,
     _hessian_from_dist,
     _hessian_interaction,
@@ -80,9 +81,6 @@ from mltpy.likelihood import (
     _validate_likelihood_input,
     _validate_nonempty,
     _validate_weights_offset,
-)
-from mltpy.likelihood import (
-    hessian as _hessian,
 )
 from mltpy.variables import CensoredData, CensoringType
 
@@ -895,6 +893,7 @@ def _make_objective(
     offset: NDArray[np.float64] | None = None,
     scaling: NDArray[np.float64] | None = None,
     penalty: float = _INFEASIBLE_NLL,
+    design: _CensoredDesign | None = None,
 ) -> Callable[[NDArray[np.float64]], Any]:
     """Return a closure suitable for ``scipy.optimize.minimize``.
 
@@ -935,6 +934,9 @@ def _make_objective(
     penalty : float, default=_INFEASIBLE_NLL
         Finite recovery signal returned for an infeasible ``theta``, in the
         centered objective's units. It is never a selectable likelihood.
+    design : _CensoredDesign | None, default=None
+        The fit's prepared rows of exactly these inputs (#220); ``None``
+        prepares them on every evaluation.
 
     Returns
     -------
@@ -968,6 +970,7 @@ def _make_objective(
                         weights=weights,
                         offset=offset,
                         scaling=scaling,
+                        design=design,
                     ),
                 )
                 return center(float(value)), grad
@@ -1003,6 +1006,7 @@ def _make_objective(
                             weights=weights,
                             offset=offset,
                             scaling=scaling,
+                            design=design,
                         ),
                     )
                 )
@@ -1021,6 +1025,7 @@ def _make_true_nll(
     weights: NDArray[np.float64] | None,
     offset: NDArray[np.float64] | None,
     scaling: NDArray[np.float64] | None,
+    design: _CensoredDesign | None = None,
 ) -> Callable[[NDArray[np.float64]], float]:
     """Unpenalised negative log-likelihood ``θ ↦ NLL(θ)`` for one fit.
 
@@ -1028,7 +1033,8 @@ def _make_true_nll(
     :class:`~mltpy.likelihood.InfeasibleParameterError` into a penalty: an
     infeasible θ raises. Used to verify candidates in :func:`_restart_loop`,
     check the Hessian's domain, and score the fallback / polished θ, so that
-    a reported log-likelihood is always a real one.
+    a reported log-likelihood is always a real one. ``design`` holds the
+    fit's prepared rows of these inputs (#220).
     """
 
     def true_nll(theta: NDArray[np.float64]) -> float:
@@ -1046,6 +1052,7 @@ def _make_true_nll(
                     weights=weights,
                     offset=offset,
                     scaling=scaling,
+                    design=design,
                 ),
             )
         )
@@ -1434,6 +1441,7 @@ def _shift_polish_problem(
     scaling: NDArray[np.float64] | None,
     cm: ConstraintMatrices,
     kink: LaplaceKinkRows | None = None,
+    design: _CensoredDesign | None = None,
 ) -> PolishProblem:
     """ADR 0008's polish problem for a shift fit, in full-θ coordinates.
 
@@ -1447,7 +1455,8 @@ def _shift_polish_problem(
     With ``kink`` (a Laplace kink fit, ADR 0008 amendment of 2026-12-08) the
     problem is the kink-aware one: its objective and Hessian are the smooth
     part ``F_s`` (every positive-weight exact row's ``|h|`` dropped, ADR 0017
-    Decision 5), and the kink candidates are its kink block.
+    Decision 5), and the kink candidates are its kink block. ``design``
+    holds the fit's prepared rows of these inputs, with ``weights`` (#220).
     """
     if kink is not None:
         dist = _LAPLACE_SMOOTH_OPS
@@ -1466,6 +1475,7 @@ def _shift_polish_problem(
                 weights=weights,
                 offset=offset,
                 scaling=scaling,
+                design=design,
             ),
         )
         return float(value), np.asarray(grad, dtype=np.float64)
@@ -1481,6 +1491,7 @@ def _shift_polish_problem(
             weights=weights,
             offset=offset,
             scaling=scaling,
+            design=design,
         )
 
     return PolishProblem(
@@ -3118,6 +3129,11 @@ def _optimize_held(
         )
         anchor[indices] = list(config.fixed_params.values())
 
+    # #220: the censoring groups' masks and row slices do not depend on θ;
+    # they are prepared once here and reach every evaluation of this fit only
+    # through its closures, so nothing holds them once it returns.
+    design = _CensoredDesign.build(y, censoring, X, weights, offset, scaling)
+
     def original(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         return cast(
             tuple[float, NDArray[np.float64]],
@@ -3132,6 +3148,7 @@ def _optimize_held(
                 weights=weights,
                 offset=offset,
                 scaling=scaling,
+                design=design,
             ),
         )
 
@@ -3203,6 +3220,7 @@ def _optimize_held(
                 scaling,
                 cm,
                 kink_rows,
+                design=design.reweighted(obj_weights),
             ).fun
             kink_gate = KinkGate(kink_rows, lambda t: smooth_part(t)[1])
 
@@ -3302,6 +3320,7 @@ def _optimize_held(
                 search=search,
                 forced=frozenset(forced),
                 kink=kink,
+                design=design,
             )
         except _NoUsableCandidate as exc:
             if not fallback:
@@ -3350,6 +3369,7 @@ def _optimize_held(
             forced=frozenset(forced),
             kink=kink,
             warm_start=theta_start is not None,
+            design=design,
         )
 
     result.random_seed = random_seed
@@ -3385,6 +3405,7 @@ def _optimize_scipy(
     forced: frozenset[int] = frozenset(),
     kink: LaplaceKinkRows | None = None,
     warm_start: bool = False,
+    design: _CensoredDesign | None = None,
 ) -> OptimizationResult:
     """SLSQP / trust-constr optimisation path for the shift basis.
 
@@ -3404,6 +3425,8 @@ def _optimize_scipy(
     (ADR 0008, amendment of 2026-12-08, Decision 4). ``warm_start`` marks
     ``theta_init`` as the caller's: on trust-constr it then competes with
     attempt 0's point (:func:`_warm_start_competes`; ADR 0012, Decision 10).
+    ``design`` holds the fit's prepared rows with the caller's ``weights``;
+    the solver-weight evaluations use it reweighted (#220).
     """
     # This path only ever runs for the two scipy solvers; narrow the type so
     # the overloaded ``build_constraints`` matches (auglag is dispatched away
@@ -3441,7 +3464,9 @@ def _optimize_scipy(
         forced=forced,
     )
 
-    true_nll = _make_true_nll(basis, y, X, censoring, dist, weights, offset, scaling)
+    true_nll = _make_true_nll(
+        basis, y, X, censoring, dist, weights, offset, scaling, design=design
+    )
 
     # fixed_params (issue #86) — reduction approach for the scipy paths.
     # Rather than appending equality constraints (the auglag treatment, #85),
@@ -3463,8 +3488,9 @@ def _optimize_scipy(
     # Only solver callbacks use F; candidate scoring retains the original NLL.
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
     obj_weights, weight_sum = _solver_weights(weights, n)
+    obj_design = None if design is None else design.reweighted(obj_weights)
     obj_true_nll = _make_true_nll(
-        basis, y, X, censoring, dist, obj_weights, offset, scaling
+        basis, y, X, censoring, dist, obj_weights, offset, scaling, design=obj_design
     )
 
     obj = _make_objective(
@@ -3478,6 +3504,7 @@ def _optimize_scipy(
         weights=obj_weights,
         offset=offset,
         scaling=scaling,
+        design=obj_design,
     )
     jac = True if config.use_gradient else None
     # Observation-wise exponential support rows (linear shift rows or the
@@ -3718,7 +3745,16 @@ def _optimize_scipy(
     # ADR 0012: every trust-constr fit may polish (Decisions 2 and 6).
     polish_problem = (
         _shift_polish_problem(
-            basis, y, X, censoring, dist, obj_weights, offset, scaling, cm
+            basis,
+            y,
+            X,
+            censoring,
+            dist,
+            obj_weights,
+            offset,
+            scaling,
+            cm,
+            design=obj_design,
         )
         if solver == "trust-constr" and config.polish
         else None
@@ -3729,21 +3765,34 @@ def _optimize_scipy(
         None
         if kink is None
         else _shift_polish_problem(
-            basis, y, X, censoring, dist, obj_weights, offset, scaling, cm, kink
+            basis,
+            y,
+            X,
+            censoring,
+            dist,
+            obj_weights,
+            offset,
+            scaling,
+            cm,
+            kink,
+            design=obj_design,
         )
     )
 
+    # The inputs were validated once for the fit, so the Hessian skips the
+    # public entry point's validation and reads the prepared rows.
     def hess(theta: NDArray[np.float64]) -> NDArray[np.float64]:
-        H = _hessian(
+        H = _hessian_from_dist(
             _full_theta(theta),
             basis,
             y,
             X,
             censoring,
-            base_distribution=base_distribution,
+            dist,
             weights=obj_weights,
             offset=offset,
             scaling=scaling,
+            design=obj_design,
         )
         return H if free_idx is None else H[np.ix_(free_idx, free_idx)]
 
@@ -4630,6 +4679,7 @@ def _optimize_auglag(
     search: _Search | None = None,
     forced: frozenset[int] = frozenset(),
     kink: LaplaceKinkRows | None = None,
+    design: _CensoredDesign | None = None,
 ) -> OptimizationResult:
     """Augmented Lagrangian optimisation path (PHR).
 
@@ -4640,7 +4690,9 @@ def _optimize_auglag(
     coefficients (ADR 0010, Decision 10), whose constant rows are checked
     against the gate's tolerance. ``kink`` holds the kink candidates of a
     Laplace kink fit, whose attempts get the kink-aware active-set polish
-    (ADR 0008, amendment of 2026-12-08).
+    (ADR 0008, amendment of 2026-12-08). ``design`` holds the fit's
+    prepared rows with the caller's ``weights``; the solver-weight
+    evaluations use it reweighted (#220).
     """
     q_s = scaling.shape[1] if scaling is not None else 0
     pins = _parameter_pins(config, n_params)
@@ -4726,10 +4778,13 @@ def _optimize_auglag(
                     f"{cm.A_ineq[support_row].tolist()}."
                 )
             intercept_lower = float(cm.b_ineq[support_row])
-    true_nll = _make_true_nll(basis, y, X, censoring, dist, weights, offset, scaling)
+    true_nll = _make_true_nll(
+        basis, y, X, censoring, dist, weights, offset, scaling, design=design
+    )
 
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
     obj_weights, obj_scale = _solver_weights(weights, n)
+    obj_design = None if design is None else design.reweighted(obj_weights)
     # auglag always needs gradients for the L-BFGS-B inner solver
     obj = _make_objective(
         basis,
@@ -4742,6 +4797,7 @@ def _optimize_auglag(
         weights=obj_weights,
         offset=offset,
         scaling=scaling,
+        design=obj_design,
     )
     auglag_opts = _fit_auglag_options(config)
 
@@ -4796,7 +4852,17 @@ def _optimize_auglag(
     # (its nonlinear block is ``support_nl``). On a Laplace kink fit it is
     # the kink-aware polish (amendment of 2026-12-08).
     problem = _shift_polish_problem(
-        basis, y, X, censoring, dist, obj_weights, offset, scaling, cm, kink
+        basis,
+        y,
+        X,
+        censoring,
+        dist,
+        obj_weights,
+        offset,
+        scaling,
+        cm,
+        kink,
+        design=obj_design,
     )
 
     def run_attempt(t: NDArray[np.float64]) -> AugLagResult:

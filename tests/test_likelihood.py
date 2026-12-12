@@ -781,6 +781,9 @@ class TestLogLikelihoodTruncation:
             B_lo_o=np.zeros((0, p_dim)),
             h_lo_o=np.zeros(0),
             X_only_lo=None,
+            w_both=None,
+            w_only_hi=None,
+            w_only_lo=None,
         )
         w_lo_b, w_hi_b, _, _ = _truncation_weights(ctx, _NORM_OPS)
 

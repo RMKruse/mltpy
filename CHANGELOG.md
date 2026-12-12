@@ -1314,6 +1314,19 @@ Intentional differences from R are listed in
   - `BernsteinBasis.derivative(y, order=1)` now returns the cached read-only
     `dB`, with values identical to before.
   (#219)
+- **A fit prepares its censoring groups once.** Before, every likelihood,
+  gradient and Hessian evaluation rebuilt the masks of the exact, censored and
+  truncation groups and sliced the bounds, `X`, `weights`, `offset` and
+  `scaling` again. Now:
+  - A shift fit builds these once and passes them to its own evaluations:
+    the restarts, the polish, the gate and the kink rows. Nothing holds them
+    after the fit returns.
+  - The public likelihood, score and Hessian functions behave as before.
+  - Numerical output is identical, checked bit for bit on a 77-case corpus.
+  - Fits are 24–32% faster on 2,000–5,000-row right-censored, interval and
+    truncated workloads, and their peak memory does not change.
+  - Costs: a fit keeps about 50–90 bytes per row while it runs.
+  (#220)
 
 ## [0.4.0] — 2026-05-25
 

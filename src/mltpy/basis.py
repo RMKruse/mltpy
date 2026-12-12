@@ -101,7 +101,8 @@ class XBasisLike(Protocol):
 #
 # The key is ``(order, support, y.tobytes())``: full content, collision-free.
 # Content keying (not ``id``) is required because the censored paths slice
-# ``cd.exact[mask]`` into fresh arrays each call with stable content.  Stored
+# ``cd.exact[mask]`` into fresh arrays each call with stable content (outside
+# a fit; a fit slices once, #220, but its profile refits each slice anew).  Stored
 # matrices are read-only, so an accidental in-place write fails loudly instead
 # of corrupting every later consumer.  Two stores hold such entries (#219):
 #
