@@ -273,7 +273,7 @@ ends the failure retries, ranks as verified, counts towards
 warning; no consumer distinguishes the two qualifications.
 
 **Constant rows (ADR 0010 Decision 7, #232).** A constraint row whose
-non-zeros all fall on fixed coefficients (`optimizer._parameter_pins`) takes
+non-zeros all fall on fixed coefficients (`_rows._parameter_pins`) takes
 one value wherever the pins hold, so it holds everywhere or nowhere on the
 feasible set. `build_constraint_matrices(fixed=)` and
 `build_constraints(fixed=)` check each such row at the fixed values, exactly,
@@ -285,9 +285,12 @@ setup; pins that break monotonicity among themselves still get the earlier
 `_validate_parameter_pins` message. The rule covers monotonicity rows, linear
 support rows (θ0 fixed, plus every β with a non-zero covariate) and scaled
 support rows, which are constant once θ0 and their β are fixed and either
-`c_0 = 0` or their γ are fixed (`_fixed_only_support_rows`). `_optimize`
-(gate, start checks), `_optimize_auglag` and `_optimize_scipy` all build the
-reduced row set, so `_A_ineq_` and `mu_ineq` describe it. Before, an active
+`c_0 = 0` or their γ are fixed (`_fixed_only_support_rows`). Since #296 one
+`_rows.FitRows`, built once per `_optimize_held` call, holds the reduced row
+set; the gate and start checks, `_optimize_auglag` and `_optimize_scipy` take
+their views from it, so `_A_ineq_` and `mu_ineq` describe it. A `lower` /
+`upper` boundary row on a coefficient that a pin row already fixes is dropped
+on every path (auglag kept both before #296, a duplicate equality row). Before, an active
 constant row, such as `0 ≥ 0` between two equal adjacent fixed coefficients or
 `θ0 ≥ 0` under `lower=0` on an exponential fit, was dependent on the pin rows
 and the gate returned `inconclusive` on all three solvers; profile refits at a
@@ -599,7 +602,7 @@ squares and cannot go negative. Selection is unchanged in `"active"` and
 `OptimizerConfig.lower` (θ[0]), `upper` (θ[order]) or `fixed_params` is fixed:
 not estimated. So is one that those pins squeeze or force onto a single value
 (Decisions 9, 10 and 12, below). `fit()` snapshots the indices `optimize()` pins
-(`optimizer._parameter_pins`, the single source) into `_fixed_idx_`; it is
+(`_rows._parameter_pins`, as `_rows.FitRows` derives them) into `_fixed_idx_`; it is
 empty for an `InteractionBasis`, whose path pins nothing. With `P` selecting
 the free coordinates, `vcov()` returns `V = P (Pᵀ H P)⁻¹ Pᵀ` in every
 `regularize` mode. This is the top-left block of the bordered KKT inverse with

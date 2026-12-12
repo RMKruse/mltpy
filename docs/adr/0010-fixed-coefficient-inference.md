@@ -359,7 +359,8 @@ and 2.15 s at 10⁵ per derivation.
 
 ## Implementation record (2026-12-08, [#272](https://github.com/RMKruse/mltpy/issues/272))
 
-Decision 12 is implemented in `optimizer._range_rows`, which returns the
+Decision 12 is implemented in `optimizer._range_rows` (`_rows._range_rows`
+since #296), which returns the
 linear rows or, for the nonlinear block, a `_ScaledRows` (monotonicity
 plus the `ScaledSupportConstraint`), and in `_scaled_ranges` and
 `_forced_coefficients`. `_feasible_ranges` dispatches on the row type, so

@@ -32,6 +32,7 @@ from scipy.special import comb, log_ndtr
 from scipy.stats import chi2, norm
 
 from mltpy._kink import positive_exact_rows
+from mltpy._rows import _feasible_ranges, _parameter_pins, _range_rows, _RangeRows
 from mltpy.basis import BernsteinBasis, InteractionBasis, _bernstein_design_holder
 from mltpy.constraints import ConstantRowError
 from mltpy.likelihood import (
@@ -63,11 +64,7 @@ from mltpy.optimizer import (
     _DISTINCT_OBJECTIVE_TOL,
     OptimizationResult,
     OptimizerConfig,
-    _feasible_ranges,
     _optimize,
-    _parameter_pins,
-    _range_rows,
-    _RangeRows,
     optimize,
 )
 from mltpy.variables import CensoredData, CensoringType
@@ -1291,8 +1288,15 @@ class ConditionalTransformationModel:
                 rows = self._support_range_rows(
                     X_clean, offset_clean, int(result.theta.size)
                 )
+                config = self.optimizer_config
                 fixed = sorted(
-                    _parameter_pins(self.optimizer_config, self.basis.order + 1, rows)
+                    _parameter_pins(
+                        self.basis.order + 1,
+                        rows,
+                        fixed_params=config.fixed_params,
+                        lower=config.lower,
+                        upper=config.upper,
+                    )
                 )
             self._fixed_idx_ = np.array(fixed, dtype=np.intp)
             self.n_free_params_ = int(result.theta.size) - len(fixed)
@@ -3490,7 +3494,7 @@ class ConditionalTransformationModel:
 
         Monotonicity and the exponential support rows on the training
         ``X`` / ``offset``, as :func:`~mltpy.optimizer.optimize` builds them
-        (:func:`~mltpy.optimizer._range_rows`): linear rows ``(A, b)``, or
+        (:func:`~mltpy._rows._range_rows`): linear rows ``(A, b)``, or
         the scaled rows whose relaxation bounds the ranges (ADR 0010,
         Decision 12); ``None`` for an :class:`~mltpy.basis.InteractionBasis`
         or a base other than exponential.
@@ -3521,7 +3525,7 @@ class ConditionalTransformationModel:
         On a fit with exponential support rows (ADR 0010, Decision 11) this
         is the *feasible range* of θ_j: its minimum and maximum over the
         monotonicity and support rows with the fixed coefficients held, each
-        found by HiGHS LP (:func:`~mltpy.optimizer._feasible_ranges`). That
+        found by HiGHS LP (:func:`~mltpy._rows._feasible_ranges`). That
         includes the support floor of θ0 and every basis coefficient above
         it. On scaled support rows, which are nonlinear, the LP runs over
         their linear relaxation and the ends enclose the range (Decision 12):
@@ -3548,15 +3552,22 @@ class ConditionalTransformationModel:
         -------
         tuple[float | None, float | None]
             ``(lower, upper)``, each ``None`` where that side is unbounded.
-            The pins are those of :func:`~mltpy.optimizer._parameter_pins`,
+            The pins are those of :func:`~mltpy._rows._parameter_pins`,
             the pins the refits carry.
         """
         if isinstance(self.basis, InteractionBasis):
             return None, None
         n_params = self.basis.order + 1
         rows = self._profile_rows()
+        config = self._profile_base_config()
         if rows is not None:
-            pins = _parameter_pins(self._profile_base_config(), n_params, rows)
+            pins = _parameter_pins(
+                n_params,
+                rows,
+                fixed_params=config.fixed_params,
+                lower=config.lower,
+                upper=config.upper,
+            )
             lo, hi = _feasible_ranges(pins, rows, [int(j)])[int(j)]
             return (
                 float(lo) if np.isfinite(lo) else None,
@@ -3564,7 +3575,12 @@ class ConditionalTransformationModel:
             )
         if j >= n_params:
             return None, None
-        pins = _parameter_pins(self._profile_base_config(), n_params)
+        pins = _parameter_pins(
+            n_params,
+            fixed_params=config.fixed_params,
+            lower=config.lower,
+            upper=config.upper,
+        )
         left = [i for i in pins if i < j]
         right = [i for i in pins if j < i < n_params]
         lower = float(pins[max(left)]) if left else None

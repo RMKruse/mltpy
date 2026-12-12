@@ -18,6 +18,7 @@ from mltpy import (
     Polr,
 )
 from mltpy._polish import PolishProblem
+from mltpy._rows import FitRows
 from mltpy.basis import BernsteinBasis
 from mltpy.constraints import build_constraint_matrices, build_constraints
 from mltpy.likelihood import negative_log_likelihood
@@ -169,7 +170,7 @@ def test_interaction_scipy_omits_empty_rows(
             d=cm.d_eq,
         ),
         theta_init=np.ones(1),
-        cm=cm,
+        rows=FitRows(n_params=1, total_params=1, matrices=cm),
         config=OptimizerConfig(solver=solver, max_restarts=0),
         perturb=lambda t: t,
         obj_scale=1.0,

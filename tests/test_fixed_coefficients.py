@@ -44,6 +44,7 @@ import numpy as np
 import pytest
 from scipy.stats import chi2, norm
 
+import mltpy._rows as rows_module
 import mltpy.model as model_module
 import mltpy.optimizer as optimizer_module
 from mltpy import MLT, OptimizerConfig, anova, hessian, negative_log_likelihood
@@ -51,6 +52,20 @@ from mltpy.basis import BernsteinBasis
 from mltpy.optimizer import optimize
 from mltpy.tram import BoxCox
 from mltpy.variables import CensoredData
+
+
+def _config_pins(
+    config: OptimizerConfig, n_params: int, rows: Any = None
+) -> dict[int, float]:
+    """``_rows._parameter_pins`` on the pins of ``config``."""
+    return rows_module._parameter_pins(
+        n_params,
+        rows,
+        fixed_params=config.fixed_params,
+        lower=config.lower,
+        upper=config.upper,
+    )
+
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
 SOLVERS = ("auglag", "slsqp", "trust-constr")
@@ -601,7 +616,7 @@ class TestProfileRefitsKeepUserPins:
         for config in configs:
             assert config.fixed_params is not None
             assert len(config.fixed_params) == 2
-            pins = optimizer_module._parameter_pins(config, N_COEF)
+            pins = _config_pins(config, N_COEF)
             assert pins[2] == WITNESS_C
             assert set(pins) - {2} <= set(range(N_COEF))
             if len(pins) > 2:
@@ -1160,13 +1175,13 @@ class TestSqueezedPins:
         ],
     )
     def test_squeeze(self, config, expected):
-        pins = optimizer_module._parameter_pins(OptimizerConfig(**config), 5)
+        pins = _config_pins(OptimizerConfig(**config), 5)
         assert pins == expected
         assert all(isinstance(v, float) for v in pins.values())
 
     def test_user_config_is_not_modified(self):
         config = OptimizerConfig(fixed_params={2: 1.0, 4: 1.0})
-        optimizer_module._parameter_pins(config, 5)
+        _config_pins(config, 5)
         assert config.fixed_params == {2: 1.0, 4: 1.0}
 
 
@@ -1335,7 +1350,7 @@ def _rows(
     X_scale: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     total = n_params + (0 if X is None else X.shape[1]) + q_s
-    rows = optimizer_module._linear_support_rows(
+    rows = rows_module._linear_support_rows(
         n_params,
         total,
         nonneg_lower=True,
@@ -1380,7 +1395,7 @@ class TestLinearSupportRows:
     )
     def test_none_without_linear_support_rows(self, kwargs):
         total = 3 + (0 if kwargs["X"] is None else 1) + kwargs["q_s"]
-        assert optimizer_module._linear_support_rows(3, total, **kwargs) is None
+        assert rows_module._linear_support_rows(3, total, **kwargs) is None
 
     def test_scaled_without_shift_and_offset_is_linear(self):
         """The collapse θ_b[0] ≥ 0 (ADR 0005 Decision 2): γ has a zero column."""
@@ -1392,29 +1407,27 @@ class TestLinearSupportRows:
 class TestFeasibleRanges:
     def test_unconditional_floor(self):
         """θ0 ≥ 0 and monotonicity: every basis coefficient lies in [0, ∞)."""
-        ranges = optimizer_module._feasible_ranges({}, _rows(4), [0, 1, 2, 3])
+        ranges = rows_module._feasible_ranges({}, _rows(4), [0, 1, 2, 3])
         assert ranges == dict.fromkeys(range(4), (0.0, np.inf))
 
     def test_pins_bound_from_both_sides(self):
-        ranges = optimizer_module._feasible_ranges({2: 1.5}, _rows(4), [0, 1, 3])
+        ranges = rows_module._feasible_ranges({2: 1.5}, _rows(4), [0, 1, 3])
         assert ranges == {0: (0.0, 1.5), 1: (0.0, 1.5), 3: (1.5, np.inf)}
 
     def test_offset_moves_the_floor(self):
         rows = _rows(3, offset=np.array([-0.25, 0.5]))
-        assert optimizer_module._feasible_ranges({}, rows, [0]) == {0: (0.25, np.inf)}
+        assert rows_module._feasible_ranges({}, rows, [0]) == {0: (0.25, np.inf)}
 
     def test_shift_coefficient(self):
         """θ0 ≤ θ1 = 1 and θ0 + 2β ≥ 0, θ0 − β ≥ 0 give β ∈ [−1/2, 1]."""
         rows = _rows(2, X=np.array([[2.0], [-1.0]]))
-        lo, hi = optimizer_module._feasible_ranges({1: 1.0}, rows, [2])[2]
+        lo, hi = rows_module._feasible_ranges({1: 1.0}, rows, [2])[2]
         np.testing.assert_allclose([lo, hi], [-0.5, 1.0], rtol=1e-12)
 
     def test_untouched_coefficient_is_unbounded(self):
         """A zero covariate column (and γ) appears in no row."""
         rows = _rows(2, X=np.array([[0.0], [0.0]]))
-        assert optimizer_module._feasible_ranges({}, rows, [2]) == {
-            2: (-np.inf, np.inf)
-        }
+        assert rows_module._feasible_ranges({}, rows, [2]) == {2: (-np.inf, np.inf)}
 
     @pytest.mark.parametrize(
         "pins",
@@ -1425,11 +1438,11 @@ class TestFeasibleRanges:
     )
     def test_infeasible_pins_give_unknown_ranges(self, pins):
         free = [j for j in range(3) if j not in pins]
-        ranges = optimizer_module._feasible_ranges(pins, _rows(3), free)
+        ranges = rows_module._feasible_ranges(pins, _rows(3), free)
         assert ranges == dict.fromkeys(free, (-np.inf, np.inf))
 
     def test_empty_request(self):
-        assert optimizer_module._feasible_ranges({}, _rows(3), []) == {}
+        assert rows_module._feasible_ranges({}, _rows(3), []) == {}
 
 
 class TestForcedPins:
@@ -1452,40 +1465,40 @@ class TestForcedPins:
         ],
     )
     def test_unconditional(self, config, expected):
-        pins = optimizer_module._parameter_pins(OptimizerConfig(**config), 4, _rows(4))
+        pins = _config_pins(OptimizerConfig(**config), 4, _rows(4))
         assert pins == expected
         assert all(isinstance(v, float) for v in pins.values())
 
     def test_without_rows_nothing_is_forced(self):
         config = OptimizerConfig(fixed_params={1: 0.0})
-        assert optimizer_module._parameter_pins(config, 4) == {1: 0.0}
+        assert _config_pins(config, 4) == {1: 0.0}
 
     def test_beta_of_both_signs_is_forced_to_zero(self):
         rows = _rows(3, X=np.array([[1.5], [-0.5], [2.0]]))
-        pins = optimizer_module._parameter_pins(OptimizerConfig(lower=0.0), 3, rows)
+        pins = _config_pins(OptimizerConfig(lower=0.0), 3, rows)
         assert pins == {0: 0.0, 3: 0.0}
 
     def test_beta_takes_the_lp_midpoint(self):
         """θ0 = 0 with θ0 + β ≥ 1 and θ0 − β ≥ −1: β = 1, which is no pin
         value."""
         rows = _rows(3, X=np.array([[1.0], [-1.0]]), offset=np.array([-1.0, 1.0]))
-        pins = optimizer_module._parameter_pins(OptimizerConfig(lower=0.0), 3, rows)
+        pins = _config_pins(OptimizerConfig(lower=0.0), 3, rows)
         assert pins.keys() == {0, 3}
         np.testing.assert_allclose(pins[3], 1.0, rtol=0, atol=1e-12)
 
     def test_beta_of_one_sign_is_not_forced(self):
         rows = _rows(3, X=np.array([[1.0], [2.0]]))
-        pins = optimizer_module._parameter_pins(OptimizerConfig(lower=0.0), 3, rows)
+        pins = _config_pins(OptimizerConfig(lower=0.0), 3, rows)
         assert pins == {0: 0.0}
 
     def test_gamma_is_never_forced(self):
         rows = _rows(4, q_s=1, X_scale=np.ones((3, 1)))
         config = OptimizerConfig(fixed_params={1: 0.0})
-        assert optimizer_module._parameter_pins(config, 4, rows) == {0: 0.0, 1: 0.0}
+        assert _config_pins(config, 4, rows) == {0: 0.0, 1: 0.0}
 
     def test_squeezed_coefficients_are_kept(self):
         config = OptimizerConfig(fixed_params={1: 1.0, 3: 1.0})
-        assert optimizer_module._parameter_pins(config, 5, _rows(5)) == {
+        assert _config_pins(config, 5, _rows(5)) == {
             1: 1.0,
             2: 1.0,
             3: 1.0,
@@ -1495,8 +1508,8 @@ class TestForcedPins:
         def fail(*args: Any, **kwargs: Any) -> None:
             raise AssertionError("the LP ran without a pin")
 
-        monkeypatch.setattr(optimizer_module, "linprog", fail)
-        assert optimizer_module._parameter_pins(OptimizerConfig(), 4, _rows(4)) == {}
+        monkeypatch.setattr(rows_module, "linprog", fail)
+        assert _config_pins(OptimizerConfig(), 4, _rows(4)) == {}
 
 
 class TestForcedCoefficient:
@@ -1615,7 +1628,7 @@ def _scaled_rows(
     offset: np.ndarray,
 ) -> Any:
     total = n_params + (0 if X is None else X.shape[1]) + X_scale.shape[1]
-    rows = optimizer_module._range_rows(
+    rows = rows_module._range_rows(
         n_params,
         total,
         nonneg_lower=True,
@@ -1624,7 +1637,7 @@ def _scaled_rows(
         q_s=X_scale.shape[1],
         X_scale=X_scale,
     )
-    assert isinstance(rows, optimizer_module._ScaledRows)
+    assert isinstance(rows, rows_module._ScaledRows)
     return rows
 
 
@@ -1705,16 +1718,14 @@ class TestRangeRows:
     def test_linear_rows_are_unchanged(self, kwargs):
         kwargs = {"q_s": 0, "X_scale": None, **kwargs}
         total = 3 + (0 if kwargs["X"] is None else 1) + kwargs["q_s"]
-        rows = optimizer_module._range_rows(3, total, nonneg_lower=True, **kwargs)
-        A, b = optimizer_module._linear_support_rows(
-            3, total, nonneg_lower=True, **kwargs
-        )
+        rows = rows_module._range_rows(3, total, nonneg_lower=True, **kwargs)
+        A, b = rows_module._linear_support_rows(3, total, nonneg_lower=True, **kwargs)
         assert isinstance(rows, tuple)
         np.testing.assert_array_equal(rows[0], A)
         np.testing.assert_array_equal(rows[1], b)
 
     def test_none_without_support_rows(self):
-        rows = optimizer_module._range_rows(
+        rows = rows_module._range_rows(
             3, 3, nonneg_lower=False, X=None, offset=None, q_s=0, X_scale=None
         )
         assert rows is None
@@ -1724,16 +1735,14 @@ class TestScaledFeasibleRanges:
     def test_relaxed_floor_is_exact_on_the_hull(self):
         """No pins: every basis coefficient lies in [−0.2, ∞); β and γ are
         unknown, because θ0 can be positive."""
-        ranges = optimizer_module._feasible_ranges({}, _hull_rows(), list(range(5)))
+        ranges = rows_module._feasible_ranges({}, _hull_rows(), list(range(5)))
         for j in range(3):
             assert ranges[j][1] == np.inf
             np.testing.assert_allclose(ranges[j][0], -0.2, rtol=0, atol=1e-15)
         assert ranges[3] == ranges[4] == (-np.inf, np.inf)
 
     def test_theta0_on_the_floor_forces_beta_and_gamma(self):
-        ranges = optimizer_module._feasible_ranges(
-            {0: -0.2}, _hull_rows(), [1, 2, 3, 4]
-        )
+        ranges = rows_module._feasible_ranges({0: -0.2}, _hull_rows(), [1, 2, 3, 4])
         np.testing.assert_allclose(ranges[1][0], -0.2, rtol=0, atol=1e-15)
         assert ranges[1][1] == np.inf
         for j in (3, 4):
@@ -1743,7 +1752,7 @@ class TestScaledFeasibleRanges:
         """θ0 = a = −0.1 above the floor −0.2: the rows ±β ≥ −0.1 and
         ±δ/2 ≥ −0.1 give β ∈ [−0.1, 0.1], δ ∈ [−0.2, 0.2] and
         γ = δ/a ∈ [−2, 2]."""
-        ranges = optimizer_module._feasible_ranges({0: -0.1}, _hull_rows(), [3, 4])
+        ranges = rows_module._feasible_ranges({0: -0.1}, _hull_rows(), [3, 4])
         np.testing.assert_allclose(ranges[3], [-0.1, 0.1], rtol=1e-12)
         np.testing.assert_allclose(ranges[4], [-2.0, 2.0], rtol=1e-12)
 
@@ -1751,7 +1760,7 @@ class TestScaledFeasibleRanges:
     def test_gamma_is_unknown_unless_theta0_is_fixed_below_zero(self, a):
         """At a = 0 the rows do not involve γ; above 0 the relaxation does
         not apply, so β is unknown too."""
-        ranges = optimizer_module._feasible_ranges({0: a}, _hull_rows(), [1, 3, 4])
+        ranges = rows_module._feasible_ranges({0: a}, _hull_rows(), [1, 3, 4])
         assert ranges[4] == (-np.inf, np.inf)
         assert ranges[1] == (a, np.inf)
         if a > 0.0:
@@ -1761,11 +1770,11 @@ class TestScaledFeasibleRanges:
         """offset ≡ −0.2: the relaxed rows have no point with θ0 ≤ 0, so the
         end is L₊ = 0, valid but slack (the true floor is 0.2)."""
         rows = _scaled_rows(3, None, np.array([[1.0], [-1.0]]), np.full(2, -0.2))
-        ranges = optimizer_module._feasible_ranges({}, rows, [0, 1, 2])
+        ranges = rows_module._feasible_ranges({}, rows, [0, 1, 2])
         assert ranges == dict.fromkeys(range(3), (0.0, np.inf))
 
     def test_upper_ends_come_from_monotonicity_and_pins(self):
-        ranges = optimizer_module._feasible_ranges({2: 1.5}, _hull_rows(), [0, 1])
+        ranges = rows_module._feasible_ranges({2: 1.5}, _hull_rows(), [0, 1])
         for j in (0, 1):
             np.testing.assert_allclose(ranges[j], [-0.2, 1.5], rtol=0, atol=1e-15)
 
@@ -1776,7 +1785,7 @@ class TestScaledFeasibleRanges:
         −0.4/(κ₊ + κ₋) = −0.2/cosh(g/2)."""
         s = np.array([[1.0], [-1.0]])
         rows = _scaled_rows(3, s, s, np.full(2, 0.2))
-        lo, hi = optimizer_module._feasible_ranges({4: g}, rows, [0])[0]
+        lo, hi = rows_module._feasible_ranges({4: g}, rows, [0])[0]
         np.testing.assert_allclose(lo, -0.2 / np.cosh(g / 2.0), rtol=1e-12)
         assert hi == np.inf
 
@@ -1786,7 +1795,7 @@ class TestScaledFeasibleRanges:
         β's and γ's ranges, are unknown. Basis upper ends still come from
         monotonicity and the pins."""
         free = [j for j in range(5) if j not in pins]
-        ranges = optimizer_module._feasible_ranges(pins, _hull_rows(), free)
+        ranges = rows_module._feasible_ranges(pins, _hull_rows(), free)
         for j in free:
             assert ranges[j][0] == -np.inf
             if j >= 3:
@@ -1796,7 +1805,7 @@ class TestScaledFeasibleRanges:
 class TestScaledForcedPins:
     def test_theta0_pin_on_the_floor_forces_beta_and_gamma(self):
         config = OptimizerConfig(fixed_params={0: -0.2})
-        pins = optimizer_module._parameter_pins(config, 3, _hull_rows())
+        pins = _config_pins(config, 3, _hull_rows())
         assert pins == {0: -0.2, 3: 0.0, 4: 0.0}
         assert all(isinstance(v, float) for v in pins.values())
         assert not np.signbit(pins[4])  # d/a with d = 0 is +0.0
@@ -1805,7 +1814,7 @@ class TestScaledForcedPins:
         """θ1 pinned at −0.2 forces θ0 = −0.2 against the relaxed floor; only
         with θ0 pinned does γ get a range, so a second LP pass forces it."""
         config = OptimizerConfig(fixed_params={1: -0.2})
-        pins = optimizer_module._parameter_pins(config, 3, _hull_rows())
+        pins = _config_pins(config, 3, _hull_rows())
         assert pins == {0: -0.2, 1: -0.2, 3: 0.0, 4: 0.0}
 
     def test_beta_forced_off_zero_with_gamma_fixed(self):
@@ -1815,23 +1824,21 @@ class TestScaledForcedPins:
         rows = _scaled_rows(3, s, s, np.full(2, 0.2))
         g = 2.0 * np.log(2.0)
         config = OptimizerConfig(fixed_params={0: -0.2 / np.cosh(g / 2.0), 4: g})
-        pins = optimizer_module._parameter_pins(config, 3, rows)
+        pins = _config_pins(config, 3, rows)
         assert pins.keys() == {0, 3, 4}
         np.testing.assert_allclose(pins[3], 0.2 * np.tanh(g / 2.0), rtol=1e-9)
 
     def test_theta0_above_the_floor_forces_nothing(self):
         config = OptimizerConfig(fixed_params={0: -0.1})
-        pins = optimizer_module._parameter_pins(config, 3, _hull_rows())
+        pins = _config_pins(config, 3, _hull_rows())
         assert pins == {0: -0.1}
 
     def test_no_lp_without_a_pin(self, monkeypatch):
         def fail(*args: Any, **kwargs: Any) -> None:
             raise AssertionError("the LP ran without a pin")
 
-        monkeypatch.setattr(optimizer_module, "linprog", fail)
-        assert (
-            optimizer_module._parameter_pins(OptimizerConfig(), 3, _hull_rows()) == {}
-        )
+        monkeypatch.setattr(rows_module, "linprog", fail)
+        assert _config_pins(OptimizerConfig(), 3, _hull_rows()) == {}
 
 
 @pytest.mark.parametrize("seed", range(12))
@@ -1844,7 +1851,7 @@ def test_relaxed_floor_is_below_the_true_floor(seed):
     X_scale = rng.normal(size=(n, int(rng.integers(1, 3))))
     offset = 0.2 * np.exp(rng.normal(scale=0.5, size=n))
     rows = _scaled_rows(4, X, X_scale, offset)
-    relaxed = optimizer_module._feasible_ranges({}, rows, [0])[0][0]
+    relaxed = rows_module._feasible_ranges({}, rows, [0])[0][0]
     assert relaxed <= _true_floor(X, X_scale, offset) + 1e-9
     for _ in range(200):
         beta = rng.normal(scale=0.3, size=X.shape[1])

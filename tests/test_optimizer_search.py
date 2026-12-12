@@ -8,6 +8,7 @@ import pytest
 from numpy.linalg import LinAlgError
 from numpy.testing import assert_array_equal
 
+import mltpy._rows as rows_module
 import mltpy.optimizer as opt
 from mltpy import MLT, CompetingSolutionsWarning, SearchDiagnostics
 from mltpy._convergence import primal_violation
@@ -426,7 +427,7 @@ def test_infeasible_draws_are_reported_as_not_run():
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(opt, "_restart_loop", spy)
-        mp.setattr(opt, "_forced_coefficients", lambda *args: {})
+        mp.setattr(rows_module, "_forced_coefficients", lambda *args: {})
         result = fit(
             dict(basis=basis, y=t, X=X, base_distribution="exponential"),
             solver="slsqp",

@@ -1180,58 +1180,19 @@ def build_constraint_matrices(
     >>> build_constraint_matrices(4, fixed={1: 2.0, 2: 2.0}).A_ineq.tolist()
     [[-1.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 1.0]]
     """
-    total = total_params if total_params is not None else n_params
-    pins = _validate_fixed(fixed, total)
-    D, support_rows, support_rhs, nonlinear = _drop_fixed_rows(
-        *_split_support(
-            n_params,
-            total_params=total_params,
-            nonneg_lower=nonneg_lower,
-            X=X,
-            offset=offset,
-            q_s=q_s,
-            X_scale=X_scale,
-        ),
-        pins,
-        total,
-        forced=_validate_forced(forced, pins),
-    )
-
-    b_ineq = np.zeros(D.shape[0], dtype=np.float64)
-    if support_rows is not None and support_rhs is not None:
-        A_ineq = np.vstack([D, support_rows])
-        b_ineq = np.concatenate([b_ineq, support_rhs])
-    else:
-        A_ineq = D
-
-    # Boundary equality rows.  Mirrors BoundaryConstraint: a single row per
-    # active side picking out θ[0] (lower) or θ[n_params-1] (upper).
-    if lower is None and upper is None:
-        C_eq = np.zeros((0, total), dtype=np.float64)
-        d_eq = np.zeros(0, dtype=np.float64)
-    else:
-        rows: list[NDArray[np.float64]] = []
-        rhs: list[float] = []
-        if lower is not None:
-            e0 = np.zeros(total, dtype=np.float64)
-            e0[0] = 1.0
-            rows.append(e0)
-            rhs.append(float(lower))
-        if upper is not None:
-            e_upper = np.zeros(total, dtype=np.float64)
-            e_upper[n_params - 1] = 1.0
-            rows.append(e_upper)
-            rhs.append(float(upper))
-        C_eq = np.vstack(rows)
-        d_eq = np.array(rhs, dtype=np.float64)
-
-    return ConstraintMatrices(
-        A_ineq=A_ineq,
-        b_ineq=b_ineq,
-        C_eq=C_eq,
-        d_eq=d_eq,
-        nonlinear_ineq=nonlinear,
-    )
+    return _constraint_parts(
+        n_params,
+        lower,
+        upper,
+        total_params=total_params,
+        nonneg_lower=nonneg_lower,
+        X=X,
+        offset=offset,
+        q_s=q_s,
+        X_scale=X_scale,
+        fixed=fixed,
+        forced=forced,
+    ).matrices()
 
 
 def _scaled_support_nonlinear_constraint(
@@ -1630,6 +1591,213 @@ def _scaled_support_block(
 
 
 # ---------------------------------------------------------------------------
+# Row parts shared by both builders and ``_rows.FitRows``
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class _ConstraintParts:
+    """The validated row blocks of a shift fit, before assembly.
+
+    :func:`_constraint_parts` builds them. :func:`build_constraint_matrices`
+    assembles them as :meth:`matrices`, :func:`build_constraints` as
+    :meth:`scipy`, and ``_rows.FitRows.shift`` as both, so the gate and every
+    solver path read one row set.
+
+    Attributes
+    ----------
+    n_params, total:
+        Basis and full parameter counts.
+    D:
+        Padded monotonicity rows ``D θ ≥ 0`` that remain, shape
+        ``(m, total)``; ``m`` may be zero.
+    support_rows, support_rhs:
+        Linear exponential support rows ``support_rows @ θ ≥ support_rhs``
+        that remain, or ``None``.
+    nonlinear:
+        The scaled support block that remains, or ``None``.
+    lower, upper:
+        Boundary equality rows ``θ[0] = lower`` and
+        ``θ[n_params − 1] = upper``, each ``None`` when absent.
+    """
+
+    n_params: int
+    total: int
+    D: NDArray[np.float64]
+    support_rows: NDArray[np.float64] | None
+    support_rhs: NDArray[np.float64] | None
+    nonlinear: ScaledSupportConstraint | None
+    lower: float | None
+    upper: float | None
+
+    def matrices(self) -> ConstraintMatrices:
+        """The rows in auglag's canonical form (:class:`ConstraintMatrices`).
+
+        ``A_ineq = [D; support_rows]``, ``b_ineq = [0; support_rhs]``,
+        ``C_eq`` the boundary rows (``lower`` first), ``nonlinear_ineq`` the
+        scaled block.
+        """
+        D, total = self.D, self.total
+        b_ineq = np.zeros(D.shape[0], dtype=np.float64)
+        if self.support_rows is not None and self.support_rhs is not None:
+            A_ineq = np.vstack([D, self.support_rows])
+            b_ineq = np.concatenate([b_ineq, self.support_rhs])
+        else:
+            A_ineq = D
+
+        # Boundary equality rows.  Mirrors BoundaryConstraint: a single row per
+        # active side picking out θ[0] (lower) or θ[n_params-1] (upper).
+        if self.lower is None and self.upper is None:
+            C_eq = np.zeros((0, total), dtype=np.float64)
+            d_eq = np.zeros(0, dtype=np.float64)
+        else:
+            rows: list[NDArray[np.float64]] = []
+            rhs: list[float] = []
+            if self.lower is not None:
+                e0 = np.zeros(total, dtype=np.float64)
+                e0[0] = 1.0
+                rows.append(e0)
+                rhs.append(float(self.lower))
+            if self.upper is not None:
+                e_upper = np.zeros(total, dtype=np.float64)
+                e_upper[self.n_params - 1] = 1.0
+                rows.append(e_upper)
+                rhs.append(float(self.upper))
+            C_eq = np.vstack(rows)
+            d_eq = np.array(rhs, dtype=np.float64)
+
+        return ConstraintMatrices(
+            A_ineq=A_ineq,
+            b_ineq=b_ineq,
+            C_eq=C_eq,
+            d_eq=d_eq,
+            nonlinear_ineq=self.nonlinear,
+        )
+
+    @overload
+    def scipy(self, solver: Literal["slsqp"]) -> list[dict[str, Any]]: ...
+
+    @overload
+    def scipy(
+        self, solver: Literal["trust-constr"]
+    ) -> list[LinearConstraint | NonlinearConstraint]: ...
+
+    def scipy(
+        self, solver: Literal["slsqp", "trust-constr"]
+    ) -> list[dict[str, Any]] | list[LinearConstraint | NonlinearConstraint]:
+        """The rows as SciPy constraints, one entry per non-empty block.
+
+        In order: ``D``, the linear support rows, the scaled block, the
+        boundary rows. SLSQP gets ``{"type", "fun", "jac"}`` dicts,
+        trust-constr :class:`~scipy.optimize.LinearConstraint` and
+        :class:`~scipy.optimize.NonlinearConstraint` objects.
+        """
+        D, support_rows, support_rhs = self.D, self.support_rows, self.support_rhs
+        nonlinear, lower, upper = self.nonlinear, self.lower, self.upper
+        if solver == "slsqp":
+            result: list[dict[str, Any]] = []
+            if D.shape[0]:
+                result.append(
+                    {
+                        "type": "ineq",
+                        "fun": lambda theta, _D=D: _D @ theta,
+                        "jac": lambda theta, _D=D: _D,
+                    }
+                )
+            if support_rows is not None and support_rhs is not None:
+                result.append(
+                    {
+                        "type": "ineq",
+                        "fun": lambda theta, _S=support_rows, _b=support_rhs: (
+                            _S @ theta - _b
+                        ),
+                        "jac": lambda theta, _S=support_rows: _S,
+                    }
+                )
+            if nonlinear is not None:
+                # Issue #116: the scaled support rows g(θ) ≥ 0 with their
+                # analytic Jacobian (ADR 0005 Decision 2).
+                result.append(
+                    {
+                        "type": "ineq",
+                        "fun": lambda theta, _g=nonlinear: _g(theta)[0],
+                        "jac": lambda theta, _g=nonlinear: _g(theta)[1],
+                    }
+                )
+            if lower is not None or upper is not None:
+                bc = BoundaryConstraint(
+                    self.n_params, lower=lower, upper=upper, total_params=self.total
+                )
+                result.extend(bc.as_scipy_constraint())
+            return result
+
+        lcs: list[LinearConstraint | NonlinearConstraint] = []
+        if D.shape[0]:
+            lcs.append(LinearConstraint(D, lb=0.0, ub=np.inf))
+        if support_rows is not None and support_rhs is not None:
+            lcs.append(LinearConstraint(support_rows, lb=support_rhs, ub=np.inf))
+        if nonlinear is not None:
+            lcs.append(_scaled_support_nonlinear_constraint(nonlinear))
+        if lower is not None or upper is not None:
+            bc = BoundaryConstraint(
+                self.n_params, lower=lower, upper=upper, total_params=self.total
+            )
+            lcs.append(bc.as_LinearConstraint())
+        return lcs
+
+
+def _constraint_parts(
+    n_params: int,
+    lower: float | None = None,
+    upper: float | None = None,
+    *,
+    total_params: int | None = None,
+    nonneg_lower: bool = False,
+    X: NDArray[np.float64] | None = None,
+    offset: NDArray[np.float64] | None = None,
+    q_s: int = 0,
+    X_scale: NDArray[np.float64] | None = None,
+    fixed: Mapping[int, float] | None = None,
+    forced: Collection[int] = (),
+) -> _ConstraintParts:
+    """Build, validate and reduce the row blocks of a shift fit.
+
+    The single parts constructor behind :func:`build_constraint_matrices`,
+    :func:`build_constraints` and ``_rows.FitRows.shift``: the support form
+    is split (:func:`_split_support`), then every row on ``fixed``
+    coefficients only is checked and dropped (:func:`_drop_fixed_rows`).
+    Parameters, errors and the reduction are those of
+    :func:`build_constraint_matrices`.
+    """
+    total = total_params if total_params is not None else n_params
+    pins = _validate_fixed(fixed, total)
+    D, support_rows, support_rhs, nonlinear = _drop_fixed_rows(
+        *_split_support(
+            n_params,
+            total_params=total_params,
+            nonneg_lower=nonneg_lower,
+            X=X,
+            offset=offset,
+            q_s=q_s,
+            X_scale=X_scale,
+        ),
+        pins,
+        total,
+        forced=_validate_forced(forced, pins),
+    )
+    return _ConstraintParts(
+        n_params=n_params,
+        total=total,
+        D=D,
+        support_rows=support_rows,
+        support_rhs=support_rhs,
+        nonlinear=nonlinear,
+        lower=lower,
+        upper=upper,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Public builder (SLSQP / trust-constr)
 # ---------------------------------------------------------------------------
 
@@ -1833,71 +2001,16 @@ def build_constraints(
     >>> cons[1]["fun"](theta).tolist()  # h(a|x_i) = θ_b[0] + x_i·β + offset_i
     [0.75, 0.0]
     """
-    total = total_params if total_params is not None else n_params
-    pins = _validate_fixed(fixed, total)
-    D, support_rows, support_rhs, nonlinear = _drop_fixed_rows(
-        *_split_support(
-            n_params,
-            total_params=total_params,
-            nonneg_lower=nonneg_lower,
-            X=X,
-            offset=offset,
-            q_s=q_s,
-            X_scale=X_scale,
-        ),
-        pins,
-        total,
-        forced=_validate_forced(forced, pins),
-    )
-
-    if solver == "slsqp":
-        result: list[dict[str, Any]] = []
-        if D.shape[0]:
-            result.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda theta, _D=D: _D @ theta,
-                    "jac": lambda theta, _D=D: _D,
-                }
-            )
-        if support_rows is not None and support_rhs is not None:
-            result.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda theta, _S=support_rows, _b=support_rhs: (
-                        _S @ theta - _b
-                    ),
-                    "jac": lambda theta, _S=support_rows: _S,
-                }
-            )
-        if nonlinear is not None:
-            # Issue #116: the scaled support rows g(θ) ≥ 0 with their
-            # analytic Jacobian (ADR 0005 Decision 2).
-            result.append(
-                {
-                    "type": "ineq",
-                    "fun": lambda theta, _g=nonlinear: _g(theta)[0],
-                    "jac": lambda theta, _g=nonlinear: _g(theta)[1],
-                }
-            )
-        if lower is not None or upper is not None:
-            bc = BoundaryConstraint(
-                n_params, lower=lower, upper=upper, total_params=total
-            )
-            result.extend(bc.as_scipy_constraint())
-        return result
-
-    else:  # trust-constr
-        lcs: list[LinearConstraint | NonlinearConstraint] = []
-        if D.shape[0]:
-            lcs.append(LinearConstraint(D, lb=0.0, ub=np.inf))
-        if support_rows is not None and support_rhs is not None:
-            lcs.append(LinearConstraint(support_rows, lb=support_rhs, ub=np.inf))
-        if nonlinear is not None:
-            lcs.append(_scaled_support_nonlinear_constraint(nonlinear))
-        if lower is not None or upper is not None:
-            bc = BoundaryConstraint(
-                n_params, lower=lower, upper=upper, total_params=total
-            )
-            lcs.append(bc.as_LinearConstraint())
-        return lcs
+    return _constraint_parts(
+        n_params,
+        lower,
+        upper,
+        total_params=total_params,
+        nonneg_lower=nonneg_lower,
+        X=X,
+        offset=offset,
+        q_s=q_s,
+        X_scale=X_scale,
+        fixed=fixed,
+        forced=forced,
+    ).scipy(solver)

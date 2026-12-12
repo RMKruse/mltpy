@@ -81,6 +81,7 @@ variables.py    CensoredData, CensoringType, OrderedVariable
 basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
                 Intercept, OneHot, Interaction (a(y) ⊗ b(x))
 constraints.py  monotonicity / boundary / scaled-support constraints
+_rows.py        FitRows: one fit's pins and Reduced row set, range LPs (#296)
 likelihood.py   (negative_)log_likelihood + gradients, _get_dist
 _kink.py        Laplace kink rows for the polish and the gate (ADRs 0008, 0018)
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
@@ -263,7 +264,8 @@ __init__.py     sole public surface
   any basis coefficient squeezed between two equal ones, Decision 9, plus,
   on a fit with exponential support rows and a pin, any coefficient whose
   feasible range is at most `1e-8·max(1, |c|)` wide, Decisions 10 and 12;
-  `optimizer._parameter_pins` is the single source and takes
+  `_rows.FitRows`, built once per `_optimize_held` call, is the single
+  source; the model reads the same `_rows._parameter_pins` over
   `_range_rows`) are not estimated (ADR 0010). The range comes from
   HiGHS LPs per coefficient over monotonicity, the support rows and the
   pins; scaled support rows enter through their tangent relaxation in
@@ -288,8 +290,11 @@ __init__.py     sole public surface
   fixed coefficients only; `n_free_params_`, AIC and BIC exclude them. A
   constraint row whose non-zeros all fall on fixed coefficients is checked
   at their values (`ConstantRowError`, a `ValueError`, before solver setup)
-  and dropped on every solver path, so the gate, `_A_ineq_` and `mu_ineq` see
-  the reduced row set. When the pins cover every coefficient, `optimize()`
+  and dropped. `FitRows` keeps the Reduced row set true by construction: the
+  gate, the polish and every solver path take their rows from one instance
+  (`.matrices`, `.scipy(solver)` without the pin rows SciPy removes), so
+  `_A_ineq_` and `mu_ineq` describe it, and a boundary row on a pinned
+  coefficient is dropped on every path. When the pins cover every coefficient, `optimize()`
   evaluates the pinned point on every solver with no solver run, and the
   gate certifies it (Decision 8). SciPy never sees an empty free vector.
 
