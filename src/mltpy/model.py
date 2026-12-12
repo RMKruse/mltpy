@@ -2599,7 +2599,10 @@ class ConditionalTransformationModel:
 
         Computed at the training data passed to :meth:`fit`.  Mirrors R
         ``mlt::residuals`` for ``type="score"``; the Cox-Snell and deviance
-        forms are derived from the fitted survivor function.
+        forms are derived from the fitted survivor function.  Supported on
+        every shift-basis model: a :class:`~mltpy.basis.BernsteinBasis`, or
+        the log-time :class:`~mltpy.basis.LogBernsteinBasis` of
+        :class:`~mltpy.tram.Survreg`.
 
         Parameters
         ----------
@@ -2635,6 +2638,8 @@ class ConditionalTransformationModel:
             If called before :meth:`fit`.
         ValueError
             If ``type`` is not one of the supported residual kinds.
+        NotImplementedError
+            If the model uses an :class:`~mltpy.basis.InteractionBasis`.
 
         Notes
         -----
@@ -2668,7 +2673,10 @@ class ConditionalTransformationModel:
             # added to the *final* h (post-scaling, post-shift), so the
             # closed-form score formulas apply unchanged once h is
             # evaluated at the scaled value h_0(y)·exp(0.5·X_s·γ)+Xβ.
-            assert isinstance(self.basis, BernsteinBasis)
+            # InteractionBasis was refused above.  Survreg's LogBernsteinBasis
+            # (typed as BernsteinBasis there) is not a subclass, but the
+            # intercept-score helpers use only ``evaluate`` and ``order``,
+            # which it provides (#291).  No isinstance narrowing here.
             cens_r = CensoringType.NONE if self.censoring is None else self.censoring
             return -_intercept_score(
                 self.theta_,

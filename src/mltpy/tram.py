@@ -297,7 +297,10 @@ class _TramModel(MLT):
 
         This is the monotone function that maps the observed response scale
         to the latent scale of the base distribution.  Useful for
-        visualising the shape of the estimated transformation.
+        visualising the shape of the estimated transformation.  It carries
+        no shift and no scaling.  On :class:`Survreg` the basis is the
+        log-time :class:`~mltpy.basis.LogBernsteinBasis`, so the result is
+        ``h₀(y) = B(log y) @ theta_b``.
 
         Parameters
         ----------
@@ -319,11 +322,12 @@ class _TramModel(MLT):
         self._check_is_fitted()
         if self.theta_ is None:
             raise RuntimeError("Unexpected None theta_ for fitted model")
-        if not isinstance(self.basis, BernsteinBasis):
+        if isinstance(self.basis, InteractionBasis):
             raise NotImplementedError(
-                "fitted_transformation() is only defined for the shift-basis "
-                "(BernsteinBasis) path; it is not available for "
-                "InteractionBasis models."
+                "fitted_transformation() is not supported for InteractionBasis "
+                "models: they have no contiguous theta_b block. Expected a "
+                "shift-basis model (BernsteinBasis, or Survreg's "
+                "LogBernsteinBasis)."
             )
         p = self.basis.order + 1
         theta_b = self.theta_[:p]

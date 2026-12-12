@@ -5,6 +5,7 @@ from __future__ import annotations
 import pathlib
 import warnings
 
+import _survreg_residual_ref
 import numpy as np
 import pytest
 from hypothesis import given, settings
@@ -22,6 +23,7 @@ from mltpy.model import (
     anova,
 )
 from mltpy.optimizer import OptimizerConfig
+from mltpy.tram import Survreg
 from mltpy.variables import CensoredData, CensoringType
 
 # ---------------------------------------------------------------------------
@@ -1808,6 +1810,39 @@ class TestResidualsRReference:
         np.testing.assert_allclose(
             m.residuals("deviance"), ref["deviance"], rtol=1e-6, atol=1e-10
         )
+
+
+class TestSurvregResiduals:
+    """Shift-path ``Survreg`` (``LogBernsteinBasis``) residuals (#291)."""
+
+    @pytest.mark.parametrize(
+        ("kind", "key"),
+        [("score", "score"), ("cox-snell", "coxsnell"), ("deviance", "deviance")],
+    )
+    def test_matches_r_at_r_theta(self, survreg_residual_ref, kind, key):
+        m = _survreg_residual_ref.survreg_at_r_theta(survreg_residual_ref)
+        np.testing.assert_allclose(
+            m.residuals(kind), survreg_residual_ref[key], rtol=1e-6, atol=1e-10
+        )
+
+    def test_score_sums_to_zero_at_own_fit(self, survreg_residual_ref):
+        """∂ℓ/∂α = 0 at the MLE, up to the optimiser's tolerance."""
+        m = _survreg_residual_ref.fit_survreg(survreg_residual_ref)
+        r = m.residuals("score")
+        assert r.shape == (len(survreg_residual_ref["y"]),)
+        assert abs(r.sum()) < 1e-4
+
+    @pytest.mark.parametrize("order", [1, 6])
+    def test_score_runs_for_any_order(self, survreg_residual_ref, order):
+        cd = CensoredData.right_censored(
+            survreg_residual_ref["y"], censored=survreg_residual_ref["event"] == 0
+        )
+        a, b = survreg_residual_ref["support"]
+        m = Survreg(support=(float(a), float(b)), order=order).fit(
+            cd, X=survreg_residual_ref["x"]
+        )
+        r = m.residuals("score")
+        assert np.all(np.isfinite(r))
 
 
 class TestResidualsProperties:

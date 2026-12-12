@@ -1551,6 +1551,73 @@ writeLines(format(dev_cx, digits = 15),
 cat(sprintf("residuals refs: boxcox (n=%d), colr (n=%d), coxph (n=%d) written.\n",
             length(score_bc), length(score_colr), length(score_cx)))
 
+# --- Survreg (right-censored Weibull, log-time basis; issue #291) ---------
+# tram::Survreg fits the affine baseline intercept + slope·log(y) with
+# h − x·β.  mltpy's Survreg(order = 1) is the same model in the
+# LogBernsteinBasis coordinates: with t = (log y − log a)/(log b − log a),
+# θ₀ = intercept + slope·log a, θ₁ = intercept + slope·log b, β = −β_R.
+# The test maps R's coefficients (written below) into that layout, so the
+# comparison does not depend on where either optimiser stopped.
+#
+#   residuals_survreg_{y,event,x,support,theta}.txt — data, R's coef(as.mlt())
+#   residuals_survreg_{score,coxsnell,deviance}.txt — R's residuals
+#   residuals_survreg_trafo_{grid,expected}.txt     — baseline trafo at x = 0
+# The RNG state is restored afterwards so later blocks are unaffected.
+.seed_sv_res <- .Random.seed
+set.seed(291)
+n_sv_res <- 300
+x_sv_res <- matrix(rnorm(3 * n_sv_res), ncol = 3,
+                   dimnames = list(NULL, c("x1", "x2", "x3")))
+t_sv_res <- exp(0.3 + drop(x_sv_res %*% c(0.5, -0.3, 0.2)) +
+                  0.7 * log(rexp(n_sv_res)))
+c_sv_res <- rexp(n_sv_res, rate = 0.15)
+y_sv_res <- pmin(t_sv_res, c_sv_res)
+event_sv_res <- as.integer(t_sv_res <= c_sv_res)
+a_sv_res <- min(y_sv_res) * 0.9
+b_sv_res <- max(y_sv_res) * 1.1
+df_sv_res <- data.frame(y = y_sv_res, event = event_sv_res, x_sv_res)
+fit_sv_res <- tram::Survreg(Surv(y, event) ~ x1 + x2 + x3, data = df_sv_res,
+                            support = c(a_sv_res, b_sv_res), order = 1,
+                            dist = "weibull")
+theta_sv_res <- coef(as.mlt(fit_sv_res))
+stopifnot(length(theta_sv_res) == 5L)
+score_sv_res <- as.numeric(residuals(fit_sv_res))
+# Survivor at the observed time (the censoring time for censored rows), as
+# for Coxph above.
+surv_sv_res <- predict(as.mlt(fit_sv_res), newdata = df_sv_res,
+                       q = y_sv_res, type = "survivor")
+if (is.matrix(surv_sv_res)) {
+  surv_sv_res <- diag(surv_sv_res)
+}
+cs_sv_res  <- .cox_snell(surv_sv_res)
+dev_sv_res <- .deviance_from_cs(cs_sv_res)
+grid_sv_res <- exp(seq(log(a_sv_res), log(b_sv_res), length.out = 25))
+trafo_sv_res <- as.numeric(predict(
+  as.mlt(fit_sv_res),
+  newdata = data.frame(x1 = 0, x2 = 0, x3 = 0),
+  q = grid_sv_res, type = "trafo"))
+
+.sv_res_path <- function(what) {
+  file.path(out_dir, sprintf("residuals_survreg_%s.txt", what))
+}
+writeLines(format(y_sv_res, digits = 15), con = .sv_res_path("y"))
+writeLines(as.character(event_sv_res), con = .sv_res_path("event"))
+write.table(format(x_sv_res, digits = 15), file = .sv_res_path("x"),
+            row.names = FALSE, col.names = FALSE, quote = FALSE)
+writeLines(paste(format(a_sv_res, digits = 15), format(b_sv_res, digits = 15)),
+           con = .sv_res_path("support"))
+writeLines(format(theta_sv_res, digits = 15), con = .sv_res_path("theta"))
+writeLines(format(score_sv_res, digits = 15), con = .sv_res_path("score"))
+writeLines(format(cs_sv_res, digits = 15), con = .sv_res_path("coxsnell"))
+writeLines(format(dev_sv_res, digits = 15), con = .sv_res_path("deviance"))
+writeLines(format(grid_sv_res, digits = 15), con = .sv_res_path("trafo_grid"))
+writeLines(format(trafo_sv_res, digits = 15),
+           con = .sv_res_path("trafo_expected"))
+cat(sprintf("residuals ref: survreg (n=%d, events=%d, coef %s)\n",
+            n_sv_res, sum(event_sv_res),
+            paste(names(theta_sv_res), collapse = ",")))
+.Random.seed <- .seed_sv_res
+
 # ---------------------------------------------------------------------------
 # Weights reference
 #

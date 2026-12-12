@@ -1131,6 +1131,14 @@ Intentional differences from R are listed in
 
 ### Fixed
 
+- Shift-path `Survreg` (log-time `LogBernsteinBasis`):
+  `residuals(type="score")` failed on a bare `assert`, and
+  `fitted_transformation()` raised a `NotImplementedError` that called the
+  model an `InteractionBasis` model. Both now work. Score, Cox-Snell and
+  deviance residuals match R's `residuals()` and survivor at R's θ, and
+  `fitted_transformation(y)` returns `B(log y)·θ_b`, R's baseline trafo, to
+  `rtol=1e-6`. Both still raise `NotImplementedError` for `InteractionBasis`
+  models, and the message names that basis. (#291)
 - `base_distribution="exponential"` with an offset on the shift path:
   `optimize()` lifted the start to the support floor `c = max(0,
   max_i(−offset_i))` with `np.maximum(θ_b, c)`, which flattened the leading

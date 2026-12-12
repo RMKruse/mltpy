@@ -521,6 +521,20 @@ class TestInteractingOnly:
         with pytest.raises(ValueError, match="gamma_ is undefined"):
             _ = fitted_unscaled.gamma_
 
+    @pytest.mark.parametrize("kind", ["score", "cox-snell", "deviance"])
+    def test_residuals_not_available(
+        self, fitted_unscaled: Survreg, kind: Literal["score", "cox-snell", "deviance"]
+    ) -> None:
+        """Residuals stay out of scope on the interaction path (#291)."""
+        with pytest.raises(NotImplementedError, match="InteractionBasis"):
+            fitted_unscaled.residuals(kind)
+
+    def test_fitted_transformation_not_available(
+        self, fitted_unscaled: Survreg
+    ) -> None:
+        with pytest.raises(NotImplementedError, match="InteractionBasis"):
+            fitted_unscaled.fitted_transformation(_T_GRID)
+
     def test_no_experimental_warning(
         self,
         synthetic: tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]],

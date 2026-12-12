@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import _survreg_residual_ref
 import numpy as np
 import pytest
 from hypothesis import given, settings
@@ -15,7 +16,16 @@ from scipy.stats import norm
 
 import mltpy
 from mltpy.model import MLT
-from mltpy.tram import BoxCox, Colr, Coxph, Lehmann, Lm, _format_wald_table, _TramModel
+from mltpy.tram import (
+    BoxCox,
+    Colr,
+    Coxph,
+    Lehmann,
+    Lm,
+    Survreg,
+    _format_wald_table,
+    _TramModel,
+)
 from mltpy.variables import CensoredData, CensoringType
 
 # ---------------------------------------------------------------------------
@@ -904,3 +914,48 @@ class TestCoxphInteracting:
         model = Coxph(support=(0.0, 1.0), order=3, interacting=x_basis)
         assert isinstance(model.basis, InteractionBasis)
         assert model.basis.x_basis is x_basis
+
+
+# ---------------------------------------------------------------------------
+# Survreg: fitted_transformation on the log-time shift basis (#291)
+# ---------------------------------------------------------------------------
+
+
+class TestSurvregFittedTransformation:
+    def test_matches_r_baseline_trafo_at_r_theta(self, survreg_residual_ref):
+        """h₀(y) = c₀ + c₁·log y, R's trafo at x = 0."""
+        m = _survreg_residual_ref.survreg_at_r_theta(survreg_residual_ref)
+        np.testing.assert_allclose(
+            m.fitted_transformation(survreg_residual_ref["trafo_grid"]),
+            survreg_residual_ref["trafo_expected"],
+            rtol=1e-6,
+            atol=1e-10,
+        )
+
+    def test_is_basis_times_theta_b(self, survreg_residual_ref):
+        """No shift, no scaling: B(log y)·θ_b at mltpy's own fit."""
+        m = _survreg_residual_ref.fit_survreg(survreg_residual_ref)
+        grid = survreg_residual_ref["trafo_grid"]
+        p = m.basis.order + 1
+        np.testing.assert_allclose(
+            m.fitted_transformation(grid),
+            m.basis.evaluate(grid) @ m.theta_[:p],
+            rtol=1e-12,
+            atol=0.0,
+        )
+
+    @pytest.mark.parametrize("order", [1, 6])
+    def test_monotone_any_order(self, order):
+        times, censored = simple_survival()
+        cd = CensoredData.right_censored(times, censored=censored)
+        m = Survreg(support=(0.005, 1.0), order=order).fit(cd)
+        grid = np.linspace(0.01, 0.99, 50)
+        h = m.fitted_transformation(grid)
+        assert h.shape == grid.shape
+        assert np.all(np.diff(h) >= 0.0)
+
+    def test_empty_input(self):
+        times, censored = simple_survival()
+        cd = CensoredData.right_censored(times, censored=censored)
+        m = Survreg(support=(0.005, 1.0), order=1).fit(cd)
+        assert m.fitted_transformation(np.empty(0)).shape == (0,)
