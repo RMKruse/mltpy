@@ -2672,12 +2672,8 @@ def _ll_and_grad_none(
             return ll, None
         ns = _exact_neg_score(h, dist)
         wns = ns if weights is None else weights * ns
-        if f is not None:
-            ihp0 = _inverse_hp(hp0, weights)
-            grad_b = (B * f[:, None]).T @ wns - D.T @ ihp0
-        else:
-            ihp = _inverse_hp(hp, weights)
-            grad_b = B.T @ wns - D.T @ ihp
+        ihp0 = _inverse_hp(hp0, weights)
+        grad_b = B.T @ (wns if f is None else f * wns) - D.T @ ihp0
     parts: list[NDArray[np.float64]] = [grad_b]
     if X is not None and beta is not None:
         parts.append(X.T @ wns)
@@ -3688,8 +3684,9 @@ def _ll_and_grad_interaction_none(
 
     On the scaled path ``theta = [vec_C(Θ) | γ]``; the ``vec(Θ)`` gradient is
     the unscaled-interaction gradient with each ``design`` row scaled by
-    ``f = exp(0.5·x_s·γ)`` (the ``d_design`` term is unaffected because ``f``
-    cancels in ``∂log(hp)/∂Θ``), and the ``γ`` block is
+    ``f = exp(0.5·x_s·γ)``, computed as ``designᵀ(f ∘ w ∘ ns)`` without a
+    scaled copy (the ``d_design`` term is unaffected because ``f`` cancels in
+    ``∂log(hp)/∂Θ``), and the ``γ`` block is
     ``0.5·X_sᵀ(w·(ns·g·f − 1))`` — the same form as the shift-scaling path
     (see :func:`_ll_and_grad_none`).
     """
@@ -3726,10 +3723,7 @@ def _ll_and_grad_interaction_none(
             ll = np.float64(np.dot(weights, log_pdf_h + np.log(hp)))
         else:
             ll = np.float64(np.sum(log_pdf_h) + np.sum(np.log(hp)))
-        if f is not None:
-            grad_T = (design * f[:, None]).T @ wns - d_design.T @ ihp0
-        else:
-            grad_T = design.T @ wns - d_design.T @ ihp0
+        grad_T = design.T @ (wns if f is None else f * wns) - d_design.T @ ihp0
 
     if f is None or scaling is None:
         return ll, grad_T

@@ -1328,6 +1328,21 @@ Intentional differences from R are listed in
     on the truncated workload.
   - Costs: a fit keeps about 50–100 bytes per row while it runs.
   (#220)
+- **Scaled gradients no longer copy the design.** On scaled fits the gradient
+  of the basis coefficients over exact rows scaled every row of the design
+  matrix by `f = exp(0.5·x_s·γ)` on each evaluation. It is now computed as
+  `Aᵀ(f ∘ w)`, with no `n × k` copy. Now:
+  - One objective-and-gradient evaluation of a 100,000-row interaction fit
+    with 28 coefficients takes 1.54 ms instead of 2.30 ms, with a traced peak
+    of 6.1 MiB instead of 26.8 MiB.
+  - Unscaled fits, all values and log-likelihoods, and the β and γ gradient
+    blocks are bitwise unchanged. Scaled basis-coefficient gradients change by
+    at most 5.6e-14 relative.
+  - Of the suite's 1,245 scaled fits, 37 stop at slightly different points.
+    One raw auglag fit with `polish=False` stalls closer to the optimum, so
+    its verdict moves from `rejected` to `inconclusive`. On a degenerate
+    scaled interaction fit, both solvers find better verified points (#295).
+  (#221)
 
 ## [0.4.0] — 2026-05-25
 

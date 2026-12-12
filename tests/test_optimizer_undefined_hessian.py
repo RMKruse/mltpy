@@ -21,6 +21,7 @@ from scipy.stats import chi2
 
 import mltpy.optimizer as opt
 from mltpy import (
+    CompetingSolutionsWarning,
     ConditionalTransformationModel,
     ConvergenceWarning,
     OptimizerConfig,
@@ -58,8 +59,14 @@ def _witness(solver: str) -> ConditionalTransformationModel:
         return model.fit(data, X=x)
 
 
-def _outlier_interaction_fit(solver: str) -> ConditionalTransformationModel:
-    """Two strata of 12 normal responses with a scale term and one outlier."""
+def _outlier_interaction_fit(
+    solver: str,
+) -> tuple[ConditionalTransformationModel, list[type[Warning]]]:
+    """Two strata of 12 normal responses with a scale term and one outlier.
+
+    Returns the fitted model and the categories of the warnings ``fit()``
+    emitted.
+    """
     rng = np.random.default_rng(8)
     stratum = np.tile([0.0, 1.0], 12)[:, None]
     y = rng.normal(size=24)
@@ -78,9 +85,10 @@ def _outlier_interaction_fit(solver: str) -> ConditionalTransformationModel:
             search_budget=4,
         ),
     )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return model.fit(y, X=stratum)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model.fit(y, X=stratum)
+    return model, [w.category for w in caught]
 
 
 def _small_fit(interaction: bool, **config: Any) -> Any:
@@ -160,13 +168,33 @@ def test_witness_intervals_are_complete() -> None:
 
 
 def test_interaction_fit_survives_an_undefined_hessian() -> None:
-    """``fit()`` itself raised it on the interaction path, from start 4."""
-    ours = _outlier_interaction_fit("trust-constr").result_
-    reference = _outlier_interaction_fit("auglag").result_
+    """``fit()`` itself raised it on the interaction path, from start 4.
+
+    The top coefficients of one stratum sit on a flat ridge: the NLL falls
+    from 40.86 at 1e3 to its minimum 39.056 near 1.3e4 with a gradient of at
+    most 3.5e-4 on the way, so the gate verifies points short of the maximum,
+    and which one a solver stops at depends on gradient rounding. Until #221
+    both solvers stopped near 930 (ℓ ≈ −39.180); since then trust-constr
+    reaches the minimum and auglag stops at 1230 (ℓ = −39.177). So the
+    trust-constr fit must not be worse than auglag's, not equal to it.
+
+    A first-order gate cannot rule out such points (#295): the ridge lies in
+    stratum 1, whose data reach only the bottom 12% of the shared support, so
+    the top coefficients act on them through Bernstein weights of 6e-5 and
+    less. What flags it is the search: both solvers verify two distinct
+    objective values and emit ``CompetingSolutionsWarning`` (ADR 0007).
+    """
+    ours_model, ours_warnings = _outlier_interaction_fit("trust-constr")
+    reference_model, reference_warnings = _outlier_interaction_fit("auglag")
+    assert CompetingSolutionsWarning in ours_warnings
+    assert CompetingSolutionsWarning in reference_warnings
+    ours, reference = ours_model.result_, reference_model.result_
     assert ours is not None and ours.search is not None and reference is not None
     assert ours.search.statuses == ("verified", "verified", "verified", "failed")
     assert ours.converged
-    assert_allclose(ours.log_likelihood, reference.log_likelihood, rtol=1e-5)
+    assert ours.log_likelihood >= reference.log_likelihood - 1e-5 * abs(
+        reference.log_likelihood
+    )
 
 
 # ---------------------------------------------------------------------------

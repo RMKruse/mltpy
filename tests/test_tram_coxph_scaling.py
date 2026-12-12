@@ -123,9 +123,13 @@ def test_default_coxph_seed_zero_is_verified_after_polish(
 ) -> None:
     """auglag stalls on its active set; the active-set polish completes it.
 
-    Raw auglag stops at stationarity 2.4e-2 (``polish=False``, rejected).
-    From that point the polish (ADR 0008) reaches the verified optimum that
-    SLSQP and trust-constr find; until #177 the default fit stayed unverified.
+    Raw auglag (``polish=False``) stalls unverified. Where it stops depends on
+    gradient rounding: until #221 at slack 5e-5 off the active set, failing
+    every activity threshold (stationarity 2.4e-2, rejected); since the scaled
+    gradient became ``Bᵀ(f ∘ w)`` at slack 1e-7, passing two of three
+    (inconclusive). From that point the polish (ADR 0008) reaches the verified
+    optimum that SLSQP and trust-constr find; until #177 the default fit
+    stayed unverified.
     """
     ref = coxph_scaling_ref
     data = CensoredData.right_censored(ref["y"], ~ref["event"])
@@ -141,7 +145,7 @@ def test_default_coxph_seed_zero_is_verified_after_polish(
         fits[polish] = model.result_
     raw, polished = fits[False], fits[True]
     assert not raw.converged
-    assert raw.verification["verdict"] == "rejected"
+    assert raw.verification["verdict"] in ("rejected", "inconclusive")
     assert "stalled" in raw.solver_message
     assert polished.converged and polished.raw_success is False
     assert "stalled" in polished.solver_message
