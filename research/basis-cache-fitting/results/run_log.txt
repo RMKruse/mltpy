@@ -1,0 +1,347 @@
++ set -eu
++ PY=/Users/entropy/Git/mltpy/.venv/bin/python
+++ dirname run_all.sh
++ cd .
+++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py list
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload boxcox_exact_1e3 --out results/fit/boxcox_exact_1e3.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload boxcox_exact_1e3 --policies current,local,bypass --out results/mem/boxcox_exact_1e3.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload boxcox_exact_1e4 --out results/fit/boxcox_exact_1e4.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload boxcox_exact_1e4 --policies current,local,bypass --out results/mem/boxcox_exact_1e4.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload boxcox_exact_1e5 --out results/fit/boxcox_exact_1e5.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload boxcox_exact_1e5 --policies current,local,bypass --out results/mem/boxcox_exact_1e5.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload mlt_exact_o20_1e4 --out results/fit/mlt_exact_o20_1e4.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload mlt_exact_o20_1e4 --policies current,local,bypass --out results/mem/mlt_exact_o20_1e4.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload mlt_exact_o20_1e5 --out results/fit/mlt_exact_o20_1e5.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload mlt_exact_o20_1e5 --policies current,local,bypass --out results/mem/mlt_exact_o20_1e5.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload coxph_right_1e3 --out results/fit/coxph_right_1e3.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload coxph_right_1e3 --policies current,local,bypass --out results/mem/coxph_right_1e3.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload coxph_right_1e4 --out results/fit/coxph_right_1e4.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload coxph_right_1e4 --policies current,local,bypass --out results/mem/coxph_right_1e4.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload coxph_right_1e5 --out results/fit/coxph_right_1e5.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload coxph_right_1e5 --policies current,local,bypass --out results/mem/coxph_right_1e5.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload survreg_right_1e3 --out results/fit/survreg_right_1e3.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload survreg_right_1e3 --policies current,local,bypass --out results/mem/survreg_right_1e3.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload survreg_right_1e4 --out results/fit/survreg_right_1e4.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload survreg_right_1e4 --policies current,local,bypass --out results/mem/survreg_right_1e4.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload survreg_right_1e5 --out results/fit/survreg_right_1e5.json
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload survreg_right_1e5 --policies current,local,bypass --out results/mem/survreg_right_1e5.json
++ for w in '$("$PY" harness.py list)'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload mlt_interval_1e3 --out results/fit/mlt_interval_1e3.json
+Traceback (most recent call last):
+  File "/Users/entropy/Git/mltpy/research/basis-cache-fitting/harness.py", line 694, in <module>
+    main()
+    ~~~~^^
+  File "/Users/entropy/Git/mltpy/research/basis-cache-fitting/harness.py", line 683, in main
+    res = run_fit(a.workload, a.reps, pol)
+  File "/Users/entropy/Git/mltpy/research/basis-cache-fitting/harness.py", line 499, in run_fit
+    warm[p] = one_run(w)
+              ~~~~~~~^^^
+  File "/Users/entropy/Git/mltpy/research/basis-cache-fitting/harness.py", line 470, in one_run
+    model = _q(w.fit)
+  File "/Users/entropy/Git/mltpy/research/basis-cache-fitting/harness.py", line 319, in _q
+    return f()
+  File "/Users/entropy/Git/mltpy/research/basis-cache-fitting/harness.py", line 358, in <lambda>
+    optimizer_config=cfg()).fit(ic, X=X)))
+                            ~~~^^^^^^^^^
+  File "/Users/entropy/Git/mltpy/src/mltpy/model.py", line 1241, in fit
+    result = optimize(
+        self.basis,
+    ...<7 lines>...
+        scaling=self.scaling,
+    )
+  File "/Users/entropy/Git/mltpy/src/mltpy/optimizer.py", line 2857, in optimize
+    return _optimize(
+        basis,
+    ...<7 lines>...
+        scaling,
+    )
+  File "/Users/entropy/Git/mltpy/src/mltpy/optimizer.py", line 2911, in _optimize
+    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/entropy/Git/mltpy/src/mltpy/likelihood.py", line 1453, in _validate_likelihood_input
+    y._validate_censoring(censoring)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "/Users/entropy/Git/mltpy/src/mltpy/variables.py", line 138, in _validate_censoring
+    raise ValueError(
+    ...<4 lines>...
+    )
+ValueError: CensoredData row 4 is incompatible with censoring=NONE; got exact=nan, lower=3.049840452587592, upper=4.765375707168112.
++ set -eu
++ PY=/Users/entropy/Git/mltpy/.venv/bin/python
+++ dirname run_all.sh
++ cd .
+++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py list
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_exact_1e3.json ']'
++ '[' -f results/mem/boxcox_exact_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_exact_1e4.json ']'
++ '[' -f results/mem/boxcox_exact_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_exact_1e5.json ']'
++ '[' -f results/mem/boxcox_exact_1e5.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_exact_o20_1e4.json ']'
++ '[' -f results/mem/mlt_exact_o20_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_exact_o20_1e5.json ']'
++ '[' -f results/mem/mlt_exact_o20_1e5.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/coxph_right_1e3.json ']'
++ '[' -f results/mem/coxph_right_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/coxph_right_1e4.json ']'
++ '[' -f results/mem/coxph_right_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/coxph_right_1e5.json ']'
++ '[' -f results/mem/coxph_right_1e5.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/survreg_right_1e3.json ']'
++ '[' -f results/mem/survreg_right_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/survreg_right_1e4.json ']'
++ '[' -f results/mem/survreg_right_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/survreg_right_1e5.json ']'
++ '[' -f results/mem/survreg_right_1e5.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_interval_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload mlt_interval_1e3 --out results/fit/mlt_interval_1e3.json
++ '[' -f results/mem/mlt_interval_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload mlt_interval_1e3 --policies current,local,bypass --out results/mem/mlt_interval_1e3.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_interval_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload mlt_interval_1e4 --out results/fit/mlt_interval_1e4.json
++ '[' -f results/mem/mlt_interval_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload mlt_interval_1e4 --policies current,local,bypass --out results/mem/mlt_interval_1e4.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_interval_1e5.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload mlt_interval_1e5 --out results/fit/mlt_interval_1e5.json
++ '[' -f results/mem/mlt_interval_1e5.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload mlt_interval_1e5 --policies current,local,bypass --out results/mem/mlt_interval_1e5.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_left_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload mlt_left_1e3 --out results/fit/mlt_left_1e3.json
++ '[' -f results/mem/mlt_left_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload mlt_left_1e3 --policies current,local,bypass --out results/mem/mlt_left_1e3.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_left_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload mlt_left_1e4 --out results/fit/mlt_left_1e4.json
++ '[' -f results/mem/mlt_left_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload mlt_left_1e4 --policies current,local,bypass --out results/mem/mlt_left_1e4.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/coxph_trunc_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload coxph_trunc_1e3 --out results/fit/coxph_trunc_1e3.json
++ '[' -f results/mem/coxph_trunc_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload coxph_trunc_1e3 --policies current,local,bypass --out results/mem/coxph_trunc_1e3.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_wo_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload boxcox_wo_1e4 --out results/fit/boxcox_wo_1e4.json
++ '[' -f results/mem/boxcox_wo_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload boxcox_wo_1e4 --policies current,local,bypass --out results/mem/boxcox_wo_1e4.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_scaled_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload boxcox_scaled_1e4 --out results/fit/boxcox_scaled_1e4.json
++ '[' -f results/mem/boxcox_scaled_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload boxcox_scaled_1e4 --policies current,local,bypass --out results/mem/boxcox_scaled_1e4.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/ia_bs4x2_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload ia_bs4x2_1e3 --out results/fit/ia_bs4x2_1e3.json
++ '[' -f results/mem/ia_bs4x2_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload ia_bs4x2_1e3 --policies current,local,bypass --out results/mem/ia_bs4x2_1e3.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/ia_bs4x2_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload ia_bs4x2_1e4 --out results/fit/ia_bs4x2_1e4.json
++ '[' -f results/mem/ia_bs4x2_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload ia_bs4x2_1e4 --policies current,local,bypass --out results/mem/ia_bs4x2_1e4.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/profile_boxcox_exact_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload profile_boxcox_exact_1e3 --out results/fit/profile_boxcox_exact_1e3.json
++ '[' -f results/mem/profile_boxcox_exact_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload profile_boxcox_exact_1e3 --policies current,local,bypass --out results/mem/profile_boxcox_exact_1e3.json
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/profile_coxph_right_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py fit --workload profile_coxph_right_1e3 --out results/fit/profile_coxph_right_1e3.json
++ '[' -f results/mem/profile_coxph_right_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py memory --workload profile_coxph_right_1e3 --policies current,local,bypass --out results/mem/profile_coxph_right_1e3.json
++ '[' -f results/evict.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py evict --out results/evict.json
++ /Users/entropy/Git/mltpy/.venv/bin/python summarize.py
++ set -eu
++ PY=/Users/entropy/Git/mltpy/.venv/bin/python
+++ dirname run_all.sh
++ cd .
+++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py list
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_exact_1e3.json ']'
++ '[' -f results/mem/boxcox_exact_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_exact_1e4.json ']'
++ '[' -f results/mem/boxcox_exact_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_exact_1e5.json ']'
++ '[' -f results/mem/boxcox_exact_1e5.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_exact_o20_1e4.json ']'
++ '[' -f results/mem/mlt_exact_o20_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_exact_o20_1e5.json ']'
++ '[' -f results/mem/mlt_exact_o20_1e5.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/coxph_right_1e3.json ']'
++ '[' -f results/mem/coxph_right_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/coxph_right_1e4.json ']'
++ '[' -f results/mem/coxph_right_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/coxph_right_1e5.json ']'
++ '[' -f results/mem/coxph_right_1e5.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/survreg_right_1e3.json ']'
++ '[' -f results/mem/survreg_right_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/survreg_right_1e4.json ']'
++ '[' -f results/mem/survreg_right_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/survreg_right_1e5.json ']'
++ '[' -f results/mem/survreg_right_1e5.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_interval_1e3.json ']'
++ '[' -f results/mem/mlt_interval_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_interval_1e4.json ']'
++ '[' -f results/mem/mlt_interval_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_interval_1e5.json ']'
++ '[' -f results/mem/mlt_interval_1e5.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_left_1e3.json ']'
++ '[' -f results/mem/mlt_left_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/mlt_left_1e4.json ']'
++ '[' -f results/mem/mlt_left_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/coxph_trunc_1e3.json ']'
++ '[' -f results/mem/coxph_trunc_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_wo_1e4.json ']'
++ '[' -f results/mem/boxcox_wo_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/boxcox_scaled_1e4.json ']'
++ '[' -f results/mem/boxcox_scaled_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/ia_bs4x2_1e3.json ']'
++ '[' -f results/mem/ia_bs4x2_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/ia_bs4x2_1e4.json ']'
++ '[' -f results/mem/ia_bs4x2_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/profile_boxcox_exact_1e3.json ']'
++ '[' -f results/mem/profile_boxcox_exact_1e3.json ']'
++ for w in '$("$PY" harness.py list)'
++ '[' -f results/fit/profile_coxph_right_1e3.json ']'
++ '[' -f results/mem/profile_coxph_right_1e3.json ']'
++ '[' -f results/evict.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python summarize.py
+++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py list
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/boxcox_exact_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload boxcox_exact_1e3 --out results/minsize/boxcox_exact_1e3.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/boxcox_exact_1e4.json ']'
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/boxcox_exact_1e5.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload boxcox_exact_1e5 --out results/minsize/boxcox_exact_1e5.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/mlt_exact_o20_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload mlt_exact_o20_1e4 --out results/minsize/mlt_exact_o20_1e4.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/mlt_exact_o20_1e5.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload mlt_exact_o20_1e5 --out results/minsize/mlt_exact_o20_1e5.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/coxph_right_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload coxph_right_1e3 --out results/minsize/coxph_right_1e3.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/coxph_right_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload coxph_right_1e4 --out results/minsize/coxph_right_1e4.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/coxph_right_1e5.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload coxph_right_1e5 --out results/minsize/coxph_right_1e5.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/survreg_right_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload survreg_right_1e3 --out results/minsize/survreg_right_1e3.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/survreg_right_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload survreg_right_1e4 --out results/minsize/survreg_right_1e4.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/survreg_right_1e5.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload survreg_right_1e5 --out results/minsize/survreg_right_1e5.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/mlt_interval_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload mlt_interval_1e3 --out results/minsize/mlt_interval_1e3.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/mlt_interval_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload mlt_interval_1e4 --out results/minsize/mlt_interval_1e4.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/mlt_interval_1e5.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload mlt_interval_1e5 --out results/minsize/mlt_interval_1e5.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/mlt_left_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload mlt_left_1e3 --out results/minsize/mlt_left_1e3.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/mlt_left_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload mlt_left_1e4 --out results/minsize/mlt_left_1e4.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/coxph_trunc_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload coxph_trunc_1e3 --out results/minsize/coxph_trunc_1e3.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/boxcox_wo_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload boxcox_wo_1e4 --out results/minsize/boxcox_wo_1e4.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/boxcox_scaled_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload boxcox_scaled_1e4 --out results/minsize/boxcox_scaled_1e4.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/ia_bs4x2_1e3.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload ia_bs4x2_1e3 --out results/minsize/ia_bs4x2_1e3.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ '[' -f results/minsize/ia_bs4x2_1e4.json ']'
++ /Users/entropy/Git/mltpy/.venv/bin/python harness.py minsize --workload ia_bs4x2_1e4 --out results/minsize/ia_bs4x2_1e4.json
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ continue
++ for w in '$("$PY" harness.py list)'
++ case "$w" in
++ continue
++ /Users/entropy/Git/mltpy/.venv/bin/python summarize.py
