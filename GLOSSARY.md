@@ -218,6 +218,14 @@ interval never leaves it. A coefficient on an end of its feasible range is
 still estimated unless the range is a single point.
 _Avoid_: Profile bound, parameter bounds
 
+**Reduced row set**:
+The constraint rows of one fit once every row that touches only fixed
+coefficients has been checked and dropped, with one equality row per pin and
+no boundary row for a coefficient a pin already fixes. The gate judges this
+set and every solver solves it, whether it holds the pins as equality rows or
+removes them from the free vector.
+_Avoid_: Constraint matrices, row set (unqualified)
+
 **Inner-fit failure**:
 A side of a profile interval that gets no endpoint because a pinned refit it
 rests on cannot be trusted: the refit fails, or a profile jump stands where the
