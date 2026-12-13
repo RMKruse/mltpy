@@ -12,6 +12,7 @@ start competes with it (ADR 0012, Decision 10). What is returned is the
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -242,12 +243,12 @@ def _polish_scipy_attempt(
     candidate (finite original NLL, feasible), whatever the raw status. An
     infeasible point is not polished: the polish cannot evaluate ``F`` there.
     When it proposes no accepted candidate it returns ``result`` itself, and
-    the caller falls back to the SLSQP refinement (ADR 0012, amended): from a
-    point whose rows all sit well off their boundary the local Newton polish
-    can stall where a fresh SLSQP solve still converges. On trust-constr
-    fits without support rows the callers run it only on the attempts
-    :func:`_refinement_skips` names (Decision 6), where that fallback
-    returns the raw point.
+    :func:`finish_attempt` falls back to the SLSQP refinement (ADR 0012,
+    amended): from a point whose rows all sit well off their boundary the
+    local Newton polish can stall where a fresh SLSQP solve still converges.
+    On trust-constr fits without support rows :func:`finish_attempt` runs it
+    only on the attempts :func:`_refinement_skips` names (Decision 6), where
+    that fallback returns the raw point.
 
     ``problem`` is ADR 0008's polish problem in full-θ coordinates, with
     ``fixed_params`` pins (which the SciPy route eliminates) as equality rows;
@@ -378,3 +379,175 @@ def _polish_stage(polished: PolishResult) -> str:
         rows += f", {polished.kink_working.size} kink rows"
     name = "active-set polish"
     return f"{name} ({polished.n_iter} iterations, {rows}: {polished.reason})"
+
+
+type _Coordinates = Callable[[NDArray[np.float64]], NDArray[np.float64]]
+
+
+@dataclass(frozen=True)
+class _AttemptContext:
+    """What finishing an attempt needs from its fit and run (#298).
+
+    Built once per run by each SciPy path from its problem and run, after
+    the path's own coordinate handling: the shift path eliminates the
+    ``fixed_params`` pins from the solver's vector and converts support
+    rows to sparse form; the interaction path solves on full θ.
+
+    Attributes
+    ----------
+    solver:
+        ``"slsqp"`` or ``"trust-constr"``, as the stage messages name it.
+    polish, max_iter, tol:
+        The resolved configuration's ``polish``, ``max_iter`` and ``tol``.
+    objective, jac, constraints:
+        The solver objective (``F``, centred), ``minimize``'s ``jac`` and the
+        constraints, all in solver coordinates, as the attempt ran on them.
+        The SLSQP refinement reuses them.
+    to_full, to_free:
+        Solver vector to full θ with the pins exact, and back; identity on
+        the interaction path.
+    true_nll, verify:
+        The original NLL and the library gate, on full θ.
+    weight_sum:
+        The total weight ``W`` of the polish allowance (ADR 0008).
+    polish_problem:
+        ADR 0012's active-set polish problem on full θ (pins as equality
+        rows), on trust-constr with ``polish``; else ``None``.
+    kink_problem:
+        The kink-aware polish problem of a Laplace kink fit with
+        ``polish`` (ADR 0008, amendment of 2026-12-08); else ``None``.
+    support_rows:
+        Whether the fit has observation-wise exponential support rows.
+    warm_start:
+        The caller's full-θ start on a trust-constr fit with
+        ``theta_start`` (ADR 0012, Decision 10); else ``None``.
+    """
+
+    solver: str
+    polish: bool
+    max_iter: int
+    tol: float
+    objective: Callable[[NDArray[np.float64]], Any]
+    jac: bool | None
+    constraints: Any
+    to_full: _Coordinates
+    to_free: _Coordinates
+    true_nll: Callable[[NDArray[np.float64]], float]
+    verify: Callable[[NDArray[np.float64]], Verification]
+    weight_sum: float
+    polish_problem: PolishProblem | None
+    kink_problem: PolishProblem | None
+    support_rows: bool
+    warm_start: NDArray[np.float64] | None = None
+
+
+def finish_attempt(
+    raw: Any, start: NDArray[np.float64], ctx: _AttemptContext
+) -> OptimizeResult:
+    """The attempt's candidate: what the restart ranking judges.
+
+    Parameters
+    ----------
+    raw : OptimizeResult
+        ``minimize``'s result for the attempt, in solver coordinates.
+    start : NDArray of float64
+        The attempt's full-θ start.
+    ctx : _AttemptContext
+        The fit and run the attempt belongs to.
+
+    Returns
+    -------
+    OptimizeResult
+        ``raw`` itself or a finished copy, in solver coordinates. A finished
+        candidate names each stage in ``message`` and keeps the raw
+        ``status`` and ``success`` as ``raw_status`` and ``raw_success``.
+
+    Notes
+    -----
+    The routing of ADR 0008 and ADR 0012. Let *refinable* be
+    ``not _refinement_skips(raw)``: ``polish`` on, a raw success, ``max_iter``
+    budget left and at most 1000 constraint rows.
+
+    1. A Laplace kink fit (``kink_problem``, both solvers): the SLSQP
+       refinement where refinable, then the kink-aware polish from its
+       result. Where the plain polish would not run (below), only a
+       candidate that holds a kink row is offered.
+    2. A trust-constr fit with ``polish_problem``: the plain polish runs on
+       support-row fits always and otherwise where not refinable
+       (Decision 6). When it proposes no accepted candidate, the SLSQP
+       refinement is the fallback (ADR 0012, amended).
+    3. Every other attempt: the SLSQP refinement where refinable, else
+       ``raw``.
+
+    On a trust-constr fit with a caller's start (``warm_start``) the
+    attempt from that start then competes with the polished start itself
+    (:func:`_warm_start_competes`).
+    """
+    candidate = _finish_raw(raw, ctx)
+    if ctx.warm_start is None or not np.array_equal(start, ctx.warm_start):
+        return candidate
+    return _warm_start_competes(
+        candidate,
+        start,
+        ctx.polish_problem if ctx.kink_problem is None else ctx.kink_problem,
+        true_nll=ctx.true_nll,
+        verification_fn=ctx.verify,
+        weight_sum=ctx.weight_sum,
+        to_full=ctx.to_full,
+        to_free=ctx.to_free,
+    )
+
+
+def _refine(result: Any, ctx: _AttemptContext) -> Any:
+    """:func:`_scipy_polish` in ``ctx``'s solver coordinates."""
+    return _scipy_polish(
+        result,
+        ctx.objective,
+        lambda t: ctx.true_nll(ctx.to_full(t)),
+        ctx.constraints,
+        ctx.jac,
+        lambda t: ctx.verify(ctx.to_full(t)),
+        solver=ctx.solver,
+        polish=ctx.polish,
+        max_iter=ctx.max_iter,
+        tol=ctx.tol,
+    )
+
+
+def _polish(
+    result: Any, problem: PolishProblem, ctx: _AttemptContext, **kw: bool
+) -> Any:
+    """:func:`_polish_scipy_attempt` on ``problem`` in ``ctx``'s coordinates."""
+    return _polish_scipy_attempt(
+        result,
+        problem,
+        solver=ctx.solver,
+        true_nll=ctx.true_nll,
+        verification_fn=ctx.verify,
+        weight_sum=ctx.weight_sum,
+        to_full=ctx.to_full,
+        to_free=ctx.to_free,
+        **kw,
+    )
+
+
+def _finish_raw(raw: Any, ctx: _AttemptContext) -> Any:
+    """Steps 1–3 of :func:`finish_attempt`'s Notes."""
+    plain_polish = ctx.polish_problem is not None and (
+        ctx.support_rows
+        or _refinement_skips(
+            raw, ctx.constraints, polish=ctx.polish, max_iter=ctx.max_iter
+        )
+    )
+    if ctx.kink_problem is not None:
+        return _polish(
+            _refine(raw, ctx),
+            ctx.kink_problem,
+            ctx,
+            require_kink_rows=not plain_polish,
+        )
+    if plain_polish and ctx.polish_problem is not None:
+        polished = _polish(raw, ctx.polish_problem, ctx)
+        if polished is not raw:
+            return polished
+    return _refine(raw, ctx)

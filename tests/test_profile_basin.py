@@ -11,6 +11,7 @@ import math
 import warnings
 from collections.abc import Callable
 from functools import lru_cache
+from typing import Any
 
 import numpy as np
 import pytest
@@ -78,75 +79,28 @@ def test_refit_at_the_estimate_keeps_the_fitted_basin(solver: str) -> None:
         assert shortfall <= 1e-9, (j, shortfall)
 
 
-def _compete(
-    nll: Callable[[float], float], verified: Callable[[float], bool]
-) -> tuple[OptimizeResult, OptimizeResult]:
-    """trust-constr's point 1.0 against the warm start 0.0, weight 100."""
-    result = OptimizeResult(
-        x=np.array([1.0]), success=True, status=1, nit=7, message="done"
-    )
-    out = opt._warm_start_competes(
-        result,
-        np.array([0.0]),
-        None,
-        true_nll=lambda t: nll(float(t[0])),
-        verification_fn=lambda t: {
-            "verdict": "verified" if verified(float(t[0])) else "rejected",
-            "reason": "",
-            "primal_violation": 0.0,
-        },
-        weight_sum=100.0,
-        to_full=lambda t: t,
-        to_free=lambda t: t,
-    )
-    return result, out
-
-
-@pytest.mark.parametrize(
-    ("gain", "start_verified", "solver_verified", "replaced"),
-    [
-        (1.0, True, True, True),
-        (1e-5, True, True, True),
-        (1e-7, True, True, False),  # one basin: below 1e-8 per unit weight
-        (0.0, True, True, False),
-        (-1.0, True, True, False),
-        (-1.0, True, False, True),  # a better certificate class
-        (1.0, False, True, False),  # a worse one
-        (math.nan, True, True, False),  # the start cannot be scored
-    ],
-)
-def test_warm_start_competition(
-    gain: float, start_verified: bool, solver_verified: bool, replaced: bool
-) -> None:
-    """Certificate class first, then NLL by more than 1e-8 per unit weight."""
-    result, out = _compete(
-        lambda t: 50.0 - (gain if t == 0.0 else 0.0),
-        lambda t: start_verified if t == 0.0 else solver_verified,
-    )
-    if not replaced:
-        assert out is result
-        return
-    assert out.x[0] == 0.0
-    assert out.raw_status == 1 and out.raw_success and out.nit == 7
-    assert out.message == "trust-constr: done; replaced by the polished warm start."
-
-
 @pytest.mark.parametrize("polish", [True, False])
 def test_warm_start_runs_only_on_a_callers_start(
     polish: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only trust-constr refits compete with a start; a plain fit does not."""
+    """Only trust-constr refits compete with a start; a plain fit does not.
+
+    Every attempt is finished by :func:`~mltpy._attempt.finish_attempt`; the
+    path hands it the caller's start only on a refit, where the polished
+    start replaces trust-constr's point.
+    """
     model = _fit(9, "trust-constr", polish)
     assert model.theta_ is not None and model.result_ is not None
-    seen: list[bool] = []
-    real = opt._warm_start_competes
+    seen: list[tuple[bool, bool]] = []
+    real = opt.finish_attempt
 
-    def spy(result: OptimizeResult, *args: object, **kwargs: object) -> object:
-        out = real(result, *args, **kwargs)  # type: ignore[arg-type]
-        seen.append(out is not result)
+    def spy(raw: OptimizeResult, start: object, ctx: Any) -> OptimizeResult:
+        out = real(raw, start, ctx)  # type: ignore[arg-type]
+        replaced = "replaced by the polished warm start" in str(out.message)
+        seen.append((ctx.warm_start is not None, replaced))
         return out
 
-    monkeypatch.setattr(opt, "_warm_start_competes", spy)
+    monkeypatch.setattr(opt, "finish_attempt", spy)
     x, y = _truncated_laplace(9)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -157,10 +111,11 @@ def test_warm_start_runs_only_on_a_callers_start(
             base_distribution="laplace",
             config=OptimizerConfig(solver="trust-constr", random_state=0),
         )
-    assert seen == []
+    assert seen and not any(warm or replaced for warm, replaced in seen)
     if model.result_.converged:
+        seen.clear()
         model._profile_loglik_at(5, float(model.theta_[5]))
-        assert seen[0]
+        assert seen[0] == (True, True)
 
 
 # ---------------------------------------------------------------------------

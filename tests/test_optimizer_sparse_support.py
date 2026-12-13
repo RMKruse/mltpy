@@ -211,139 +211,59 @@ def test_interaction_trust_constr_keeps_bfgs(
     assert seen[0]["options"] == {"maxiter": 1000, "gtol": 1e-8, "xtol": 1e-8}
 
 
-@pytest.mark.parametrize("polish_outcome", ["accepted", "declined"])
 @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
-@pytest.mark.parametrize("link", ["normal", "exponential"])
+@pytest.mark.parametrize("link", ["normal", "laplace", "exponential"])
 @pytest.mark.parametrize("path", ROUTES)
-def test_refinement_routing(
-    polish_outcome: str,
-    solver: str,
-    link: str,
-    path: str,
-    monkeypatch: pytest.MonkeyPatch,
+def test_routes_hand_finish_attempt_their_context(
+    solver: str, link: str, path: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Which refinement each SciPy route runs (ADR 0012, Decision 2, amended).
+    """What each SciPy route hands :func:`~mltpy._attempt.finish_attempt`.
 
-    Support-row trust-constr attempts run the active-set polish first, on full
-    θ with every pin as an equality row and the scaled support rows as the
-    nonlinear block. Only when it proposes no accepted candidate does the
-    SLSQP refinement run. Every other route runs the SLSQP refinement on
-    this successful attempt and never the active-set polish (Decision 6
-    polishes only attempts the refinement skips; see the next test).
+    The routing itself (ADR 0008, ADR 0012) is tested on ``finish_attempt``
+    in ``tests/test_attempt.py``; this checks each path's half (#298):
+    support rows exactly where #210 puts them; the plain polish problem on
+    trust-constr only, in full θ with every pin as an equality row and the
+    scaled support rows as the nonlinear block; the kink-aware problem on
+    every Laplace kink fit of both solvers; the constraints the attempt ran
+    on; coordinates that restore the pins; and no warm start on a plain fit.
     """
-    support = _support_rows(solver, link, path)
-    methods: list[str] = []
-    problems: list[Any] = []
+    seen: list[Any] = []
+    contexts: list[Any] = []
 
     def inspect(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
-        methods.append(kwargs["method"])
+        seen.append(kwargs["constraints"])
         return OptimizeResult(
             x=x0.copy(), success=True, status=1, nit=0, message="routing test"
         )
 
-    def polish(result: OptimizeResult, problem: Any, **kwargs: Any) -> Any:
-        problems.append(problem)
-        if polish_outcome == "declined":
-            return result
-        return OptimizeResult({**result, "message": "polished"})
+    def capture(raw: OptimizeResult, start: S.Arr, ctx: Any) -> OptimizeResult:
+        contexts.append((start.copy(), ctx))
+        return raw
 
     monkeypatch.setattr("mltpy._attempt.minimize", inspect)
-    monkeypatch.setattr(opt, "_polish_scipy_attempt", polish)
+    monkeypatch.setattr(opt, "finish_attempt", capture)
     _routing_fit(path, link, solver, polish=True)
-    assert methods[0] == solver
-    assert len(problems) == (1 if support else 0)
-    refined = not support or polish_outcome == "declined"
-    assert methods[1:] == (["slsqp"] if refined else [])
-    if support and not path.startswith("interaction"):
-        problem = problems[0]
-        assert problem.C.shape[1] == problem.A.shape[1]
-        assert (problem.nonlinear is not None) == path.startswith("scaled")
-        pins = {int(np.flatnonzero(row)[0]) for row in problem.C}
-        assert pins == ({0, 3} if path.endswith("pinned") else {0})
-
-
-@pytest.mark.parametrize("polish_outcome", ["accepted", "declined"])
-@pytest.mark.parametrize("exit_", ["success", "maxiter", "no budget"])
-@pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
-@pytest.mark.parametrize("link", ["normal", "laplace", "exponential"])
-@pytest.mark.parametrize("path", ROUTES)
-def test_polish_runs_where_the_refinement_does_not(
-    polish_outcome: str,
-    exit_: str,
-    solver: str,
-    link: str,
-    path: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ADR 0012, Decision 6: the polish covers the attempts SLSQP skips.
-
-    On trust-constr fits without support rows (Laplace included) an attempt
-    is polished exactly when the SLSQP refinement would not refine it: a raw
-    failure (``maxiter``) or no ``max_iter`` budget left. A successful
-    attempt with budget left is refined and not polished. Support-row
-    attempts are polished whatever their exit, and SLSQP-solver attempts
-    never. The refinement runs only on a successful attempt with budget
-    left whose polish, if any, proposed no accepted candidate.
-
-    The routing design's Laplace fits are kink fits (exact rows): there
-    every attempt of both solvers gets the kink-aware polish, after the SLSQP
-    refinement wherever it runs (ADR 0008, amendment of 2026-12-08,
-    Decision 4).
-    """
-    support = _support_rows(solver, link, path)
-    skips = exit_ != "success"
-    attempts: list[str] = []
-    refinements: list[str] = []
-    problems: list[Any] = []
-
-    def inspect(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
-        if kwargs["method"] == "slsqp" and attempts:
-            refinements.append("slsqp")
-        else:
-            attempts.append(kwargs["method"])
-        return OptimizeResult(
-            x=x0.copy(),
-            success=exit_ != "maxiter",
-            status=0 if exit_ == "maxiter" else 1,
-            nit=1000 if skips else 0,
-            message="routing test",
+    assert len(contexts) == 1
+    start, ctx = contexts[0]
+    assert ctx.solver == solver and ctx.polish
+    assert ctx.support_rows == _support_rows("trust-constr", link, path)
+    assert ctx.constraints is seen[0]
+    assert ctx.warm_start is None
+    assert_allclose(ctx.to_full(ctx.to_free(start)), start, rtol=0, atol=0)
+    assert (ctx.polish_problem is not None) == (solver == "trust-constr")
+    assert (ctx.kink_problem is not None) == (link == "laplace")
+    if path.startswith("interaction"):
+        return
+    pinned = {0, 3} if path.endswith("pinned") else {0}
+    for problem, kink in [(ctx.polish_problem, False), (ctx.kink_problem, True)]:
+        if problem is None:
+            continue
+        assert (problem.kink is not None) == kink
+        assert problem.C.shape[1] == problem.A.shape[1] == len(start)
+        assert (problem.nonlinear is not None) == (
+            link == "exponential" and path.startswith("scaled")
         )
-
-    def polish(result: OptimizeResult, problem: Any, **kwargs: Any) -> Any:
-        problems.append(problem)
-        if polish_outcome == "declined":
-            return result
-        return OptimizeResult({**result, "message": "polished"})
-
-    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
-    monkeypatch.setattr(opt, "_polish_scipy_attempt", polish)
-    _routing_fit(path, link, solver, polish=True)
-    assert set(attempts) == {solver}
-    kink_fit = link == "laplace"
-    polished = kink_fit or (solver == "trust-constr" and (support or skips))
-    assert len(problems) == (len(attempts) if polished else 0)
-    assert all((p.kink is not None) == kink_fit for p in problems)
-    refined = not skips and (
-        kink_fit or not (polished and polish_outcome == "accepted")
-    )
-    assert len(refinements) == (len(attempts) if refined else 0)
-    if polished and not path.startswith("interaction"):
-        pins = {int(np.flatnonzero(row)[0]) for row in problems[0].C}
-        assert pins == ({0, 3} if path.endswith("pinned") else {0})
-
-
-def test_refinement_skips_above_1000_rows() -> None:
-    """The row cap of the SLSQP refinement, shared with the polish trigger."""
-    result = OptimizeResult(x=np.zeros(2), success=True, nit=0)
-    config = {"polish": True, "max_iter": 1000}
-    rows = [
-        LinearConstraint(np.ones((600, 2)), lb=0.0),
-        {"type": "ineq", "fun": lambda t: np.zeros(400)},
-    ]
-    assert not opt._refinement_skips(result, rows, **config)
-    rows.append(LinearConstraint(np.ones((1, 2)), lb=0.0))
-    assert opt._refinement_skips(result, rows, **config)
-    assert opt._refinement_skips(result, [], polish=False, max_iter=1000)
+        assert {int(np.flatnonzero(row)[0]) for row in problem.C} == pinned
 
 
 def test_sparse_options_survive_undefined_start(

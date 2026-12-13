@@ -169,7 +169,7 @@ def test_interaction_scipy_omits_empty_rows(
             t, quadratic, build_constraint_matrices(1), np.ones(1), 1.0
         ),
         weight_sum=1.0,
-        nonneg_lower=False,
+        support_rows=False,
         exact_hessian=False,
     )
     polish = PolishProblem(

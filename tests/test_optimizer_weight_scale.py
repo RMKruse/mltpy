@@ -7,13 +7,12 @@ import _solver_checker as S
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
-from scipy.optimize import OptimizeResult
 
 import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy import MLT, OptimizerConfig
 from mltpy.basis import BernsteinBasis, InteractionBasis, OrdinalBasis
-from mltpy.likelihood import InfeasibleParameterError, negative_log_likelihood
+from mltpy.likelihood import negative_log_likelihood
 from mltpy.variables import CensoredData, CensoringType
 
 SOLVERS = ["auglag", "slsqp", "trust-constr"]
@@ -271,78 +270,3 @@ def test_active_covariance_keeps_statistical_units():
             assert not np.allclose(V, model.vcov(regularize=None))
             baseline = V
         assert_allclose(V, baseline, rtol=2e-5, atol=1e-8)
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["better", "worse", "infeasible", "undefined", "nonfinite", "failed", "linalg"],
-)
-def test_polish_keeps_only_valid_improvements(case, monkeypatch):
-    initial = OptimizeResult(x=np.array([1.0]), nit=4, success=True, message="initial")
-    endpoint = {"worse": 2.0, "infeasible": -0.5}.get(case, 0.5)
-    constraints = [{"type": "ineq", "fun": lambda t: t, "jac": lambda t: np.eye(1)}]
-
-    def score(t):
-        if t[0] == 0.5 and case == "undefined":
-            raise InfeasibleParameterError("undefined test likelihood")
-        return np.nan if t[0] == 0.5 and case == "nonfinite" else float(t @ t)
-
-    def solve(fun, x, **kwargs):
-        assert kwargs["options"] == {"maxiter": 6, "ftol": 1e-12}
-        if case == "linalg":
-            raise np.linalg.LinAlgError("test failure")
-        return OptimizeResult(
-            x=np.array([endpoint]), nit=2, success=case != "failed", message="polished"
-        )
-
-    monkeypatch.setattr("mltpy._attempt.minimize", solve)
-    result = opt._scipy_polish(
-        initial,
-        score,
-        score,
-        constraints,
-        True,
-        lambda t: {
-            "verdict": "rejected",
-            "primal_violation": max(0.0, -t[0]),
-            "reason": "synthetic certificate",
-        },
-        solver="slsqp",
-        polish=True,
-        max_iter=10,
-        tol=1e-12,
-    )
-    assert_allclose(result.x, [0.5 if case in ("better", "failed") else 1.0])
-    assert result.nit == (4 if case == "linalg" else 6)
-    assert (
-        "polish" in result.message
-        if case in ("better", "failed")
-        else result.message == "initial"
-    )
-
-
-@pytest.mark.parametrize("case", ["disabled", "budget", "failed", "large"])
-def test_polish_preserves_disabled_failed_and_budget_exits(case, monkeypatch):
-    def unexpected(*args, **kwargs):
-        pytest.fail("polish exceeded the requested scope or budget")
-
-    monkeypatch.setattr("mltpy._attempt.minimize", unexpected)
-    initial = OptimizeResult(x=np.ones(1), nit=4, success=case != "failed")
-    constraints = (
-        [{"type": "ineq", "fun": lambda t: np.ones(1001)}] if case == "large" else []
-    )
-    assert (
-        opt._scipy_polish(
-            initial,
-            unexpected,
-            unexpected,
-            constraints,
-            True,
-            unexpected,
-            solver="slsqp",
-            polish=case != "disabled",
-            max_iter=4 if case == "budget" else 10,
-            tol=1e-12,
-        )
-        is initial
-    )

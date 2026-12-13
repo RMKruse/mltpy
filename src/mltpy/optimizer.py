@@ -31,14 +31,13 @@ from scipy.sparse import csr_matrix
 from mltpy._attempt import (
     _POLISH_NLL_TOL,
     _SCORING_ERRORS,
+    _AttemptContext,
     _candidate_rank,
+    _identity,
     _minimize,
     _polish_competes,
-    _polish_scipy_attempt,
     _polish_stage,
-    _refinement_skips,
-    _scipy_polish,
-    _warm_start_competes,
+    finish_attempt,
 )
 from mltpy._auglag import (
     AugLagOptions,
@@ -2188,6 +2187,15 @@ class _InteractionProblem:
         The unit-sum solver weights and the total weight ``W``.
     nonneg_lower, support_floor, basis_at_lower:
         The exponential support rows, their floor ``c`` and ``a(a)``.
+    support_rows:
+        Observation-wise exponential support rows, as on
+        :class:`_ShiftProblem` (sparse trust-constr, ADR 0012). Here it is
+        ``nonneg_lower`` itself: an interaction fit always has ``X``, ``fit``
+        rejects empty input, the exponential base refuses ``q_s > 0``
+        (:func:`~mltpy.constraints.build_constraint_matrices_interaction`),
+        and :meth:`~mltpy._rows.FitRows.interaction` pins nothing, so no
+        support row is dropped as constant: the exponential base always
+        brings one linear support row per observation (#298).
     truncated:
         Always ``False``: the interaction likelihood is exact-data only.
     exact_hessian:
@@ -2218,6 +2226,7 @@ class _InteractionProblem:
     nonneg_lower: bool
     support_floor: float
     basis_at_lower: NDArray[np.float64]
+    support_rows: bool
     truncated: bool
     exact_hessian: bool
     start: NDArray[np.float64]
@@ -2381,6 +2390,7 @@ class _InteractionProblem:
             nonneg_lower=nonneg_lower,
             support_floor=support_floor,
             basis_at_lower=basis_at_lower,
+            support_rows=nonneg_lower,
             truncated=_is_truncated_fit(y, weights),
             exact_hessian=dist.name != "laplace",
             start=_frozen(theta_init),
@@ -3151,13 +3161,14 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
     start whose re-applied pins break a row onto a feasible one (#242).
     ``problem.rows.matrices`` holds the rows the gate judges in full-θ
     coordinates, with the pins as equality rows; trust-constr's active-set
-    polish (ADR 0012, ``run.polish``) solves on them. ``run.kink_polish`` is
-    the kink-aware polish of a Laplace kink fit: every usable attempt then
-    gets the SLSQP refinement where it runs, and the kink-aware active-set
-    polish from its result (ADR 0008, amendment of 2026-12-08, Decision 4).
-    With ``problem.warm_start`` the start is the caller's: on trust-constr it
-    then competes with attempt 0's point (:func:`_warm_start_competes`; ADR
-    0012, Decision 10).
+    polish (ADR 0012, ``run.polish``) solves on them.
+
+    Each attempt is finished by :func:`~mltpy._attempt.finish_attempt`
+    (#298): the SLSQP refinement, the active-set polish, the kink-aware
+    polish of a Laplace kink fit (``run.kink_polish``) or nothing. With
+    ``problem.warm_start`` the start is the caller's: on trust-constr the
+    path hands it over, and it competes with that attempt's point (ADR 0012,
+    Decision 10).
     """
     config = run.config
     # This path only ever runs for the two scipy solvers; narrow the type so
@@ -3297,6 +3308,49 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
                 dense_jac = constraint.jac
                 constraint.jac = lambda t, _j=dense_jac: csr_matrix(_j(t))
 
+    def _full_theta(x: NDArray[np.float64]) -> NDArray[np.float64]:
+        # Reduction path returns the optimum on the free subvector; lift it
+        # back to the full layout (fixed entries restored to their pinned
+        # values) so downstream consumers see the unchanged
+        # ``[theta_b | beta | gamma]`` representation regardless of whether
+        # fixed_params was used.
+        if free_idx is None or fixed_idx is None or fixed_vals is None:
+            return np.asarray(x, dtype=np.float64)
+        full = np.empty(total_params, dtype=np.float64)
+        full[free_idx] = x
+        full[fixed_idx] = fixed_vals
+        return full
+
+    def _free_theta(theta: NDArray[np.float64]) -> NDArray[np.float64]:
+        # Inverse of ``_full_theta`` on the free coordinates.
+        return theta if free_idx is None else theta[free_idx]
+
+    # What happens to each attempt after ``minimize`` returns (#298): the
+    # SLSQP refinement, ADR 0012's polish (``run.polish``, trust-constr
+    # only), the kink-aware polish of a Laplace kink fit (``run.kink_polish``,
+    # ADR 0008, amendment of 2026-12-08) and, on trust-constr, the caller's
+    # warm start (ADR 0012, Decision 10).
+    attempt = _AttemptContext(
+        solver=solver,
+        polish=config.polish,
+        max_iter=config.max_iter,
+        tol=config.tol,
+        objective=obj_used,
+        jac=jac,
+        constraints=constraints_used,
+        to_full=_full_theta,
+        to_free=_free_theta,
+        true_nll=true_nll,
+        verify=verification_fn,
+        weight_sum=weight_sum,
+        polish_problem=run.polish,
+        kink_problem=run.kink_polish,
+        support_rows=problem.support_rows,
+        warm_start=(
+            theta_init if problem.warm_start and solver == "trust-constr" else None
+        ),
+    )
+
     def _run(theta_try_full: NDArray[np.float64]) -> Any:
         theta_try = theta_try_full[free_idx] if free_idx is not None else theta_try_full
         hess_try, options_try = hess_used, options
@@ -3319,111 +3373,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
             constraints=constraints_used,
             options=options_try,
         )
-        plain_polish = polish_problem is not None and (
-            sparse_jacobian
-            or _refinement_skips(
-                result, constraints_used, polish=config.polish, max_iter=config.max_iter
-            )
-        )
-        if kink_problem is not None:
-            # Decision 4: the SLSQP refinement where it runs, then the
-            # kink-aware polish from its point, on every usable attempt. Where
-            # the plain polish would not run, only a candidate holding a kink
-            # row is offered.
-            return _polish_scipy_attempt(
-                _scipy_polish(
-                    result,
-                    obj_used,
-                    lambda t: true_nll(_full_theta(t)),
-                    constraints_used,
-                    jac,
-                    lambda t: verification_fn(_full_theta(t)),
-                    solver=solver,
-                    polish=config.polish,
-                    max_iter=config.max_iter,
-                    tol=config.tol,
-                ),
-                kink_problem,
-                solver=solver,
-                true_nll=true_nll,
-                verification_fn=verification_fn,
-                weight_sum=weight_sum,
-                to_full=_full_theta,
-                to_free=_free_theta,
-                require_kink_rows=not plain_polish,
-            )
-        refined = result
-        if plain_polish and polish_problem is not None:
-            # ADR 0012: support-row trust-constr attempts get the active-set
-            # polish first, on full θ with the pins as equality rows. Without
-            # support rows it runs only where the SLSQP refinement would not
-            # refine the attempt (Decision 6).
-            refined = _polish_scipy_attempt(
-                result,
-                polish_problem,
-                solver=solver,
-                true_nll=true_nll,
-                verification_fn=verification_fn,
-                weight_sum=weight_sum,
-                to_full=_full_theta,
-                to_free=_free_theta,
-            )
-        if refined is not result:
-            return refined
-        # Every other attempt, and one whose polish proposed no accepted
-        # candidate (ADR 0012, amended), gets the SLSQP refinement; on an
-        # attempt the polish ran on without support rows it returns the raw
-        # point.
-        return _scipy_polish(
-            result,
-            obj_used,
-            lambda t: true_nll(_full_theta(t)),
-            constraints_used,
-            jac,
-            lambda t: verification_fn(_full_theta(t)),
-            solver=solver,
-            polish=config.polish,
-            max_iter=config.max_iter,
-            tol=config.tol,
-        )
-
-    def _run_warm(theta_try_full: NDArray[np.float64]) -> Any:
-        result = _run(theta_try_full)
-        if not np.array_equal(theta_try_full, theta_init):
-            return result  # a failure retry, not the caller's start
-        return _warm_start_competes(
-            result,
-            theta_try_full,
-            polish_problem if kink_problem is None else kink_problem,
-            true_nll=true_nll,
-            verification_fn=verification_fn,
-            weight_sum=weight_sum,
-            to_full=_full_theta,
-            to_free=_free_theta,
-        )
-
-    def _full_theta(x: NDArray[np.float64]) -> NDArray[np.float64]:
-        # Reduction path returns the optimum on the free subvector; lift it
-        # back to the full layout (fixed entries restored to their pinned
-        # values) so downstream consumers see the unchanged
-        # ``[theta_b | beta | gamma]`` representation regardless of whether
-        # fixed_params was used.
-        if free_idx is None or fixed_idx is None or fixed_vals is None:
-            return np.asarray(x, dtype=np.float64)
-        full = np.empty(total_params, dtype=np.float64)
-        full[free_idx] = x
-        full[fixed_idx] = fixed_vals
-        return full
-
-    def _free_theta(theta: NDArray[np.float64]) -> NDArray[np.float64]:
-        # Inverse of ``_full_theta`` on the free coordinates.
-        return theta if free_idx is None else theta[free_idx]
-
-    # ADR 0012: every trust-constr fit may polish (Decisions 2 and 6). ADR
-    # 0008, amendment of 2026-12-08, Decision 4: on a Laplace kink fit the
-    # kink-aware polish replaces it, on SLSQP and trust-constr alike.
-    polish_problem = run.polish
-    kink_problem = run.kink_polish
+        return finish_attempt(result, theta_try_full, attempt)
 
     # The inputs were validated once for the fit, so the Hessian skips the
     # public entry point's validation and reads the prepared rows.
@@ -3448,7 +3398,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
         theta_init,
         config,
         run.perturb,
-        _run_warm if problem.warm_start and solver == "trust-constr" else _run,
+        _run,
         lambda r: bool(r.success),
         lambda r: true_nll(_full_theta(r.x)),
         verification_fn=lambda r: verification_fn(_full_theta(r.x)),
@@ -3591,32 +3541,20 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
     attempt whose start NLL is undefined keeps BFGS with SciPy's default
     options.
 
-    trust-constr attempts on designs with exponential support rows get the
-    active-set polish (``run.polish``, ADR 0012) first, and the SLSQP
-    refinement only when the polish proposes no accepted candidate. On
-    designs without support rows the polish runs only on the attempts the
-    SLSQP refinement does not refine (:func:`_refinement_skips`: a raw
-    failure, no ``max_iter`` budget left, more than 1000 rows; Decision 6).
-    ``problem.weight_sum`` is the total weight ``W`` of the polish's
-    allowance.
-
-    ``run.kink_polish`` is the kink-aware polish problem of a Laplace kink
-    fit. Every usable attempt then gets the SLSQP refinement where it runs
-    and the kink-aware polish from its result, on both solvers (ADR 0008,
-    amendment of 2026-12-08, Decision 4).
+    Each attempt is finished by :func:`~mltpy._attempt.finish_attempt`
+    (#298), as on the shift path, with ``problem.support_rows``: the SLSQP
+    refinement, ADR 0012's active-set polish (``run.polish``), the
+    kink-aware polish of a Laplace kink fit (``run.kink_polish``) or
+    nothing. The solver works on full θ, so its coordinates are the
+    identity, and no caller's start reaches this path.
     """
     config = run.config
     obj = run.objective
     true_nll = problem.true_nll
-    verification_fn = problem.verify
-    obj_scale = problem.weight_sum
-    nonneg_lower = problem.nonneg_lower
-    polish_problem = run.polish
-    kink_problem = run.kink_polish
     rows = problem.rows
     # Exponential support rows select sparse trust-constr (#210) and, ahead
     # of the SLSQP refinement, the active-set polish (ADR 0012).
-    sparse_jacobian = config.solver == "trust-constr" and nonneg_lower
+    sparse_jacobian = config.solver == "trust-constr" and problem.support_rows
 
     constraints: Any = rows.scipy(
         cast("Literal['slsqp', 'trust-constr']", config.solver)
@@ -3634,9 +3572,34 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
     # SciPy's default barrier leaves them barrier-biased instead, which the
     # active-set polish removes. Laplace keeps BFGS too (Decision 5).
     hess: Callable[[NDArray[np.float64]], NDArray[np.float64]] | None = None
-    if config.solver == "trust-constr" and problem.exact_hessian and not nonneg_lower:
+    if (
+        config.solver == "trust-constr"
+        and problem.exact_hessian
+        and not problem.support_rows
+    ):
         hess = problem.hessian
         options["initial_barrier_parameter"] = _TRUST_CONSTR_BARRIER
+
+    # What happens to each attempt after ``minimize`` returns (#298), as on
+    # the shift path. The solver works on full θ, and no caller's start
+    # reaches this path.
+    attempt = _AttemptContext(
+        solver=config.solver,
+        polish=config.polish,
+        max_iter=config.max_iter,
+        tol=config.tol,
+        objective=obj,
+        jac=True,
+        constraints=constraints,
+        to_full=_identity,
+        to_free=_identity,
+        true_nll=true_nll,
+        verify=problem.verify,
+        weight_sum=problem.weight_sum,
+        polish_problem=run.polish,
+        kink_problem=run.kink_polish,
+        support_rows=problem.support_rows,
+    )
 
     def run_attempt(theta: NDArray[np.float64]) -> Any:
         hess_try, options_try = hess, options
@@ -3659,62 +3622,7 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
             constraints=constraints,
             options=options_try,
         )
-        plain_polish = polish_problem is not None and (
-            sparse_jacobian
-            or _refinement_skips(
-                result, constraints, polish=config.polish, max_iter=config.max_iter
-            )
-        )
-        if kink_problem is not None:
-            return _polish_scipy_attempt(
-                _scipy_polish(
-                    result,
-                    obj,
-                    true_nll,
-                    constraints,
-                    True,
-                    verification_fn,
-                    solver=config.solver,
-                    polish=config.polish,
-                    max_iter=config.max_iter,
-                    tol=config.tol,
-                ),
-                kink_problem,
-                solver=config.solver,
-                true_nll=true_nll,
-                verification_fn=verification_fn,
-                weight_sum=obj_scale,
-                require_kink_rows=not plain_polish,
-            )
-        if plain_polish and polish_problem is not None:
-            # Support-row attempts polish first; without support rows the
-            # polish runs only where the refinement would not (Decision 6).
-            refined = _polish_scipy_attempt(
-                result,
-                polish_problem,
-                solver=config.solver,
-                true_nll=true_nll,
-                verification_fn=verification_fn,
-                weight_sum=obj_scale,
-            )
-            if refined is not result:
-                return refined
-        # Every other attempt, and one whose polish proposed no accepted
-        # candidate (ADR 0012, amended), gets the SLSQP refinement; on an
-        # attempt the polish ran on without support rows it returns the raw
-        # point.
-        return _scipy_polish(
-            result,
-            obj,
-            true_nll,
-            constraints,
-            True,
-            verification_fn,
-            solver=config.solver,
-            polish=config.polish,
-            max_iter=config.max_iter,
-            tol=config.tol,
-        )
+        return finish_attempt(result, theta, attempt)
 
     best_scipy_result, best_nll, n_restarts_used = _restart_loop(
         run.start,
@@ -3723,7 +3631,7 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
         run_attempt,
         lambda r: bool(r.success),
         lambda r: true_nll(r.x),
-        verification_fn=lambda r: verification_fn(r.x),
+        verification_fn=lambda r: problem.verify(r.x),
         label="optimizer.py (interaction)",
         search=run.search,
     )

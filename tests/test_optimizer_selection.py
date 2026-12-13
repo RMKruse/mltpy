@@ -10,6 +10,7 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.optimize import OptimizeResult
 
+import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy._auglag import AugLagResult
 from mltpy._polish import PolishProblem, PolishResult
@@ -164,14 +165,14 @@ def test_polish_competes_under_the_same_ranking(
                 x=polished, nit=1, success=False, status=8, message="polish raw failure"
             ),
         )
-        result = opt._scipy_polish(
+        result = attempt._scipy_polish(
             initial,
             score,
             score,
             [],
             True,
             check,
-            solver="auglag",
+            solver="slsqp",
             polish=True,
             max_iter=4,
             tol=1e-12,
@@ -197,7 +198,7 @@ def test_polish_competes_under_the_same_ranking(
         monkeypatch.setattr(
             "mltpy._attempt.active_set_polish", lambda *a: _polish_stub(polished)
         )
-        result = opt._polish_scipy_attempt(
+        result = attempt._polish_scipy_attempt(
             initial,
             _dummy_problem(1),
             solver="trust-constr",
@@ -225,126 +226,6 @@ def _dummy_problem(n):
         C=np.zeros((0, n)),
         d=np.zeros(0),
     )
-
-
-def _trust_constr_raw(theta):
-    return OptimizeResult(
-        x=np.asarray(theta, dtype=np.float64),
-        nit=3,
-        success=True,
-        status=2,
-        message="xtol",
-    )
-
-
-@pytest.mark.parametrize(
-    "nll,primal", [(0.0, 2e-8), (np.inf, 0.0), (np.nan, 0.0), ("raises", 0.0)]
-)
-def test_trust_constr_polish_skips_an_unusable_raw_point(nll, primal, monkeypatch):
-    """ADR 0012, Decision 3: only a usable candidate is polished."""
-
-    def never(*args):
-        raise AssertionError("an unusable raw point must not be polished")
-
-    def score(t):
-        if nll == "raises":
-            raise opt.InfeasibleParameterError("h' <= 0")
-        return nll
-
-    monkeypatch.setattr("mltpy._attempt.active_set_polish", never)
-    raw = _trust_constr_raw([0.0])
-    result = opt._polish_scipy_attempt(
-        raw,
-        _dummy_problem(1),
-        solver="trust-constr",
-        true_nll=score,
-        verification_fn=lambda t: evidence("rejected", primal),
-        weight_sum=1.0,
-    )
-    assert result is raw
-
-
-@pytest.mark.parametrize(
-    "outcome", ["not converged", "InfeasibleParameterError", "LinAlgError", "unchanged"]
-)
-def test_trust_constr_polish_without_a_candidate_keeps_the_raw_point(
-    outcome, monkeypatch
-):
-    """A non-converged or failed polish proposes nothing; θ, status and message stay."""
-
-    def polish(*args):
-        if outcome == "InfeasibleParameterError":
-            raise opt.InfeasibleParameterError("trial outside the domain")
-        if outcome == "LinAlgError":
-            raise np.linalg.LinAlgError("singular")
-        if outcome == "unchanged":
-            return _polish_stub([0.0])
-        return replace(_polish_stub([1.0]), converged=False, reason="iteration limit")
-
-    monkeypatch.setattr("mltpy._attempt.active_set_polish", polish)
-    raw = _trust_constr_raw([0.0])
-    result = opt._polish_scipy_attempt(
-        raw,
-        _dummy_problem(1),
-        solver="trust-constr",
-        true_nll=lambda t: float(t[0] ** 2) - 1.0 if t[0] == 0 else -5.0,
-        verification_fn=lambda t: evidence("verified" if t[0] else "rejected"),
-        weight_sum=1.0,
-    )
-    assert result is raw
-
-
-def test_trust_constr_polish_allowance_is_the_feasibility_price(monkeypatch):
-    """Within one class the polished NLL may exceed the raw one by W·(price + 1e-12)."""
-    weight_sum, price = 50.0, 1e-6
-
-    def run(excess):
-        monkeypatch.setattr(
-            "mltpy._attempt.active_set_polish",
-            lambda *a: replace(_polish_stub([1.0]), price=price),
-        )
-        return opt._polish_scipy_attempt(
-            _trust_constr_raw([0.0]),
-            _dummy_problem(1),
-            solver="trust-constr",
-            true_nll=lambda t: excess if t[0] else 0.0,
-            verification_fn=lambda t: evidence("inconclusive"),
-            weight_sum=weight_sum,
-        ).x
-
-    allowance = weight_sum * (price + 1e-12)
-    assert_array_equal(run(0.99 * allowance), [1.0])
-    assert_array_equal(run(1.01 * allowance), [0.0])
-
-
-def test_trust_constr_polish_restores_eliminated_pins_exactly(monkeypatch):
-    """The polish works on full θ; the free vector maps back with exact pins."""
-    pinned = 0.3
-    polished = np.array([0.5 + 1e-17, pinned + 4e-17, 1.5])
-
-    def to_full(x):
-        return np.array([x[0], pinned, x[1]])
-
-    seen = []
-
-    def polish(problem, theta0):
-        seen.append(theta0.copy())
-        return _polish_stub(polished)
-
-    monkeypatch.setattr("mltpy._attempt.active_set_polish", polish)
-    result = opt._polish_scipy_attempt(
-        _trust_constr_raw([0.4, 1.4]),
-        _dummy_problem(3),
-        solver="trust-constr",
-        true_nll=lambda t: -float(t[2]),
-        verification_fn=lambda t: evidence("inconclusive"),
-        weight_sum=1.0,
-        to_full=to_full,
-        to_free=lambda t: t[[0, 2]],
-    )
-    assert_array_equal(seen[0], [0.4, pinned, 1.4])
-    assert_array_equal(result.x, polished[[0, 2]])
-    assert to_full(result.x)[1] == pinned
 
 
 def _two_point_design(interaction):
