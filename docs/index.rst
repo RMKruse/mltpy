@@ -16,6 +16,7 @@ observations. The methodology is described in Hothorn, Kneib & Bühlmann
 
    installation
    quickstart
+   theory
 
 .. toctree::
    :maxdepth: 1

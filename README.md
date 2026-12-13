@@ -14,6 +14,20 @@ samples.
 
 **Documentation:** <https://rmkruse.github.io/mltpy/>
 
+## The model
+
+```
+P(Y ≤ y | x) = F( h(y | x) ),   h(y | x) = a(y)ᵀθ + xᵀβ
+```
+
+F is the CDF of the chosen base distribution (normal, logistic, extreme
+value, …), and a(y) is a Bernstein basis whose ascending coefficients θ make
+h monotone in y. θ and β are estimated by maximum likelihood, for exact and
+censored data alike. This is the sign of R `mlt::ctm`, and mltpy uses it for
+every model; `tram`'s `BoxCox`, `Lm`, `Survreg`, `Lehmann` and `Polr` write
+h − xᵀβ, so their R coefficients have the opposite sign. The
+[theory page](https://rmkruse.github.io/mltpy/theory.html) gives the details.
+
 ## Installation
 
 ```bash

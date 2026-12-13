@@ -12,8 +12,8 @@ import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from scipy.stats import gumbel_l, gumbel_r, norm
 from scipy.stats import logistic as _logistic
-from scipy.stats import norm
 
 import mltpy
 from mltpy.model import MLT
@@ -23,6 +23,7 @@ from mltpy.tram import (
     Coxph,
     Lehmann,
     Lm,
+    Polr,
     Survreg,
     _format_wald_table,
     _TramModel,
@@ -975,3 +976,120 @@ class TestSurvregFittedTransformation:
         cd = CensoredData.right_censored(times, censored=censored)
         m = Survreg(support=(0.005, 1.0), order=1).fit(cd)
         assert m.fitted_transformation(np.empty(0)).shape == (0,)
+
+
+# ---------------------------------------------------------------------------
+# Documented model statement and coefficient signs (docs/theory.md, #305)
+# ---------------------------------------------------------------------------
+# docs/theory.md states P(Y ≤ y | x) = F(a(y)ᵀθ + xᵀβ) for every model and
+# tabulates F per model.  Each case rebuilds that formula from public
+# attributes only and compares it with the model's own CDF.  The data rise
+# with x, so a negative β moves the distribution to larger y in every model:
+# that pins the "+ xᵀβ" sign.  R's coefficient is −β for BoxCox, Lm, Survreg,
+# Lehmann and Polr (tram's h − xᵀβ) and β for Coxph, Colr and mlt::ctm.
+
+_SIGN_BASE_CDF = {
+    "normal": norm.cdf,
+    "logistic": _logistic.cdf,
+    "min_extreme_value": gumbel_l.cdf,  # 1 − exp(−exp(z))
+    "max_extreme_value": gumbel_r.cdf,  # exp(−exp(−z))
+}
+
+
+@pytest.fixture(scope="module")
+def sign_data() -> dict[str, np.ndarray]:
+    """Positive responses that increase with one covariate, and a grid."""
+    rng = np.random.default_rng(305)
+    n = 80
+    x = rng.normal(size=n)
+    y = np.exp(0.8 * x + 0.4 * rng.normal(size=n))
+    censored = rng.random(n) < 0.2
+    m = 7
+    return {
+        "X": x[:, None],
+        "y": y,
+        "censored": censored,
+        "y_eval": np.quantile(y, np.linspace(0.1, 0.9, m)),
+        "X_eval": np.linspace(-1.5, 1.5, m)[:, None],
+    }
+
+
+def _right(d: dict[str, np.ndarray]) -> CensoredData:
+    return CensoredData.right_censored(d["y"], censored=d["censored"])
+
+
+def _upper(d: dict[str, np.ndarray]) -> float:
+    return float(d["y"].max()) * 1.1
+
+
+_SIGN_CASES = {
+    "BoxCox": (
+        "normal",
+        lambda d: BoxCox(support=(0.0, _upper(d)), order=4).fit(d["y"], X=d["X"]),
+    ),
+    "Coxph": (
+        "min_extreme_value",
+        lambda d: Coxph(support=(0.0, _upper(d)), order=4).fit(_right(d), X=d["X"]),
+    ),
+    "Lehmann": (
+        "max_extreme_value",
+        lambda d: Lehmann(support=(0.0, _upper(d)), order=4).fit(_right(d), X=d["X"]),
+    ),
+    "Colr": (
+        "logistic",
+        lambda d: Colr(support=(0.0, _upper(d)), order=4).fit(d["y"], X=d["X"]),
+    ),
+    "Survreg": (
+        "min_extreme_value",
+        lambda d: Survreg(support=(float(d["y"].min()) * 0.9, _upper(d))).fit(
+            _right(d), X=d["X"]
+        ),
+    ),
+    "MLT": (
+        "normal",
+        lambda d: MLT(order=4, support=(0.0, _upper(d))).fit(d["y"], X=d["X"]),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_SIGN_CASES))
+def test_documented_shift_formula_and_sign(name, sign_data):
+    """F(a(y)ᵀθ + xᵀβ), θ = theta_[:p], β = theta_[p:], equals the model CDF."""
+    base, build = _SIGN_CASES[name]
+    model = build(sign_data)
+    assert model.base_distribution == base
+    y_eval, X_eval = sign_data["y_eval"], sign_data["X_eval"]
+    A = model.basis.evaluate(y_eval)
+    p = A.shape[1]
+    theta, beta = model.theta_[:p], model.theta_[p:]
+    expected = _SIGN_BASE_CDF[base](A @ theta + X_eval @ beta)
+    got = model.predict(y_eval, X_new=X_eval, what="distribution")
+    np.testing.assert_allclose(got, expected, rtol=1e-10, atol=1e-12)
+    assert beta.shape == (1,)
+    assert beta[0] < 0.0
+
+
+def test_documented_lm_formula_and_sign(sign_data):
+    """Φ((y − intercept_ − xᵀcoef_) / sigma_), with coef_ = −sigma_·β."""
+    y = np.log(sign_data["y"])
+    model = Lm(support=_support_from_y(y)).fit(y, X=sign_data["X"])
+    y_eval = np.log(sign_data["y_eval"])
+    X_eval = sign_data["X_eval"]
+    z = (y_eval - model.intercept_ - X_eval @ model.coef_) / model.sigma_
+    got = model.predict(y_eval, X_new=X_eval, what="distribution")
+    np.testing.assert_allclose(got, norm.cdf(z), rtol=1e-10, atol=1e-12)
+    beta = model.theta_[2:]
+    np.testing.assert_allclose(model.coef_, -model.sigma_ * beta, rtol=1e-12)
+    assert beta[0] < 0.0
+    assert model.coef_[0] > 0.0
+
+
+def test_documented_polr_formula_and_sign(sign_data):
+    """P(Y ≤ k | x) = F(cutpoints_[k] + xᵀcoef_), from predict_proba."""
+    y = np.digitize(sign_data["y"], np.quantile(sign_data["y"], [1 / 3, 2 / 3]))
+    model = Polr().fit(y, X=sign_data["X"])
+    X_eval = sign_data["X_eval"]
+    eta = model.cutpoints_[None, :] + (X_eval @ model.coef_)[:, None]
+    got = np.cumsum(model.predict_proba(X_eval), axis=1)[:, :-1]
+    np.testing.assert_allclose(got, _logistic.cdf(eta), rtol=1e-10, atol=1e-12)
+    assert model.coef_[0] < 0.0
