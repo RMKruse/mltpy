@@ -78,12 +78,10 @@ from mltpy.likelihood import (
     InfeasibleParameterError,
     _CensoredDesign,
     _get_dist,
-    _hessian_from_dist,
     _hessian_interaction,
     _interaction_nll,
     _interaction_nll_and_grad,
     _InteractionDesign,
-    _negative_log_likelihood_from_dist,
     _validate_likelihood_input,
     _validate_nonempty,
     _validate_weights_offset,
@@ -909,19 +907,11 @@ def _project_to_feasible(theta_b: NDArray[np.float64]) -> NDArray[np.float64]:
 
 
 def _make_objective(
-    basis: BernsteinBasis,
-    y: NDArray[np.float64] | CensoredData,
-    X: NDArray[np.float64] | None,
-    censoring: CensoringType,
+    design: _CensoredDesign,
+    dist: DistOps,
     use_gradient: bool,
-    base_distribution: BaseDistribution = "normal",
     *,
-    dist: DistOps | None = None,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
     penalty: float = _INFEASIBLE_NLL,
-    design: _CensoredDesign | None = None,
 ) -> Callable[[NDArray[np.float64]], Any]:
     """Return a closure suitable for ``scipy.optimize.minimize``.
 
@@ -933,38 +923,21 @@ def _make_objective(
     :class:`~mltpy.likelihood.InfeasibleParameterError` from an infeasible
     ``theta`` (h' ≤ 0) is caught and replaced by ``penalty`` so that the
     optimiser can back off rather than crash.  Any other exception — including
-    plain ``ValueError`` for unsupported ``base_distribution`` or shape
-    mismatches — propagates out so that genuine bugs are not silenced.
+    plain ``ValueError`` for shape mismatches — propagates out so that genuine
+    bugs are not silenced.
 
     Parameters
     ----------
-    basis : BernsteinBasis
-        Polynomial basis defining the response transformation.
-    y : NDArray[np.float64] | CensoredData
-        Response observations.
-    X : NDArray[np.float64] | None
-        Covariate matrix, if any.
-    censoring : CensoringType
-        Type of censoring for the response variables.
+    design : _CensoredDesign
+        The fit's likelihood evaluator on the weights the objective uses
+        (#220, #300); it binds the basis.
+    dist : DistOps
+        The resolved base distribution.
     use_gradient : bool
         If True, return analytical gradients along with the negative log-likelihood.
-    base_distribution : BaseDistribution, default="normal"
-        The base distribution to estimate transformations against.
-    dist : DistOps | None, default=None
-        Optional pre-resolved distribution wrapper. When provided,
-        objective evaluations reuse it instead of re-dispatching from
-        ``base_distribution`` on every call.
-    weights : NDArray[np.float64] | None, default=None
-        Per-observation weights (already validated by the caller).
-    offset : NDArray[np.float64] | None, default=None
-        Per-observation offsets added to ``h`` before distribution calls
-        (already validated by the caller).
     penalty : float, default=_INFEASIBLE_NLL
         Finite recovery signal returned for an infeasible ``theta``, in the
         centered objective's units. It is never a selectable likelihood.
-    design : _CensoredDesign | None, default=None
-        The fit's prepared rows of exactly these inputs (#220); ``None``
-        prepares them on every evaluation.
 
     Returns
     -------
@@ -972,8 +945,7 @@ def _make_objective(
         Objective function mapping a parameter vector ``theta`` to a scalar
         centered negative log-likelihood (and optionally its gradient vector).
     """
-    resolved_dist = _get_dist(base_distribution) if dist is None else dist
-    n_params = basis.order + 1
+    n_params = design.basis.order + 1
     # Forward-difference matrix D: monotonicity is D @ theta_b >= 0.  Identical
     # to MonotonicityConstraint(n_params).as_matrix(); built inline to avoid a
     # cross-module coupling in the hot path.  Shape (n_params-1, n_params);
@@ -985,23 +957,8 @@ def _make_objective(
 
         def obj(theta: NDArray[np.float64]) -> Any:
             try:
-                value, grad = cast(
-                    tuple[float, NDArray[np.float64]],
-                    _negative_log_likelihood_from_dist(
-                        theta,
-                        basis,
-                        y,
-                        X,
-                        censoring,
-                        gradient=True,
-                        dist=resolved_dist,
-                        weights=weights,
-                        offset=offset,
-                        scaling=scaling,
-                        design=design,
-                    ),
-                )
-                return center(float(value)), grad
+                value, grad = design.nll_and_grad(theta, dist)
+                return center(value), grad
             except InfeasibleParameterError:
                 # Subgradient of the quadratic monotonicity-violation penalty
                 # P(theta_b) = 0.5 · ||max(0, -(D @ theta_b))||².
@@ -1020,24 +977,7 @@ def _make_objective(
 
         def obj(theta: NDArray[np.float64]) -> Any:
             try:
-                return center(
-                    cast(
-                        float,
-                        _negative_log_likelihood_from_dist(
-                            theta,
-                            basis,
-                            y,
-                            X,
-                            censoring,
-                            gradient=False,
-                            dist=resolved_dist,
-                            weights=weights,
-                            offset=offset,
-                            scaling=scaling,
-                            design=design,
-                        ),
-                    )
-                )
+                return center(design.nll(theta, dist))
             except InfeasibleParameterError:
                 return penalty
 
@@ -1091,68 +1031,34 @@ def _scipy_options(
 
 
 def _shift_polish_problem(
-    basis: BernsteinBasis,
-    y: NDArray[np.float64] | CensoredData,
-    X: NDArray[np.float64] | None,
-    censoring: CensoringType,
+    design: _CensoredDesign,
     dist: DistOps,
-    weights: NDArray[np.float64],
-    offset: NDArray[np.float64] | None,
-    scaling: NDArray[np.float64] | None,
     cm: ConstraintMatrices,
     kink: LaplaceKinkRows | None = None,
-    design: _CensoredDesign | None = None,
 ) -> PolishProblem:
     """ADR 0008's polish problem for a shift fit, in full-θ coordinates.
 
-    The objective is ``F`` itself on the unit-sum solver ``weights``: it
-    raises outside the likelihood's domain instead of returning the solver's
-    penalty, and is not centred. ``∇²F`` is the analytic Hessian. The rows
-    are those of ``cm``: linear inequalities, equality rows (``lower`` /
-    ``upper`` and ``fixed_params`` pins) and the scaled support rows as the
-    nonlinear block.
+    The objective is ``F`` itself on the unit-sum solver weights, which
+    ``design`` evaluates (#220, #300): it raises outside the likelihood's
+    domain instead of returning the solver's penalty, and is not centred.
+    ``∇²F`` is the analytic Hessian. The rows are those of ``cm``: linear
+    inequalities, equality rows (``lower`` / ``upper`` and ``fixed_params``
+    pins) and the scaled support rows as the nonlinear block.
 
     With ``kink`` (a Laplace kink fit, ADR 0008 amendment of 2026-12-08) the
     problem is the kink-aware one: its objective and Hessian are the smooth
     part ``F_s`` (every positive-weight exact row's ``|h|`` dropped, ADR 0017
-    Decision 5), and the kink candidates are its kink block. ``design``
-    holds the fit's prepared rows of these inputs, with ``weights`` (#220).
+    Decision 5), and the kink candidates are its kink block.
     """
     if kink is not None:
         dist = _LAPLACE_SMOOTH_OPS
 
     def fun(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
-        value, grad = cast(
-            tuple[float, NDArray[np.float64]],
-            _negative_log_likelihood_from_dist(
-                t,
-                basis,
-                y,
-                X,
-                censoring,
-                gradient=True,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                design=design,
-            ),
-        )
-        return float(value), np.asarray(grad, dtype=np.float64)
+        value, grad = design.nll_and_grad(t, dist)
+        return value, np.asarray(grad, dtype=np.float64)
 
     def hess(t: NDArray[np.float64]) -> NDArray[np.float64]:
-        return _hessian_from_dist(
-            t,
-            basis,
-            y,
-            X,
-            censoring,
-            dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-            design=design,
-        )
+        return design.hessian(t, dist)
 
     return PolishProblem(
         fun=fun,
@@ -1889,23 +1795,19 @@ class _ShiftProblem:
     @classmethod
     def build(
         cls,
-        basis: BernsteinBasis,
-        y: NDArray[np.float64] | CensoredData,
-        X: NDArray[np.float64] | None,
-        censoring: CensoringType,
+        design: _CensoredDesign,
         base_distribution: BaseDistribution,
         dist: DistOps,
-        weights: NDArray[np.float64] | None,
-        offset: NDArray[np.float64] | None,
-        scaling: NDArray[np.float64] | None,
         *,
         n: int,
         config: OptimizerConfig,
         theta_start: NDArray[np.float64] | None,
     ) -> _ShiftProblem:
-        """Resolve the pins, rows, design, starts and polish problems.
+        """Resolve the pins, rows, starts and polish problems.
 
-        The inputs are validated by :func:`_optimize_held`; ``n`` is its
+        ``design`` is the fit's likelihood evaluator on the caller's weights,
+        built (and so validated) by :func:`_optimize_held` (#300); the basis,
+        data, weights, offset and scaling are its own. ``n`` is the
         observation count. ``config`` contributes only its pins
         (``fixed_params``, ``lower``, ``upper``).
 
@@ -1917,6 +1819,8 @@ class _ShiftProblem:
             as :class:`~mltpy.constraints.ConstantRowError` if the pins
             violate a row they fix entirely.
         """
+        basis, y, X, censoring = design.basis, design.y, design.X, design.censoring
+        weights, offset, scaling = design.weights, design.offset, design.scaling
         # ADR 0005 Decision 2 — under scaling the exponential support rule
         # h(a|x_i) ≥ 0 reads θ_b[0]·f_i + x_i·β ≥ −offset_i with
         # f_i = exp(0.5·x_s,i·γ).  Without a shift block and with a zero
@@ -1978,9 +1882,8 @@ class _ShiftProblem:
         if rows.pin_rows:
             anchor[list(rows.pin_rows)] = list(rows.pin_rows.values())
 
-        # #220: the censoring groups' masks and row slices do not depend on
-        # θ; they are prepared once here, and with the solver weights once.
-        design = _CensoredDesign.build(y, censoring, X, weights, offset, scaling)
+        # #220, #300: the design, the fit's likelihood evaluator, prepared
+        # its rows and kernels once; the solver weights share them.
         obj_weights, weight_sum = _solver_weights(weights, n)
         obj_design = design.reweighted(obj_weights)
 
@@ -2018,18 +1921,7 @@ class _ShiftProblem:
         # where the smooth gate does not apply, whatever ``config.polish`` is.
         # ADR 0008, amendment of 2026-12-08: the fit's polish is then the
         # kink-aware one, on the same candidates and smooth part.
-        polish = _shift_polish_problem(
-            basis,
-            y,
-            X,
-            censoring,
-            dist,
-            obj_weights,
-            offset,
-            scaling,
-            cm,
-            design=obj_design,
-        )
+        polish = _shift_polish_problem(obj_design, dist, cm)
         kink_polish: PolishProblem | None = None
         kink_gate: KinkGate | None = None
         if base_distribution == "laplace":
@@ -2037,19 +1929,7 @@ class _ShiftProblem:
                 basis, y, X, obj_weights, offset, scaling, pins
             )
             if kink_rows is not None:
-                kink_polish = _shift_polish_problem(
-                    basis,
-                    y,
-                    X,
-                    censoring,
-                    dist,
-                    obj_weights,
-                    offset,
-                    scaling,
-                    cm,
-                    kink_rows,
-                    design=obj_design,
-                )
+                kink_polish = _shift_polish_problem(obj_design, dist, cm, kink_rows)
                 smooth_part = kink_polish.fun
                 kink_gate = KinkGate(kink_rows, lambda t: smooth_part(t)[1])
 
@@ -2095,47 +1975,7 @@ class _ShiftProblem:
 
     def original(self, theta: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         """The original NLL and its gradient, on the caller's weights."""
-        return cast(
-            tuple[float, NDArray[np.float64]],
-            _negative_log_likelihood_from_dist(
-                theta,
-                self.basis,
-                self.y,
-                self.X,
-                self.censoring,
-                True,
-                self.dist,
-                weights=self.weights,
-                offset=self.offset,
-                scaling=self.scaling,
-                design=self.design,
-            ),
-        )
-
-    def _nll(
-        self,
-        theta: NDArray[np.float64],
-        weights: NDArray[np.float64] | None,
-        design: _CensoredDesign,
-    ) -> float:
-        return float(
-            cast(
-                float,
-                _negative_log_likelihood_from_dist(
-                    theta,
-                    self.basis,
-                    self.y,
-                    self.X,
-                    self.censoring,
-                    gradient=False,
-                    dist=self.dist,
-                    weights=weights,
-                    offset=self.offset,
-                    scaling=self.scaling,
-                    design=design,
-                ),
-            )
-        )
+        return self.design.nll_and_grad(theta, self.dist)
 
     def true_nll(self, theta: NDArray[np.float64]) -> float:
         """The unpenalised NLL on the caller's weights; an infeasible θ raises.
@@ -2145,11 +1985,11 @@ class _ShiftProblem:
         It scores candidates in :func:`_restart_loop`, the polish and the
         refinement, so that a reported log-likelihood is always a real one.
         """
-        return self._nll(theta, self.weights, self.design)
+        return self.design.nll(theta, self.dist)
 
     def solver_true_nll(self, theta: NDArray[np.float64]) -> float:
         """:meth:`true_nll` on the unit-sum solver weights."""
-        return self._nll(theta, self.obj_weights, self.obj_design)
+        return self.obj_design.nll(theta, self.dist)
 
     def hessian(self, theta: NDArray[np.float64]) -> NDArray[np.float64]:
         """The analytic Hessian of the NLL on the solver weights, full θ."""
@@ -2656,17 +2496,7 @@ class _Run:
         # Only solver callbacks use F; candidate scoring keeps the original
         # NLL. auglag always needs gradients for its L-BFGS-B inner solver.
         objective = _make_objective(
-            problem.basis,
-            problem.y,
-            problem.X,
-            problem.censoring,
-            True if auglag else config.use_gradient,
-            base_distribution=problem.base_distribution,
-            dist=problem.dist,
-            weights=problem.obj_weights,
-            offset=problem.offset,
-            scaling=problem.scaling,
-            design=problem.obj_design,
+            problem.obj_design, problem.dist, True if auglag else config.use_gradient
         )
         return cls._of(
             problem,
@@ -3028,7 +2858,13 @@ def _optimize_held(
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
     _validate_nonempty(n)
     weights, offset = _validate_weights_offset(weights, offset, n)
-    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
+    # #300: a shift fit's design validates the inputs once, here, where the
+    # interaction path validates them directly.
+    design: _CensoredDesign | None = None
+    if isinstance(basis, InteractionBasis):
+        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
+    else:
+        design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
     if config is None:
         config = OptimizerConfig()
     _validate_search_budget(config.search_budget)
@@ -3052,16 +2888,15 @@ def _optimize_held(
             nonneg_lower=base_distribution == "exponential",
         )
     else:
+        if design is None:  # internal invariant: built above for a shift basis
+            raise RuntimeError(
+                "internal error: expected the _CensoredDesign built for a "
+                "BernsteinBasis fit; got None."
+            )
         problem = _ShiftProblem.build(
-            basis,
-            y,
-            X,
-            censoring,
+            design,
             base_distribution,
             dist,
-            weights,
-            offset,
-            scaling,
             n=n,
             config=config,
             theta_start=theta_start,

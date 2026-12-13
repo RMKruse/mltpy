@@ -40,8 +40,8 @@ from numpy.typing import NDArray
 from mltpy.basis import BernsteinBasis
 from mltpy.likelihood import (
     InfeasibleParameterError,
+    _CensoredDesign,
     _get_dist,
-    _ll_interval,
     _log_diff_ndtr,
     _pair_density_weights,
     hessian,
@@ -274,18 +274,21 @@ class TestRParity:
     def test_per_row_loglik(self, ref: dict[str, NDArray[np.float64]]) -> None:
         """Every row's ``log P``, ``−inf`` rows included."""
         basis, cd, xd, xs = _ref_problem(ref)
+        designs = [
+            _CensoredDesign.build(
+                basis,
+                CensoredData.interval_censored(cd.lower[[i]], cd.upper[[i]]),
+                CensoringType.INTERVAL,
+                xd[[i]],
+                None,
+                None,
+                xs[[i]],
+            )
+            for i in range(cd.n)
+        ]
+        # The interval kernel itself: the design's methods refuse −inf.
         out = np.array(
-            [
-                _ll_interval(
-                    CensoredData.interval_censored(cd.lower[[i]], cd.upper[[i]]),
-                    ref["theta"],
-                    basis,
-                    xd[[i]],
-                    dist=_EXP,
-                    scaling=xs[[i]],
-                )
-                for i in range(cd.n)
-            ]
+            [d.kernels.ll(ref["theta"], basis, _EXP, d.q_d, d.q_s) for d in designs]
         )
         np.testing.assert_allclose(out, ref["logliki"], **_R_TOL)
 

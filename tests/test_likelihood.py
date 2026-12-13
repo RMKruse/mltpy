@@ -1639,12 +1639,14 @@ class TestPpfLogP:
 
 
 # ---------------------------------------------------------------------------
-# Censored design (#220)
+# Censored design (#220, #300)
 #
-# A shift fit prepares its censoring-group masks and row slices once, in a
-# _CensoredDesign, and its closures pass it to the likelihood, gradient and
-# Hessian dispatchers. The results must be identical (assert_array_equal, not
-# allclose) to evaluating without it, and the design must not outlive the fit.
+# A shift fit validates its inputs and prepares its censoring-group masks,
+# row slices and kernels once, in a _CensoredDesign, and evaluates the
+# likelihood, gradient and Hessian through its methods. The private
+# dispatchers are per-call adapters that build a design and evaluate it. The
+# design's results must be identical (assert_array_equal, not allclose) to
+# the adapters', and the design must not outlive the fit.
 # ---------------------------------------------------------------------------
 
 DESIGN_N = 60
@@ -1756,25 +1758,31 @@ def _design_outcome(fn: Callable[[], Any]) -> Any:
 def _design_evaluate(
     case: dict[str, Any], dist: str, design: _CensoredDesign | None
 ) -> list[Any]:
-    """NLL and gradient, value-only NLL and ℓ, and the Hessian (or errors)."""
+    """NLL and gradient, value-only NLL and ℓ, and the Hessian (or errors).
+
+    With a ``design`` its methods evaluate; without one, the per-call
+    adapters (the private dispatchers) do.
+    """
     ops = _get_dist(dist)
-    args = (case["theta"], case["basis"], case["y"], case["X"], case["censoring"])
+    theta = case["theta"]
+    if design is not None:
+        return [
+            _design_outcome(lambda: design.nll_and_grad(theta, ops)),
+            _design_outcome(lambda: design.nll(theta, ops)),
+            _design_outcome(lambda: design.log_likelihood(theta, ops)),
+            _design_outcome(lambda: design.hessian(theta, ops)),
+        ]
+    args = (theta, case["basis"], case["y"], case["X"], case["censoring"])
     kw = {k: case[k] for k in ("weights", "offset", "scaling")}
     return [
         _design_outcome(
-            lambda: _negative_log_likelihood_from_dist(
-                *args, True, ops, **kw, design=design
-            )
+            lambda: _negative_log_likelihood_from_dist(*args, True, ops, **kw)
         ),
         _design_outcome(
-            lambda: _negative_log_likelihood_from_dist(
-                *args, False, ops, **kw, design=design
-            )
+            lambda: _negative_log_likelihood_from_dist(*args, False, ops, **kw)
         ),
-        _design_outcome(
-            lambda: _log_likelihood_from_dist(*args, ops, **kw, design=design)
-        ),
-        _design_outcome(lambda: _hessian_from_dist(*args, ops, **kw, design=design)),
+        _design_outcome(lambda: _log_likelihood_from_dist(*args, ops, **kw)),
+        _design_outcome(lambda: _hessian_from_dist(*args, ops, **kw)),
     ]
 
 
@@ -1805,6 +1813,7 @@ def _design_x_slices(design: _CensoredDesign) -> list[Any]:
 
 def _build_design(case: dict[str, Any]) -> _CensoredDesign:
     return _CensoredDesign.build(
+        case["basis"],
         case["y"],
         case["censoring"],
         case["X"],
@@ -1818,7 +1827,7 @@ def _build_design(case: dict[str, Any]) -> _CensoredDesign:
 @pytest.mark.parametrize(
     ("kind", "zero_weights", "offset", "scaling"), _design_variants()
 )
-def test_design_reproduces_the_unprepared_evaluation(
+def test_design_reproduces_the_per_call_adapters(
     kind: str, zero_weights: bool, offset: bool, scaling: bool, dist: str
 ) -> None:
     case = _design_case(kind, zero_weights=zero_weights, offset=offset, scaling=scaling)
@@ -1862,34 +1871,6 @@ def test_reweighting_to_other_positive_rows_builds_afresh() -> None:
     )
 
 
-@pytest.mark.parametrize("field", ["weights", "offset", "X", "y"])
-def test_design_refuses_inputs_it_was_not_built_from(field: str) -> None:
-    case = _design_case("left_truncated", zero_weights=True, offset=True, scaling=False)
-    design = _build_design(case)
-    other = dict(case)
-    value = case[field]
-    other[field] = (
-        CensoredData(value.exact, value.lower, value.upper, value.trunc_lower)
-        if field == "y"
-        else value.copy()
-    )
-    ops = _get_dist("normal")
-    expected = f"{field}: expected the object this _CensoredDesign was built from"
-    with pytest.raises(ValueError, match=expected):
-        _negative_log_likelihood_from_dist(
-            other["theta"],
-            other["basis"],
-            other["y"],
-            other["X"],
-            other["censoring"],
-            True,
-            ops,
-            weights=other["weights"],
-            offset=other["offset"],
-            design=design,
-        )
-
-
 def test_design_of_one_observation() -> None:
     case = _design_case("right", zero_weights=False, offset=True, scaling=True)
     one = {
@@ -1905,8 +1886,8 @@ def test_design_of_one_observation() -> None:
     )
 
 
-def test_design_raises_as_the_unprepared_evaluation_does() -> None:
-    """An infeasible θ raises the same error with a design as without one."""
+def test_design_raises_as_the_per_call_adapters_do() -> None:
+    """An infeasible θ raises the same error from a design as from an adapter."""
     case = _design_case("interval", zero_weights=True, offset=False, scaling=False)
     case["theta"] = case["theta"].copy()
     case["theta"][2] = -5.0  # breaks monotonicity: h' < 0 on exact rows
@@ -1956,6 +1937,7 @@ def test_a_fit_slices_its_rows_once(
     per_build = slices()
     builds = _counting_calls(monkeypatch, _CensoredDesign, "build")
     trunc_builds = _counting_calls(monkeypatch, likelihood._TruncRows, "build")
+    validations = _counting_calls(monkeypatch, likelihood, "_validate_likelihood_input")
     before = slices()
     optimize(
         case["basis"],
@@ -1968,6 +1950,7 @@ def test_a_fit_slices_its_rows_once(
         offset=case["offset"],
     )
     assert builds() == 1
+    assert validations() == 1  # at build, never per evaluation (#300)
     assert slices() - before == per_build
     assert trunc_builds() == int(kind == "left_truncated")
 
@@ -2064,3 +2047,122 @@ def test_reweighting_rebuilds_where_rescaling_zeroes_a_weight() -> None:
         _design_evaluate(obj_case, "normal", reweighted),
         _design_evaluate(obj_case, "normal", None),
     )
+
+
+# ---------------------------------------------------------------------------
+# The design as the evaluator (#300): validated and dispatched once, at build
+# ---------------------------------------------------------------------------
+
+DESIGN_KERNELS = {
+    "exact_array": "none",
+    "exact_cd": "none",
+    "right": "right",
+    "left": "left",
+    "interval": "interval",
+    "interval_only": "interval",
+    "left_truncated": "right",
+    "right_truncated": "left",
+    "two_sided_truncated": "interval",
+}
+
+
+@pytest.mark.parametrize("kind", DESIGN_KINDS)
+def test_design_chooses_its_censoring_kernels_at_build(kind: str) -> None:
+    case = _design_case(kind, zero_weights=True, offset=False, scaling=False)
+    kernels = _build_design(case).kernels
+    family = DESIGN_KERNELS[kind]
+    assert kernels.ll_kernel is getattr(likelihood, f"_ll_{family}")
+    assert kernels.grad_kernel is getattr(likelihood, f"_ll_and_grad_{family}")
+    assert kernels.hess_kernel is getattr(likelihood, f"_hess_{family}")
+    assert isinstance(kernels.rows, _Point if family == "none" else _Groups)
+
+
+@pytest.mark.parametrize("kind", DESIGN_KINDS)
+def test_design_evaluations_never_validate(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Validation runs once, at build; no evaluation and no shared reweighting
+    repeats it."""
+    case = _design_case(kind, zero_weights=True, offset=True, scaling=False)
+    validations = _counting_calls(monkeypatch, likelihood, "_validate_likelihood_input")
+    design = _build_design(case)
+    assert validations() == 1
+    obj_weights, _ = _solver_weights(case["weights"], DESIGN_N)
+    for d in (design, design.reweighted(obj_weights)):
+        for dist in DESIGN_DISTS:
+            _design_evaluate(case, dist, d)
+    assert validations() == 1
+
+
+def test_reweighting_revalidates_only_where_it_rebuilds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _design_case("right", zero_weights=True, offset=True, scaling=False)
+    design = _build_design(case)
+    validations = _counting_calls(monkeypatch, likelihood, "_validate_likelihood_input")
+    obj_weights, _ = _solver_weights(case["weights"], DESIGN_N)
+    design.reweighted(obj_weights)
+    assert validations() == 0
+    design.reweighted(np.ones(DESIGN_N))
+    assert validations() == 1
+
+
+@pytest.mark.parametrize(
+    ("mutate", "error", "message"),
+    [
+        pytest.param(
+            lambda c: c.update(
+                y=CensoredData.right_censored(
+                    np.r_[1.5, np.linspace(0.1, 0.9, DESIGN_N - 1)],
+                    np.arange(DESIGN_N) % 3 == 0,
+                ),
+                weights=np.r_[0.0, np.ones(DESIGN_N - 1)],
+            ),
+            ValueError,
+            "lower must lie within basis support",
+            id="zero-weight-row-off-support",
+        ),
+        pytest.param(
+            lambda c: c.update(censoring=CensoringType.LEFT),
+            ValueError,
+            None,
+            id="censoring-mismatch",
+        ),
+    ],
+)
+def test_design_build_refuses_what_the_adapters_refuse(
+    mutate: Callable[[dict[str, Any]], None],
+    error: type[Exception],
+    message: str | None,
+) -> None:
+    """``build`` validates with the adapters' errors and messages."""
+    case = _design_case("right", zero_weights=False, offset=False, scaling=False)
+    mutate(case)
+    ops = _get_dist("normal")
+    with pytest.raises(error) as from_adapter:
+        _negative_log_likelihood_from_dist(
+            case["theta"],
+            case["basis"],
+            case["y"],
+            case["X"],
+            case["censoring"],
+            True,
+            ops,
+            weights=case["weights"],
+        )
+    with pytest.raises(error) as from_build:
+        _build_design(case)
+    assert str(from_build.value) == str(from_adapter.value)
+    if message is not None:
+        assert message in str(from_build.value)
+
+
+def test_truncation_with_scaling_is_refused_at_build() -> None:
+    case = _design_case(
+        "left_truncated", zero_weights=False, offset=False, scaling=False
+    )
+    case["scaling"] = case["X"][:, :1].copy()
+    with pytest.raises(
+        NotImplementedError, match="scaling= does not support truncation"
+    ):
+        _build_design(case)

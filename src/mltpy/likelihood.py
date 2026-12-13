@@ -85,9 +85,10 @@ Numerical stability
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -938,10 +939,9 @@ def _slice_optional(
 # Which rows a censoring group holds, and their slices of X, offset, scaling
 # and one weight vector, do not depend on θ. The likelihood, gradient and
 # Hessian kernels below read them from a ``_Point`` (exact path) or a
-# ``_Groups`` (censored paths); the dispatchers build these per call, with the
-# same masks and slicing expressions as before, unless a fit passes its
-# :class:`_CensoredDesign`, which built them once. Only the fit's problem
-# (``optimizer._ShiftProblem``, #297) holds the design, as
+# ``_Groups`` (censored paths), which only a :class:`_CensoredDesign`
+# prepares, once, at build (#300). The private dispatchers build a design per
+# call; a fit's problem (``optimizer._ShiftProblem``, #297) holds one, as
 # ``optimizer._InteractionProblem`` holds ``_InteractionDesign``.
 # ---------------------------------------------------------------------------
 
@@ -1128,7 +1128,7 @@ def _censored_groups(
     ------
     ValueError
         If ``censoring`` is ``CensoringType.NONE``, which has no censored
-        groups (:func:`_likelihood_rows` gives it a :class:`_Point`).
+        groups (:func:`_likelihood_kernels` gives it a :class:`_Point`).
     """
     exact = _masked_point(
         cd.exact,
@@ -1175,27 +1175,109 @@ def _censored_groups(
     )
 
 
-def _likelihood_rows(
+_Evaluated = TypeVar("_Evaluated", _Point, _Groups)
+
+# A kernel's signature: (rows, θ, basis, dist, q_d, q_s), where q_d and q_s
+# are the design's shift and scaling column counts.
+_ValueKernel = Callable[
+    [_Evaluated, NDArray[np.float64], BernsteinBasis, DistOps, int, int],
+    np.float64,
+]
+_GradKernel = Callable[
+    [_Evaluated, NDArray[np.float64], BernsteinBasis, DistOps, int, int],
+    tuple[np.float64, NDArray[np.float64] | None],
+]
+_HessKernel = Callable[
+    [_Evaluated, NDArray[np.float64], BernsteinBasis, DistOps, int, int],
+    NDArray[np.float64],
+]
+
+
+@dataclass(frozen=True)
+class _Kernels(Generic[_Evaluated]):
+    """One censoring's kernels and the rows they evaluate (#300).
+
+    ``rows`` is a :class:`_Point` for the exact kernels (``_ll_none``,
+    ``_ll_and_grad_none``, ``_hess_none``) and the censoring's
+    :class:`_Groups` for the right, left or interval ones. A
+    :class:`_CensoredDesign` chooses them once, when it is built, so an
+    evaluation calls them without branching on the censoring.
+    """
+
+    rows: _Evaluated
+    ll_kernel: _ValueKernel[_Evaluated]
+    grad_kernel: _GradKernel[_Evaluated]
+    hess_kernel: _HessKernel[_Evaluated]
+
+    def ll(
+        self,
+        theta: NDArray[np.float64],
+        basis: BernsteinBasis,
+        dist: DistOps,
+        q_d: int,
+        q_s: int,
+    ) -> np.float64:
+        """ℓ over ``rows`` (no truncation term, no finiteness check)."""
+        return self.ll_kernel(self.rows, theta, basis, dist, q_d, q_s)
+
+    def ll_and_grad(
+        self,
+        theta: NDArray[np.float64],
+        basis: BernsteinBasis,
+        dist: DistOps,
+        q_d: int,
+        q_s: int,
+    ) -> tuple[np.float64, NDArray[np.float64] | None]:
+        """ℓ and ∂(−ℓ)/∂θ over ``rows`` (no truncation term or check)."""
+        return self.grad_kernel(self.rows, theta, basis, dist, q_d, q_s)
+
+    def hess(
+        self,
+        theta: NDArray[np.float64],
+        basis: BernsteinBasis,
+        dist: DistOps,
+        q_d: int,
+        q_s: int,
+    ) -> NDArray[np.float64]:
+        """∂²(−ℓ)/∂θ² over ``rows`` (no truncation term or check)."""
+        return self.hess_kernel(self.rows, theta, basis, dist, q_d, q_s)
+
+    def reweighted(self, weights: NDArray[np.float64] | None) -> _Kernels[_Evaluated]:
+        """The same kernels on ``rows`` with their slice of ``weights``."""
+        return replace(self, rows=self.rows.reweighted(weights))
+
+
+def _likelihood_kernels(
     y: NDArray[np.float64] | CensoredData,
     censoring: CensoringType,
     X: NDArray[np.float64] | None,
     weights: NDArray[np.float64] | None,
     offset: NDArray[np.float64] | None,
     scaling: NDArray[np.float64] | None,
-) -> _Point | _Groups:
-    """The rows the likelihood dispatch evaluates for ``(y, censoring)``.
+) -> _Kernels[_Point] | _Kernels[_Groups]:
+    """The kernels for ``(y, censoring)`` and the rows they evaluate.
 
     An array ``y``, or ``CensoringType.NONE``, is the exact path: one
     :class:`_Point` over every positive-weight row. A censored ``censoring``
-    gives its :class:`_Groups`.
+    gives its :class:`_Groups` and its right, left or interval kernels.
     """
-    if isinstance(y, np.ndarray):
-        return _exact_point(
-            np.asarray(y, dtype=float).ravel(), X, weights, offset, scaling
+    if isinstance(y, np.ndarray) or censoring is CensoringType.NONE:
+        values = (
+            np.asarray(y, dtype=float).ravel() if isinstance(y, np.ndarray) else y.exact
         )
-    if censoring is CensoringType.NONE:
-        return _exact_point(y.exact, X, weights, offset, scaling)
-    return _censored_groups(y, censoring, X, weights, offset, scaling)
+        return _Kernels(
+            _exact_point(values, X, weights, offset, scaling),
+            _ll_none,
+            _ll_and_grad_none,
+            _hess_none,
+        )
+    groups = _censored_groups(y, censoring, X, weights, offset, scaling)
+    if censoring is CensoringType.RIGHT:
+        return _Kernels(groups, _ll_right, _ll_and_grad_right, _hess_right)
+    if censoring is CensoringType.LEFT:
+        return _Kernels(groups, _ll_left, _ll_and_grad_left, _hess_left)
+    # INTERVAL: _censored_groups refuses every other censoring.
+    return _Kernels(groups, _ll_interval, _ll_and_grad_interval, _hess_interval)
 
 
 def _eval_h_censored(
@@ -1998,20 +2080,33 @@ def _build_truncation_context(
     X: NDArray[np.float64] | None,
     offset: NDArray[np.float64] | None,
     weights: NDArray[np.float64] | None = None,
-    *,
-    rows: _TruncRows | None = None,
+) -> _TruncContext:
+    """:func:`_truncation_context` on the truncation rows of these inputs.
+
+    The score paths (:func:`score_matrix`, :func:`intercept_score`) prepare
+    the rows here per call; a :class:`_CensoredDesign` holds its own.
+    """
+    return _truncation_context(
+        _TruncRows.build(cd, X, weights, offset), theta, basis, X
+    )
+
+
+def _truncation_context(
+    rows: _TruncRows,
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis,
+    X: NDArray[np.float64] | None,
 ) -> _TruncContext:
     """Evaluate basis matrices and unclipped ``h`` at the truncation bounds.
 
-    Returns a :class:`_TruncContext` carrying the three sub-mask buffers.
-    Empty subsets get zero-row arrays so downstream helpers can blindly
-    iterate without ``mask.any()`` guards. ``rows``, a fit's prepared
-    :class:`_TruncRows` for the same inputs, replaces their slicing.
+    Returns a :class:`_TruncContext` over the prepared ``rows`` carrying the
+    three sub-mask buffers. Empty subsets get zero-row arrays so downstream
+    helpers can blindly iterate without ``mask.any()`` guards. ``X`` is the
+    full covariate matrix the rows were sliced from; only whether it is
+    given matters here, for the split of ``theta``.
     """
     p = basis.order + 1
     theta_b, beta = _split_theta(theta, p, X)
-    if rows is None:
-        rows = _TruncRows.build(cd, X, weights, offset)
 
     def _eval(
         sub_mask: NDArray[np.bool_], y_vals: NDArray[np.float64], sub_rows: _Rows
@@ -2300,41 +2395,47 @@ def _truncation_intercept_score(
 
 @dataclass(frozen=True)
 class _CensoredDesign:
-    """A shift fit's θ-independent likelihood rows, prepared once (#220).
+    """A shift fit's likelihood evaluator, validated and prepared once (#220, #300).
 
-    Holds, for one ``(y, censoring, X, weights, offset, scaling)``, the rows
-    the kernels evaluate (:func:`_likelihood_rows`: a :class:`_Point` on the
-    exact path, else the censoring :class:`_Groups`) and, for truncated data,
-    the truncation rows (:class:`_TruncRows`): each group's positive-weight
-    rows and their slices of the response bounds, ``X``, ``offset``,
-    ``scaling`` and ``weights``. The likelihood, gradient and Hessian
-    dispatchers read them instead of rebuilding the masks and slices on every
-    evaluation; without a design they build the same rows themselves.
+    Built from a basis and one ``(y, censoring, X, weights, offset,
+    scaling)``, it is validated once, at :meth:`build`, and holds the
+    evaluated rows (a :class:`_Point` on the exact path, else the censoring
+    :class:`_Groups`), each group's positive-weight rows and their slices of
+    the response bounds, ``X``, ``offset``, ``scaling`` and ``weights``, the
+    truncation rows (:class:`_TruncRows`), and its censoring's kernels,
+    chosen at build (:class:`_Kernels`). It is the shift path's likelihood
+    evaluator: :meth:`log_likelihood`, :meth:`nll`, :meth:`nll_and_grad` and
+    :meth:`hessian` take ``(θ, dist)``. It binds the basis but not the
+    distribution, so one fit evaluates the same design under its base and,
+    for the Laplace kink polish, under ``_LAPLACE_SMOOTH_OPS``.
 
     Like ``_InteractionDesign``, a fit builds it once, in its problem
     (``optimizer._ShiftProblem``, #297), and every evaluation of the fit
     reaches it only through that problem, which nothing holds once the fit
-    returns. It is never cached, stored on a model or put in a result.
+    returns. It is never cached, stored on a model or put in a result. The
+    private ``_*_from_dist`` dispatchers build one per call.
 
-    A design is tied to the arrays it was built from: the dispatchers check
-    each input by identity (:meth:`check`). A fit evaluates with two weight
-    vectors, the caller's and the unit-sum solver weights; :meth:`reweighted`
-    gives the design of the second, so a slice of one vector is never used
-    with the other.
+    A fit evaluates with two weight vectors, the caller's and the unit-sum
+    solver weights; :meth:`reweighted` gives the design of the second, so a
+    slice of one vector is never used with the other.
     """
 
+    basis: BernsteinBasis
     y: NDArray[np.float64] | CensoredData
     censoring: CensoringType
     X: NDArray[np.float64] | None
     weights: NDArray[np.float64] | None
     offset: NDArray[np.float64] | None
     scaling: NDArray[np.float64] | None
-    rows: _Point | _Groups
+    q_d: int
+    q_s: int
+    kernels: _Kernels[_Point] | _Kernels[_Groups]
     truncation: _TruncRows | None
 
     @classmethod
     def build(
         cls,
+        basis: BernsteinBasis,
         y: NDArray[np.float64] | CensoredData,
         censoring: CensoringType,
         X: NDArray[np.float64] | None,
@@ -2342,79 +2443,139 @@ class _CensoredDesign:
         offset: NDArray[np.float64] | None,
         scaling: NDArray[np.float64] | None,
     ) -> _CensoredDesign:
-        """Prepare the rows of validated likelihood inputs."""
+        """Validate the likelihood inputs, then prepare their rows and kernels.
+
+        ``weights`` and ``offset`` are already coerced
+        (:func:`_validate_weights_offset`).
+
+        Raises
+        ------
+        ValueError, NotImplementedError
+            From :func:`_validate_likelihood_input`, with its messages and in
+            its order.
+        """
+        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
         truncation = (
             _TruncRows.build(y, X, weights, offset)
             if isinstance(y, CensoredData) and _has_truncation(y)
             else None
         )
         return cls(
+            basis,
             y,
             censoring,
             X,
             weights,
             offset,
             scaling,
-            _likelihood_rows(y, censoring, X, weights, offset, scaling),
+            X.shape[1] if X is not None else 0,
+            scaling.shape[1] if scaling is not None else 0,
+            _likelihood_kernels(y, censoring, X, weights, offset, scaling),
             truncation,
         )
+
+    @property
+    def rows(self) -> _Point | _Groups:
+        """The rows the kernels evaluate."""
+        return self.kernels.rows
 
     def reweighted(self, weights: NDArray[np.float64] | None) -> _CensoredDesign:
         """The design of the same inputs with ``weights`` in place of its own.
 
-        With the same positive rows the masks and slices are shared and only
-        ``weights`` is sliced. Otherwise the design is built afresh: rescaling
-        can change the positive rows, since a subnormal weight divided by the
-        weight sum (:func:`~mltpy.optimizer._solver_weights`) can round to
-        zero, and the kernels drop zero-weight rows.
+        With the same positive rows the masks and slices are shared, only
+        ``weights`` is sliced, and nothing is revalidated: validation reads
+        only the zero-weight rows, which are the same. Otherwise the design
+        is built afresh, and so revalidated: rescaling can change the
+        positive rows, since a subnormal weight divided by the weight sum
+        (:func:`~mltpy.optimizer._solver_weights`) can round to zero, and the
+        kernels drop zero-weight rows.
         """
         if not _same_positive_rows(self.weights, weights):
             return _CensoredDesign.build(
-                self.y, self.censoring, self.X, weights, self.offset, self.scaling
+                self.basis,
+                self.y,
+                self.censoring,
+                self.X,
+                weights,
+                self.offset,
+                self.scaling,
             )
-        return _CensoredDesign(
-            self.y,
-            self.censoring,
-            self.X,
-            weights,
-            self.offset,
-            self.scaling,
-            self.rows.reweighted(weights),
-            None if self.truncation is None else self.truncation.reweighted(weights),
+        return replace(
+            self,
+            weights=weights,
+            kernels=self.kernels.reweighted(weights),
+            truncation=(
+                None if self.truncation is None else self.truncation.reweighted(weights)
+            ),
         )
 
-    def check(
-        self,
-        y: NDArray[np.float64] | CensoredData,
-        censoring: CensoringType,
-        X: NDArray[np.float64] | None,
-        weights: NDArray[np.float64] | None,
-        offset: NDArray[np.float64] | None,
-        scaling: NDArray[np.float64] | None,
-    ) -> None:
-        """Refuse inputs other than the very ones the design was built from.
+    def _truncation_at(self, theta: NDArray[np.float64]) -> _TruncContext | None:
+        """The truncation rows evaluated at ``theta``; ``None`` untruncated."""
+        if self.truncation is None:
+            return None
+        return _truncation_context(self.truncation, theta, self.basis, self.X)
+
+    def log_likelihood(self, theta: NDArray[np.float64], dist: DistOps) -> float:
+        """ℓ(θ) under ``dist``, the truncation term included.
 
         Raises
         ------
-        ValueError
-            If any of ``y``, ``censoring``, ``X``, ``weights``, ``offset`` or
-            ``scaling`` is not the object the design was built from.
+        InfeasibleParameterError
+            If ℓ(θ) or ``h`` is non-finite.
         """
-        given = (
-            ("y", y, self.y),
-            ("censoring", censoring, self.censoring),
-            ("X", X, self.X),
-            ("weights", weights, self.weights),
-            ("offset", offset, self.offset),
-            ("scaling", scaling, self.scaling),
-        )
-        for name, value, own in given:
-            if value is not own:
-                raise ValueError(
-                    f"{name}: expected the object this _CensoredDesign was built "
-                    f"from (compared by identity); got a different "
-                    f"{type(value).__name__}."
-                )
+        result = self.kernels.ll(theta, self.basis, dist, self.q_d, self.q_s)
+        ctx = self._truncation_at(theta)
+        if ctx is not None:
+            result = result + _truncation_ll(ctx, dist)
+        _check_finite_ll(result)
+        return float(result)
+
+    def nll(self, theta: NDArray[np.float64], dist: DistOps) -> float:
+        """−ℓ(θ) under ``dist`` (:meth:`log_likelihood`, negated)."""
+        return -self.log_likelihood(theta, dist)
+
+    def nll_and_grad(
+        self, theta: NDArray[np.float64], dist: DistOps
+    ) -> tuple[float, NDArray[np.float64]]:
+        """``(−ℓ(θ), ∂(−ℓ)/∂θ)`` under ``dist`` in one pass over the rows.
+
+        Raises
+        ------
+        InfeasibleParameterError
+            If ℓ(θ), ``h`` or the gradient is non-finite.
+        """
+        ll, grad = self.kernels.ll_and_grad(theta, self.basis, dist, self.q_d, self.q_s)
+        if grad is None:  # internal invariant: the kernels' want_grad is True
+            raise RuntimeError(
+                "internal error: combined kernel returned no gradient on the "
+                "gradient=True path."
+            )
+        ctx = self._truncation_at(theta)
+        if ctx is not None:
+            ll = ll + _truncation_ll(ctx, dist)
+            grad = grad + _truncation_grad_nll(
+                ctx, dist, self.basis.order + 1, self.q_d
+            )
+        _check_finite_ll(ll)
+        _check_finite_result(grad, "negative_log_likelihood(gradient=True)")
+        return float(-ll), grad
+
+    def hessian(self, theta: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
+        """∂²(−ℓ)/∂θ² under ``dist``, the truncation term included.
+
+        Raises
+        ------
+        InfeasibleParameterError
+            If ``h`` or any entry of the Hessian is non-finite.
+        """
+        result = self.kernels.hess(theta, self.basis, dist, self.q_d, self.q_s)
+        ctx = self._truncation_at(theta)
+        if ctx is not None:
+            result = result + _truncation_hess_nll(
+                ctx, dist, self.basis.order + 1, self.q_d
+            )
+        _check_finite_result(result, "hessian()")
+        return result
 
 
 def _same_positive_rows(
@@ -2439,7 +2600,9 @@ def _ll_none(
     point: _Point,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    dist: DistOps = _NORM_OPS,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
 ) -> np.float64:
     """Computes the log-likelihood for exactly observed (uncensored) data.
 
@@ -2487,8 +2650,10 @@ def _ll_none(
         Concatenated parameter vector ``[theta_b | beta | gamma]``.
     basis : BernsteinBasis
         Polynomial basis object.
-    dist : DistOps, default=:data:`_NORM_OPS`
+    dist : DistOps
         Base distribution.
+    q_d, q_s : int
+        The design's shift and scaling column counts (``0`` when absent).
 
     Returns
     -------
@@ -2498,21 +2663,17 @@ def _ll_none(
     # Value-only delegation: the combined kernel skips gradient assembly when
     # ``want_grad=False``.  The scaled-baseline / exponential-extension maths
     # documented above is realised once, in :func:`_ll_and_grad_none`.
-    ll, _ = _ll_and_grad_none(point, theta, basis, dist, want_grad=False)
+    ll, _ = _ll_and_grad_none(point, theta, basis, dist, q_d, q_s, want_grad=False)
     return ll
 
 
 def _ll_right(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-    *,
-    groups: _Groups | None = None,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
 ) -> np.float64:
     """Computes the log-likelihood for right-censored data.
 
@@ -2525,32 +2686,17 @@ def _ll_right(
     (ADR 0002).  This is the value-only entry point; the maths lives in
     :func:`_ll_and_grad_right`, which is called here with ``want_grad=False``.
     """
-    ll, _ = _ll_and_grad_right(
-        cd,
-        theta,
-        basis,
-        X,
-        dist=dist,
-        weights=weights,
-        offset=offset,
-        scaling=scaling,
-        want_grad=False,
-        groups=groups,
-    )
+    ll, _ = _ll_and_grad_right(groups, theta, basis, dist, q_d, q_s, want_grad=False)
     return ll
 
 
 def _ll_left(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-    *,
-    groups: _Groups | None = None,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
 ) -> np.float64:
     """Computes the log-likelihood for left-censored data.
 
@@ -2562,32 +2708,17 @@ def _ll_left(
     applies to both blocks.  This is the value-only entry point; the maths
     lives in :func:`_ll_and_grad_left`, called here with ``want_grad=False``.
     """
-    ll, _ = _ll_and_grad_left(
-        cd,
-        theta,
-        basis,
-        X,
-        dist=dist,
-        weights=weights,
-        offset=offset,
-        scaling=scaling,
-        want_grad=False,
-        groups=groups,
-    )
+    ll, _ = _ll_and_grad_left(groups, theta, basis, dist, q_d, q_s, want_grad=False)
     return ll
 
 
 def _ll_interval(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-    *,
-    groups: _Groups | None = None,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
 ) -> np.float64:
     """ℓ = Σ w_i log(F(h(upper_i)) − F(h(lower_i)))  [+ exact terms if present].
 
@@ -2600,18 +2731,7 @@ def _ll_interval(
     ``_log_diff_ndtr`` Taylor fallback and the right-/left-open sub-cases)
     lives in :func:`_ll_and_grad_interval`, called here with ``want_grad=False``.
     """
-    ll, _ = _ll_and_grad_interval(
-        cd,
-        theta,
-        basis,
-        X,
-        dist=dist,
-        weights=weights,
-        offset=offset,
-        scaling=scaling,
-        want_grad=False,
-        groups=groups,
-    )
+    ll, _ = _ll_and_grad_interval(groups, theta, basis, dist, q_d, q_s, want_grad=False)
     return ll
 
 
@@ -2627,7 +2747,9 @@ def _ll_and_grad_none(
     point: _Point,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    dist: DistOps = _NORM_OPS,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
     want_grad: bool = True,
 ) -> tuple[np.float64, NDArray[np.float64] | None]:
     """Combined ℓ and ∂(-ℓ)/∂θ for exact observations.
@@ -2641,8 +2763,6 @@ def _ll_and_grad_none(
     rows = point.rows
     X, weights, offset, scaling = rows.X, rows.weights, rows.offset, rows.scaling
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
 
     B, D = basis.evaluate_with_derivative(y)
@@ -2691,33 +2811,27 @@ def _ll_and_grad_none(
 
 
 def _ll_and_grad_right(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
     want_grad: bool = True,
-    *,
-    groups: _Groups | None = None,
 ) -> tuple[np.float64, NDArray[np.float64] | None]:
     """Combined ℓ and ∂(-ℓ)/∂θ for right-censored data.
 
     With ``want_grad=False`` only ℓ is returned (gradient element ``None``);
     this is the value-only path used by :func:`_ll_right`."""
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     ll = np.float64(0.0)
     grad = np.zeros(p + q_d + q_s, dtype=np.float64) if want_grad else None
-    if groups is None:
-        groups = _censored_groups(cd, CensoringType.RIGHT, X, weights, offset, scaling)
 
     if groups.exact is not None:
-        ll_e, grad_e = _ll_and_grad_none(groups.exact, theta, basis, dist, want_grad)
+        ll_e, grad_e = _ll_and_grad_none(
+            groups.exact, theta, basis, dist, q_d, q_s, want_grad
+        )
         ll += ll_e
         if grad is not None and grad_e is not None:
             grad += grad_e
@@ -2742,33 +2856,27 @@ def _ll_and_grad_right(
 
 
 def _ll_and_grad_left(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
     want_grad: bool = True,
-    *,
-    groups: _Groups | None = None,
 ) -> tuple[np.float64, NDArray[np.float64] | None]:
     """Combined ℓ and ∂(-ℓ)/∂θ for left-censored data.
 
     With ``want_grad=False`` only ℓ is returned (gradient element ``None``);
     this is the value-only path used by :func:`_ll_left`."""
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     ll = np.float64(0.0)
     grad = np.zeros(p + q_d + q_s, dtype=np.float64) if want_grad else None
-    if groups is None:
-        groups = _censored_groups(cd, CensoringType.LEFT, X, weights, offset, scaling)
 
     if groups.exact is not None:
-        ll_e, grad_e = _ll_and_grad_none(groups.exact, theta, basis, dist, want_grad)
+        ll_e, grad_e = _ll_and_grad_none(
+            groups.exact, theta, basis, dist, q_d, q_s, want_grad
+        )
         ll += ll_e
         if grad is not None and grad_e is not None:
             grad += grad_e
@@ -2794,35 +2902,27 @@ def _ll_and_grad_left(
 
 
 def _ll_and_grad_interval(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
     want_grad: bool = True,
-    *,
-    groups: _Groups | None = None,
 ) -> tuple[np.float64, NDArray[np.float64] | None]:
     """Combined ℓ and ∂(-ℓ)/∂θ for interval-censored data.
 
     With ``want_grad=False`` only ℓ is returned (gradient element ``None``);
     this is the value-only path used by :func:`_ll_interval`."""
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     ll = np.float64(0.0)
     grad = np.zeros(p + q_d + q_s, dtype=np.float64) if want_grad else None
-    if groups is None:
-        groups = _censored_groups(
-            cd, CensoringType.INTERVAL, X, weights, offset, scaling
-        )
 
     if groups.exact is not None:
-        ll_e, grad_e = _ll_and_grad_none(groups.exact, theta, basis, dist, want_grad)
+        ll_e, grad_e = _ll_and_grad_none(
+            groups.exact, theta, basis, dist, q_d, q_s, want_grad
+        )
         ll += ll_e
         if grad is not None and grad_e is not None:
             grad += grad_e
@@ -3239,7 +3339,9 @@ def _hess_none(
     point: _Point,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    dist: DistOps = _NORM_OPS,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
 ) -> NDArray[np.float64]:
     """Hessian of -ℓ for exact observations, shape ``(p+q_d+q_s, p+q_d+q_s)``.
 
@@ -3272,8 +3374,6 @@ def _hess_none(
     rows = point.rows
     X, weights, offset, scaling = rows.X, rows.weights, rows.offset, rows.scaling
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
 
     B, D = basis.evaluate_with_derivative(y)
@@ -3319,16 +3419,12 @@ def _hess_none(
 
 
 def _hess_right(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-    *,
-    groups: _Groups | None = None,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
 ) -> NDArray[np.float64]:
     """Hessian of -ℓ for right-censored data, shape ``(p+q_d+q_s, p+q_d+q_s)``.
 
@@ -3339,15 +3435,11 @@ def _hess_right(
     coefficient via :func:`_add_scaled_gamma_blocks_h`.
     """
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     H = np.zeros((p + q_d + q_s, p + q_d + q_s), dtype=np.float64)
-    if groups is None:
-        groups = _censored_groups(cd, CensoringType.RIGHT, X, weights, offset, scaling)
 
     if groups.exact is not None:
-        H += _hess_none(groups.exact, theta, basis, dist)
+        H += _hess_none(groups.exact, theta, basis, dist, q_d, q_s)
 
     if groups.censored is not None:
         y_c = groups.censored.y
@@ -3374,16 +3466,12 @@ def _hess_right(
 
 
 def _hess_left(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-    *,
-    groups: _Groups | None = None,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
 ) -> NDArray[np.float64]:
     """Hessian of -ℓ for left-censored data, shape ``(p+q_d+q_s, p+q_d+q_s)``.
 
@@ -3393,15 +3481,11 @@ def _hess_left(
     term through :func:`_add_scaled_gamma_blocks_h`.
     """
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     H = np.zeros((p + q_d + q_s, p + q_d + q_s), dtype=np.float64)
-    if groups is None:
-        groups = _censored_groups(cd, CensoringType.LEFT, X, weights, offset, scaling)
 
     if groups.exact is not None:
-        H += _hess_none(groups.exact, theta, basis, dist)
+        H += _hess_none(groups.exact, theta, basis, dist, q_d, q_s)
 
     if groups.censored is not None:
         y_c = groups.censored.y
@@ -3430,16 +3514,12 @@ def _hess_left(
 
 
 def _hess_interval(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-    *,
-    groups: _Groups | None = None,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
 ) -> NDArray[np.float64]:
     """Hessian of -ℓ for interval-censored data, shape ``(p+q_d+q_s, p+q_d+q_s)``.
 
@@ -3463,17 +3543,11 @@ def _hess_interval(
     to right / left censoring at the finite endpoint.
     """
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
     H = np.zeros((p + q_d + q_s, p + q_d + q_s), dtype=np.float64)
-    if groups is None:
-        groups = _censored_groups(
-            cd, CensoringType.INTERVAL, X, weights, offset, scaling
-        )
 
     if groups.exact is not None:
-        H += _hess_none(groups.exact, theta, basis, dist)
+        H += _hess_none(groups.exact, theta, basis, dist, q_d, q_s)
 
     intervals = groups.interval
     if intervals is not None:
@@ -3782,27 +3856,6 @@ def _interaction_nll_and_grad(
     return float(-ll_i), grad_i
 
 
-def _prepared_rows(
-    design: _CensoredDesign | None,
-    y: NDArray[np.float64] | CensoredData,
-    censoring: CensoringType,
-    X: NDArray[np.float64] | None,
-    weights: NDArray[np.float64] | None,
-    offset: NDArray[np.float64] | None,
-    scaling: NDArray[np.float64] | None,
-) -> tuple[_Point | _Groups, _TruncRows | None]:
-    """The rows a dispatcher evaluates, and the truncation rows if prepared.
-
-    A fit's ``design`` supplies both, after :meth:`_CensoredDesign.check`;
-    without one the rows are built here, and the truncation rows by
-    :func:`_build_truncation_context`.
-    """
-    if design is None:
-        return _likelihood_rows(y, censoring, X, weights, offset, scaling), None
-    design.check(y, censoring, X, weights, offset, scaling)
-    return design.rows, design.truncation
-
-
 def _log_likelihood_from_dist(
     theta: NDArray[np.float64],
     basis: BernsteinBasis | InteractionBasis,
@@ -3813,8 +3866,6 @@ def _log_likelihood_from_dist(
     weights: NDArray[np.float64] | None = None,
     offset: NDArray[np.float64] | None = None,
     scaling: NDArray[np.float64] | None = None,
-    *,
-    design: _CensoredDesign | None = None,
 ) -> float:
     """Internal log-likelihood evaluator for a pre-resolved base distribution.
 
@@ -3822,11 +3873,12 @@ def _log_likelihood_from_dist(
     both the shift path (issue #70 tracer slice) and the interaction-basis
     path (``theta = [vec_C(Θ) | γ]``, ADR 0003 / issue #103).
 
-    ``design``, a fit's :class:`_CensoredDesign` for these very inputs,
-    supplies the shift path's prepared rows (#220).
+    A per-call adapter: on the shift path it builds a :class:`_CensoredDesign`
+    (which validates the inputs) and evaluates it (#300). A fit builds one
+    design and calls it instead.
     """
-    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     if isinstance(basis, InteractionBasis):
+        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
         if X is None:
             raise ValueError(
                 "InteractionBasis requires X to be provided for likelihood evaluation."
@@ -3841,58 +3893,8 @@ def _log_likelihood_from_dist(
         )
         _check_finite_ll(result)
         return float(result)
-
-    rows, trunc_rows = _prepared_rows(design, y, censoring, X, weights, offset, scaling)
-    if isinstance(rows, _Point):
-        result = _ll_none(rows, theta, basis, dist=dist)
-    else:
-        # Censored groups exist only for censored data (_likelihood_rows).
-        cd, groups = cast(CensoredData, y), rows
-        if censoring is CensoringType.RIGHT:
-            result = _ll_right(
-                cd,
-                theta,
-                basis,
-                X,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                groups=groups,
-            )
-        elif censoring is CensoringType.LEFT:
-            result = _ll_left(
-                cd,
-                theta,
-                basis,
-                X,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                groups=groups,
-            )
-        else:  # INTERVAL
-            result = _ll_interval(
-                cd,
-                theta,
-                basis,
-                X,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                groups=groups,
-            )
-
-    if isinstance(y, CensoredData) and _has_truncation(y):
-        ctx = _build_truncation_context(
-            y, theta, basis, X, offset, weights, rows=trunc_rows
-        )
-        result = result + _truncation_ll(ctx, dist)
-
-    _check_finite_ll(result)
-    return float(result)
+    design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
+    return design.log_likelihood(theta, dist)
 
 
 def _negative_log_likelihood_from_dist(
@@ -3906,8 +3908,6 @@ def _negative_log_likelihood_from_dist(
     weights: NDArray[np.float64] | None = None,
     offset: NDArray[np.float64] | None = None,
     scaling: NDArray[np.float64] | None = None,
-    *,
-    design: _CensoredDesign | None = None,
 ) -> float | tuple[float, NDArray[np.float64]]:
     """Internal NLL evaluator for a pre-resolved base distribution.
 
@@ -3915,11 +3915,12 @@ def _negative_log_likelihood_from_dist(
     both the shift path (issue #70 tracer slice) and the interaction-basis
     path (``theta = [vec_C(Θ) | γ]``, ADR 0003 / issue #103).
 
-    ``design``, a fit's :class:`_CensoredDesign` for these very inputs,
-    supplies the shift path's prepared rows (#220).
+    A per-call adapter: on the shift path it builds a :class:`_CensoredDesign`
+    (which validates the inputs) and evaluates it (#300). A fit builds one
+    design and calls it instead.
     """
-    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     if isinstance(basis, InteractionBasis):
+        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
         if X is None:
             raise ValueError(
                 "InteractionBasis requires X to be provided for likelihood evaluation."
@@ -3932,85 +3933,10 @@ def _negative_log_likelihood_from_dist(
         return _interaction_nll_and_grad(
             kron, theta, dist, weights=weights, offset=offset, scaling=scaling
         )
-
+    design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
     if not gradient:
-        return -_log_likelihood_from_dist(
-            theta,
-            basis,
-            y,
-            X,
-            censoring,
-            dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-            design=design,
-        )
-
-    rows, trunc_rows = _prepared_rows(design, y, censoring, X, weights, offset, scaling)
-    # Single pass: share basis.evaluate / basis.derivative and the prepared
-    # rows between the log-likelihood and its gradient.
-    if isinstance(rows, _Point):
-        ll, grad = _ll_and_grad_none(rows, theta, basis, dist)
-    else:
-        # Censored groups exist only for censored data (_likelihood_rows).
-        cd, groups = cast(CensoredData, y), rows
-        if censoring is CensoringType.RIGHT:
-            ll, grad = _ll_and_grad_right(
-                cd,
-                theta,
-                basis,
-                X,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                groups=groups,
-            )
-        elif censoring is CensoringType.LEFT:
-            ll, grad = _ll_and_grad_left(
-                cd,
-                theta,
-                basis,
-                X,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                groups=groups,
-            )
-        else:
-            ll, grad = _ll_and_grad_interval(
-                cd,
-                theta,
-                basis,
-                X,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                groups=groups,
-            )
-
-    if grad is None:  # internal invariant: gradient requested above (want_grad=True)
-        raise RuntimeError(
-            "internal error: combined kernel returned no gradient on the "
-            "gradient=True path."
-        )
-
-    if isinstance(y, CensoredData) and _has_truncation(y):
-        p = basis.order + 1
-        q = X.shape[1] if X is not None else 0
-        ctx = _build_truncation_context(
-            y, theta, basis, X, offset, weights, rows=trunc_rows
-        )
-        ll = ll + _truncation_ll(ctx, dist)
-        grad = grad + _truncation_grad_nll(ctx, dist, p, q)
-
-    _check_finite_ll(ll)
-    _check_finite_result(grad, "negative_log_likelihood(gradient=True)")
-
-    return float(-ll), grad
+        return design.nll(theta, dist)
+    return design.nll_and_grad(theta, dist)
 
 
 def log_likelihood(
@@ -4354,7 +4280,6 @@ def hessian(
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
-    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
     return _hessian_from_dist(
         theta,
         basis,
@@ -4379,18 +4304,16 @@ def _hessian_from_dist(
     weights: NDArray[np.float64] | None = None,
     offset: NDArray[np.float64] | None = None,
     scaling: NDArray[np.float64] | None = None,
-    design: _CensoredDesign | None = None,
 ) -> NDArray[np.float64]:
-    """:func:`hessian` with a resolved ``dist`` and already validated inputs.
+    """:func:`hessian` with a resolved ``dist`` and coerced weights and offset.
 
-    The optimiser calls it inside a fit, where the inputs were validated and
-    the distribution resolved once (as for
-    :func:`_negative_log_likelihood_from_dist`).
-
-    ``design``, a fit's :class:`_CensoredDesign` for these very inputs,
-    supplies the shift path's prepared rows (#220).
+    A per-call adapter, as :func:`_negative_log_likelihood_from_dist` is: it
+    validates the inputs and, on the shift path, builds a
+    :class:`_CensoredDesign` and evaluates it (#300). A fit builds one design
+    and calls :meth:`_CensoredDesign.hessian` instead.
     """
     if isinstance(basis, InteractionBasis):
+        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
         if X is None:
             raise ValueError("InteractionBasis requires X for hessian computation.")
         return _hessian_interaction(
@@ -4401,60 +4324,8 @@ def _hessian_from_dist(
             offset=offset,
             scaling=scaling,
         )
-
-    rows, trunc_rows = _prepared_rows(design, y, censoring, X, weights, offset, scaling)
-    if isinstance(rows, _Point):
-        result = _hess_none(rows, theta, basis, dist)
-    else:
-        # Censored groups exist only for censored data (_likelihood_rows).
-        cd, groups = cast(CensoredData, y), rows
-        if censoring is CensoringType.RIGHT:
-            result = _hess_right(
-                cd,
-                theta,
-                basis,
-                X,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                groups=groups,
-            )
-        elif censoring is CensoringType.LEFT:
-            result = _hess_left(
-                cd,
-                theta,
-                basis,
-                X,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                groups=groups,
-            )
-        else:
-            result = _hess_interval(
-                cd,
-                theta,
-                basis,
-                X,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-                groups=groups,
-            )
-
-    if isinstance(y, CensoredData) and _has_truncation(y):
-        p = basis.order + 1
-        q = X.shape[1] if X is not None else 0
-        ctx = _build_truncation_context(
-            y, theta, basis, X, offset, weights, rows=trunc_rows
-        )
-        result = result + _truncation_hess_nll(ctx, dist, p, q)
-
-    _check_finite_result(result, "hessian()")
-    return result
+    design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
+    return design.hessian(theta, dist)
 
 
 def _score_matrix_interaction(

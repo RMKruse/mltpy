@@ -1328,6 +1328,22 @@ Intentional differences from R are listed in
     on the truncated workload.
   - Costs: a fit keeps about 50–100 bytes per row while it runs.
   (#220)
+- **A fit validates its likelihood inputs once.** Before, every likelihood,
+  gradient and Hessian evaluation of a shift fit validated its inputs again,
+  checked that they were the arrays its prepared rows came from, and chose
+  the censoring's kernels. With zero-weight rows, validation evaluated the
+  basis on those rows each time. Now:
+  - A shift fit builds one evaluator for its data. It validates the inputs
+    once, chooses the censoring's kernels once, and evaluates the
+    likelihood, gradient and Hessian from the parameters alone.
+  - The public likelihood, score and Hessian functions behave as before,
+    with the same validation order and error messages.
+  - Numerical output is identical, checked bit for bit on #220's 77-case
+    corpus.
+  - Fits are 3–4% faster on #220's three workloads. One evaluation is
+    2–16% faster with gradient and 9–44% faster without, or 9–38% and
+    26–73% with 10% zero-weight rows.
+  (#300)
 - **Scaled gradients no longer copy the design.** On scaled fits the gradient
   of the basis coefficients over exact rows scaled every row of the design
   matrix by `f = exp(0.5·x_s·γ)` on each evaluation. It is now computed as

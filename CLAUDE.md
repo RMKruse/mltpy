@@ -144,20 +144,26 @@ __init__.py     sole public surface
   the four solver paths take `(problem, run)`. The ADR 0016 fallback reuses
   the problem with a new run. Nothing holds the problem or a run once
   `_optimize` returns: never a result, model, cache or module state.
-- **Censored row groups** (#220): every shift problem (so each profile refit
+- **Censored designs** (#220, #300): every shift fit (so each profile refit
   too, and the ADR 0016 fallback shares its fit's) builds one
-  `likelihood._CensoredDesign`: the evaluated rows (a `_Point` on the exact
-  path, else the censoring `_Groups`), each group's positive-weight rows and
-  their slices of the bounds, `X`, `offset`, `scaling` and `weights`, plus
-  the truncation rows. It reaches every evaluation of that fit (objective,
-  true NLL, polish, Hessian, gate, kink) only through the problem, never a
-  cache, model or result. The solver-weight evaluations use the problem's
-  one `design.reweighted(obj_weights)`: it shares the slices and re-slices
-  only the weights, or rebuilds where rescaling zeroed a subnormal weight.
-  The dispatchers check every input against the design by identity
-  (`ValueError`). Without a design, the dispatchers build the same rows per
-  call. A new fit-like path that evaluates the likelihood repeatedly passes
-  a design.
+  `likelihood._CensoredDesign` from its basis and data, in `_optimize_held`;
+  `_ShiftProblem.build` takes its basis and data from it and the problem
+  holds it. It is validated once, at build, and holds the
+  evaluated rows (a `_Point` on the exact path, else the censoring
+  `_Groups`), each group's positive-weight rows and their slices of the
+  bounds, `X`, `offset`, `scaling` and `weights`, the truncation rows, and
+  its censoring's kernels, chosen at build. It is the shift path's
+  likelihood evaluator: `log_likelihood`, `nll`, `nll_and_grad` and
+  `hessian` take `(θ, dist)`, the fit's base or `_LAPLACE_SMOOTH_OPS` for
+  the kink polish. Every evaluation of a fit (objective, true NLL, polish,
+  Hessian, gate, kink) reaches it only through the problem, never a cache,
+  model or result. The solver-weight evaluations use the problem's one
+  `design.reweighted(obj_weights)`: it shares the slices and re-slices only
+  the weights, or rebuilds (and revalidates) where rescaling zeroed a
+  subnormal weight. The private `_*_from_dist` dispatchers build a design
+  per call; `score_matrix` and `intercept_score` keep their own dispatch. A
+  new fit-like path that evaluates the likelihood repeatedly builds one
+  design and calls it.
 - **Library gate** (`_convergence.verify`): `verified` needs the residual
   gates and a constraint qualification at every activity threshold: LICQ
   (full-rank active Jacobian, checked first and unchanged) or, only where it

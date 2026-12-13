@@ -9,7 +9,7 @@ import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy._auglag import _objective_center, auglag_minimize
 from mltpy.basis import BernsteinBasis, InteractionBasis
-from mltpy.likelihood import InfeasibleParameterError
+from mltpy.likelihood import InfeasibleParameterError, _CensoredDesign, _get_dist
 from mltpy.variables import CensoringType
 
 
@@ -90,20 +90,25 @@ def test_smooth_constrained_solution_under_translation(constant):
 def test_invalid_trials_before_and_after_first_valid_value(
     use_gradient, constant, monkeypatch
 ):
-    def raw(theta, *args, gradient, **kwargs):
+    def value(theta):
         if theta[0] < 0:
             raise InfeasibleParameterError("outside the analytical domain")
-        value = constant + float(theta @ theta)
-        return (value, 2 * theta) if gradient else value
+        return constant + float(theta @ theta)
 
-    monkeypatch.setattr(opt, "_negative_log_likelihood_from_dist", raw)
-    objective = opt._make_objective(
+    monkeypatch.setattr(_CensoredDesign, "nll", lambda self, t, dist: value(t))
+    monkeypatch.setattr(
+        _CensoredDesign, "nll_and_grad", lambda self, t, dist: (value(t), 2 * t)
+    )
+    design = _CensoredDesign.build(
         BernsteinBasis(1, (0.0, 1.0)),
         np.array([0.5]),
-        None,
         CensoringType.NONE,
-        use_gradient,
+        None,
+        None,
+        None,
+        None,
     )
+    objective = opt._make_objective(design, _get_dist("normal"), use_gradient)
     for theta, expected in [
         ([-1.0, 0.0], opt._INFEASIBLE_NLL),
         ([1.0, 2.0], 0.0),
@@ -141,12 +146,15 @@ def test_fit_callbacks_and_invalid_trials_are_translation_invariant(
         polish=False,
         fixed_params={2: 0.2} if path == "pinned" else None,
     )
-    raw_name = (
-        "_interaction_nll_and_grad"
-        if "interaction" in path
-        else "_negative_log_likelihood_from_dist"
-    )
-    raw = getattr(opt, raw_name)
+    # Every fit-time evaluation: the interaction kernel, or the shift
+    # design's methods (#300).
+    if "interaction" in path:
+        raws = {(opt, "_interaction_nll_and_grad"): opt._interaction_nll_and_grad}
+    else:
+        raws = {
+            (_CensoredDesign, "nll"): _CensoredDesign.nll,
+            (_CensoredDesign, "nll_and_grad"): _CensoredDesign.nll_and_grad,
+        }
     actual_solver = opt.auglag_minimize if solver == "auglag" else attempt.minimize
     seen = []
 
@@ -168,14 +176,15 @@ def test_fit_callbacks_and_invalid_trials_are_translation_invariant(
     )
     baseline = None
     for constant in [0.0, 1e3, -1e3]:
+        for (owner, name), raw in raws.items():
 
-        def shifted(*args, **kw):
-            result = raw(*args, **kw)
-            if isinstance(result, tuple):
-                return result[0] + constant, result[1]
-            return result + constant
+            def shifted(*args, _raw=raw, **kw):
+                result = _raw(*args, **kw)
+                if isinstance(result, tuple):
+                    return result[0] + constant, result[1]
+                return result + constant
 
-        monkeypatch.setattr(opt, raw_name, shifted)
+            monkeypatch.setattr(owner, name, shifted)
         result = opt.optimize(basis, y, config=config, **kwargs)
         if baseline is None:
             baseline = result

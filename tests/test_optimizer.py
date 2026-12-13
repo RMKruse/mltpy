@@ -16,7 +16,12 @@ import scipy.optimize
 from mltpy._auglag import AugLagOptions
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.constraints import MonotonicityConstraint
-from mltpy.likelihood import InfeasibleParameterError, negative_log_likelihood
+from mltpy.likelihood import (
+    InfeasibleParameterError,
+    _CensoredDesign,
+    _get_dist,
+    negative_log_likelihood,
+)
 from mltpy.optimizer import (
     OptimizationResult,
     OptimizerConfig,
@@ -959,6 +964,18 @@ class TestBaseDistributionValidation:
 # ---------------------------------------------------------------------------
 
 
+def _normal_objective(
+    basis: BernsteinBasis,
+    y: np.ndarray,
+    X: np.ndarray | None,
+    use_gradient: bool,
+    **kwargs: Any,
+) -> Any:
+    """The fit's objective on a normal-base design of exact ``y`` (#300)."""
+    design = _CensoredDesign.build(basis, y, CensoringType.NONE, X, None, None, None)
+    return _make_objective(design, _get_dist("normal"), use_gradient, **kwargs)
+
+
 class TestMakeObjectivePenalty:
     """Infeasible theta (h' ≤ 0) must trigger the ValueError catch that
     returns a large penalty instead of crashing the optimiser."""
@@ -966,7 +983,7 @@ class TestMakeObjectivePenalty:
     def test_infeasible_theta_grad_returns_penalty(self):
         basis = BernsteinBasis(order=3, support=(0.0, 1.0))
         y = np.array([0.3, 0.5, 0.7])
-        obj = _make_objective(basis, y, None, CensoringType.NONE, use_gradient=True)
+        obj = _normal_objective(basis, y, None, use_gradient=True)
         theta_bad = np.array([10.0, 5.0, 0.0, -5.0])  # strictly decreasing
         val, grad = obj(theta_bad)
         assert val == 1e10
@@ -983,7 +1000,7 @@ class TestMakeObjectivePenalty:
         basis = BernsteinBasis(order=3, support=(0.0, 1.0))
         y = np.array([0.3, 0.5, 0.7])
         X = np.array([[1.0], [2.0], [3.0]])
-        obj = _make_objective(basis, y, X, CensoringType.NONE, use_gradient=True)
+        obj = _normal_objective(basis, y, X, use_gradient=True)
         theta_bad = np.array([10.0, 5.0, 0.0, -5.0, 0.25])  # last entry is beta
         val, grad = obj(theta_bad)
         assert val == 1e10
@@ -996,7 +1013,7 @@ class TestMakeObjectivePenalty:
     def test_infeasible_theta_nograd_returns_penalty(self):
         basis = BernsteinBasis(order=3, support=(0.0, 1.0))
         y = np.array([0.3, 0.5, 0.7])
-        obj = _make_objective(basis, y, None, CensoringType.NONE, use_gradient=False)
+        obj = _normal_objective(basis, y, None, use_gradient=False)
         theta_bad = np.array([10.0, 5.0, 0.0, -5.0])
         val = obj(theta_bad)
         assert val == 1e10
@@ -1008,7 +1025,7 @@ class TestMakeObjectivePenalty:
         gradient descent stationary forever."""
         basis = BernsteinBasis(order=4, support=(0.0, 1.0))
         y = np.array([0.2, 0.4, 0.6, 0.8])
-        obj = _make_objective(basis, y, None, CensoringType.NONE, use_gradient=True)
+        obj = _normal_objective(basis, y, None, use_gradient=True)
         D = MonotonicityConstraint(n_params=basis.order + 1).as_matrix()
 
         theta = np.array([5.0, 4.0, 3.0, 2.0, 1.0])  # strictly decreasing
@@ -1030,9 +1047,7 @@ class TestInfeasiblePenalty:
         y = np.array([0.3, 0.5, 0.7])
         theta_bad = np.array([10.0, 5.0, 0.0, -5.0])
         for use_gradient in (True, False):
-            obj = _make_objective(
-                basis, y, None, CensoringType.NONE, use_gradient, penalty=4.2e17
-            )
+            obj = _normal_objective(basis, y, None, use_gradient, penalty=4.2e17)
             out = obj(theta_bad)
             assert (out[0] if use_gradient else out) == 4.2e17
 
@@ -1200,28 +1215,26 @@ class TestMakeObjectiveNarrowCatch:
     def test_unrelated_value_error_propagates_grad(self, monkeypatch):
         basis = make_basis(order=3)
         y = simple_data()
-        obj = _make_objective(basis, y, None, CensoringType.NONE, use_gradient=True)
+        obj = _normal_objective(basis, y, None, use_gradient=True)
 
         def bad_nll(*args, **kwargs):
             raise ValueError("bad shape")
 
-        monkeypatch.setattr(
-            "mltpy.optimizer._negative_log_likelihood_from_dist", bad_nll
-        )
+        monkeypatch.setattr(_CensoredDesign, "nll_and_grad", bad_nll)
+        monkeypatch.setattr(_CensoredDesign, "nll", bad_nll)
         with pytest.raises(ValueError, match="bad shape"):
             obj(np.linspace(0.0, 1.0, basis.order + 1))
 
     def test_unrelated_value_error_propagates_nograd(self, monkeypatch):
         basis = make_basis(order=3)
         y = simple_data()
-        obj = _make_objective(basis, y, None, CensoringType.NONE, use_gradient=False)
+        obj = _normal_objective(basis, y, None, use_gradient=False)
 
         def bad_nll(*args, **kwargs):
             raise ValueError("bad shape")
 
-        monkeypatch.setattr(
-            "mltpy.optimizer._negative_log_likelihood_from_dist", bad_nll
-        )
+        monkeypatch.setattr(_CensoredDesign, "nll_and_grad", bad_nll)
+        monkeypatch.setattr(_CensoredDesign, "nll", bad_nll)
         with pytest.raises(ValueError, match="bad shape"):
             obj(np.linspace(0.0, 1.0, basis.order + 1))
 
