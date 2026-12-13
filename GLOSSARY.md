@@ -115,6 +115,14 @@ weakly identified directions, and the evidence does not say which. A repeated
 best basin does not hide a worse one: the test is not the runner-up gap.
 _Avoid_: Multiple optima (claims more than is known)
 
+**Attempt's candidate**:
+The point one optimisation attempt offers the restart ranking: the solver's raw
+point, its SLSQP refinement or its accepted active-set polish, and, on a
+warm-started trust-constr fit, the polished warm start where it wins (ADR 0012,
+Decision 10). It is decided inside the attempt, so the stop test, the ranking
+and the search records all see the same point.
+_Avoid_: Polished result, refined result (each names one route)
+
 **Active-set polish**:
 The refinement of an optimisation attempt's point by Newton's method on the
 rows active at it (ADR 0008). It runs inside the attempt, so the restart loop
@@ -131,8 +139,11 @@ _Avoid_: Newton-CG polish (the earlier, interior-only trust-ncg step)
 An SLSQP re-solve from a SciPy attempt's point, within the attempt's remaining
 iteration budget. It runs only on a raw success with budget left and at most
 1000 constraint rows, and its point competes with the attempt's under the
-restart ranking. A trust-constr attempt that it does not refine gets the
-active-set polish instead (ADR 0012).
+restart ranking. On trust-constr fits with exponential support rows the
+active-set polish runs first, and the refinement runs only when the polish
+offers no accepted candidate; on other trust-constr fits the polish runs only
+on the attempts the refinement does not refine (ADR 0012). On a Laplace kink
+fit the refinement runs first, then the kink-aware polish from its point.
 _Avoid_: SLSQP polish (the active-set polish is the polish)
 
 **Laplace kink fit**:
