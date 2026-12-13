@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `survival()` on `Coxph`, `Lehmann` and `Survreg` returns
+  `predict(what="survivor")`, the base distribution's survivor function at
+  `h`, instead of `1 − predict(what="distribution")`. In the upper tail,
+  where `F` rounds to 1, the old form returned 0 or lost its relative
+  precision although the survivor is representable. A `Coxph` at
+  `h ≈ 4.13` now returns R `predict(type = "survivor")`'s 9.6e-28, where it
+  returned 0. Elsewhere values move only by roundoff. (#314)
+
 ## [0.6.0] — 2026-12-13
 
 This release also contains the changes first published with the `v0.5.0` tag

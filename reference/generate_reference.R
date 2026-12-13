@@ -4405,3 +4405,54 @@ fit_qg_sv <- tram::Survreg(time ~ x, data = df_qg_sv,
                      n_below = 2L)
 
 .Random.seed <- .seed_qgrid
+
+# ---------------------------------------------------------------------------
+# Survivor deep in the upper tail (#314).
+#
+# Refits the vcov_coxph_* Coxph (same seed, data and call), sets its
+# coefficients to vcov_coxph_theta.txt (a refit today drifts about 1e-7 from
+# them in the tied Bernstein coefficients) and evaluates the survivor at one
+# newdata row where h ≈ 4.13. There F = 1 − exp(−exp(h)) rounds to 1, so
+# 1 − F is exactly 0, while the survivor exp(−exp(h)) ≈ 9.6e-28 is
+# representable; mlt's smlt() evaluates it with lower.tail = FALSE.
+# The block repeats the vcov_coxph_* simulation rather than reusing fit_cx so
+# that it runs on its own, as blocks are rerun (the whole script is not
+# reproducible); change both copies together.
+#
+#   survival_tail_coxph_point.txt    — "x q" of the newdata row
+#   survival_tail_coxph_expected.txt — predict(type = "survivor"), then
+#                                      predict(type = "logsurvivor")
+# The RNG state is restored afterwards so later blocks are unaffected.
+# ---------------------------------------------------------------------------
+
+.seed_tail <- .Random.seed
+set.seed(107)
+n_tail <- 200
+x_tail <- rnorm(n_tail)
+t_tail <- rexp(n_tail, rate = exp(0.3 * x_tail))
+cens_tail <- rexp(n_tail, rate = 0.4)
+y_tail <- pmin(t_tail, cens_tail)
+event_tail <- as.integer(t_tail <= cens_tail)
+fit_tail <- tram::Coxph(Surv(y, event) ~ x,
+                        data = data.frame(y = y_tail, event = event_tail,
+                                          x = x_tail),
+                        support = c(1e-3, max(y_tail) + 0.1), order = 4)
+mlt_tail <- as.mlt(fit_tail)
+coef(mlt_tail) <- as.numeric(readLines(file.path(out_dir,
+                                                 "vcov_coxph_theta.txt")))
+x_new_tail <- 10
+q_tail <- max(y_tail)
+nd_tail <- data.frame(x = x_new_tail)
+s_tail <- predict(mlt_tail, newdata = nd_tail, q = q_tail,
+                  type = "survivor")
+log_s_tail <- predict(mlt_tail, newdata = nd_tail, q = q_tail,
+                      type = "logsurvivor")
+one_minus_f_tail <- 1 - predict(mlt_tail, newdata = nd_tail,
+                                q = q_tail, type = "distribution")
+stopifnot(s_tail > 0, one_minus_f_tail == 0)
+writeLines(sprintf("%.17g", c(x_new_tail, q_tail)),
+           con = file.path(out_dir, "survival_tail_coxph_point.txt"))
+writeLines(sprintf("%.17g", c(s_tail, log_s_tail)),
+           con = file.path(out_dir, "survival_tail_coxph_expected.txt"))
+cat(sprintf("survival tail ref: S = %.6g, log S = %.6g\n", s_tail, log_s_tail))
+.Random.seed <- .seed_tail

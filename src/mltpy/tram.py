@@ -380,7 +380,7 @@ class _SurvivalMixin(_TramModel):
         offset: NDArray[np.float64] | None = None,
         X_scale: NDArray[np.float64] | None = None,
     ) -> NDArray[np.float64]:
-        """Estimate the survival function S(y) = 1 − F(y|x).
+        """Estimate the survival function S(y|x) = P(Y > y | x).
 
         Parameters
         ----------
@@ -406,11 +406,20 @@ class _SurvivalMixin(_TramModel):
         ------
         NotFittedError
             If called before :meth:`fit`.
+
+        Notes
+        -----
+        Equal to :meth:`predict` with ``what="survivor"``: the base
+        distribution's survivor function ``S(h(y|x))`` is evaluated directly,
+        as R ``mlt``'s ``smlt`` does with ``lower.tail = FALSE``, never as
+        ``1 − F(h(y|x))``. In the upper tail, where ``F`` rounds to 1, the
+        difference would be 0 although ``S`` is representable; for
+        :class:`Coxph`, ``S = exp(−exp(h))``.
         """
-        return 1.0 - self.predict(
+        return self.predict(
             y,
             X_new=X,
-            what="distribution",
+            what="survivor",
             offset_new=offset,
             X_scale_new=X_scale,
         )

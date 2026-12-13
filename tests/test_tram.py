@@ -798,6 +798,17 @@ class TestLmEquivalence:
         np.testing.assert_allclose(model.sigma_, sigma_mle, atol=0.02)
 
 
+def _fit_vcov_coxph_reference() -> Coxph:
+    """mltpy's Coxph on the data of R's ``vcov_coxph_*`` fixture."""
+    y = np.loadtxt(REFERENCE_DIR / "vcov_coxph_y.txt")
+    event = np.loadtxt(REFERENCE_DIR / "vcov_coxph_event.txt").astype(bool)
+    x = np.loadtxt(REFERENCE_DIR / "vcov_coxph_x.txt")
+    a, b = np.loadtxt(REFERENCE_DIR / "vcov_coxph_support.txt")
+    # CensoredData uses censored-mask (True = censored), complement of event.
+    cd = CensoredData.right_censored(y, ~event)
+    return Coxph(support=(float(a), float(b)), order=4).fit(cd, X=x.reshape(-1, 1))
+
+
 @pytest.mark.skipif(
     not (REFERENCE_DIR / "predict_quantile_coxph_expected.txt").exists(),
     reason="R reference data not generated; run Rscript reference/generate_reference.R",
@@ -808,13 +819,7 @@ class TestCoxphPredictQuantileReference:
     @pytest.fixture(scope="class")
     @classmethod
     def fitted(cls) -> Coxph:
-        y = np.loadtxt(REFERENCE_DIR / "vcov_coxph_y.txt")
-        event = np.loadtxt(REFERENCE_DIR / "vcov_coxph_event.txt").astype(bool)
-        x = np.loadtxt(REFERENCE_DIR / "vcov_coxph_x.txt")
-        a, b = np.loadtxt(REFERENCE_DIR / "vcov_coxph_support.txt")
-        # CensoredData uses censored-mask (True = censored), complement of event.
-        cd = CensoredData.right_censored(y, ~event)
-        return Coxph(support=(float(a), float(b)), order=4).fit(cd, X=x.reshape(-1, 1))
+        return _fit_vcov_coxph_reference()
 
     @staticmethod
     def _quantiles_and_expected(model: Coxph) -> tuple[np.ndarray, np.ndarray]:
@@ -846,6 +851,104 @@ class TestCoxphPredictQuantileReference:
         model.theta_ = np.loadtxt(REFERENCE_DIR / "vcov_coxph_theta.txt")
         got, expected = self._quantiles_and_expected(model)
         np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# survival() is the stable survivor function, not 1 − F (#314)
+# ---------------------------------------------------------------------------
+
+
+def _survival_wrapper_fit(
+    cls: type[Coxph | Lehmann | Survreg], scaled: bool = False
+) -> Coxph | Lehmann | Survreg:
+    """A survival wrapper fitted on right-censored data with one covariate.
+
+    With ``scaled``, the model also has one scaling covariate.
+    """
+    times, censored = simple_survival(seed=3)
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=(times.shape[0], 1))
+    # Lehmann takes no scaling= argument, so pass it only when asked for.
+    kwargs = {"scaling": rng.normal(size=(times.shape[0], 1))} if scaled else {}
+    cd = CensoredData.right_censored(times, censored)
+    return cls(support=(0.005, 1.0), order=3, **kwargs).fit(cd, X=x)
+
+
+class TestSurvivalIsSurvivor:
+    """``survival()`` returns ``predict(what="survivor")`` on every wrapper."""
+
+    @pytest.mark.parametrize("cls", [Coxph, Lehmann, Survreg])
+    @pytest.mark.parametrize("with_offset", [False, True])
+    def test_equals_predict_survivor(self, cls, with_offset):
+        model = _survival_wrapper_fit(cls)
+        # Covariates far out on both sides put h in both tails.
+        x = np.array([-40.0, -3.0, 0.0, 1.0, 3.0, 40.0])
+        y = np.linspace(0.05, 0.95, x.shape[0])
+        X = x.reshape(-1, 1)
+        offset = np.linspace(-1.0, 1.0, x.shape[0]) if with_offset else None
+        np.testing.assert_array_equal(
+            model.survival(y, X=X, offset=offset),
+            model.predict(y, X_new=X, what="survivor", offset_new=offset),
+        )
+
+    def test_equals_predict_survivor_with_scaling(self):
+        model = _survival_wrapper_fit(Coxph, scaled=True)
+        y = np.array([0.1, 0.5, 0.9])
+        X = np.array([[0.0], [2.0], [30.0]])
+        X_s = np.array([[-1.0], [0.0], [1.0]])
+        np.testing.assert_array_equal(
+            model.survival(y, X=X, X_scale=X_s),
+            model.predict(y, X_new=X, what="survivor", X_scale_new=X_s),
+        )
+
+    def test_upper_tail_is_exp_of_minus_exp_h(self):
+        """Coxph: ``log S = −exp(h)`` exactly where ``1 − F`` rounds to 0."""
+        model = _survival_wrapper_fit(Coxph)
+        y = np.array([0.9])
+        beta = model.theta_[model.basis.order + 1]  # [θ_b | β], R's sign
+        h_0 = model.predict(y, X_new=np.zeros((1, 1)), what="trafo")[0]
+        X = np.array([[(4.5 - h_0) / beta]])  # h = 4.5, S ≈ 1e-39
+        h = model.predict(y, X_new=X, what="trafo")
+        np.testing.assert_allclose(h, 4.5, rtol=1e-12)
+        assert model.predict(y, X_new=X, what="distribution")[0] == 1.0
+        s = model.survival(y, X=X)
+        assert s[0] > 0.0
+        np.testing.assert_allclose(np.log(s), -np.exp(h), rtol=1e-13)
+
+    def test_empty_input(self):
+        model = _survival_wrapper_fit(Coxph)
+        assert model.survival(np.empty(0), X=np.empty((0, 1))).shape == (0,)
+
+    def test_one_observation(self):
+        model = _survival_wrapper_fit(Lehmann)
+        s = model.survival(np.array([0.5]), X=np.zeros((1, 1)))
+        assert s.shape == (1,)
+        assert 0.0 < s[0] < 1.0
+
+    def test_unfitted_raises(self):
+        with pytest.raises(mltpy.NotFittedError):
+            Coxph(support=(0.005, 1.0)).survival(np.array([0.5]))
+
+
+@pytest.mark.skipif(
+    not (REFERENCE_DIR / "survival_tail_coxph_expected.txt").exists(),
+    reason="R reference data not generated; run Rscript reference/generate_reference.R",
+)
+def test_survival_upper_tail_matches_r_on_log_scale():
+    """R's survivor at h ≈ 4.13, where ``1 − F`` is exactly 0.
+
+    Compared on the log scale: R's survivor there is about 9.6e-28, so the
+    probability-scale check ``rtol=1e-6, atol=1e-10`` would also pass a
+    survivor of 0, the value ``1 − predict(what="distribution")`` returns.
+    The model is evaluated at R's θ, as R's reference is.
+    """
+    model = copy.deepcopy(_fit_vcov_coxph_reference())
+    model.theta_ = np.loadtxt(REFERENCE_DIR / "vcov_coxph_theta.txt")
+    x_new, q = np.loadtxt(REFERENCE_DIR / "survival_tail_coxph_point.txt")
+    _, log_s_r = np.loadtxt(REFERENCE_DIR / "survival_tail_coxph_expected.txt")
+    s = model.survival(np.array([q]), X=np.array([[x_new]]))
+    assert s[0] > 0.0
+    np.testing.assert_allclose(np.log(s), log_s_r, rtol=1e-6, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------
