@@ -92,6 +92,8 @@ constraints.py  monotonicity / boundary / scaled-support constraints
 _rows.py        FitRows: one fit's pins and Reduced row set, range LPs (#296)
 likelihood.py   (negative_)log_likelihood + gradients, _get_dist
 _kink.py        Laplace kink rows for the polish and the gate (ADRs 0008, 0018)
+_convergence.py library gate verify and kink certificate verify_kink
+                (ADRs 0015, 0018)
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
 _attempt.py     finish_attempt: each SciPy attempt's candidate (#298)
