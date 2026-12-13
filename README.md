@@ -83,7 +83,7 @@ If you use mltpy in scientific work, please cite the package:
   title   = {mltpy: Conditional Transformation Models in Python},
   year    = {2026},
   url     = {https://github.com/RMKruse/mltpy},
-  version = {0.4.0}
+  version = {0.6.0}
 }
 ```
 

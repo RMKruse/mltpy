@@ -36,7 +36,7 @@ from mltpy.optimizer import OptimizationResult, OptimizerConfig, SearchDiagnosti
 from mltpy.tram import BoxCox, Colr, Coxph, Lehmann, Lm, Polr, Survreg
 from mltpy.variables import CensoredData, CensoringType, OrderedVariable
 
-__version__ = "0.4.0"
+__version__ = "0.6.0"
 
 __all__ = [
     # Models

@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-13
+
+This release also contains the changes first published with the `v0.5.0` tag
+(2026-10-31). That tag kept the version strings of 0.4.0 and had no section of
+its own here; its entries are merged into the sections below.
+
 ### Optimizer correctness
 
 This section records every intentional change of status, value and error from
