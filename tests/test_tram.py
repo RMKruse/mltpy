@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -805,34 +806,47 @@ class TestLmEquivalence:
 class TestCoxphPredictQuantileReference:
     """Validate conditional quantile prediction against R tram::Coxph."""
 
-    def test_conditional_quantile_matches_r(self):
+    @pytest.fixture(scope="class")
+    @classmethod
+    def fitted(cls) -> Coxph:
         y = np.loadtxt(REFERENCE_DIR / "vcov_coxph_y.txt")
         event = np.loadtxt(REFERENCE_DIR / "vcov_coxph_event.txt").astype(bool)
         x = np.loadtxt(REFERENCE_DIR / "vcov_coxph_x.txt")
         a, b = np.loadtxt(REFERENCE_DIR / "vcov_coxph_support.txt")
+        # CensoredData uses censored-mask (True = censored), complement of event.
+        cd = CensoredData.right_censored(y, ~event)
+        return Coxph(support=(float(a), float(b)), order=4).fit(cd, X=x.reshape(-1, 1))
 
+    @staticmethod
+    def _quantiles_and_expected(model: Coxph) -> tuple[np.ndarray, np.ndarray]:
+        """Quantiles at R's (X, prob) grid, one row per X, and R's matrix."""
         X_grid = np.loadtxt(REFERENCE_DIR / "predict_quantile_coxph_X.txt")
         probs = np.loadtxt(REFERENCE_DIR / "predict_quantile_coxph_probs.txt")
         expected = np.loadtxt(
             REFERENCE_DIR / "predict_quantile_coxph_expected.txt"
         ).reshape(len(X_grid), len(probs))
-
-        # CensoredData uses censored-mask (True = censored), complement of event.
-        cd = CensoredData.right_censored(y, ~event)
-        model = Coxph(support=(float(a), float(b)), order=4).fit(cd, X=x.reshape(-1, 1))
-
-        # For each X value, compute quantile vector at all probs (rows of expected).
         got = np.empty_like(expected)
         for i, xv in enumerate(X_grid):
             X_new = np.full((len(probs), 1), float(xv))
             got[i] = model.predict(probs, X_new=X_new, what="quantile")
+        return got, expected
 
-        # R qmlt() inverts via a grid+spline approximation (not exact root-finding),
-        # which mltpy ports (#303): at R's coefficients the quantiles agree to
-        # 1e-6 (test_model_quantile_grid.py).  Here both sides fit, so what is
-        # left (2.1e-5 at most, down from 6e-4 with SciPy's cubic) is the
-        # difference between the two optimisers' coefficients.
-        np.testing.assert_allclose(got, expected, rtol=1e-4, atol=5e-5)
+    def test_conditional_quantile_matches_r(self, fitted):
+        got, expected = self._quantiles_and_expected(fitted)
+        # At R's coefficients the inversion matches R (next test), so this
+        # band is set by coefficient parity alone (#304).  Measured at 6cabed4:
+        # mltpy's θ is within 7.2e-6 of R's (2.6e-5 relative) and its
+        # log-likelihood is 8.2e-7 nats higher, so R's optimiser stops
+        # slightly short of the maximum.  The quantile gaps that result are at
+        # most 2.1e-5 absolute and 3.7e-5 relative and use 49% of this bound.
+        np.testing.assert_allclose(got, expected, rtol=1e-5, atol=2e-5)
+
+    def test_quantiles_at_r_coefficients_match_r(self, fitted):
+        """With R's θ the R qmlt grid and Hyman spline (#303) leave no gap."""
+        model = copy.deepcopy(fitted)
+        model.theta_ = np.loadtxt(REFERENCE_DIR / "vcov_coxph_theta.txt")
+        got, expected = self._quantiles_and_expected(model)
+        np.testing.assert_allclose(got, expected, rtol=1e-6, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------
