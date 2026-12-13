@@ -70,7 +70,10 @@ for `--pdb` and for `research/` plugins that log fits to one file.
   - `generate_auglag_reference.R` writes JSON (`input`, `expected`,
     `r_version`, `mlt_version`) to `reference/auglag/`.
 - **Conventions:** use pytest fixtures, and mirror source files in test files.
-  `ConvergenceWarning` is suppressed in tests.
+  `ConvergenceWarning` is suppressed in tests, by `tests/conftest.py`: an
+  ini `filterwarnings` entry naming an mltpy class imports mltpy before
+  pytest-cov starts and hides its import-time lines from coverage (#307).
+  CI fails below 95 % statement coverage.
 - **Refactoring:** the suite stays green before and after each step. Delete a
   test only when its behaviour is removed on purpose, and say why.
 

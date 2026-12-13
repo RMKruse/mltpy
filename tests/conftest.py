@@ -69,6 +69,13 @@ def _is_macos_arm64_witness(nodeid: str) -> bool:
     )
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    # Suppress ConvergenceWarning suite-wide. pytest resolves this filter's
+    # category per test, after pytest-cov has started; in pyproject's
+    # ``filterwarnings`` it would import mltpy unmeasured (#307).
+    config.addinivalue_line("filterwarnings", "ignore::mltpy.ConvergenceWarning")
+
+
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:

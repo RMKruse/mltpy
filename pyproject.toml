@@ -77,9 +77,9 @@ addopts = "-n auto --dist worksteal"
 markers = [
     "slow: expensive reference calibration (deselect with -m 'not slow')",
 ]
-filterwarnings = [
-    "ignore::mltpy.model.ConvergenceWarning",
-]
+# The ConvergenceWarning filter is added in tests/conftest.py, not here: an
+# ini filter naming an mltpy class imports mltpy before pytest-cov starts,
+# which miscounts every import-time line as missed (#307).
 
 [tool.mypy]
 python_version = "3.12"
@@ -103,4 +103,4 @@ source = ["mltpy"]
 omit = ["tests/*", ".venv/*"]
 
 [tool.coverage.report]
-fail_under = 70
+fail_under = 95
