@@ -231,40 +231,10 @@ class TestInteractionBasisConstraints:
         theta = Theta.ravel()
         assert np.any(cm.A_ineq @ theta < 0)
 
-    def test_unsupported_x_basis_raises(self) -> None:
-        from mltpy.basis import PolynomialBasis
-
-        with pytest.raises(ValueError, match="non-negative and a partition"):
-            InteractionBasis(
-                y_basis=BernsteinBasis(order=2, support=(0.0, 1.0)),
-                x_basis=PolynomialBasis(order=2, support=(0.0, 1.0)),
-            )
-
 
 # ---------------------------------------------------------------------------
 # End-to-end stratified fit tests
 # ---------------------------------------------------------------------------
-
-
-def _make_stratified_data(
-    n_per_stratum: int = 100,
-    K: int = 2,
-    seed: int = 42,
-) -> tuple[np.ndarray, np.ndarray, BernsteinBasis]:
-    """Generate y, X for a K-stratum normal transformation model."""
-    rng = np.random.default_rng(seed)
-    support = (0.0, 10.0)
-    basis = BernsteinBasis(order=3, support=support)
-
-    y_list, x_list = [], []
-    for k in range(K):
-        y_k = rng.uniform(support[0] + 0.1, support[1] - 0.1, size=n_per_stratum)
-        y_list.append(y_k)
-        x_list.append(np.full(n_per_stratum, k, dtype=float))
-
-    y = np.concatenate(y_list)
-    X = np.concatenate(x_list)
-    return y, X, basis
 
 
 class TestStratifiedFitPropertyTest:

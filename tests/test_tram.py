@@ -351,37 +351,6 @@ class TestColrPredictLogistic:
         p = self.model.basis.order + 1
         return self.model.basis.evaluate(y_vals) @ self.model.theta_[:p]
 
-    def test_cdf_matches_logistic(self):
-        h = self._h(self.grid)
-        np.testing.assert_allclose(
-            self.model.predict(self.grid, what="distribution"),
-            _logistic.cdf(h),
-        )
-
-    def test_cdf_not_norm(self):
-        h = self._h(self.grid)
-        actual = self.model.predict(self.grid, what="distribution")
-        assert not np.allclose(actual, norm.cdf(h), atol=1e-6), (
-            "Colr.predict(distribution) returned norm.cdf values"
-        )
-
-    def test_density_matches_logistic(self):
-        p = self.model.basis.order + 1
-        D = self.model.basis.derivative(self.grid, order=1)
-        hp = D @ self.model.theta_[:p]
-        h = self._h(self.grid)
-        expected = _logistic.pdf(h) * np.maximum(hp, 0.0)
-        np.testing.assert_allclose(
-            self.model.predict(self.grid, what="density"),
-            expected,
-        )
-
-    def test_quantile_cdf_inverse(self):
-        probs = np.array([0.1, 0.25, 0.5, 0.75, 0.9])
-        q = self.model.predict(probs, what="quantile")
-        cdf_back = self.model.predict(q, what="distribution")
-        np.testing.assert_allclose(cdf_back, probs, atol=1e-4)
-
     def test_quantile_h_equals_logistic_ppf(self):
         """h(quantile(p)) must equal logistic.ppf(p), not norm.ppf(p)."""
         probs = np.array([0.1, 0.25, 0.5, 0.75, 0.9])

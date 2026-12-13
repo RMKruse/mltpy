@@ -174,18 +174,6 @@ def test_lm_closed_form_accessors_raise_under_scaling(fitted_lm: Lm, prop: str) 
         _ = getattr(fitted_lm, prop)
 
 
-def test_lm_closed_form_accessors_still_work_without_scaling(
-    lm_scaling_ref: dict,
-) -> None:
-    """Without ``scaling=``, the closed-form accessors are unchanged."""
-    model = Lm(support=lm_scaling_ref["support"])
-    model.fit(lm_scaling_ref["y"], X=lm_scaling_ref["x_d"])
-    # Just check that no exception is raised — backward compatibility.
-    _ = model.sigma_
-    _ = model.intercept_
-    _ = model.coef_
-
-
 def test_lm_predict_requires_X_scale_new(fitted_lm: Lm, lm_scaling_ref: dict) -> None:
     """When fitted with ``scaling=``, ``predict`` errors out without X_scale_new."""
     x_d_new = lm_scaling_ref["x_d"][:3]

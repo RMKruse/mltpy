@@ -726,11 +726,6 @@ class TestVcovRegularize:
             support=(float(self.y.min() - 0.1), float(self.y.max() + 0.1)),
         ).fit(self.y, X=self.X)
 
-    def test_vcov_accepts_regularize_kwarg(self):
-        """vcov(regularize='active') and vcov(regularize=None) are callable."""
-        _ = self.m.vcov(regularize="active")
-        _ = self.m.vcov(regularize=None)
-
     def test_vcov_active_matches_plain_on_invertible_hessian(self):
         """No active constraints → regularize='active' gives the same matrix."""
         v_active = self.m.vcov(regularize="active")

@@ -527,18 +527,6 @@ def _simple_fit(n: int = 60, seed: int = 0) -> tuple[MLT, np.ndarray]:
     return model, y
 
 
-def _simple_fit_with_X(
-    n: int = 80, seed: int = 1
-) -> tuple[MLT, np.ndarray, np.ndarray]:
-    rng = np.random.default_rng(seed)
-    x = rng.normal(0, 1, n)
-    y = 0.5 + 0.3 * x + rng.normal(0, 0.5, n)
-    a, b = y.min() - 0.1, y.max() + 0.1
-    X = x[:, None]
-    model = MLT(order=4, support=(a, b)).fit(y, X)
-    return model, y, X
-
-
 # ---------------------------------------------------------------------------
 # _validate_weights_offset
 # ---------------------------------------------------------------------------

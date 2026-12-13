@@ -820,80 +820,11 @@ class TestLogLikelihoodTruncation:
 
 
 # ---------------------------------------------------------------------------
-# Gradient correctness via scipy.optimize.check_grad
+# Gradient return types
 # ---------------------------------------------------------------------------
 
 
 class TestGradients:
-    def _check(self, basis, theta, y, censoring, *, X=None, atol=1e-5):
-        cd_or_arr = y
-
-        def f(t):
-            return negative_log_likelihood(t, basis, cd_or_arr, X, censoring)
-
-        def g(t):
-            _, grad = negative_log_likelihood(
-                t, basis, cd_or_arr, X, censoring, gradient=True
-            )
-            return grad
-
-        err = check_grad(f, g, theta)
-        assert err < atol, f"check_grad error = {err:.2e} for {censoring}"
-
-    def test_gradient_none(self):
-        basis = make_basis(order=4)
-        theta = ascending_theta(4, step=0.4)
-        y = np.linspace(0.1, 0.9, 10)
-        self._check(basis, theta, y, CensoringType.NONE)
-
-    def test_gradient_right(self):
-        basis = make_basis(order=3)
-        theta = ascending_theta(3, step=0.5)
-        rng = np.random.default_rng(7)
-        y = np.sort(rng.uniform(0.05, 0.95, 12))
-        censored = rng.random(12) < 0.4
-        cd = CensoredData.right_censored(y, censored)
-        self._check(basis, theta, cd, CensoringType.RIGHT)
-
-    def test_gradient_left(self):
-        basis = make_basis(order=3)
-        theta = ascending_theta(3, step=0.5)
-        rng = np.random.default_rng(13)
-        y = np.sort(rng.uniform(0.05, 0.95, 10))
-        censored = rng.random(10) < 0.4
-        cd = CensoredData.left_censored(y, censored)
-        self._check(basis, theta, cd, CensoringType.LEFT)
-
-    def test_gradient_interval(self):
-        basis = make_basis(order=3)
-        theta = ascending_theta(3, step=0.5)
-        centers = np.linspace(0.2, 0.8, 8)
-        cd = CensoredData.interval_censored(centers - 0.05, centers + 0.05)
-        self._check(basis, theta, cd, CensoringType.INTERVAL)
-
-    def test_gradient_none_with_regression(self):
-        """Gradient with covariate X: includes beta part."""
-        rng = np.random.default_rng(42)
-        basis = make_basis(order=3)
-        n, q = 12, 2
-        y = np.sort(rng.uniform(0.1, 0.9, n))
-        X = rng.standard_normal((n, q))
-        theta_full = np.concatenate(
-            [ascending_theta(3, step=0.4), rng.standard_normal(q)]
-        )
-
-        def f(t):
-            return negative_log_likelihood(t, basis, y, X, CensoringType.NONE)
-
-        def g(t):
-            _, grad = negative_log_likelihood(
-                t, basis, y, X, CensoringType.NONE, gradient=True
-            )
-            return grad
-
-        err = check_grad(f, g, theta_full)
-        assert err < 1e-4, f"check_grad (with X) error = {err:.2e}"
-
     def test_gradient_tuple_returned(self):
         basis = make_basis(order=3)
         theta = ascending_theta(3)

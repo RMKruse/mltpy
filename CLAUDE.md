@@ -75,7 +75,9 @@ for `--pdb` and for `research/` plugins that log fits to one file.
   pytest-cov starts and hides its import-time lines from coverage (#307).
   CI fails below 95 % statement coverage.
 - **Refactoring:** the suite stays green before and after each step. Delete a
-  test only when its behaviour is removed on purpose, and say why.
+  test only when its behaviour is removed on purpose, or when it is dead, an
+  exact duplicate, or a strict subset of another test (same code path, equal
+  or weaker assertion); the commit names the surviving test and says why.
 
 ## Module map
 

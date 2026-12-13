@@ -320,20 +320,6 @@ class TestConstraintRows:
         )
         assert cm.b_ineq[-1] == 0.0
 
-    def test_shift_block_with_scaling_needs_x_scale(self) -> None:
-        """Issue #115: the auglag builder carries the shift-block rows as a
-        nonlinear block, which needs the scaling design (formerly a
-        ``NotImplementedError``; covered in ``test_exponential_scaling_shift``).
-        """
-        with pytest.raises(ValueError, match="X_scale"):
-            build_constraint_matrices(
-                _P,
-                total_params=_P + 2,
-                nonneg_lower=True,
-                X=np.ones((3, 1)),
-                q_s=1,
-            )
-
     def test_nonzero_offset_with_scaling_needs_x_scale(self) -> None:
         """Issue #116: the scipy builder carries a non-zero offset as the
         nonlinear block, which needs the scaling design (formerly a

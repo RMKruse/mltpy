@@ -97,11 +97,6 @@ def no_optimize(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("mltpy.model.optimize", _fail_optimize)
 
 
-@pytest.fixture
-def rng() -> np.random.Generator:
-    return np.random.default_rng(42)
-
-
 @pytest.fixture(scope="session")
 def survreg_residual_ref() -> dict[str, np.ndarray]:
     """R's shift-path ``Survreg`` residual and trafo reference (#291)."""
