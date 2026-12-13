@@ -59,6 +59,15 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -e .[dev,plots,pandas]
 
+      # xdist already runs one worker per core; one OpenBLAS thread per worker
+      # keeps the Linux runner from oversubscribing. macOS keeps its default
+      # threading, under which the arm64 witnesses were recorded.
+      - name: Cap BLAS threads (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          echo "OMP_NUM_THREADS=1" >> "$GITHUB_ENV"
+          echo "OPENBLAS_NUM_THREADS=1" >> "$GITHUB_ENV"
+
       - name: Run tests with coverage
         run: >
           pytest tests/ -v --tb=short
