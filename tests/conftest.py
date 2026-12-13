@@ -80,6 +80,16 @@ def pytest_collection_modifyitems(
             item.add_marker(skip)
 
 
+def _fail_optimize(*args: object, **kwargs: object) -> None:
+    raise AssertionError("optimize() must not run in this test")
+
+
+@pytest.fixture
+def no_optimize(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail the test if ``fit()`` reaches the optimiser."""
+    monkeypatch.setattr("mltpy.model.optimize", _fail_optimize)
+
+
 @pytest.fixture
 def rng() -> np.random.Generator:
     return np.random.default_rng(42)

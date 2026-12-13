@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import warnings
 
 import _survreg_residual_ref
@@ -235,6 +236,151 @@ class TestValidateInput:
         assert model.is_fitted_
         p = model.basis.order + 1
         assert model.theta_.shape == (p + 1,)
+
+
+# ---------------------------------------------------------------------------
+# Non-finite responses (#308)
+# ---------------------------------------------------------------------------
+
+
+class TestNonFiniteResponse:
+    """A NaN response is rejected at validation, before any optimisation."""
+
+    def test_issue_example_raises_value_error(self, no_optimize):
+        """The reproduction from #308: a NaN reached the optimiser."""
+        y = np.array([1.0, 2.0, np.nan, 3.0, 4.0, 5.0, 2.5, 1.5])
+        with pytest.raises(
+            ValueError,
+            match=r"^y must be finite \(expected finite exact observations\); "
+            r"got 1 NaN entry at index 2\.",
+        ):
+            MLT().fit(y)
+
+    @pytest.mark.parametrize(
+        ("y", "found"),
+        [
+            (np.array([np.nan]), "1 NaN entry at index 0"),
+            (np.array([0.2, np.nan, 0.5, np.nan]), "2 NaN entries at indices 1, 3"),
+            (
+                np.r_[np.full(7, np.nan), 0.5],
+                "7 NaN entries at indices 0, 1, 2, 3, 4, ...",
+            ),
+            (np.array([0.2, np.inf, 0.5]), "1 infinite entry at index 1"),
+            (np.array([-np.inf, 0.2, 0.5]), "1 infinite entry at index 0"),
+            (
+                np.array([np.inf, 0.2, np.nan]),
+                "1 NaN entry at index 2 and 1 infinite entry at index 0",
+            ),
+            (np.array([[0.2], [np.nan]]), "1 NaN entry at index 1"),
+        ],
+        ids=["one-obs", "two", "many", "inf", "neg-inf", "nan-and-inf", "column"],
+    )
+    def test_plain_array_raises(self, no_optimize, y, found):
+        model = make_ctm()
+        with pytest.raises(ValueError, match=re.escape(f"got {found}.")):
+            model.fit(y)
+
+    def test_message_names_r_difference(self, no_optimize):
+        with pytest.raises(ValueError, match=r"na\.omit"):
+            make_ctm().fit(np.array([0.2, np.nan]))
+
+    def test_infinite_only_message_omits_na_omit_advice(self, no_optimize):
+        """±inf is not a missing value, so the na.omit advice does not apply."""
+        with pytest.raises(ValueError, match="infinite entry") as excinfo:
+            make_ctm().fit(np.array([0.2, np.inf]))
+        assert "na.omit" not in str(excinfo.value)
+
+    def test_raises_before_weights_offset_and_scaling(self, no_optimize):
+        """The response is checked before arguments validated against n."""
+        model = ConditionalTransformationModel(
+            BernsteinBasis(order=3, support=(0.0, 1.0)),
+            scaling=np.zeros((5, 1)),
+        )
+        with pytest.raises(ValueError, match="^y must be finite"):
+            model.fit(np.array([0.2, np.nan]), weights=np.ones(3), offset=np.ones(4))
+
+    def test_pandas_series_with_nan_raises(self, no_optimize):
+        pd = pytest.importorskip("pandas")
+        s = pd.Series([0.2, None, 0.5])
+        with pytest.raises(ValueError, match="1 NaN entry at index 1"):
+            make_ctm().fit(s)
+
+    @pytest.mark.parametrize(
+        ("y", "censoring", "match"),
+        [
+            (
+                CensoredData.interval_censored(
+                    np.array([0.1, np.nan, 0.3]), np.array([0.4, 0.5, 0.6])
+                ),
+                CensoringType.INTERVAL,
+                r"^CensoredData\.lower must not contain NaN \(expected finite "
+                r"values, or -inf on a left-censored row\); "
+                r"got 1 NaN entry at index 1\.",
+            ),
+            (
+                CensoredData(
+                    exact=np.array([np.nan, 0.5]),
+                    lower=np.array([0.2, 0.5]),
+                    upper=np.array([np.nan, 0.5]),
+                ),
+                CensoringType.RIGHT,
+                r"^CensoredData\.upper must not contain NaN \(expected finite "
+                r"values, or \+inf on a right-censored row\); "
+                r"got 1 NaN entry at index 0\.",
+            ),
+            (
+                CensoredData.from_exact(np.array([0.2, np.inf, 0.5])),
+                CensoringType.NONE,
+                r"^CensoredData\.exact must not be infinite \(expected a finite "
+                r"value on an exact row, or NaN on a censored row\); "
+                r"got 1 infinite entry at index 1\.",
+            ),
+            (
+                CensoredData.right_censored(
+                    np.array([0.2, np.nan, 0.5]), np.array([False, True, False])
+                ),
+                CensoringType.RIGHT,
+                r"^CensoredData\.lower must not contain NaN",
+            ),
+        ],
+        ids=["interval-lower", "upper", "exact-inf", "right-nan-threshold"],
+    )
+    def test_censored_data_raises(self, no_optimize, y, censoring, match):
+        model = ConditionalTransformationModel(
+            BernsteinBasis(order=3, support=(0.0, 1.0)), censoring=censoring
+        )
+        with pytest.raises(ValueError, match=match):
+            model.fit(y)
+
+    @pytest.mark.parametrize(
+        "y",
+        [
+            CensoredData.right_censored(
+                np.linspace(0.1, 0.9, 12), np.arange(12) % 3 == 0
+            ),
+            CensoredData.left_censored(
+                np.linspace(0.1, 0.9, 12), np.arange(12) % 3 == 0
+            ),
+        ],
+        ids=["right", "left"],
+    )
+    def test_infinite_censoring_bounds_accepted(self, y):
+        """±inf bounds encode right and left censoring and stay legal."""
+        assert np.isinf(np.r_[y.lower, y.upper]).sum() == 4
+        model = ConditionalTransformationModel(
+            BernsteinBasis(order=3, support=(0.0, 1.0)),
+            censoring=CensoringType.INTERVAL,
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ConvergenceWarning)
+            model.fit(y)
+        assert model.is_fitted_
+        assert np.isfinite(model.result_.log_likelihood)
+
+    def test_score_rejects_nan_response(self):
+        model = make_ctm().fit(simple_y(n=30))
+        with pytest.raises(ValueError, match="^y must be finite"):
+            model.score(np.array([0.2, np.nan]))
 
 
 # ---------------------------------------------------------------------------

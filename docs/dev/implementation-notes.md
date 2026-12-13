@@ -928,6 +928,11 @@ The differences below are decided, not open discrepancies.
   raises `InfeasibleParameterError`. R's Hyman spline stops on both (#303).
 - **Zero-width censored intervals** raise `ValueError`. R's convention for them
   was never established, and no parity is claimed (#196).
+- **Missing responses** raise `ValueError` in `fit()` and `score()`, before
+  any optimisation: NaN in a plain `y` or in `CensoredData` bounds. R's model
+  frame drops NA rows through `na.omit`, which would change `n` and the
+  weights without telling the caller. An infinite exact response (`±inf` in a
+  plain `y` or in `CensoredData.exact`) raises there too (#308).
 - **Sign of β.** mltpy always fits `h + x·β`. `tram` fits `h − x·β` for
   `BoxCox`, `Lm`, `Survreg`, `Lehmann` and `Polr`, so β is negated there, but
   `h + x·β` for `Coxph` and `Colr`, as does plain `mlt::ctm`, where the signs

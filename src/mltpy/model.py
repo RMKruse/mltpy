@@ -1031,6 +1031,88 @@ def _extract_feature_names(X: object) -> list[str] | None:
     return feature_names
 
 
+# How many offending indices a non-finite response error lists (#308).
+_MAX_REPORTED_INDICES = 5
+
+_NA_OMIT_ADVICE = (
+    "mltpy does not drop missing responses as R's na.omit does; remove those "
+    "rows (with their X, weights, offset and scaling) before fitting."
+)
+
+
+def _describe_entries(mask: NDArray[np.bool_], kind: str) -> str:
+    """Count the ``True`` entries of ``mask`` and list their first indices.
+
+    For example ``"2 NaN entries at indices 1, 3"``; past
+    ``_MAX_REPORTED_INDICES`` the list ends in ``", ..."``.
+    """
+    idx = np.flatnonzero(mask)
+    shown = ", ".join(str(int(i)) for i in idx[:_MAX_REPORTED_INDICES])
+    if idx.size > _MAX_REPORTED_INDICES:
+        shown += ", ..."
+    if idx.size == 1:
+        return f"1 {kind} entry at index {shown}"
+    return f"{idx.size} {kind} entries at indices {shown}"
+
+
+def _validate_finite_response(y: NDArray[np.float64] | CensoredData) -> None:
+    """Reject a missing or infinite response before any optimisation (#308).
+
+    A plain response holds exact observations, so every entry must be
+    finite. In :class:`~mltpy.variables.CensoredData` NaN in ``exact``
+    marks a censored row and ``±inf`` bounds encode left and right
+    censoring, so only NaN bounds and an infinite ``exact`` are rejected.
+    R ``mlt`` would drop NA rows through ``na.omit``; raising instead keeps
+    ``n`` and the weights what the caller passed.
+
+    Parameters
+    ----------
+    y:
+        Response: a 1-D float array or ``CensoredData``.
+
+    Raises
+    ------
+    ValueError
+        If a plain ``y`` has a NaN or ``±inf`` entry, ``CensoredData.lower``
+        or ``.upper`` has a NaN entry, or ``CensoredData.exact`` has an
+        infinite entry. The message counts the entries and gives their first
+        indices.
+    """
+    if not isinstance(y, CensoredData):
+        nan = np.isnan(y)
+        inf = np.isinf(y)
+        if nan.any() or inf.any():
+            found = " and ".join(
+                _describe_entries(mask, kind)
+                for mask, kind in ((nan, "NaN"), (inf, "infinite"))
+                if mask.any()
+            )
+            advice = f" {_NA_OMIT_ADVICE}" if nan.any() else ""
+            raise ValueError(
+                "y must be finite (expected finite exact observations); "
+                f"got {found}.{advice}"
+            )
+        return
+    for name, values, legal_inf in (
+        ("lower", y.lower, "-inf on a left-censored row"),
+        ("upper", y.upper, "+inf on a right-censored row"),
+    ):
+        nan = np.isnan(values)
+        if nan.any():
+            raise ValueError(
+                f"CensoredData.{name} must not contain NaN (expected finite "
+                f"values, or {legal_inf}); got {_describe_entries(nan, 'NaN')}. "
+                f"{_NA_OMIT_ADVICE}"
+            )
+    inf = np.isinf(y.exact)
+    if inf.any():
+        raise ValueError(
+            "CensoredData.exact must not be infinite (expected a finite value "
+            "on an exact row, or NaN on a censored row); got "
+            f"{_describe_entries(inf, 'infinite')}."
+        )
+
+
 # ---------------------------------------------------------------------------
 # ConditionalTransformationModel
 # ---------------------------------------------------------------------------
@@ -1396,9 +1478,12 @@ class ConditionalTransformationModel:
         Raises
         ------
         ValueError
-            If ``y`` has no observations (array or ``CensoredData``), if
-            observations fall outside ``basis.support``, if ``X`` shape
-            does not match ``y``, or if censored bounds are inconsistent.
+            If ``y`` has no observations (array or ``CensoredData``), if it
+            is not finite where it must be (NaN or ``±inf`` in a plain
+            array, NaN in ``CensoredData`` bounds, ``±inf`` in
+            ``CensoredData.exact``), if observations fall outside
+            ``basis.support``, if ``X`` shape does not match ``y``, or if
+            censored bounds are inconsistent.
         """
         a, b = self.basis.support
 
@@ -1406,6 +1491,7 @@ class ConditionalTransformationModel:
             # #250: optimize()'s check, run here before weights, offset and
             # scaling are validated against n.
             _validate_nonempty(y.n)
+            _validate_finite_response(y)
             # Check finite lower/upper bounds lie within support
             fin_lo = y.lower[np.isfinite(y.lower)]
             fin_hi = y.upper[np.isfinite(y.upper)]
@@ -1421,6 +1507,7 @@ class ConditionalTransformationModel:
             # Coerce without importing pandas: np.asarray handles pd.Series
             y_arr = np.asarray(y, dtype=float).ravel()
             _validate_nonempty(y_arr.size)
+            _validate_finite_response(y_arr)
             if y_arr.min() < a or y_arr.max() > b:
                 raise ValueError(
                     f"y contains values outside support [{a}, {b}]. "
@@ -1490,12 +1577,20 @@ class ConditionalTransformationModel:
         Raises
         ------
         ValueError
-            If ``y`` has no observations (checked before ``weights``,
-            ``offset`` and ``scaling``), contains values outside
-            ``basis.support``, has censored rows that contradict the model's
-            ``censoring``, or if ``weights``/``offset`` have the wrong
-            shape or invalid values; or if pins in the optimizer config are
-            inconsistent.
+            If ``y`` has no observations or is not finite where it must be
+            (both checked before ``weights``, ``offset``, ``scaling`` and any
+            optimisation), contains values outside ``basis.support``, has
+            censored rows that contradict the model's ``censoring``, or if
+            ``weights``/``offset`` have the wrong shape or invalid values; or
+            if pins in the optimizer config are inconsistent. A plain ``y``
+            must be finite; ``CensoredData`` bounds must not be NaN (``±inf``
+            encodes censoring) and its ``exact`` must not be ``±inf`` (NaN
+            marks a censored row). The message counts the offending entries
+            and gives their first indices. Unlike R ``mlt``, whose model
+            frame drops NA rows through ``na.omit``, a missing response
+            raises: dropping rows silently would change ``n`` and the
+            weights without telling the caller. Remove such rows, with their
+            ``X``, ``weights``, ``offset`` and ``scaling``, before fitting.
         NotImplementedError
             For combinations without a likelihood: truncation bounds with
             ``scaling=`` or an :class:`~mltpy.basis.InteractionBasis`, and
@@ -2302,7 +2397,8 @@ class ConditionalTransformationModel:
         NotFittedError
             If called before :meth:`fit`.
         ValueError
-            If ``X_scale`` is missing for a scaled model, supplied for an
+            If ``y`` is not finite where it must be, as in :meth:`fit`, or
+            if ``X_scale`` is missing for a scaled model, supplied for an
             unscaled model, has the wrong shape, or contains non-finite values.
 
         Notes

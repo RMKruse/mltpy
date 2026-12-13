@@ -122,6 +122,35 @@ class TestCoxphSmoke:
         assert np.all(h >= 0.0)
 
 
+class TestNonFiniteResponse:
+    """The tram wrappers share fit()'s rejection of a NaN response (#308)."""
+
+    @pytest.mark.parametrize(
+        "cls", [BoxCox, Colr, Coxph, Lehmann, Lm, Survreg], ids=lambda c: c.__name__
+    )
+    def test_nan_in_plain_response_raises(self, no_optimize, cls):
+        y = simple_y(n=10)
+        y[3] = np.nan
+        model = cls(support=(0.01, 1.0))
+        with pytest.raises(
+            ValueError,
+            match=r"^y must be finite \(expected finite exact observations\); "
+            r"got 1 NaN entry at index 3\.",
+        ):
+            model.fit(y)
+
+    def test_nan_in_censored_bound_raises(self, no_optimize):
+        times, censored = simple_survival(n=10)
+        times[4] = np.nan
+        cd = CensoredData.right_censored(times, censored)
+        with pytest.raises(
+            ValueError,
+            match=r"^CensoredData\.lower must not contain NaN .*"
+            r"got 1 NaN entry at index 4\.",
+        ):
+            Coxph(support=(0.01, 1.0)).fit(cd)
+
+
 class TestColrSmoke:
     def test_instantiate(self):
         model = Colr(support=(0.0, 1.0))
