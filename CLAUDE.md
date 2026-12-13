@@ -122,7 +122,13 @@ __init__.py     sole public surface
 - **Interval censoring** uses `_log_diff_ndtr`; never `log(F(b) − F(a))`.
 - **Quantiles:** found by bisection. The bracket is the ends of θ_b (shift) or
   h(a, x), h(b, x) per row (interaction). `simulate()` clips the uniform draws
-  to `(1e-10, 1 − 1e-10)`.
+  to `(1e-10, 1 − 1e-10)`. Right-censored shift fits without scaling, `Survreg`
+  included, instead invert R `qmlt`'s grid in one routine
+  (`model._invert_right_censored`, #301). The grid has 50 points on `[0, b]`,
+  with `F = 0` at `y = 0`. `h_0` comes from the response basis on `[a, b]`.
+  On `(0, a)` it is R's linear extrapolation from `a`, in `y` for
+  `BernsteinBasis` and in `log y` for `LogBernsteinBasis`. Any other response
+  basis raises `TypeError`.
 - **Bernstein caches** (#219): `fit`, `confint` and `_optimize` (so also
   `optimize`) open a per-call `ContextVar` holder
   (`basis._bernstein_design_holder`; the outermost call owns it) for their

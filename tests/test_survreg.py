@@ -318,7 +318,7 @@ class TestSurvregQuantileBatch:
         np.testing.assert_array_equal(batch.view(np.uint64), individual.view(np.uint64))
         expected = (
             "predict(what='quantile'): probability target lies outside "
-            "the finite inversion grid at one or more points; "
+            "the finite R-style inversion grid at one or more points; "
             "returning boundary-saturated quantiles."
         )
         assert [(w.category, str(w.message)) for w in batch_warnings] == (

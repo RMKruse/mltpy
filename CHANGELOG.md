@@ -1131,6 +1131,26 @@ Intentional differences from R are listed in
 
 ### Fixed
 
+- Right-censored quantile prediction (`predict(what="quantile")` on an
+  unscaled shift fit) evaluates `h` on R `qmlt`'s grid as R does. The grid
+  runs from 0 to `b` with `F = 0` at `y = 0`. On `[a, b]`, `h_0` now comes
+  from the response basis rather than an inline Bernstein formula, with the
+  same values to `rtol=1e-12`. On `(0, a)` it is R's linear extrapolation
+  from `a` in the basis's own coordinate (`y`, or `log y` for `Survreg`),
+  replacing the polynomial's. `Survreg` no longer has its own copy of the
+  inversion, which started the grid at `a`. It now shares the model's
+  routine, and the model's saturation warning, which now points at the
+  caller of `predict()`. `Coxph` and `Survreg` grid `h` matches R
+  `predict(type = "trafo")` to `rtol=1e-6`, and their quantiles match R's
+  within the existing grid band. Quantiles that saturate at the lower end
+  now return 0 on `Survreg`, as on the other classes; they used to return
+  `a`. Other `Survreg` quantiles move by up to 8e-4 relative in the existing
+  tests. Exact, left- and interval-censored, scaled, interaction and `Polr`
+  quantiles are unchanged. A right-censored fit on any other response basis
+  (such as `LogBasis` or `PolynomialBasis`, outside the constructor's typed
+  `BernsteinBasis | InteractionBasis`) used to get quantiles from the
+  Bernstein formula whatever its basis. It now raises `TypeError` there.
+  (#301)
 - `Polr.score()` takes the same ordinal labels as `Polr.fit()` (a sequence,
   an ndarray or a pandas ordered `Categorical`/`Series`) and encodes them
   with the fitted levels. It used to inherit the continuous `score()`, which

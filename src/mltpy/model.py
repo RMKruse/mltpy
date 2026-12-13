@@ -28,12 +28,17 @@ from numpy.typing import NDArray
 from scipy.interpolate import CubicSpline
 from scipy.linalg import lapack, qr, solve_triangular
 from scipy.optimize import brentq
-from scipy.special import comb, log_ndtr
+from scipy.special import log_ndtr
 from scipy.stats import chi2, norm
 
 from mltpy._kink import positive_exact_rows
 from mltpy._rows import _feasible_ranges, _range_rows, _RangeRows
-from mltpy.basis import BernsteinBasis, InteractionBasis, _bernstein_design_holder
+from mltpy.basis import (
+    BernsteinBasis,
+    InteractionBasis,
+    LogBernsteinBasis,
+    _bernstein_design_holder,
+)
 from mltpy.constraints import ConstantRowError
 from mltpy.likelihood import (
     _EXPON_SUPPORT_TOL,
@@ -614,6 +619,183 @@ def _invert_shift_groups(
         else:
             out[i] = float(np.interp(p, current[0], current[1]))
     return out, saturated
+
+
+def _qmlt_grid_baseline(
+    basis: BernsteinBasis | LogBernsteinBasis | InteractionBasis,
+    theta_b: NDArray[np.float64],
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """R's ``qmlt`` grid for a right-censored shift fit, and ``h_0`` on it.
+
+    Parameters
+    ----------
+    basis:
+        The fit's response basis, a ``BernsteinBasis`` or a
+        ``LogBernsteinBasis`` with support ``[a, b]``, ``b > 0``.
+    theta_b:
+        Baseline coefficients of length ``order + 1``.
+
+    Returns
+    -------
+    q_grid:
+        R's ``mkgrid`` for a survival response: ``_QMLT_GRID_POINTS`` equally
+        spaced points from its lower bound 0 to ``b``.
+    h0_grid:
+        ``h_0`` at ``q_grid``: ``−inf`` at ``y = 0`` (R's ``h(0) = −Inf``),
+        the basis's value evaluation ``a(y)ᵀ θ_b`` on ``[a, b]``, and on
+        ``(0, a)`` R's linear extrapolation from ``a`` in the basis's own
+        coordinate, from the value and slope ``evaluate_with_derivative``
+        returns at ``a``.
+
+    Raises
+    ------
+    TypeError
+        If ``basis`` is neither a ``BernsteinBasis`` nor a
+        ``LogBernsteinBasis``: the extrapolation is defined only for those.
+
+    Notes
+    -----
+    With ``h_0'`` the derivative ``d h_0/d y`` (issue #301; basefun's
+    extrapolation, measured against tram 1.8.4 / mlt 1.8.4)::
+
+        BernsteinBasis:     h_0(y) = h_0(a) + h_0'(a)·(y − a)
+        LogBernsteinBasis:  h_0(y) = h_0(a) + a·h_0'(a)·(log y − log a)
+
+    ``a·h_0'(a)`` is the slope in ``log y``.  A support with ``a ≤ 0``
+    has no point in ``(0, a)``; the grid then covers only ``[0, b]``.
+    """
+    if isinstance(basis, LogBernsteinBasis):
+        log_scale = True
+    elif isinstance(basis, BernsteinBasis):
+        log_scale = False
+    else:
+        raise TypeError(
+            "Right-censored quantile inversion needs a BernsteinBasis or "
+            "LogBernsteinBasis response basis (its extrapolation below the "
+            f"support is defined only for those); got basis of type "
+            f"{type(basis).__name__}."
+        )
+    a, b = basis.support
+    q_grid = np.linspace(0.0, b, _QMLT_GRID_POINTS, dtype=np.float64)
+    h0_grid = np.empty(_QMLT_GRID_POINTS, dtype=np.float64)
+    h0_grid[0] = -np.inf
+    positive = q_grid[1:]
+    inside = positive >= a
+    h_pos = np.empty(positive.size, dtype=np.float64)
+    if np.any(inside):
+        h_pos[inside] = basis._evaluate_uncached(positive[inside]) @ theta_b
+    below = ~inside
+    if np.any(below):
+        B_a, dB_a = basis.evaluate_with_derivative(np.array([a], dtype=np.float64))
+        h_a = float(B_a[0] @ theta_b)
+        dh_a = float(dB_a[0] @ theta_b)
+        y_below = positive[below]
+        h_pos[below] = (
+            h_a + a * dh_a * (np.log(y_below) - math.log(a))
+            if log_scale
+            else h_a + dh_a * (y_below - a)
+        )
+    h0_grid[1:] = h_pos
+    return q_grid, h0_grid
+
+
+def _qmlt_grid_cdf(h_grid: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
+    """``F(h)`` on the ``qmlt`` grid, with ``F = 0`` at its first point ``y = 0``.
+
+    ``h_grid[0]`` is ``h`` at the survival lower bound, ``−inf`` (R's
+    ``h(0) = −Inf``); it is not evaluated, as ``dist.cdf(−inf)`` is not 0
+    under every base (the exponential gives ``−inf``).
+    """
+    cdf = np.empty_like(h_grid)
+    cdf[0] = 0.0
+    cdf[1:] = dist.cdf(h_grid[1:])
+    return cdf
+
+
+def _qmlt_inverse_curve(
+    q_grid: NDArray[np.float64], cdf_grid: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+    """Increasing ``(F, y)`` pairs to interpolate ``F⁻¹``, as R's ``.invf``.
+
+    Drops non-finite grid values and all but the innermost of each flat
+    run at the ends (within ``√eps`` of the extreme CDF values), fits a
+    not-a-knot cubic spline through the rest, evaluates it on ``3×`` as
+    many equally spaced points, and keeps its finite, strictly increasing
+    values.  ``None`` when fewer than two grid points or no spline value
+    remain.
+    """
+    finite = np.isfinite(cdf_grid)
+    if not np.any(finite):
+        return None
+
+    eps = float(np.sqrt(np.finfo(float).eps))
+    cmin = float(np.min(cdf_grid[finite]))
+    cmax = float(np.max(cdf_grid[finite]))
+    remove = ~finite
+    flat_low = np.where(cdf_grid < cmin + eps)[0]
+    flat_high = np.where(cdf_grid > cmax - eps)[0]
+    if flat_low.size > 1:
+        remove[flat_low[:-1]] = True
+    if flat_high.size > 1:
+        remove[flat_high[1:]] = True
+
+    keep = ~remove
+    qk = q_grid[keep]
+    ck = cdf_grid[keep]
+    if qk.size < 2:
+        return None
+
+    n_spline = max(3 * qk.size, 3)
+    q_s = np.linspace(float(qk[0]), float(qk[-1]), n_spline, dtype=np.float64)
+    c_s = cast(
+        NDArray[np.float64],
+        CubicSpline(qk, ck, bc_type="not-a-knot", extrapolate=False)(q_s),
+    )
+
+    finite_s = np.isfinite(c_s)
+    if not np.any(finite_s):
+        return None
+    q_s = q_s[finite_s]
+    c_s = c_s[finite_s]
+
+    order = np.argsort(c_s)
+    c_s = c_s[order]
+    q_s = q_s[order]
+    uniq = np.concatenate(([True], np.diff(c_s) > 0.0))
+    c_s = c_s[uniq]
+    q_s = q_s[uniq]
+    if c_s.size == 0:
+        return None
+    return c_s, q_s
+
+
+def _invert_right_censored(
+    probs: NDArray[np.float64],
+    shift: NDArray[np.float64],
+    basis: BernsteinBasis | LogBernsteinBasis | InteractionBasis,
+    theta_b: NDArray[np.float64],
+    dist: DistOps,
+) -> tuple[NDArray[np.float64], bool]:
+    """Quantiles of a right-censored shift fit by R's ``qmlt`` inversion.
+
+    The one inversion for every right-censored shift fit without scaling
+    (``Survreg`` included, issue #301): ``F(h_0(y) + s)`` on
+    :func:`_qmlt_grid_baseline`'s grid, inverted per distinct shift ``s``
+    through :func:`_qmlt_inverse_curve`.
+
+    Returns
+    -------
+    The quantiles, in the order of ``probs``, and whether any was saturated
+    at a grid end (``0`` or ``b``).
+    """
+    q_grid, h0_grid = _qmlt_grid_baseline(basis, theta_b)
+
+    def curve(s: float) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+        return _qmlt_inverse_curve(q_grid, _qmlt_grid_cdf(h0_grid + s, dist))
+
+    return _invert_shift_groups(
+        probs, shift, curve, float(q_grid[0]), float(q_grid[-1])
+    )
 
 
 def _bisect_quantile(
@@ -1766,9 +1948,13 @@ class ConditionalTransformationModel:
     ) -> NDArray[np.float64]:
         """Numerically invert the fitted distribution for quantile prediction.
 
-        For right-censored models, follow R ``mlt::qmlt`` semantics:
-        evaluate a CDF curve on a fixed grid and invert that curve via
-        spline/interpolation.
+        For right-censored models, follow R ``mlt::qmlt`` semantics
+        (:func:`_invert_right_censored`, every class including ``Survreg``):
+        evaluate the CDF on R's 50-point grid from 0 to ``b`` (``F = 0`` at
+        ``y = 0``; ``h_0`` through the response basis, extrapolated linearly
+        in its own coordinate below ``a``) and invert that curve via
+        spline/interpolation.  Saturated points warn once, at the caller of
+        ``predict()``.
 
         For other censoring types, solve
         ``h_baseline(q_i) = F⁻¹(p_i) − xbeta[i] − offset[i]`` directly via
@@ -1794,7 +1980,6 @@ class ConditionalTransformationModel:
         NDArray of same length as ``probs``.
         """
         a, b = self.basis.support
-        k = self.basis.order
         theta_b = np.asarray(theta_b, dtype=float)
         probs_arr = np.asarray(probs, dtype=np.float64)
 
@@ -1811,90 +1996,21 @@ class ConditionalTransformationModel:
         if offset is not None:
             shift = shift + np.asarray(offset, dtype=np.float64)
 
-        # R-compatible quantile inversion path for right-censored models:
-        # qmlt() evaluates CDF on a K-point grid and .invf() inverts with
-        # spline+approx. This avoids support-bracket clipping artifacts in
-        # Coxph quantiles with covariate shifts.
+        # R's qmlt() for right-censored fits (#301): F(h_0(y) + shift) on
+        # R's grid from 0 to b, inverted by spline and interpolation.  This
+        # avoids support-bracket clipping artifacts in Coxph quantiles with
+        # covariate shifts.
         if self.censoring is CensoringType.RIGHT:
-            q_grid = np.linspace(0.0, b, _QMLT_GRID_POINTS, dtype=np.float64)
-
-            i_arr = np.arange(k + 1, dtype=float)
-            j_arr = k - i_arr
-            binom_theta = comb(k, i_arr, exact=False) * theta_b
-            inv_width = 1.0 / (b - a)
-            t_grid = (q_grid - a) * inv_width
-            T_grid = (t_grid[:, None] ** i_arr) * ((1.0 - t_grid)[:, None] ** j_arr)
-            h_base_grid = cast(NDArray[np.float64], T_grid @ binom_theta)
-
-            eps = float(np.sqrt(np.finfo(float).eps))
-
-            def curve(
-                s: float,
-            ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
-                cdf_grid = dist.cdf(h_base_grid + s)
-                # For survival-time responses, R's grid starts at 0 and the
-                # CDF at time zero is treated as zero.
-                cdf_grid[0] = 0.0
-
-                finite = np.isfinite(cdf_grid)
-                if not np.any(finite):
-                    return None
-
-                cmin = float(np.min(cdf_grid[finite]))
-                cmax = float(np.max(cdf_grid[finite]))
-                remove = ~finite
-                flat_low = np.where(cdf_grid < cmin + eps)[0]
-                flat_high = np.where(cdf_grid > cmax - eps)[0]
-                if flat_low.size > 1:
-                    remove[flat_low[:-1]] = True
-                if flat_high.size > 1:
-                    remove[flat_high[1:]] = True
-
-                keep = ~remove
-                qk = q_grid[keep]
-                ck = cdf_grid[keep]
-                if qk.size < 2:
-                    return None
-
-                n_spline = max(3 * qk.size, 3)
-                q_s = np.linspace(
-                    float(qk[0]),
-                    float(qk[-1]),
-                    n_spline,
-                    dtype=np.float64,
-                )
-                c_s = cast(
-                    NDArray[np.float64],
-                    CubicSpline(qk, ck, bc_type="not-a-knot", extrapolate=False)(q_s),
-                )
-
-                finite_s = np.isfinite(c_s)
-                if not np.any(finite_s):
-                    return None
-                q_s = q_s[finite_s]
-                c_s = c_s[finite_s]
-
-                order = np.argsort(c_s)
-                c_s = c_s[order]
-                q_s = q_s[order]
-                uniq = np.concatenate(([True], np.diff(c_s) > 0.0))
-                c_s = c_s[uniq]
-                q_s = q_s[uniq]
-                if c_s.size == 0:
-                    return None
-
-                return c_s, q_s
-
-            out, saturated = _invert_shift_groups(
-                probs_arr, shift, curve, float(q_grid[0]), float(q_grid[-1])
+            out, saturated = _invert_right_censored(
+                probs_arr, shift, self.basis, theta_b, dist
             )
-
             if saturated:
+                # stacklevel 3: this method -> predict() -> predict's caller.
                 warnings.warn(
                     "predict(what='quantile'): probability target lies outside "
                     "the finite R-style inversion grid at one or more points; "
                     "returning boundary-saturated quantiles.",
-                    stacklevel=2,
+                    stacklevel=3,
                 )
             return out
 

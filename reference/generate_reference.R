@@ -4300,3 +4300,108 @@ for (link_polr in c("logistic", "probit", "cloglog")) {
   cat(sprintf("Polr %-9s newdata ref: n=%d, ll=%.6f, weighted ll=%.6f\n",
               link_polr, n_nd_polr, ll_nd_polr[1], ll_nd_polr[2]))
 }
+
+# ---------------------------------------------------------------------------
+# Right-censored quantile grid (qmlt) — issue #301
+#
+# qmlt() evaluates the CDF on mkgrid(), which for a survival response runs
+# from the response's lower bound 0 (not the support's lower end a) to b in
+# 50 points.  There h(0) = −Inf; on (0, a) basefun extrapolates h linearly
+# in the basis's own coordinate (y for Coxph's Bernstein basis, log y for
+# Survreg's log-time basis).  Both fits take a Surv column as response:
+# qmlt() mangles a response named "Surv(y, event)" (found in #302).  Two fits:
+#
+#   coxph   — Coxph(time ~ x, order = 6), support a = 0.9·min(y), with 8 of
+#             the 50 grid points in (0, a); some quantiles fall below a;
+#   survreg — Survreg(time ~ x, order = 1, dist = "weibull"), with 2 grid
+#             points in (0, a); its baseline is c₀ + c₁·log y and h − x·β_R.
+#
+# Writes, for <m> in {coxph, survreg}:
+#   predict_grid_<m>_{y,event,x}.txt — data
+#   predict_grid_<m>_support.txt     — "a b"
+#   predict_grid_<m>_theta.txt       — coef(as.mlt(fit))
+#   predict_grid_<m>_newdata_x.txt   — x of the newdata rows
+#   predict_grid_<m>_q.txt           — mkgrid(fit, n = 50), 0 first
+#   predict_grid_<m>_trafo.txt       — predict(type = "trafo") at the grid,
+#                                      one row per newdata row, row-major
+#   predict_grid_<m>_prob.txt        — probability grid
+#   predict_grid_<m>_quantile.txt    — predict(type = "quantile"), one row
+#                                      per newdata row, row-major
+# The RNG state is restored afterwards so later blocks are unaffected.
+# ---------------------------------------------------------------------------
+
+.seed_qgrid <- .Random.seed
+
+.write_quantile_grid <- function(tag, fit, y, event, x, a, b, nd_x, prob,
+                                 n_below) {
+  .path <- function(what) {
+    file.path(out_dir, sprintf("predict_grid_%s_%s.txt", tag, what))
+  }
+  .rows <- function(m) sprintf("%.17g", as.vector(t(m)))
+  q <- mkgrid(as.mlt(fit), n = 50)[[1]]
+  stopifnot(length(q) == 50L, q[1] == 0, abs(q[50] - b) < 1e-12 * b,
+            sum(q > 0 & q < a) == n_below)
+  nd <- data.frame(x = nd_x)
+  trafo <- predict(as.mlt(fit), newdata = nd, q = q, type = "trafo")
+  stopifnot(dim(trafo) == c(50L, length(nd_x)), all(trafo[1, ] == -Inf),
+            all(is.finite(trafo[-1, ])))
+  quant <- predict(as.mlt(fit), newdata = nd, prob = prob, type = "quantile")
+  stopifnot(is.matrix(quant), is.numeric(quant),
+            dim(quant) == c(length(prob), length(nd_x)),
+            all(quant > 0 & quant < b))
+  writeLines(sprintf("%.17g", y), con = .path("y"))
+  writeLines(as.character(event), con = .path("event"))
+  writeLines(sprintf("%.17g", x), con = .path("x"))
+  writeLines(paste(sprintf("%.17g", a), sprintf("%.17g", b)),
+             con = .path("support"))
+  writeLines(sprintf("%.17g", coef(as.mlt(fit))), con = .path("theta"))
+  writeLines(sprintf("%.17g", nd_x), con = .path("newdata_x"))
+  writeLines(sprintf("%.17g", q), con = .path("q"))
+  writeLines(.rows(t(trafo)), con = .path("trafo"))
+  writeLines(sprintf("%.17g", prob), con = .path("prob"))
+  writeLines(.rows(t(quant)), con = .path("quantile"))
+  cat(sprintf(paste0("quantile grid ref %s: n=%d, events=%d, %d grid ",
+                     "points in (0, a), %d quantiles below a\n"),
+              tag, length(y), sum(event), n_below, sum(quant < a)))
+}
+
+# ---- coxph ----------------------------------------------------------------
+set.seed(301)
+n_qg_cx <- 150
+x_qg_cx <- rnorm(n_qg_cx)
+t_qg_cx <- exp(2 + 0.3 * x_qg_cx + 0.12 * log(rexp(n_qg_cx)))
+c_qg_cx <- runif(n_qg_cx, 6, 14)
+y_qg_cx <- pmin(t_qg_cx, c_qg_cx)
+event_qg_cx <- as.integer(t_qg_cx <= c_qg_cx)
+a_qg_cx <- min(y_qg_cx) * 0.9
+b_qg_cx <- max(y_qg_cx) * 1.1
+df_qg_cx <- data.frame(x = x_qg_cx)
+df_qg_cx$time <- Surv(y_qg_cx, event_qg_cx)
+fit_qg_cx <- tram::Coxph(time ~ x, data = df_qg_cx,
+                         support = c(a_qg_cx, b_qg_cx), order = 6)
+.write_quantile_grid("coxph", fit_qg_cx, y_qg_cx, event_qg_cx, x_qg_cx,
+                     a_qg_cx, b_qg_cx, nd_x = c(-2, -1, 0, 1),
+                     prob = c(0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9),
+                     n_below = 8L)
+
+# ---- survreg (weibull) ------------------------------------------------------
+set.seed(3012)
+n_qg_sv <- 200
+x_qg_sv <- rnorm(n_qg_sv)
+t_qg_sv <- exp(2 + 0.3 * x_qg_sv + 0.25 * log(rexp(n_qg_sv)))
+c_qg_sv <- runif(n_qg_sv, 5, 20)
+y_qg_sv <- pmin(t_qg_sv, c_qg_sv)
+event_qg_sv <- as.integer(t_qg_sv <= c_qg_sv)
+a_qg_sv <- min(y_qg_sv) * 0.9
+b_qg_sv <- max(y_qg_sv) * 1.1
+df_qg_sv <- data.frame(x = x_qg_sv)
+df_qg_sv$time <- Surv(y_qg_sv, event_qg_sv)
+fit_qg_sv <- tram::Survreg(time ~ x, data = df_qg_sv,
+                           support = c(a_qg_sv, b_qg_sv), order = 1,
+                           dist = "weibull")
+.write_quantile_grid("survreg", fit_qg_sv, y_qg_sv, event_qg_sv, x_qg_sv,
+                     a_qg_sv, b_qg_sv, nd_x = c(-2, -1, 0, 1),
+                     prob = c(0.001, 0.01, 0.1, 0.25, 0.5, 0.75, 0.9),
+                     n_below = 2L)
+
+.Random.seed <- .seed_qgrid
