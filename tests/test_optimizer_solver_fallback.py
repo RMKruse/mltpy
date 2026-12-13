@@ -118,6 +118,24 @@ def test_fallback_reuses_the_fit_problem(witness, monkeypatch):
     assert run.config.solver_fallback is False
 
 
+def test_fallback_result_carries_the_fit_pins():
+    """#299: the fallback's result carries the fit's fixed coefficients.
+
+    With β pinned at 0 the scaled witness still stalls under auglag and
+    falls back to trust-constr.
+    """
+    design = walled_design(*WITNESSES["scaled"])
+    beta = design["basis"].order + 1
+    alone = fit(design, fixed_params={beta: 0.0}, solver_fallback=False)
+    r = fit(design, fixed_params={beta: 0.0})
+    assert not alone.converged
+    assert r.converged
+    assert r.solver == "trust-constr"
+    assert r.fallback_search is not None
+    assert dict(alone.fixed_coefficients) == {beta: 0.0}
+    assert dict(r.fixed_coefficients) == {beta: 0.0}
+
+
 def test_fallback_is_off_for_an_explicit_other_solver(witness):
     for solver in ("slsqp", "trust-constr"):
         r = fit(witness, solver=solver)

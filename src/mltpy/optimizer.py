@@ -15,6 +15,7 @@ responses are exact (ADR 0013) and the linear start otherwise.
 from __future__ import annotations
 
 import warnings
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, cast
 
@@ -614,6 +615,33 @@ def _project_shift_start(
     return t
 
 
+class _FixedCoefficients(Mapping[int, float]):
+    """A read-only ``{index: value}`` mapping of one fit's fixed coefficients.
+
+    A plain copy of :attr:`~mltpy._rows.FitRows.pins`, ordered by index, so
+    it keeps nothing of the fit's rows or problem alive; unlike
+    :class:`types.MappingProxyType` it survives ``copy.deepcopy`` and
+    ``pickle``.
+    """
+
+    __slots__ = ("_pins",)
+
+    def __init__(self, pins: Mapping[int, float] | None = None) -> None:
+        self._pins = {int(i): float(v) for i, v in sorted((pins or {}).items())}
+
+    def __getitem__(self, index: int) -> float:
+        return self._pins[index]
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self._pins)
+
+    def __len__(self) -> int:
+        return len(self._pins)
+
+    def __repr__(self) -> str:
+        return repr(self._pins)
+
+
 @dataclass
 class OptimizationResult:
     """Result of a :func:`optimize` call.
@@ -732,6 +760,18 @@ class OptimizationResult:
         :class:`SearchDiagnostics` of the trust-constr fallback's starts
         (ADR 0016) when it ran, whichever solver's point was returned;
         ``None`` when it did not run.
+    fixed_coefficients:
+        The fit's *fixed coefficients* (``GLOSSARY.md``, ADR 0010), as a
+        read-only ``{index: value}`` mapping into ``theta`` in ascending
+        index order: the ``fixed_params``, ``lower`` and ``upper`` pins, the
+        coefficients monotonicity squeezes between two equal pins (Decision
+        9) and, on a fit with exponential support rows, those the pins and
+        support rows force onto one value (Decisions 10 and 12). They are
+        not estimated: :class:`~mltpy.model.ConditionalTransformationModel`
+        reads them for its degrees of freedom, covariance and intervals.
+        Set on every path, including the all-fixed one that runs no solver;
+        empty when nothing is pinned and on an
+        :class:`~mltpy.basis.InteractionBasis` fit.
     """
 
     theta: NDArray[np.float64]
@@ -754,6 +794,7 @@ class OptimizationResult:
     search: SearchDiagnostics | None = field(default=None, repr=False)
     solver: Literal["auglag", "slsqp", "trust-constr"] | None = None
     fallback_search: SearchDiagnostics | None = field(default=None, repr=False)
+    fixed_coefficients: Mapping[int, float] = field(default_factory=_FixedCoefficients)
 
 
 def _verify_point(
@@ -3032,6 +3073,9 @@ def _optimize_held(
     else:
         result = _optimize_shift(problem, config)
     result.random_seed = random_seed
+    # #299: the model reads the pins from here; a plain copy, so nothing
+    # holds the problem's rows once this returns.
+    result.fixed_coefficients = _FixedCoefficients(problem.rows.pins)
     return result
 
 

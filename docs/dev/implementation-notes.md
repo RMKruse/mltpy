@@ -630,9 +630,11 @@ squares and cannot go negative. Selection is unchanged in `"active"` and
 **Fixed coefficients (ADR 0010, #231).** A coefficient set through
 `OptimizerConfig.lower` (θ[0]), `upper` (θ[order]) or `fixed_params` is fixed:
 not estimated. So is one that those pins squeeze or force onto a single value
-(Decisions 9, 10 and 12, below). `fit()` snapshots the indices `optimize()` pins
-(`_rows._parameter_pins`, as `_rows.FitRows` derives them) into `_fixed_idx_`; it is
-empty for an `InteractionBasis`, whose path pins nothing. With `P` selecting
+(Decisions 9, 10 and 12, below). `optimize()` returns the pins of the fit's
+`_rows.FitRows` as `OptimizationResult.fixed_coefficients`, a read-only copy, on
+every path (#299); `fit()` takes their sorted indices into `_fixed_idx_` and
+derives no pins of its own. It is empty for an `InteractionBasis`, whose path
+pins nothing. With `P` selecting
 the free coordinates, `vcov()` returns `V = P (Pᵀ H P)⁻¹ Pᵀ` in every
 `regularize` mode. This is the top-left block of the bordered KKT inverse with
 the pins `e_jᵀθ = c_j` as equality rows: substituting `x_F = 0` leaves the same
@@ -667,7 +669,7 @@ through `replace`. Before, it replaced `fixed_params`, so it profiled a larger
 model and raised "better solution found". The interval is the likelihood-ratio
 set inside the parameter space. Monotonicity makes the nearest fixed basis
 coefficients bound a free basis coefficient, `c_l ≤ θ_j ≤ c_r`
-(`_profile_bounds`, from `_parameter_pins`), and every `v` in that range is
+(`_profile_bounds`, from the base fit's `result_.fixed_coefficients`), and every `v` in that range is
 feasible for the monotonicity rows. `_profile_root` moves a bracket endpoint
 past `c` onto `c`. If `f(c) ≤ 0`, the endpoint is `c`; otherwise brentq runs on
 `[θ̂_j, c]`. When `θ̂_j` lies on `c`, or past it by rounding, the endpoint is
@@ -700,7 +702,9 @@ slack. Two callers use it. `_parameter_pins` runs it on fits with at least one
 pin, and pins every coefficient whose range is at most `1e-8·max(1, |c|)` wide
 (`_forced_coefficients`), so the pin set depends on the data there.
 `_profile_bounds` runs it for each profiled coefficient, with or without a pin,
-and the ends are the bracket ends under the rule above.
+on rows it rebuilds from the training data and the base fit's pins
+(`result_.fixed_coefficients`, #299), and the ends are the bracket ends under
+the rule above.
 
 The R reference (`fixed_coef_*`, lower, upper and interior pins on the #231
 witness) is compared at R's θ̂: R's auglag stops the tied coefficients about

@@ -2250,3 +2250,140 @@ def test_single_observation_passes_the_empty_check(solver):
         config=OptimizerConfig(solver=solver, random_state=0),
     )
     assert np.isfinite(result.log_likelihood)
+
+
+# ---------------------------------------------------------------------------
+# OptimizationResult.fixed_coefficients (#299)
+# ---------------------------------------------------------------------------
+# Every result carries its fit's fixed coefficients (ADR 0010): the user's
+# pins, the squeezed and the forced coefficients, exactly FitRows.pins.
+
+
+def _pinned_normal_fit(solver: str) -> OptimizationResult:
+    """θ0 = −3 by ``lower``; θ2 = θ4 = 0.5 squeeze θ3 (Decision 9)."""
+    y = np.random.default_rng(299).normal(size=80)
+    return optimize(
+        BernsteinBasis(order=5, support=(-4.0, 4.0)),
+        y,
+        config=OptimizerConfig(
+            solver=solver, lower=-3.0, fixed_params={2: 0.5, 4: 0.5}, random_state=0
+        ),
+    )
+
+
+def _forced_exponential_fit(solver: str) -> OptimizationResult:
+    """θ1 pinned on the support floor 0 forces θ0 = 0 (Decision 10)."""
+    y = np.random.default_rng(299).exponential(size=60)
+    return optimize(
+        BernsteinBasis(order=3, support=(0.0, float(y.max()) + 0.1)),
+        y,
+        config=OptimizerConfig(solver=solver, fixed_params={1: 0.0}, random_state=0),
+        base_distribution="exponential",
+    )
+
+
+def _assert_pins(result: OptimizationResult, expected: dict[int, float]) -> None:
+    pins = result.fixed_coefficients
+    assert dict(pins) == expected
+    assert list(pins) == sorted(expected)
+    assert all(type(k) is int and type(v) is float for k, v in pins.items())
+
+
+class TestFixedCoefficients:
+    @pytest.mark.parametrize("solver", _SOLVERS)
+    def test_user_and_squeezed_pins(self, solver):
+        result = _pinned_normal_fit(solver)
+        assert result.solver == solver
+        _assert_pins(result, {0: -3.0, 2: 0.5, 3: 0.5, 4: 0.5})
+
+    @pytest.mark.parametrize("solver", _SOLVERS)
+    def test_forced_pins(self, solver):
+        result = _forced_exponential_fit(solver)
+        assert result.solver == solver
+        _assert_pins(result, {0: 0.0, 1: 0.0})
+
+    @pytest.mark.parametrize("solver", _SOLVERS)
+    def test_all_fixed_path_runs_no_solver(self, solver):
+        """Decision 8: every coefficient pinned, no solver run."""
+        pins = {0: -1.0, 1: 0.0, 2: 1.0}
+        result = optimize(
+            BernsteinBasis(order=2, support=(-2.0, 2.0)),
+            np.linspace(-1.0, 1.0, 20),
+            config=OptimizerConfig(solver=solver, fixed_params=pins),
+        )
+        assert result.solver is None
+        _assert_pins(result, pins)
+
+    @pytest.mark.parametrize("solver", _SOLVERS)
+    def test_unpinned_fit_is_empty(self, solver):
+        result = optimize(
+            BernsteinBasis(order=3, support=(-4.0, 4.0)),
+            np.random.default_rng(1).normal(size=40),
+            config=OptimizerConfig(solver=solver, random_state=0),
+        )
+        _assert_pins(result, {})
+
+    @pytest.mark.parametrize("solver", _SOLVERS)
+    def test_interaction_fit_is_empty(self, solver):
+        rng = np.random.default_rng(1)
+        y = rng.uniform(0.05, 0.95, 40)
+        group = (np.arange(40) % 2).astype(float)[:, None]
+        basis = InteractionBasis(BernsteinBasis(3, (0.0, 1.0)), OneHotBasis(K=2))
+        result = optimize(
+            basis, y, X=group, config=OptimizerConfig(solver=solver, random_state=0)
+        )
+        _assert_pins(result, {})
+
+    def test_equals_the_problem_rows_pins(self, monkeypatch):
+        """The mapping is a copy of FitRows.pins, not the dict itself."""
+        import mltpy.optimizer as opt
+
+        built = []
+        real_build = opt._ShiftProblem.build
+
+        def spy(*args, **kwargs):
+            built.append(real_build(*args, **kwargs))
+            return built[-1]
+
+        monkeypatch.setattr(opt._ShiftProblem, "build", spy)
+        result = _forced_exponential_fit("auglag")
+        (problem,) = built
+        assert dict(result.fixed_coefficients) == problem.rows.pins
+        assert result.fixed_coefficients is not problem.rows.pins
+
+    def test_is_read_only(self):
+        pins = _pinned_normal_fit("auglag").fixed_coefficients
+        with pytest.raises(TypeError):
+            pins[0] = 1.0  # type: ignore[index]
+        with pytest.raises(TypeError):
+            del pins[0]  # type: ignore[attr-defined]
+        with pytest.raises(AttributeError):
+            pins.update({5: 1.0})  # type: ignore[attr-defined]
+
+    def test_holds_plain_values_only(self):
+        """Nothing of the fit's rows or problem is kept alive (#297)."""
+        import gc
+
+        pins = _pinned_normal_fit("auglag").fixed_coefficients
+        (inner,) = (r for r in gc.get_referents(pins) if isinstance(r, dict))
+        assert all(type(r) in (int, float) for r in gc.get_referents(inner))
+
+    def test_survives_copy_and_pickle(self):
+        import copy
+        import pickle
+
+        result = _pinned_normal_fit("auglag")
+        expected = {0: -3.0, 2: 0.5, 3: 0.5, 4: 0.5}
+        assert dict(copy.deepcopy(result).fixed_coefficients) == expected
+        assert dict(pickle.loads(pickle.dumps(result)).fixed_coefficients) == expected
+
+    def test_default_is_empty(self):
+        result = OptimizationResult(
+            theta=np.zeros(2),
+            log_likelihood=0.0,
+            converged=True,
+            n_iter=0,
+            n_restarts=0,
+            solver_message="",
+        )
+        assert dict(result.fixed_coefficients) == {}

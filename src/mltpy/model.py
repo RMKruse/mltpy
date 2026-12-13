@@ -32,7 +32,7 @@ from scipy.special import comb, log_ndtr
 from scipy.stats import chi2, norm
 
 from mltpy._kink import positive_exact_rows
-from mltpy._rows import _feasible_ranges, _parameter_pins, _range_rows, _RangeRows
+from mltpy._rows import _feasible_ranges, _range_rows, _RangeRows
 from mltpy.basis import BernsteinBasis, InteractionBasis, _bernstein_design_holder
 from mltpy.constraints import ConstantRowError
 from mltpy.likelihood import (
@@ -828,18 +828,23 @@ class ConditionalTransformationModel:
         """Number of free parameters in the fitted model: ``len(theta_)``
         (Bernstein, shift and scaling coefficients) minus the fixed
         coefficients set through ``OptimizerConfig.lower``, ``upper`` or
-        ``fixed_params`` (ADR 0010), as R's ``logLik`` df, and those squeezed
-        between two equal ones (Decision 9, where R counts them).  The
+        ``fixed_params`` (ADR 0010), as R's ``logLik`` df, those squeezed
+        between two equal ones (Decision 9, where R counts them) and those
+        forced by the pins and exponential support rows (Decisions 10 and
+        12): every entry of the result's ``fixed_coefficients``.  The
         monotonicity constraint ``D @ theta_b >= 0`` is an inequality and
         does not reduce the parameter count.  ``None`` before :meth:`fit`."""
 
         self._fixed_idx_: NDArray[np.intp] | None = None
         """Sorted indices into :attr:`theta_` of the fixed coefficients: the
+        keys of the fit result's
+        :attr:`~mltpy.optimizer.OptimizationResult.fixed_coefficients`, the
         ones ``optimize()`` pinned through ``lower`` (0), ``upper``
-        (``order``) and the ``fixed_params`` keys, and the free basis
-        coefficients squeezed between two of them of equal value, snapshot
-        at :meth:`fit` (ADR 0010, Decision 9).  Empty when nothing is
-        pinned, and always empty for an
+        (``order``) and the ``fixed_params`` keys, the free basis
+        coefficients squeezed between two of them of equal value (ADR 0010,
+        Decision 9) and those the pins and exponential support rows force
+        (Decisions 10 and 12), snapshot at :meth:`fit`.  Empty when nothing
+        is pinned, and always empty for an
         :class:`~mltpy.basis.InteractionBasis`, whose path pins nothing.
         ``None`` before :meth:`fit`."""
 
@@ -1276,28 +1281,8 @@ class ConditionalTransformationModel:
                 int(y_clean.n) if isinstance(y_clean, CensoredData) else len(y_clean)
             )
             # ADR 0010: the coefficients optimize() pinned are fixed, not
-            # estimated; snapshot them, since optimizer_config stays mutable.
-            if self.optimizer_config is None or isinstance(
-                self.basis, InteractionBasis
-            ):
-                fixed: list[int] = []
-            else:
-                # Decisions 10 and 12: on a fit with exponential support rows
-                # the pins can force further coefficients, as optimize() derived
-                # them.
-                rows = self._support_range_rows(
-                    X_clean, offset_clean, int(result.theta.size)
-                )
-                config = self.optimizer_config
-                fixed = sorted(
-                    _parameter_pins(
-                        self.basis.order + 1,
-                        rows,
-                        fixed_params=config.fixed_params,
-                        lower=config.lower,
-                        upper=config.upper,
-                    )
-                )
+            # estimated; the fit's result carries them (#299).
+            fixed = sorted(result.fixed_coefficients)
             self._fixed_idx_ = np.array(fixed, dtype=np.intp)
             self.n_free_params_ = int(result.theta.size) - len(fixed)
 
@@ -3484,39 +3469,27 @@ class ConditionalTransformationModel:
             return self.optimizer_config
         return OptimizerConfig()
 
-    def _support_range_rows(
-        self,
-        X: NDArray[np.float64] | None,
-        offset: NDArray[np.float64] | None,
-        total_params: int,
-    ) -> _RangeRows | None:
+    def _profile_rows(self) -> _RangeRows | None:
         """The fit's feasible-range rows when it has exponential support rows.
 
-        Monotonicity and the exponential support rows on the training
+        Monotonicity and the exponential support rows on the cached training
         ``X`` / ``offset``, as :func:`~mltpy.optimizer.optimize` builds them
         (:func:`~mltpy._rows._range_rows`): linear rows ``(A, b)``, or
         the scaled rows whose relaxation bounds the ranges (ADR 0010,
-        Decision 12); ``None`` for an :class:`~mltpy.basis.InteractionBasis`
-        or a base other than exponential.
+        Decision 12); ``None`` before :meth:`fit`, for an
+        :class:`~mltpy.basis.InteractionBasis` or a base other than
+        exponential.
         """
-        if isinstance(self.basis, InteractionBasis):
+        if self.theta_ is None or isinstance(self.basis, InteractionBasis):
             return None
         return _range_rows(
             self.basis.order + 1,
-            total_params,
+            int(self.theta_.size),
             nonneg_lower=self.base_distribution == "exponential",
-            X=X,
-            offset=offset,
+            X=self._X_train_,
+            offset=self._offset_train_,
             q_s=self.scaling.shape[1] if self.scaling is not None else 0,
             X_scale=self.scaling,
-        )
-
-    def _profile_rows(self) -> _RangeRows | None:
-        """:meth:`_support_range_rows` on the cached training data."""
-        if self.theta_ is None:
-            return None
-        return self._support_range_rows(
-            self._X_train_, self._offset_train_, int(self.theta_.size)
         )
 
     def _profile_bounds(self, j: int) -> tuple[float | None, float | None]:
@@ -3552,22 +3525,26 @@ class ConditionalTransformationModel:
         -------
         tuple[float | None, float | None]
             ``(lower, upper)``, each ``None`` where that side is unbounded.
-            The pins are those of :func:`~mltpy._rows._parameter_pins`,
-            the pins the refits carry.
+            The pins are the base fit's fixed coefficients,
+            :attr:`~mltpy.optimizer.OptimizationResult.fixed_coefficients`
+            of :attr:`result_`, which the refits carry.
+
+        Raises
+        ------
+        RuntimeError
+            If the model has not been fitted.
         """
+        if self.result_ is None:
+            raise RuntimeError(
+                "_profile_bounds needs a fitted model (expected result_ from "
+                "fit(), got None)."
+            )
         if isinstance(self.basis, InteractionBasis):
             return None, None
         n_params = self.basis.order + 1
+        pins = dict(self.result_.fixed_coefficients)
         rows = self._profile_rows()
-        config = self._profile_base_config()
         if rows is not None:
-            pins = _parameter_pins(
-                n_params,
-                rows,
-                fixed_params=config.fixed_params,
-                lower=config.lower,
-                upper=config.upper,
-            )
             lo, hi = _feasible_ranges(pins, rows, [int(j)])[int(j)]
             return (
                 float(lo) if np.isfinite(lo) else None,
@@ -3575,12 +3552,6 @@ class ConditionalTransformationModel:
             )
         if j >= n_params:
             return None, None
-        pins = _parameter_pins(
-            n_params,
-            fixed_params=config.fixed_params,
-            lower=config.lower,
-            upper=config.upper,
-        )
         left = [i for i in pins if i < j]
         right = [i for i in pins if j < i < n_params]
         lower = float(pins[max(left)]) if left else None

@@ -283,8 +283,10 @@ __init__.py     sole public surface
   on a fit with exponential support rows and a pin, any coefficient whose
   feasible range is at most `1e-8·max(1, |c|)` wide, Decisions 10 and 12;
   `_rows.FitRows`, built once per `_optimize_held` call, is the single
-  source; the model reads the same `_rows._parameter_pins` over
-  `_range_rows`) are not estimated (ADR 0010). The range comes from
+  source; every result carries a copy of its pins as
+  `OptimizationResult.fixed_coefficients`, which the model reads for
+  `_fixed_idx_`, `n_free_params_` and `_profile_bounds`, never deriving
+  them again, #299) are not estimated (ADR 0010). The range comes from
   HiGHS LPs per coefficient over monotonicity, the support rows and the
   pins; scaled support rows enter through their tangent relaxation in
   (θ0, β, δ = θ0·γ_R), whose ends are valid but may be slack. A forced
