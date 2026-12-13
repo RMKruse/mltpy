@@ -13,7 +13,7 @@ from hypothesis import strategies as st
 from scipy.stats import logistic as _logistic
 from scipy.stats import norm
 
-from mltpy.basis import BernsteinBasis, InteractionBasis
+from mltpy.basis import BernsteinBasis, InteractionBasis, LogBernsteinBasis
 from mltpy.model import (
     MLT,
     AnovaResult,
@@ -664,6 +664,57 @@ class TestPredictQuantileConditional:
         q = model.predict(probs, what="quantile")
         cdf_back = model.predict(q, what="distribution")
         np.testing.assert_allclose(cdf_back, probs, atol=1e-4)
+
+
+class TestPredictQuantileLogBernstein:
+    """Shift-path bisection inverts h_0 through the response basis (#302).
+
+    A ``LogBernsteinBasis`` maps ``y → log y`` before the Bernstein
+    polynomial, so a bisection that evaluates ``h_0`` with ``t`` linear in
+    ``y`` inverts the wrong function.  Exact data reach the unscaled
+    bisection in ``_predict_quantile``.
+    """
+
+    @staticmethod
+    def _fit(
+        with_x: bool,
+    ) -> tuple[ConditionalTransformationModel, tuple[float, float]]:
+        rng = np.random.default_rng(302)
+        n = 200
+        x = rng.normal(size=(n, 1))
+        t = rng.lognormal(1.0 + (0.4 * x[:, 0] if with_x else np.zeros(n)), 0.5)
+        sup = (float(t.min()) * 0.9, float(t.max()) * 1.1)
+        model = ConditionalTransformationModel(
+            basis=LogBernsteinBasis(order=4, support=sup),
+            censoring=CensoringType.NONE,
+        )
+        model.fit(t, X=x if with_x else None)
+        return model, sup
+
+    @pytest.mark.parametrize("with_x", [False, True], ids=["no_x", "x"])
+    def test_round_trip(self, with_x: bool) -> None:
+        """F(Q(p)) = p for p inside the bracket, with and without a shift."""
+        model, sup = self._fit(with_x)
+        probs = np.array([0.1, 0.25, 0.5, 0.75, 0.9])
+        X = np.linspace(-0.5, 0.5, probs.size)[:, None] if with_x else None
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            q = model.predict(probs, X_new=X, what="quantile")
+        assert np.all((q > sup[0]) & (q < sup[1]))
+        p_back = model.predict(q, X_new=X, what="distribution")
+        np.testing.assert_allclose(p_back, probs, rtol=0.0, atol=1e-8)
+
+    def test_empty_probs_returns_empty(self) -> None:
+        model, _ = self._fit(with_x=False)
+        out = model.predict(np.array([]), what="quantile")
+        assert out.shape == (0,)
+
+    def test_saturation_at_support_ends_warns(self) -> None:
+        """p outside the bracket saturates at the support ends, with a warning."""
+        model, sup = self._fit(with_x=False)
+        with pytest.warns(UserWarning, match="saturated"):
+            q = model.predict(np.array([1e-15, 1.0 - 1e-15]), what="quantile")
+        np.testing.assert_allclose(q, sup, rtol=0.0, atol=1e-6)
 
 
 class TestSimulateConditional:

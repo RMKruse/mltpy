@@ -616,6 +616,82 @@ def _invert_shift_groups(
     return out, saturated
 
 
+def _bisect_quantile(
+    h_at: Callable[[NDArray[np.float64]], NDArray[np.float64]],
+    z: NDArray[np.float64],
+    a: float,
+    b: float,
+) -> NDArray[np.float64]:
+    """Vectorised bisection for ``h(q_i) = z_i`` on the support ``[a, b]``.
+
+    Parameters
+    ----------
+    h_at:
+        Row-wise evaluation of the increasing baseline transformation: maps
+        midpoints of shape ``(m,)`` to ``h`` at those points, row ``i`` at
+        ``mid[i]``.  Callers evaluate it through the response basis, so a
+        basis that transforms ``y`` first (``LogBernsteinBasis``) is
+        inverted correctly (#302).
+    z:
+        Targets of shape ``(m,)``, already clipped into the bracket.
+    a, b:
+        Support ends; every midpoint lies in ``[a, b]``.
+
+    Returns
+    -------
+    NDArray of shape ``(m,)``: the final midpoints.
+
+    Notes
+    -----
+    At most 60 iterations; stops once the widest remaining bracket is below
+    ``_BRENTQ_EPS``, the tolerance of the ``h`` bracket ends.  For a width-100
+    support this exits after about 40 iterations, for width 1 after about 33.
+    """
+    m = z.shape[0]
+    lo = np.full(m, a, dtype=float)
+    hi = np.full(m, b, dtype=float)
+    mid = 0.5 * (lo + hi)
+    for _ in range(60):
+        if np.max(hi - lo) < _BRENTQ_EPS:
+            break
+        below = h_at(mid) < z
+        lo = np.where(below, mid, lo)
+        hi = np.where(below, hi, mid)
+        mid = 0.5 * (lo + hi)
+    return cast(NDArray[np.float64], mid)
+
+
+def _shift_baseline_evaluator(
+    basis: BernsteinBasis | InteractionBasis,
+    theta_b: NDArray[np.float64],
+) -> Callable[[NDArray[np.float64]], NDArray[np.float64]]:
+    """``h_0(y) = a(y)ᵀ θ_b`` through the response basis, value-only.
+
+    Uses the basis's uncached value-only evaluation where it has one (one-use
+    bisection midpoints neither need derivatives nor belong in the shared
+    caches), else ``evaluate``, as the interaction path does for its y-basis.
+    ``basis`` is the fit's response basis (annotated ``BernsteinBasis``, but
+    any shift-path basis such as ``LogBernsteinBasis``).
+
+    Raises
+    ------
+    RuntimeError
+        If ``basis`` is an ``InteractionBasis``: the shift path never holds
+        one, so this is an internal invariant violation.
+    """
+    if isinstance(basis, InteractionBasis):
+        raise RuntimeError(
+            "_shift_baseline_evaluator requires a shift-path response basis, "
+            "got an InteractionBasis; this is an internal invariant violation."
+        )
+    evaluate = getattr(basis, "_evaluate_uncached", basis.evaluate)
+
+    def h_at(y: NDArray[np.float64]) -> NDArray[np.float64]:
+        return cast(NDArray[np.float64], evaluate(y) @ theta_b)
+
+    return h_at
+
+
 def _apply_what(
     what: str,
     h: NDArray[np.float64],
@@ -1696,8 +1772,10 @@ class ConditionalTransformationModel:
 
         For other censoring types, solve
         ``h_baseline(q_i) = F⁻¹(p_i) − xbeta[i] − offset[i]`` directly via
-        vectorised bisection, where ``h_baseline(y) = B_k(y) · theta_b`` and
-        ``F⁻¹`` is the base-distribution quantile function.
+        vectorised bisection, where ``h_baseline(y) = a(y)ᵀ theta_b`` is
+        evaluated through the response basis ``a`` (so at ``log y`` for a
+        ``LogBernsteinBasis``) and ``F⁻¹`` is the base-distribution quantile
+        function.
 
         Parameters
         ----------
@@ -1836,33 +1914,9 @@ class ConditionalTransformationModel:
         )
         z = np.clip(z_raw, z_min, z_max)
 
-        # Precomputed Bernstein constants: h(q) = sum_i binom(k,i) t^i (1-t)^(k-i) θ_i
-        # with t = (q - a) / (b - a). Folding binom·θ once avoids recomputation.
-        i_arr = np.arange(k + 1, dtype=float)
-        j_arr = k - i_arr
-        binom_theta = comb(k, i_arr, exact=False) * theta_b
-        inv_width = 1.0 / (b - a)
-
-        def _h_vec(q: NDArray[np.float64]) -> NDArray[np.float64]:
-            t = (q - a) * inv_width
-            T = (t[:, None] ** i_arr) * ((1.0 - t)[:, None] ** j_arr)
-            return cast(NDArray[np.float64], T @ binom_theta)
-
-        # Vectorised bisection. At most 60 iterations; breaks early once the
-        # widest remaining bracket is < _BRENTQ_EPS (same tolerance used for
-        # bracket endpoints).  For a width-100 support this exits after ~40
-        # iters; for width-1 after ~33.
-        lo = np.full(n_probs, a, dtype=float)
-        hi = np.full(n_probs, b, dtype=float)
-        mid = 0.5 * (lo + hi)
-        for _ in range(60):
-            if np.max(hi - lo) < _BRENTQ_EPS:
-                break
-            below = _h_vec(mid) < z
-            lo = np.where(below, mid, lo)
-            hi = np.where(below, hi, mid)
-            mid = 0.5 * (lo + hi)
-        return cast(NDArray[np.float64], mid)
+        # h_0 through the response basis (#302): a LogBernsteinBasis maps
+        # y → log y before the Bernstein polynomial.
+        return _bisect_quantile(_shift_baseline_evaluator(self.basis, theta_b), z, a, b)
 
     def _predict_quantile_scaling(
         self,
@@ -1909,7 +1963,6 @@ class ConditionalTransformationModel:
         NDArray of shape ``(m,)`` with values in ``basis.support``.
         """
         a, b = self.basis.support
-        k = self.basis.order
         probs_arr = np.asarray(probs, dtype=np.float64)
         m = probs_arr.shape[0]
         if m == 0:
@@ -1944,28 +1997,14 @@ class ConditionalTransformationModel:
         )
         z = np.clip(z_raw, z_min, z_max)
 
-        # Reuse the same Bernstein bisection scaffolding as ``_predict_quantile``.
-        i_arr = np.arange(k + 1, dtype=float)
-        j_arr = k - i_arr
-        binom_theta = comb(k, i_arr, exact=False) * theta_b
-        inv_width = 1.0 / (b - a)
-
-        def _h_vec(q: NDArray[np.float64]) -> NDArray[np.float64]:
-            t = (q - a) * inv_width
-            T = (t[:, None] ** i_arr) * ((1.0 - t)[:, None] ** j_arr)
-            return cast(NDArray[np.float64], T @ binom_theta)
-
-        lo = np.full(m, a, dtype=float)
-        hi = np.full(m, b, dtype=float)
-        mid = 0.5 * (lo + hi)
-        for _ in range(60):
-            if np.max(hi - lo) < _BRENTQ_EPS:
-                break
-            below = _h_vec(mid) < z
-            lo = np.where(below, mid, lo)
-            hi = np.where(below, hi, mid)
-            mid = 0.5 * (lo + hi)
-        return cast(NDArray[np.float64], mid)
+        # The same bisection as ``_predict_quantile``, h_0 through the
+        # response basis (#302).
+        return _bisect_quantile(
+            _shift_baseline_evaluator(self.basis, np.asarray(theta_b, dtype=float)),
+            z,
+            a,
+            b,
+        )
 
     def _predict_quantile_interaction(
         self,
@@ -2063,19 +2102,12 @@ class ConditionalTransformationModel:
         evaluate_mid = getattr(
             self.basis.y_basis, "_evaluate_uncached", self.basis.y_basis.evaluate
         )
-        lo = np.full(m, a, dtype=float)
-        hi = np.full(m, b, dtype=float)
-        mid = 0.5 * (lo + hi)
-        for _ in range(60):
-            if np.max(hi - lo) < _BRENTQ_EPS:
-                break
+
+        def h_at(mid: NDArray[np.float64]) -> NDArray[np.float64]:
             A_mid = evaluate_mid(mid)  # (m, p)
-            h_mid = np.einsum("ij,ij->i", A_mid, theta_rows)
-            below = h_mid < z
-            lo = np.where(below, mid, lo)
-            hi = np.where(below, hi, mid)
-            mid = 0.5 * (lo + hi)
-        return cast(NDArray[np.float64], mid)
+            return cast(NDArray[np.float64], np.einsum("ij,ij->i", A_mid, theta_rows))
+
+        return _bisect_quantile(h_at, z, a, b)
 
     def score(
         self,

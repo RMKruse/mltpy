@@ -34,6 +34,7 @@ rtol=1e-6 budget.
 from __future__ import annotations
 
 import pathlib
+import warnings
 
 import numpy as np
 import pytest
@@ -252,3 +253,91 @@ def test_survreg_survival_requires_X_scale(
     x_d_new = np.zeros((3, survreg_scaling_ref["q_d"]))
     with pytest.raises(ValueError, match="X_scale_new must be"):
         fitted_survreg.survival(t_grid, X=x_d_new)
+
+
+# ---------------------------------------------------------------------------
+# Conditional quantiles (#302): the scaled bisection must evaluate h_0 through
+# the LogBernsteinBasis, i.e. at log(t), not linearly in t.
+# ---------------------------------------------------------------------------
+
+
+def test_survreg_quantile_matches_R(
+    fitted_survreg: Survreg, survreg_scaling_ref: dict
+) -> None:
+    """Scaled ``predict(what='quantile')`` matches R ``predict(type='quantile')``.
+
+    The fixture is R's grid-and-spline ``qmlt`` with ``K = 10000``, within
+    about 4e-8 of the closed form for R's coefficients.  mltpy's θ matches R
+    only at ``rtol=1e-5``, and the band is the one ``test_scaling_predict``
+    uses for R's ``qmlt`` against mltpy's bisection.
+    """
+    tag = f"scaling_survreg_{survreg_scaling_ref['distribution']}"
+    x_d = _load(f"{tag}_quantile_x_d.txt")
+    x_s = _load(f"{tag}_quantile_x_s.txt")
+    prob = _load(f"{tag}_quantile_prob.txt")
+    k, m = prob.size, x_d.size
+    expected = _load(f"{tag}_quantile.txt").reshape(k, m)
+    # Row-major (prob × newdata): the probability varies slowest.
+    p_rep = np.repeat(prob, m)
+    X_d_rep = np.tile(x_d, k)[:, None]
+    X_s_rep = np.tile(x_s, k)[:, None]
+    got = fitted_survreg.predict(
+        p_rep, X_new=X_d_rep, X_scale_new=X_s_rep, what="quantile"
+    ).reshape(k, m)
+    np.testing.assert_allclose(got, expected, rtol=1e-3, atol=1e-3)
+
+
+def _synthetic_survreg(
+    dist: str, censored: bool
+) -> tuple[Survreg, tuple[float, float]]:
+    rng = np.random.default_rng(302)
+    n = 200
+    t = rng.lognormal(1.0, 0.5, n)
+    x = rng.normal(size=(n, 1))
+    xs = rng.normal(size=(n, 1))
+    sup = (float(t.min()) * 0.9, float(t.max()) * 1.1)
+    cens = rng.random(n) > 0.7 if censored else np.zeros(n, dtype=bool)
+    model = Survreg(support=sup, distribution=dist, scaling=xs)  # type: ignore[arg-type]
+    model.fit(CensoredData.right_censored(t, censored=cens), X=x)
+    return model, sup
+
+
+@pytest.mark.parametrize("censored", [False, True], ids=["exact", "right"])
+@pytest.mark.parametrize("dist", _DISTRIBUTIONS)
+def test_survreg_scaled_quantile_round_trip(dist: str, censored: bool) -> None:
+    """F(Q(p) | x_d, x_s) = p for p inside the bracket, x_s non-zero."""
+    model, sup = _synthetic_survreg(dist, censored)
+    probs = np.array([0.1, 0.25, 0.5, 0.75, 0.9])
+    X_d = np.linspace(-0.5, 0.5, probs.size)[:, None]
+    X_s = np.array([[-1.0], [-0.5], [0.0], [0.5], [1.0]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        q = model.predict(probs, X_new=X_d, X_scale_new=X_s, what="quantile")
+    assert np.all((q > sup[0]) & (q < sup[1]))
+    p_back = model.predict(q, X_new=X_d, X_scale_new=X_s, what="distribution")
+    np.testing.assert_allclose(p_back, probs, rtol=0.0, atol=1e-8)
+
+
+def test_survreg_scaled_quantile_empty_probs() -> None:
+    """An empty probability vector returns an empty array."""
+    model, _ = _synthetic_survreg("weibull", censored=True)
+    out = model.predict(
+        np.array([]),
+        X_new=np.zeros((0, 1)),
+        X_scale_new=np.zeros((0, 1)),
+        what="quantile",
+    )
+    assert out.shape == (0,)
+
+
+def test_survreg_scaled_quantile_saturates_with_warning() -> None:
+    """p outside the bracket saturates at the support ends, with a warning."""
+    model, sup = _synthetic_survreg("lognormal", censored=True)
+    with pytest.warns(UserWarning, match="saturated"):
+        q = model.predict(
+            np.array([1e-15, 1.0 - 1e-15]),
+            X_new=np.zeros((2, 1)),
+            X_scale_new=np.zeros((2, 1)),
+            what="quantile",
+        )
+    np.testing.assert_allclose(q, sup, rtol=0.0, atol=1e-6)

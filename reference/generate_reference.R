@@ -2246,6 +2246,10 @@ cat(sprintf("scaling predict ref: m=%d × k=%d (k_q=%d)\n",
 #   scaling_lm_*           — y, x_d, x_s, support, theta_full, loglik
 #   scaling_survreg_<d>_*  — y, event, x_d, x_s, support, theta_full, loglik
 #                            for d ∈ {weibull, lognormal, loglogistic}
+#   scaling_survreg_<d>_quantile{,_x_d,_x_s,_prob}
+#                          — conditional quantiles (issue #302): newdata
+#                            x_d, x_s, the probabilities, and the
+#                            (prob × newdata) matrix flattened row-major
 # ---------------------------------------------------------------------------
 
 # ---- scaling_lm (Lm + scale=~x_s, exact, normal, order=1) ----------------
@@ -2327,6 +2331,40 @@ cat(sprintf("scaling Lm ref: n=%d, p+q_d+q_s=%d, ll=%.6f\n",
              con = file.path(out_dir, sprintf("%s_loglik.txt", tag)))
   cat(sprintf("scaling Survreg %s ref: n=%d, p+q_d+q_s=%d, ll=%.6f\n",
               dist_name, n, length(theta), ll))
+
+  # Conditional quantiles (issue #302) on a small newdata set with non-zero
+  # x_s rows.  predict() on ``fit`` fails: its response variable is named
+  # "Surv(y, event)", which qmlt()'s as.data.frame() mangles, so the same
+  # model is refitted on a Surv column and must reproduce ``fit``'s
+  # coefficients exactly.  K = 10000 replaces the default 50-point grid:
+  # with 50 points R's grid-and-spline inversion is off by up to 2e-3
+  # relative near the lower quantiles, outside the 1e-3 test band; with
+  # 10000 it agrees with the closed form of the affine log-time baseline,
+  # exp(((F⁻¹(p) + x_d·β) / exp(0.5·x_s·γ) − θ_0) / θ_1), to about 4e-8.
+  # Every quantile lies inside the support, so predict() returns a numeric
+  # matrix (rows = prob_q, columns = newdata rows).
+  df_q <- df
+  df_q$time <- Surv(y, event)
+  fit_q <- tram::Survreg(time ~ x_d | x_s, data = df_q,
+                         support = c(a, b), order = 1,
+                         dist = dist_name)
+  stopifnot(identical(unname(coef(as.mlt(fit_q))), unname(theta)))
+  x_d_q <- c(-1.0, 0.0, 0.5, -0.5)
+  x_s_q <- c(-1.0, 0.0, -0.5, 1.0)
+  prob_q <- c(0.1, 0.25, 0.5, 0.75, 0.9)
+  q_mat <- predict(fit_q, newdata = data.frame(x_d = x_d_q, x_s = x_s_q),
+                   prob = prob_q, type = "quantile", K = 10000)
+  stopifnot(is.matrix(q_mat), is.numeric(q_mat),
+            nrow(q_mat) == length(prob_q), ncol(q_mat) == length(x_d_q),
+            all(q_mat > a & q_mat < b))
+  writeLines(format(x_d_q, digits = 15),
+             con = file.path(out_dir, sprintf("%s_quantile_x_d.txt", tag)))
+  writeLines(format(x_s_q, digits = 15),
+             con = file.path(out_dir, sprintf("%s_quantile_x_s.txt", tag)))
+  writeLines(format(prob_q, digits = 15),
+             con = file.path(out_dir, sprintf("%s_quantile_prob.txt", tag)))
+  writeLines(format(flatten_row_major(q_mat), digits = 15),
+             con = file.path(out_dir, sprintf("%s_quantile.txt", tag)))
 }
 
 .write_survreg_scaling("weibull",     761)
