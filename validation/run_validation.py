@@ -22,6 +22,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 import time
@@ -97,6 +98,28 @@ _NEW_TERMINAL_COLS: tuple[tuple[str, str, str], ...] = (
 # validation run to exit non-zero. See validation/VALIDATION.md for per-case
 # justification.
 EXPECTED_FAILURES: frozenset[str] = frozenset()
+
+# Cases whose R reference fit is not a maximum of the likelihood, so mltpy's
+# fitted values need not match R's. They are compared at R's θ instead
+# (``compare_at_r_theta``): mltpy evaluated at R's coefficients must reproduce
+# R's logLik and every R prediction, and mltpy's own fit must reach at least
+# R's log-likelihood. See validation/VALIDATION.md for per-case evidence.
+#
+# case_16_mlt_500_12: R's interior coefficients θ_10, θ_11 carry NLL
+# gradients of 3.7e-3 and 7.2e-4; mltpy reaches a verified KKT point whose
+# log-likelihood is 0.052 higher, on the flat upper-tail ridge of an order-12
+# basis whose data end at y ≈ 2.97 on support [0, 8].
+R_NOT_A_MAXIMUM: frozenset[str] = frozenset({"case_16_mlt_500_12"})
+
+# Tolerances of the comparison at R's θ. Both sides evaluate the same
+# coefficients, so they follow the suite's R-comparison tolerance
+# (rtol 1e-6). atol is 1e-8, not 1e-10: R's θ is first projected onto the
+# monotone set (a running maximum, which moves case_16 by 1.7e-9) so that
+# mltpy accepts it as pinned coefficients.
+TOL_AT_R_RTOL = 1e-6
+TOL_AT_R_ATOL = 1e-8
+TOL_LOGLIK_AT_R = 1e-6  # |ℓ_mltpy(θ_R) − logLik_R|
+TOL_LOGLIK_FLOOR = 1e-6  # ℓ_mltpy(θ̂_mltpy) ≥ logLik_R − TOL_LOGLIK_FLOOR
 
 # ---------------------------------------------------------------------------
 # Dataclasses
@@ -199,6 +222,9 @@ class ValidationResult:
     max_delta_loghazard: float | None = None
     max_delta_logcumhazard: float | None = None
     max_delta_logodds: float | None = None
+    # True when the case is in R_NOT_A_MAXIMUM: the deltas then describe
+    # mltpy evaluated at R's θ, not mltpy's own fit.
+    compared_at_r_theta: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -302,7 +328,10 @@ _FAILED_FIT = FittedResult(
 )
 
 
-def fit_python_model(case: ReferenceCase) -> FittedResult:
+def fit_python_model(
+    case: ReferenceCase,
+    fixed_theta: NDArray[np.float64] | None = None,
+) -> FittedResult:
     """Instantiate and fit the correct mltpy model for *case*.
 
     All exceptions are caught — a failed fit returns a ``FittedResult``
@@ -312,6 +341,10 @@ def fit_python_model(case: ReferenceCase) -> FittedResult:
     ----------
     case:
         Reference data specifying model type, censoring, order, support, etc.
+    fixed_theta:
+        If given, every coefficient is pinned at these values
+        (``OptimizerConfig.fixed_params``), so no solver runs and the result
+        describes the model at ``fixed_theta`` (ADR 0010, Decision 8).
 
     Returns
     -------
@@ -320,6 +353,7 @@ def fit_python_model(case: ReferenceCase) -> FittedResult:
     # Lazy import so the script can be syntax-checked without mltpy installed
     try:
         from mltpy.model import MLT
+        from mltpy.optimizer import OptimizerConfig
         from mltpy.tram import BoxCox, Colr, Coxph
         from mltpy.variables import CensoredData, CensoringType
     except ImportError as e:
@@ -333,14 +367,21 @@ def fit_python_model(case: ReferenceCase) -> FittedResult:
         cens = case.censoring
         support = case.support
         order = case.order
+        config = (
+            None
+            if fixed_theta is None
+            else OptimizerConfig(
+                fixed_params={i: float(v) for i, v in enumerate(fixed_theta)}
+            )
+        )
 
         # --- Instantiate model ---
         if model_name == "boxcox":
-            model = BoxCox(support=support, order=order)
+            model = BoxCox(support=support, order=order, optimizer_config=config)
         elif model_name == "coxph":
-            model = Coxph(support=support, order=order)
+            model = Coxph(support=support, order=order, optimizer_config=config)
         elif model_name == "colr":
-            model = Colr(support=support, order=order)
+            model = Colr(support=support, order=order, optimizer_config=config)
         elif model_name == "mlt":
             censoring_map = {
                 "none": CensoringType.NONE,
@@ -353,6 +394,7 @@ def fit_python_model(case: ReferenceCase) -> FittedResult:
                 support=support,
                 censoring=censoring_map[cens],
                 base_distribution=case.base_distribution,
+                optimizer_config=config,
             )
         else:
             print(f"  WARNING: unknown model '{model_name}'", file=sys.stderr)
@@ -458,6 +500,40 @@ def fit_python_model(case: ReferenceCase) -> FittedResult:
             converged=False,
             runtime_s=elapsed,
         )
+
+
+def evaluate_at_r_theta(case: ReferenceCase) -> FittedResult:
+    """Evaluate mltpy's model for *case* at R's reference coefficients.
+
+    R's θ is projected onto the monotone set by a running maximum (R's
+    auglag may leave adjacent coefficients out of order by roundoff; case_16
+    moves by 1.7e-9) and pinned in full, so the result's log-likelihood and
+    predictions are mltpy's at R's θ.
+
+    Parameters
+    ----------
+    case:
+        Reference data; ``case.model`` must be ``"mlt"`` without covariates.
+
+    Returns
+    -------
+    FittedResult
+        As :func:`fit_python_model`, at the projected R θ.
+
+    Raises
+    ------
+    ValueError
+        If the case is not a plain ``mlt`` model without covariates. The tram
+        models negate β relative to R (CLAUDE.md, Scaling), so their R θ
+        cannot be pinned as is.
+    """
+    if case.model != "mlt" or case.regression:
+        raise ValueError(
+            "evaluate_at_r_theta supports plain 'mlt' cases without covariates; "
+            f"got model={case.model!r}, regression={case.regression} "
+            f"for case {case.case_id!r}."
+        )
+    return fit_python_model(case, fixed_theta=np.maximum.accumulate(case.theta_r))
 
 
 # ---------------------------------------------------------------------------
@@ -717,7 +793,114 @@ def compare_results(
         max_delta_quantile=max_delta_quantile,
         max_delta_hazard=max_delta_hazard,
         expected_failure=ref.case_id in EXPECTED_FAILURES,
+        compared_at_r_theta=False,
         **{f"max_delta_{w}": new_deltas[w] for w in _NEW_WHATS},
+    )
+
+
+def _at_r_mismatches(ref: ReferenceCase, at_r: FittedResult) -> list[str]:
+    """List the predictions at R's θ that do not reproduce R's.
+
+    Every grid point is compared, without reliability masks: both sides
+    evaluate the same coefficients. A finite value must satisfy
+    ``|py − r| ≤ TOL_AT_R_ATOL + TOL_AT_R_RTOL·|r|``; a non-finite value
+    must be non-finite on both sides and equal (or NaN on both).
+    """
+    pairs: list[tuple[str, NDArray[np.float64] | None, NDArray[np.float64] | None]]
+    pairs = [
+        ("cdf", at_r.cdf_values_py, ref.cdf_values_r),
+        ("pdf", at_r.pdf_values_py, ref.pdf_values_r),
+        ("quantile", at_r.quantile_values_py, ref.quantile_values_r),
+        ("hazard", at_r.hazard_values_py, ref.hazard_values_r),
+    ]
+    pairs += [
+        (w, getattr(at_r, f"{w}_values_py"), getattr(ref, f"{w}_values_r"))
+        for w in _NEW_WHATS
+    ]
+    mismatches: list[str] = []
+    for name, py, r in pairs:
+        if r is None:
+            continue
+        if py is None or len(py) != len(r):
+            got = "missing" if py is None else f"length {len(py)}"
+            mismatches.append(f"{name} at R's theta ({got}, expected {len(r)})")
+            continue
+        finite = np.isfinite(r)
+        if not np.array_equal(np.isfinite(py), finite):
+            mismatches.append(f"{name} at R's theta (finiteness differs from R)")
+            continue
+        same_nonfinite = (py[~finite] == r[~finite]) | (
+            np.isnan(py[~finite]) & np.isnan(r[~finite])
+        )
+        if not np.all(same_nonfinite):
+            mismatches.append(f"{name} at R's theta (non-finite values differ)")
+            continue
+        diff = np.abs(py[finite] - r[finite])
+        allowed = TOL_AT_R_ATOL + TOL_AT_R_RTOL * np.abs(r[finite])
+        if np.any(diff > allowed):
+            mismatches.append(
+                f"{name} at R's theta (max |Δ| {np.max(diff):.3g}"
+                f" > {TOL_AT_R_ATOL:g} + {TOL_AT_R_RTOL:g}·|r|)"
+            )
+    return mismatches
+
+
+def compare_at_r_theta(
+    ref: ReferenceCase,
+    at_r: FittedResult,
+    loglik_fit: float,
+) -> ValidationResult:
+    """Compare a case whose R reference is not a maximum, at R's θ.
+
+    Three checks, all blocking:
+
+    1. ``|ℓ_mltpy(θ_R) − logLik_R| ≤ TOL_LOGLIK_AT_R`` — the same objective.
+    2. Every prediction at θ_R reproduces R's (see :func:`_at_r_mismatches`).
+    3. ``ℓ_mltpy(θ̂_mltpy) ≥ logLik_R − TOL_LOGLIK_FLOOR`` — mltpy's own fit
+       reaches at least R's log-likelihood. How far above R it lands is not
+       checked: R stopped short of the maximum.
+
+    Parameters
+    ----------
+    ref:
+        Reference data from R.
+    at_r:
+        mltpy evaluated at R's θ (:func:`evaluate_at_r_theta`).
+    loglik_fit:
+        Log-likelihood of mltpy's own fit (:func:`fit_python_model`).
+
+    Returns
+    -------
+    ValidationResult
+        Its deltas describe ``at_r``; ``compared_at_r_theta`` is True and
+        ``failure_reason`` always carries the fit's log-likelihood gap.
+    """
+    base = compare_results(ref, at_r)
+    failures: list[str] = []
+    if len(at_r.theta_py) == 0:
+        failures.append("evaluation at R's theta crashed (empty theta)")
+    else:
+        d_ll = abs(at_r.loglik_py - ref.loglik_r)
+        if not d_ll <= TOL_LOGLIK_AT_R:
+            failures.append(
+                f"loglik at R's theta (|Δ| {d_ll:.3g} > {TOL_LOGLIK_AT_R:g})"
+            )
+        failures += _at_r_mismatches(ref, at_r)
+    gap = loglik_fit - ref.loglik_r
+    if not gap >= -TOL_LOGLIK_FLOOR:
+        failures.append(
+            f"fit log-likelihood {loglik_fit:.6f} below R's {ref.loglik_r:.6f}"
+            f" (gap {gap:.3g} < −{TOL_LOGLIK_FLOOR:g})"
+        )
+    note = (
+        f"compared at R's theta (R's fit is not a maximum); fit log-likelihood"
+        f" {loglik_fit:.6f} vs R's {ref.loglik_r:.6f} ({gap:+.6f})"
+    )
+    return dataclasses.replace(
+        base,
+        passed=not failures,
+        failure_reason="; ".join([*failures, note]),
+        compared_at_r_theta=True,
     )
 
 
@@ -820,7 +1003,17 @@ def run_all_validations(
     for case_dir in case_dirs:
         ref = load_reference(case_dir)
         fit = fit_python_model(ref)
-        result = compare_results(ref, fit, verbose=verbose)
+        if ref.case_id in R_NOT_A_MAXIMUM:
+            at_r = evaluate_at_r_theta(ref)
+            result = dataclasses.replace(
+                compare_at_r_theta(ref, at_r, loglik_fit=fit.loglik_py),
+                converged=fit.converged,
+                runtime_s=fit.runtime_s + at_r.runtime_s,
+            )
+            if verbose and not result.passed:
+                print(f"  {ref.case_id}: {result.failure_reason}")
+        else:
+            result = compare_results(ref, fit, verbose=verbose)
         results.append(result)
 
     return results
@@ -867,13 +1060,14 @@ def print_report(results: list[ValidationResult]) -> None:
         return f"{val:{width}.4f}"
 
     for r in results:
+        at_r = "@R" if r.compared_at_r_theta else ""
         if r.expected_failure:
             label = "XPASS" if r.passed else "XFAIL"
             status = _color(label, _YELLOW)
         elif r.passed:
-            status = _color("PASS", _GREEN)
+            status = _color("PASS" + at_r, _GREEN)
         else:
-            status = _color("FAIL", _RED)
+            status = _color("FAIL" + at_r, _RED)
 
         dt = _fmt(r.max_delta_theta)
         dl = _fmt(r.delta_loglik)
@@ -900,6 +1094,14 @@ def print_report(results: list[ValidationResult]) -> None:
         extras.append(f"{n_xpass} xpass")
     suffix = f", {', '.join(extras)}" if extras else ""
     print(f"Total: {n_pass}/{n_total} passed{suffix} ({pct:.1f}%)")
+    at_r_results = [r for r in results if r.compared_at_r_theta]
+    if at_r_results:
+        print(
+            "@R: R's reference fit is not a maximum; deltas are mltpy at R's θ"
+            " (R_NOT_A_MAXIMUM, validation/VALIDATION.md)."
+        )
+        for r in at_r_results:
+            print(f"  {r.case_id}: {r.failure_reason}")
     print()
 
     # --- Extended predict-type deltas ---
@@ -963,6 +1165,8 @@ def save_report(
             status = "XPASS" if r.passed else "XFAIL"
         else:
             status = "PASS" if r.passed else "FAIL"
+            if r.compared_at_r_theta:
+                status += "@R"
 
         existing_vals = [
             _md(r.max_delta_theta),
@@ -991,6 +1195,15 @@ def save_report(
     suffix = f" ({', '.join(extras)})" if extras else ""
     lines.append(f"**{n_pass}/{len(results)} passed**{suffix}")
     lines.append("")
+    at_r_results = [r for r in results if r.compared_at_r_theta]
+    if at_r_results:
+        lines.append(
+            "`@R`: R's reference fit is not a maximum; deltas are mltpy at R's θ"
+            " (`R_NOT_A_MAXIMUM`, `validation/VALIDATION.md`)."
+        )
+        lines.append("")
+        lines += [f"- {r.case_id}: {r.failure_reason}" for r in at_r_results]
+        lines.append("")
 
     (out_dir / "validation_report.md").write_text("\n".join(lines))
 
@@ -1021,6 +1234,7 @@ def save_report(
         record["runtime_s"] = round(r.runtime_s, 4)
         record["failure_reason"] = r.failure_reason
         record["expected_failure"] = r.expected_failure
+        record["compared_at_r_theta"] = r.compared_at_r_theta
         records.append(record)
 
     (out_dir / "validation_report.json").write_text(
