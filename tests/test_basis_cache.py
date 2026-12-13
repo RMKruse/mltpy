@@ -192,19 +192,6 @@ class TestByteBudget:
         assert list(cache) == [_key(b, ys[2]), _key(b, big)]
         _assert_invariants()
 
-    def test_hit_refreshes_recency(self, small_budget) -> None:
-        small_budget(3 * self.ENTRY)
-        b = make_basis(self.K)
-        ys = _ys(4, self.N)
-        for y in ys[:3]:
-            b.evaluate_with_derivative(y)
-        b.evaluate_with_derivative(ys[0].copy())  # touch the oldest
-        b.evaluate_with_derivative(ys[3])
-        cache = basis_mod._bernstein_assembled_cache
-        assert _key(b, ys[0]) in cache
-        assert _key(b, ys[1]) not in cache
-        _assert_invariants()
-
     def test_entry_exactly_at_budget_is_stored(self, small_budget) -> None:
         small_budget(self.ENTRY)
         b = make_basis(self.K)
@@ -258,6 +245,111 @@ class TestByteBudget:
         basis_mod._clear_bernstein_assembled_cache()
         assert len(basis_mod._bernstein_assembled_cache) == 0
         assert basis_mod._bernstein_assembled_cache_nbytes == 0
+
+
+# ---------------------------------------------------------------------------
+# Global LRU: hits, keys, entry-count limit, recency
+# ---------------------------------------------------------------------------
+
+
+class TestGlobalLRU:
+    """The global LRU outside any fit (the per-call holder is tested below)."""
+
+    def test_repeated_equal_content_y_returns_same_objects(self) -> None:
+        """evaluate_with_derivative memoizes the assembled (B, dB) on y content:
+        a fresh-but-equal array (the censored ``cd.exact[mask]`` slice pattern)
+        hits the cache and returns the *identical* B and dB objects."""
+        b = make_basis(order=4)
+        y1 = np.linspace(0.1, 0.9, 20)
+        y2 = y1.copy()  # distinct object, identical content
+        assert y1 is not y2
+        B1, dB1 = b.evaluate_with_derivative(y1)
+        B2, dB2 = b.evaluate_with_derivative(y2)
+        assert B2 is B1
+        assert dB2 is dB1
+
+    def test_evaluate_warms_shared_assembled_cache(self) -> None:
+        """evaluate participates in the same assembled cache: calling it warms
+        the (B, dB) entry so a subsequent evaluate_with_derivative is a full
+        hit (no dB rebuild)."""
+        from mltpy.basis import _bernstein_assembled_cache
+
+        b = make_basis(order=4)
+        y = np.linspace(0.1, 0.9, 18)
+        key = (b.order, b.support, np.ascontiguousarray(y, dtype=float).tobytes())
+        _bernstein_assembled_cache.pop(key, None)
+        B_eval = b.evaluate(y)
+        assert key in _bernstein_assembled_cache
+        # And the warmed entry is what evaluate_with_derivative returns.
+        B_pair, _ = b.evaluate_with_derivative(y.copy())
+        assert B_pair is B_eval
+
+    def test_evaluate_returns_read_only(self) -> None:
+        b = make_basis(order=4)
+        B = b.evaluate(np.linspace(0.0, 1.0, 10))
+        assert not B.flags.writeable
+        with pytest.raises(ValueError):
+            B[0, 0] = 1.0
+
+    def test_cache_is_bounded(self) -> None:
+        """Distinct y across many fits cannot grow the cache without limit."""
+        from mltpy.basis import _BERNSTEIN_ASSEMBLED_CACHE_MAXSIZE as maxsize
+        from mltpy.basis import _bernstein_assembled_cache as cache
+
+        b = make_basis(order=3)
+        for i in range(maxsize + 5):
+            # Distinct length → distinct content, all within [0, 1].
+            b.evaluate_with_derivative(np.linspace(0.0, 1.0, 10 + i))
+        assert len(cache) == maxsize
+        # The byte counter tracks the entries exactly (#219).
+        retained = sum(B.nbytes + dB.nbytes + len(k[2]) for k, (B, dB) in cache.items())
+        assert basis_mod._bernstein_assembled_cache_nbytes == retained
+        assert retained <= basis_mod._BERNSTEIN_ASSEMBLED_CACHE_MAXBYTES
+
+    @pytest.mark.parametrize("trigger", ["count", "bytes"])
+    def test_hit_refreshes_recency(self, trigger: str, small_budget) -> None:
+        """A hit refreshes recency (move_to_end), so a recently touched old
+        entry survives the next eviction, whether the entry count or the byte
+        budget triggers it, and the next-oldest is dropped instead."""
+        k, n = 3, 10
+        if trigger == "count":
+            capacity = basis_mod._BERNSTEIN_ASSEMBLED_CACHE_MAXSIZE
+        else:
+            capacity = 3
+            small_budget(capacity * _entry_bytes(n, k))
+        b = make_basis(k)
+        ys = _ys(capacity + 1, n)
+        for y in ys[:capacity]:
+            b.evaluate_with_derivative(y)
+        b.evaluate_with_derivative(ys[0].copy())  # touch the oldest
+        b.evaluate_with_derivative(ys[capacity])  # one eviction
+        cache = basis_mod._bernstein_assembled_cache
+        assert _key(b, ys[0]) in cache  # protected by the refresh
+        assert _key(b, ys[1]) not in cache  # evicted instead
+        assert len(cache) == capacity
+        if trigger == "count":  # the byte budget never binds
+            assert 2 * _retained(cache) < basis_mod._BERNSTEIN_ASSEMBLED_CACHE_MAXBYTES
+        else:  # the entry count never binds
+            assert capacity < basis_mod._BERNSTEIN_ASSEMBLED_CACHE_MAXSIZE
+        _assert_invariants()
+
+    def test_keys_distinguish_content_order_support(self) -> None:
+        """No false hits: differing y content, order, or support never collide."""
+        y = np.linspace(0.1, 0.9, 12)
+        # Different content → different cached object.
+        b = make_basis(order=4)
+        B1, _ = b.evaluate_with_derivative(y)
+        B2, _ = b.evaluate_with_derivative(np.linspace(0.1, 0.9, 13))
+        assert B1 is not B2
+        # Different order at equal y/support → distinct shapes, no collision.
+        b5 = BernsteinBasis(order=5, support=(0.0, 1.0))
+        B5, _ = b5.evaluate_with_derivative(y.copy())
+        assert B1.shape[1] == 5 and B5.shape[1] == 6
+        # Different support at equal y/order → distinct normalisation & scale.
+        b_wide = BernsteinBasis(order=4, support=(-1.0, 2.0))
+        _, dB_unit = b.evaluate_with_derivative(y.copy())
+        _, dB_wide = b_wide.evaluate_with_derivative(y.copy())
+        assert not np.allclose(dB_unit, dB_wide)
 
 
 def test_changing_batch_prediction_stays_within_real_budget() -> None:
