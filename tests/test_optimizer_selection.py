@@ -106,7 +106,10 @@ def test_all_routes_stop_only_on_verification(
         )
 
     monkeypatch.setattr(
-        opt, "auglag_minimize" if solver == "auglag" else "minimize", run
+        "mltpy.optimizer.auglag_minimize"
+        if solver == "auglag"
+        else "mltpy._attempt.minimize",
+        run,
     )
     result = opt.optimize(
         basis,
@@ -156,14 +159,22 @@ def test_polish_competes_under_the_same_ranking(
     if backend == "scipy":
         initial = OptimizeResult(x=theta, nit=2, success=True, status=2, message="xtol")
         monkeypatch.setattr(
-            opt,
-            "minimize",
+            "mltpy._attempt.minimize",
             lambda *a, **kw: OptimizeResult(
                 x=polished, nit=1, success=False, status=8, message="polish raw failure"
             ),
         )
         result = opt._scipy_polish(
-            initial, score, score, [], opt.OptimizerConfig(max_iter=4), True, check
+            initial,
+            score,
+            score,
+            [],
+            True,
+            check,
+            solver="auglag",
+            polish=True,
+            max_iter=4,
+            tol=1e-12,
         )
         actual = result.x
         assert result.nit == 3
@@ -183,7 +194,9 @@ def test_polish_competes_under_the_same_ranking(
     else:
         # ADR 0012: trust-constr's active-set polish, same rule and allowance.
         initial = OptimizeResult(x=theta, nit=2, success=False, status=0, message="max")
-        monkeypatch.setattr(opt, "active_set_polish", lambda *a: _polish_stub(polished))
+        monkeypatch.setattr(
+            "mltpy._attempt.active_set_polish", lambda *a: _polish_stub(polished)
+        )
         result = opt._polish_scipy_attempt(
             initial,
             _dummy_problem(1),
@@ -238,7 +251,7 @@ def test_trust_constr_polish_skips_an_unusable_raw_point(nll, primal, monkeypatc
             raise opt.InfeasibleParameterError("h' <= 0")
         return nll
 
-    monkeypatch.setattr(opt, "active_set_polish", never)
+    monkeypatch.setattr("mltpy._attempt.active_set_polish", never)
     raw = _trust_constr_raw([0.0])
     result = opt._polish_scipy_attempt(
         raw,
@@ -268,7 +281,7 @@ def test_trust_constr_polish_without_a_candidate_keeps_the_raw_point(
             return _polish_stub([0.0])
         return replace(_polish_stub([1.0]), converged=False, reason="iteration limit")
 
-    monkeypatch.setattr(opt, "active_set_polish", polish)
+    monkeypatch.setattr("mltpy._attempt.active_set_polish", polish)
     raw = _trust_constr_raw([0.0])
     result = opt._polish_scipy_attempt(
         raw,
@@ -287,8 +300,7 @@ def test_trust_constr_polish_allowance_is_the_feasibility_price(monkeypatch):
 
     def run(excess):
         monkeypatch.setattr(
-            opt,
-            "active_set_polish",
+            "mltpy._attempt.active_set_polish",
             lambda *a: replace(_polish_stub([1.0]), price=price),
         )
         return opt._polish_scipy_attempt(
@@ -319,7 +331,7 @@ def test_trust_constr_polish_restores_eliminated_pins_exactly(monkeypatch):
         seen.append(theta0.copy())
         return _polish_stub(polished)
 
-    monkeypatch.setattr(opt, "active_set_polish", polish)
+    monkeypatch.setattr("mltpy._attempt.active_set_polish", polish)
     result = opt._polish_scipy_attempt(
         _trust_constr_raw([0.4, 1.4]),
         _dummy_problem(3),
@@ -562,7 +574,10 @@ def test_frozen_audit_points_obey_current_gate(frozen_attempts, monkeypatch):
         )
 
     monkeypatch.setattr(
-        opt, "auglag_minimize" if solver == "auglag" else "minimize", run
+        "mltpy.optimizer.auglag_minimize"
+        if solver == "auglag"
+        else "mltpy._attempt.minimize",
+        run,
     )
     result = opt.optimize(
         basis,
@@ -627,8 +642,8 @@ def test_trust_constr_attempt_verified_by_its_polish_ends_failure_retries(
         polished.append(theta0.copy())
         return _polish_stub(target)
 
-    monkeypatch.setattr(opt, "minimize", run)
-    monkeypatch.setattr(opt, "active_set_polish", polish_stub)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
+    monkeypatch.setattr("mltpy._attempt.active_set_polish", polish_stub)
     result = opt.optimize(
         basis,
         y,

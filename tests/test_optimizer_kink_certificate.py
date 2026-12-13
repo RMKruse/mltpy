@@ -22,6 +22,7 @@ from test_optimizer_kink_polish import (
     gate_calls,  # noqa: F401  (fixture)
 )
 
+import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.optimizer import OptimizerConfig, optimize
@@ -207,6 +208,7 @@ def test_truncated_fit_returns_the_lower_kink_point(
         return real(nll, evidence)
 
     monkeypatch.setattr(opt, "_candidate_rank", rank)
+    monkeypatch.setattr(attempt, "_candidate_rank", rank)
     result = _fit(
         solver,
         basis=BernsteinBasis(4, support),

@@ -9,6 +9,7 @@ import pytest
 from numpy.testing import assert_allclose
 from scipy.optimize import OptimizeResult
 
+import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy import MLT, OptimizerConfig
 from mltpy.basis import BernsteinBasis, InteractionBasis, OrdinalBasis
@@ -197,7 +198,7 @@ def test_solver_callbacks_use_F(solver, path, weighted, monkeypatch):
     """Observe real solver and polish calls, including reduced pin coordinates."""
     weights = np.linspace(1.0, 3.0, 40) if weighted else None
     basis, y, kwargs, pins, prob, F = problem(path, weights)
-    scipy_minimize = opt.minimize
+    scipy_minimize = attempt.minimize
     auglag_minimize = opt.auglag_minimize
     seen = []
     anchor = None
@@ -224,7 +225,7 @@ def test_solver_callbacks_use_F(solver, path, weighted, monkeypatch):
         inspect(fun, x)
         return auglag_minimize(fun, x, **options)
 
-    monkeypatch.setattr(opt, "minimize", scipy_run)
+    monkeypatch.setattr("mltpy._attempt.minimize", scipy_run)
     monkeypatch.setattr(opt, "auglag_minimize", auglag_run)
     opt.optimize(
         basis,
@@ -294,19 +295,22 @@ def test_polish_keeps_only_valid_improvements(case, monkeypatch):
             x=np.array([endpoint]), nit=2, success=case != "failed", message="polished"
         )
 
-    monkeypatch.setattr(opt, "minimize", solve)
+    monkeypatch.setattr("mltpy._attempt.minimize", solve)
     result = opt._scipy_polish(
         initial,
         score,
         score,
         constraints,
-        OptimizerConfig(solver="slsqp", max_iter=10),
         True,
         lambda t: {
             "verdict": "rejected",
             "primal_violation": max(0.0, -t[0]),
             "reason": "synthetic certificate",
         },
+        solver="slsqp",
+        polish=True,
+        max_iter=10,
+        tol=1e-12,
     )
     assert_allclose(result.x, [0.5 if case in ("better", "failed") else 1.0])
     assert result.nit == (4 if case == "linalg" else 6)
@@ -322,19 +326,23 @@ def test_polish_preserves_disabled_failed_and_budget_exits(case, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("polish exceeded the requested scope or budget")
 
-    monkeypatch.setattr(opt, "minimize", unexpected)
-    config = OptimizerConfig(
-        solver="slsqp",
-        polish=case != "disabled",
-        max_iter=4 if case == "budget" else 10,
-    )
+    monkeypatch.setattr("mltpy._attempt.minimize", unexpected)
     initial = OptimizeResult(x=np.ones(1), nit=4, success=case != "failed")
     constraints = (
         [{"type": "ineq", "fun": lambda t: np.ones(1001)}] if case == "large" else []
     )
     assert (
         opt._scipy_polish(
-            initial, unexpected, unexpected, constraints, config, True, unexpected
+            initial,
+            unexpected,
+            unexpected,
+            constraints,
+            True,
+            unexpected,
+            solver="slsqp",
+            polish=case != "disabled",
+            max_iter=4 if case == "budget" else 10,
+            tol=1e-12,
         )
         is initial
     )

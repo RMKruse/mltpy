@@ -21,6 +21,7 @@ import pytest
 from numpy.testing import assert_allclose
 from test_solver_checker import LAD_X, LAD_Y, lad_optimum
 
+import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy._polish import PolishProblem
 from mltpy.basis import BernsteinBasis, InteractionBasis
@@ -55,6 +56,7 @@ def polish_problems(monkeypatch: pytest.MonkeyPatch) -> list[PolishProblem]:
         return original(problem, theta0, **k)
 
     monkeypatch.setattr(opt, "active_set_polish", capture)
+    monkeypatch.setattr(attempt, "active_set_polish", capture)
     return seen
 
 
@@ -298,6 +300,7 @@ def test_candidate_without_kink_rows_is_offered_only_where_the_plain_polish_runs
         return replace(res, kink_working=empty, multipliers_kink=np.zeros(0))
 
     monkeypatch.setattr(opt, "active_set_polish", without_kink_rows)
+    monkeypatch.setattr(attempt, "active_set_polish", without_kink_rows)
     r = _fit(
         solver,
         basis=BernsteinBasis(1, (0.0, 1.0)),

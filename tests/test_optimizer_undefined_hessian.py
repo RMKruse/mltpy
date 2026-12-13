@@ -19,6 +19,7 @@ from numpy.linalg import LinAlgError
 from numpy.testing import assert_allclose
 from scipy.stats import chi2
 
+import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy import (
     CompetingSolutionsWarning,
@@ -118,7 +119,7 @@ def _break_hessian(
     Only the callback that SciPy receives breaks, not the polish's Hessian. A
     run whose start has no likelihood gets no exact Hessian and is left alone.
     """
-    real = opt.minimize
+    real = attempt.minimize
     runs: list[int] = []
 
     def undefined(theta: Any) -> Any:
@@ -131,7 +132,7 @@ def _break_hessian(
                 kwargs["hess"] = undefined
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
     return runs
 
 

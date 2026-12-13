@@ -1160,6 +1160,7 @@ def _no_usable_candidate(monkeypatch, model, *, j, side):
         return real_optimize(*args, **kwargs)
 
     monkeypatch.setattr(po, "_candidate_rank", rank)
+    monkeypatch.setattr("mltpy._attempt._candidate_rank", rank)
     monkeypatch.setattr(pm, "_optimize", wrapped)
 
 

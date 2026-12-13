@@ -85,7 +85,7 @@ def test_binary_fits_pass_independent_gate(
         calls.append(kwargs["method"])
         return minimize(fun, x0, **kwargs)
 
-    monkeypatch.setattr(optimizer, "minimize", inspect_constraints)
+    monkeypatch.setattr("mltpy._attempt.minimize", inspect_constraints)
     for solver in ("auglag", "slsqp", "trust-constr"):
         config = OptimizerConfig(
             solver=solver,
@@ -157,7 +157,7 @@ def test_interaction_scipy_omits_empty_rows(
         assert kwargs["constraints"] == []
         return minimize(fun, x0, **kwargs)
 
-    monkeypatch.setattr(optimizer, "minimize", inspect_constraints)
+    monkeypatch.setattr("mltpy._attempt.minimize", inspect_constraints)
     cm = build_constraint_matrices(1)
     config = OptimizerConfig(solver=solver, max_restarts=0)
     # The path reads these members of an _InteractionProblem (#297).

@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import scipy.optimize
 
 from mltpy._auglag import AugLagOptions
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
@@ -294,8 +295,13 @@ class TestThetaStart:
             return real_restart_loop(theta_init, config, recording, *args, **kwargs)
 
         monkeypatch.setattr(opt, "_restart_loop", spy)
+
         # Every attempt ranks unusable, so all failure retries run.
-        monkeypatch.setattr(opt, "_candidate_rank", lambda nll, evidence: (2, np.inf))
+        def unusable(nll, evidence):
+            return (2, np.inf)
+
+        monkeypatch.setattr(opt, "_candidate_rank", unusable)
+        monkeypatch.setattr("mltpy._attempt._candidate_rank", unusable)
         config = OptimizerConfig(solver=solver, random_state=0, fixed_params={1: 5.0})
         with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
             _optimize(make_basis(), simple_data(), config=config)
@@ -309,7 +315,6 @@ class TestThetaStart:
         start's likelihood is undefined; on Laplace's piecewise-linear
         likelihood BFGS then warns ``delta_grad == 0.0``. Projected starts
         are feasible, so refits keep the exact Hessian and never warn."""
-        import mltpy.optimizer as opt
         from mltpy import MLT
         from mltpy.model import _ProfileInnerFailure
 
@@ -321,14 +326,14 @@ class TestThetaStart:
             optimizer_config=OptimizerConfig(solver="trust-constr", random_state=0),
         ).fit(y)
         hessians = []
-        real_minimize = opt.minimize
+        real_minimize = scipy.optimize.minimize
 
         def spy(*args, **kwargs):
             if kwargs.get("method") == "trust-constr":
                 hessians.append(kwargs.get("hess"))
             return real_minimize(*args, **kwargs)
 
-        monkeypatch.setattr(opt, "minimize", spy)
+        monkeypatch.setattr("mltpy._attempt.minimize", spy)
         theta = model.theta_
         with warnings.catch_warnings():
             warnings.filterwarnings("error", message="delta_grad == 0.0")
@@ -375,18 +380,17 @@ class TestThetaStart:
     def test_pinned_trust_constr_keeps_exact_hessian(self, design, monkeypatch):
         """#246: every trust-constr attempt of a pinned fit runs on the exact
         Hessian, and SciPy's BFGS never warns ``delta_grad == 0.0``."""
-        import mltpy.optimizer as opt
 
         basis, y, pins = _pinned_design(design)
         hessians = []
-        real_minimize = opt.minimize
+        real_minimize = scipy.optimize.minimize
 
         def spy(*args, **kwargs):
             if kwargs.get("method") == "trust-constr":
                 hessians.append(kwargs.get("hess"))
             return real_minimize(*args, **kwargs)
 
-        monkeypatch.setattr(opt, "minimize", spy)
+        monkeypatch.setattr("mltpy._attempt.minimize", spy)
         config = OptimizerConfig(solver="trust-constr", fixed_params=pins)
         with warnings.catch_warnings():
             warnings.filterwarnings("error", message="delta_grad == 0.0")
@@ -869,7 +873,7 @@ class TestOptimizeReproducibility:
         def fail(*args, **kwargs):
             raise np.linalg.LinAlgError("forced solver failure")
 
-        monkeypatch.setattr("mltpy.optimizer.minimize", fail)
+        monkeypatch.setattr("mltpy._attempt.minimize", fail)
         basis = make_basis()
         X = None
         if interaction:
@@ -1145,7 +1149,7 @@ class TestOptimizeExceptionFailure:
         def boom(*args, **kwargs):
             raise LinAlgError("singular matrix")
 
-        monkeypatch.setattr("mltpy.optimizer.minimize", boom)
+        monkeypatch.setattr("mltpy._attempt.minimize", boom)
 
         cfg = OptimizerConfig(solver="slsqp", max_restarts=2)
         basis = make_basis(order=3)
@@ -1160,7 +1164,7 @@ class TestOptimizeExceptionFailure:
         def boom(*args, **kwargs):
             raise RuntimeError("scipy blew up")
 
-        monkeypatch.setattr("mltpy.optimizer.minimize", boom)
+        monkeypatch.setattr("mltpy._attempt.minimize", boom)
 
         cfg = OptimizerConfig(solver="slsqp", max_restarts=2)
         with pytest.raises(RuntimeError, match="scipy blew up"):
@@ -1173,7 +1177,7 @@ class TestOptimizeExceptionFailure:
         def boom(*args, **kwargs):
             raise LinAlgError("singular matrix")
 
-        monkeypatch.setattr("mltpy.optimizer.minimize", boom)
+        monkeypatch.setattr("mltpy._attempt.minimize", boom)
 
         cfg = OptimizerConfig(solver="slsqp", max_restarts=0, verbose=True)
         with (
@@ -1708,7 +1712,7 @@ def test_trust_constr_objective_hessian(
         np.testing.assert_allclose(hess(theta), fd, rtol=1e-5, atol=1e-6)
         return SimpleNamespace(x=theta, success=True, nit=1, message="checked")
 
-    monkeypatch.setattr("mltpy.optimizer.minimize", minimize_with_hessian_check)
+    monkeypatch.setattr("mltpy._attempt.minimize", minimize_with_hessian_check)
     result = optimize(
         basis,
         y,

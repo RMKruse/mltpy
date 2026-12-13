@@ -163,7 +163,7 @@ def test_constraint_routing(
                 assert isinstance(c["jac"](x0), np.ndarray)
         return OptimizeResult(x=x0, success=True, nit=0, message="routing test")
 
-    monkeypatch.setattr(opt, "minimize", inspect)
+    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
     _routing_fit(path, link, solver, tol=tol)
     assert len(calls) == 1
 
@@ -187,7 +187,7 @@ def test_interaction_trust_constr_keeps_bfgs(
         seen.append(kwargs)
         return OptimizeResult(x=x0, success=True, status=1, nit=0, message="test")
 
-    monkeypatch.setattr(opt, "minimize", inspect)
+    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
     if case == "laplace":
         _routing_fit("interaction", "laplace", "trust-constr")
     else:
@@ -247,7 +247,7 @@ def test_refinement_routing(
             return result
         return OptimizeResult({**result, "message": "polished"})
 
-    monkeypatch.setattr(opt, "minimize", inspect)
+    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
     monkeypatch.setattr(opt, "_polish_scipy_attempt", polish)
     _routing_fit(path, link, solver, polish=True)
     assert methods[0] == solver
@@ -315,7 +315,7 @@ def test_polish_runs_where_the_refinement_does_not(
             return result
         return OptimizeResult({**result, "message": "polished"})
 
-    monkeypatch.setattr(opt, "minimize", inspect)
+    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
     monkeypatch.setattr(opt, "_polish_scipy_attempt", polish)
     _routing_fit(path, link, solver, polish=True)
     assert set(attempts) == {solver}
@@ -334,16 +334,16 @@ def test_polish_runs_where_the_refinement_does_not(
 
 def test_refinement_skips_above_1000_rows() -> None:
     """The row cap of the SLSQP refinement, shared with the polish trigger."""
-    config = opt.OptimizerConfig()
     result = OptimizeResult(x=np.zeros(2), success=True, nit=0)
+    config = {"polish": True, "max_iter": 1000}
     rows = [
         LinearConstraint(np.ones((600, 2)), lb=0.0),
         {"type": "ineq", "fun": lambda t: np.zeros(400)},
     ]
-    assert not opt._refinement_skips(result, rows, config)
+    assert not opt._refinement_skips(result, rows, **config)
     rows.append(LinearConstraint(np.ones((1, 2)), lb=0.0))
-    assert opt._refinement_skips(result, rows, config)
-    assert opt._refinement_skips(result, [], opt.OptimizerConfig(polish=False))
+    assert opt._refinement_skips(result, rows, **config)
+    assert opt._refinement_skips(result, [], polish=False, max_iter=1000)
 
 
 def test_sparse_options_survive_undefined_start(
@@ -363,7 +363,7 @@ def test_sparse_options_survive_undefined_start(
             x=np.array([-0.2, 0.0]), success=True, nit=0, message="test"
         )
 
-    monkeypatch.setattr(opt, "minimize", inspect)
+    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
     # The injected endpoint violates support and is no longer returned as a fit.
     # Covariates of one sign leave θ0 and β free under the pin θ1 = 0; with
     # x of both signs (and a zero) the pin would force θ0 = β = 0 (ADR 0010
@@ -394,7 +394,7 @@ def test_exponential_interval_attempts_keep_bfgs_without_a_barrier(
         seen.append(kwargs)
         return OptimizeResult(x=x0, success=True, status=1, nit=0, message="test")
 
-    monkeypatch.setattr(opt, "minimize", inspect)
+    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
     mid = np.linspace(0.2, 0.8, 8)
     opt.optimize(
         BernsteinBasis(2, (0.0, 1.0)),
@@ -496,7 +496,7 @@ def test_dense_sparse_equivalence_passes_independent_gates(
         kwargs["options"].pop("factorization_method", None)
         return minimize(fun, x0, **kwargs)
 
-    monkeypatch.setattr(opt, "minimize", dense_minimize)
+    monkeypatch.setattr("mltpy._attempt.minimize", dense_minimize)
     dense = opt.optimize(
         basis, y, X=X, offset=offset, base_distribution="exponential", config=config
     )
@@ -611,7 +611,7 @@ def test_fixed_barrier_keeps_a_feasible_start_feasible(
         raw.append(out)
         return out
 
-    monkeypatch.setattr(opt, "minimize", spy)
+    monkeypatch.setattr("mltpy._attempt.minimize", spy)
 
     def fit() -> opt.OptimizationResult:
         return opt.optimize(

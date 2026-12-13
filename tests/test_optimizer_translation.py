@@ -5,6 +5,7 @@ import pytest
 from numpy.testing import assert_allclose
 from scipy.optimize import OptimizeResult
 
+import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy._auglag import _objective_center, auglag_minimize
 from mltpy.basis import BernsteinBasis, InteractionBasis
@@ -146,7 +147,7 @@ def test_fit_callbacks_and_invalid_trials_are_translation_invariant(
         else "_negative_log_likelihood_from_dist"
     )
     raw = getattr(opt, raw_name)
-    actual_solver = opt.auglag_minimize if solver == "auglag" else opt.minimize
+    actual_solver = opt.auglag_minimize if solver == "auglag" else attempt.minimize
     seen = []
 
     def inspect(fun, x, **options):
@@ -160,7 +161,10 @@ def test_fit_callbacks_and_invalid_trials_are_translation_invariant(
         return actual_solver(fun, x, **options)
 
     monkeypatch.setattr(
-        opt, "auglag_minimize" if solver == "auglag" else "minimize", inspect
+        "mltpy.optimizer.auglag_minimize"
+        if solver == "auglag"
+        else "mltpy._attempt.minimize",
+        inspect,
     )
     baseline = None
     for constant in [0.0, 1e3, -1e3]:

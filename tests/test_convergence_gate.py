@@ -510,7 +510,7 @@ def test_scipy_polish_keeps_original_backend_status(monkeypatch):
             message="polished" if polished else "xtol termination",
         )
 
-    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
     result = opt.optimize(
         BernsteinBasis(1, (0.0, 1.0)),
         y,
@@ -651,7 +651,7 @@ def test_raw_status_cannot_decide_convergence(
             1.0,
         )
 
-    monkeypatch.setattr(opt, "minimize", scipy)
+    monkeypatch.setattr("mltpy._attempt.minimize", scipy)
     monkeypatch.setattr(opt, "auglag_minimize", auglag)
     result = opt.optimize(
         BernsteinBasis(1, (0.0, 1.0)),
@@ -740,8 +740,7 @@ def test_fifteen_false_success_reporting_fixtures(record, monkeypatch):
     assert digest == record["data_sha256"]
     theta = np.array(record["theta"])
     monkeypatch.setattr(
-        opt,
-        "minimize",
+        "mltpy._attempt.minimize",
         lambda *a, **kw: OptimizeResult(
             x=theta.copy(),
             fun=0.0,
@@ -783,8 +782,7 @@ def _raw_success(monkeypatch, theta, message="raw success", free=None):
     """
     x = theta if free is None else theta[free]
     monkeypatch.setattr(
-        opt,
-        "minimize",
+        "mltpy._attempt.minimize",
         lambda *a, **kw: OptimizeResult(
             x=x.copy(), fun=0.0, success=True, status=0, message=message, nit=1
         ),

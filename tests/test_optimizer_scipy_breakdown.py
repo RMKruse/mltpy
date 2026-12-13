@@ -17,6 +17,7 @@ import pytest
 from numpy.linalg import LinAlgError
 from numpy.testing import assert_allclose, assert_array_equal
 
+import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy import (
     ConditionalTransformationModel,
@@ -58,7 +59,7 @@ def _breaking(
     when: Callable[[int, str], bool], message: str = NONFINITE
 ) -> tuple[Callable[..., Any], list[str]]:
     """``minimize`` that raises ``ValueError(message)`` on the calls ``when`` names."""
-    real = opt.minimize
+    real = attempt.minimize
     calls: list[str] = []
 
     def run(*args: Any, **kwargs: Any) -> Any:
@@ -158,7 +159,7 @@ def test_broken_attempt_is_skipped(
 ) -> None:
     clean = _small_fit(solver, interaction)
     run, _ = _breaking(lambda call, _: call == 1)
-    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
     result = _small_fit(solver, interaction)
     assert result.search is not None
     assert result.search.statuses[0] == "failed"
@@ -172,7 +173,7 @@ def test_fit_without_a_surviving_attempt_is_a_convergence_failure(
     solver: str, interaction: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run, calls = _breaking(lambda *_: True)
-    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
     with pytest.raises(RuntimeError, match=f"{solver} broke down numerically"):
         _small_fit(solver, interaction, max_restarts=2)
     assert calls == [solver] * 3
@@ -183,7 +184,7 @@ def test_broken_refinement_keeps_the_raw_point(
 ) -> None:
     raw = _small_fit("trust-constr", False, polish=False)
     run, calls = _breaking(lambda _, method: method == "slsqp")
-    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
     result = _small_fit("trust-constr", False, max_restarts=0)
     assert calls == ["trust-constr", "slsqp"]
     assert_array_equal(result.theta, raw.theta)
@@ -193,7 +194,7 @@ def test_breakdown_is_chained_from_scipys_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     run, _ = _breaking(lambda *_: True)
-    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
     with pytest.raises(LinAlgError, match="expected finite operands") as caught:
         opt._minimize(lambda t: t @ t, np.zeros(2), method="trust-constr")
     assert str(caught.value.__cause__) == NONFINITE
@@ -209,7 +210,7 @@ def test_profile_side_without_a_surviving_attempt(
 ) -> None:
     model = _witness("trust-constr")
     run, _ = _breaking(lambda *_: True)
-    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         with pytest.raises(RuntimeError, match="inner-fit failure for parameter 0"):
@@ -230,7 +231,7 @@ def test_other_value_errors_propagate(
     solver: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run, calls = _breaking(lambda *_: True, message="x0 has the wrong shape")
-    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
     with pytest.raises(ValueError, match="^x0 has the wrong shape$") as caught:
         _small_fit(solver, False)
     assert type(caught.value) is ValueError
@@ -242,6 +243,6 @@ def test_other_value_errors_leave_profile_confint(
 ) -> None:
     model = _witness("trust-constr")
     run, _ = _breaking(lambda *_: True, message="x0 has the wrong shape")
-    monkeypatch.setattr(opt, "minimize", run)
+    monkeypatch.setattr("mltpy._attempt.minimize", run)
     with pytest.raises(ValueError, match="^x0 has the wrong shape$"):
         model.confint(type="profile")
