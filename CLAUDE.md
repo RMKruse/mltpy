@@ -86,6 +86,7 @@ likelihood.py   (negative_)log_likelihood + gradients, _get_dist
 _kink.py        Laplace kink rows for the polish and the gate (ADRs 0008, 0018)
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
+_attempt.py     finish_attempt: each SciPy attempt's candidate (#298)
 optimizer.py    OptimizerConfig, optimize(); per-fit problem and runs (#297)
 model.py        ConditionalTransformationModel, MLT
 tram.py         BoxCox, Coxph, Lehmann, Colr, Lm, Survreg, Polr
@@ -215,7 +216,10 @@ __init__.py     sole public surface
   aside) also get the polish, but only on attempts the refinement skips: a raw
   failure, no `max_iter` budget left, or more than 1000 rows
   (`_refinement_skips`, shared with `_scipy_polish`). Interaction
-  support-row designs stay on BFGS (ADR 0012).
+  support-row designs stay on BFGS (ADR 0012). This routing, the kink-aware
+  polish's and the warm start's live only in `_attempt.finish_attempt`,
+  which both SciPy paths call on every attempt with their `_AttemptContext`
+  (#298).
 - **Warm starts and profile jumps** (ADR 0012, Decision 10; ADR 0019): on
   trust-constr a caller's `theta_start` (profile refits only), polished on its
   active set, competes with attempt 0's point: a better certificate class, or

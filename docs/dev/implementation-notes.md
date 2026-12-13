@@ -50,9 +50,10 @@ early. Only when none of them is verified do failure retries go through
 skipped. SciPy's own arithmetic can also overflow: from a finite gradient of
 3.4e143 on a far excursion, trust-constr's BFGS matrix reaches 2.5e141, its
 conjugate-gradient products overflow, and the next triangular solve raises a
-bare `ValueError("array must not contain infs or NaNs")`. `_minimize` wraps
-every `scipy.optimize.minimize` call in `optimizer.py` and raises exactly that
-message as `LinAlgError`, chained, so the attempt is skipped like any other
+bare `ValueError("array must not contain infs or NaNs")`. `_minimize`
+(`_attempt.py`) wraps every `scipy.optimize.minimize` call of the SciPy paths
+and the SLSQP refinement, and raises exactly that message as `LinAlgError`,
+chained, so the attempt is skipped like any other
 (#282). It does the same with an `InfeasibleParameterError`, which only the
 exact-Hessian callback can raise there: trust-constr keeps the constraints only
 through its slacks, so an iterate can break monotonicity, where the objective
@@ -179,6 +180,25 @@ defaults and explicitly supplied `auglag_options` are unchanged. Saved outer
 iterates prefer feasibility before KKT residual, so a pin-violating iterate
 cannot displace a feasible one solely because its mixed residual is smaller.
 
+**Finishing a SciPy attempt** (#298). What happens to an SLSQP or
+trust-constr attempt after `minimize` returns is decided in one place,
+`_attempt.finish_attempt(raw, start, ctx)`: the SLSQP refinement, the
+active-set polish, the kink-aware polish, or nothing, and on trust-constr the
+warm start's competition. It returns the *attempt's candidate*, which the
+restart ranking judges. Each SciPy path builds one frozen `_AttemptContext`
+per run, after its own coordinate handling: the solver name, `polish`,
+`max_iter` and `tol`; the objective, `jac` and constraints in solver
+coordinates (pins eliminated and support rows sparse on the shift path);
+`to_full` / `to_free` (the identity on the interaction path); `true_nll` and
+`verify` on full θ; `W`; the polish and kink polish problems; `support_rows`;
+and the caller's start on a trust-constr fit with `theta_start`. Per-attempt
+setup (the exact Hessian or BFGS, the barrier, the sparse options, BFGS on an
+undefined start NLL) stays with each path. `_InteractionProblem.support_rows`
+is `nonneg_lower`: an interaction fit always has `X`, the exponential base
+refuses `q_s > 0` there and nothing is pinned, so the exponential base always
+brings one support row per observation. The rules below are
+`finish_attempt`'s.
+
 With `polish=True`, a raw SciPy success gets one SLSQP refinement using the
 same `F` callbacks and the remaining per-attempt iteration budget. Resetting
 SLSQP's curvature avoids a measured false success after an early nearly flat
@@ -195,8 +215,7 @@ exposed a >90-second dense refinement.
 
 trust-constr fits with observation-wise exponential support rows (the routes
 that select CSR Jacobians, below) run the active-set polish first (ADR 0012),
-in `_polish_scipy_attempt`, inside each attempt (`_run` on the shift path,
-`run` in `_interaction_scipy`). It runs whenever the attempt's point is a
+in `_polish_scipy_attempt`, inside each attempt (`finish_attempt`). It runs whenever the attempt's point is a
 usable candidate, whatever the raw status; an infeasible point is not
 polished, because `F` cannot be evaluated there. It solves on full θ: the
 gate's `ConstraintMatrices` (the problem's `rows.matrices`) with every `fixed_params` pin
@@ -424,7 +443,7 @@ joins the working set. A kink row whose bounded least-squares multiplier
 reaches its box is released, to the side the release direction points to.
 `PolishResult.kink_working` and `multipliers_kink` report the held rows;
 `working` stays the inequality rows. auglag passes this problem in place of
-the plain one. `_optimize_scipy` and `_interaction_scipy` run it on every
+the plain one. On SLSQP and trust-constr, `finish_attempt` runs it on every
 usable attempt after `_scipy_polish`. On an attempt where the plain polish
 would not run, a candidate that holds no kink row is not offered
 (`require_kink_rows`), so a point the refinement finished stays put. The
@@ -699,8 +718,8 @@ therefore local to the fitted basin (#207).
 
 **Several maxima (ADR 0019, #280).** trust-constr does not keep a warm start
 with active rows: SciPy's slack start `max(−1.5·c, 1)` makes it infeasible by 1
-per active row. So on trust-constr `_warm_start_competes` polishes the caller's
-start and lets it compete with attempt 0's point (ADR 0012, Decision 10), with
+per active row. So on trust-constr `finish_attempt` (`_warm_start_competes`)
+polishes the caller's start and lets it compete with attempt 0's point (ADR 0012, Decision 10), with
 a margin of 1e-8 per unit weight that keeps same-basin refits bit for bit.
 auglag and SLSQP return to θ̂ on their own.
 
