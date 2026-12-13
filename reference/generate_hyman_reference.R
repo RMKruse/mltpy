@@ -28,12 +28,20 @@
 #       outside the range.
 #
 #   hyman_qmlt_<m>_{y,event,x,support,theta,newdata_x,q,prob,quantile}.txt
-#       for <m> in {coxph, survreg}: the data, "a b", coef(as.mlt(fit)), the
-#       newdata x, mkgrid(fit, n = 50), the probabilities and
-#       predict(type = "quantile"), one row per newdata row, row-major.
-#         coxph   — tram::Coxph(time ~ x, order = 6), support (0.9·min y,
-#                   1.1·max y), with grid points in (0, a);
-#         survreg — tram::Survreg(time ~ x, order = 1, dist = "weibull").
+#       for <m> in {coxph, coxph_steep, survreg}: the data, "a b",
+#       coef(as.mlt(fit)), the newdata x, mkgrid(fit, n = 50), the
+#       probabilities and predict(type = "quantile"), one row per newdata
+#       row, row-major.
+#         coxph       — tram::Coxph(time ~ x, order = 6), support (0.9·min y,
+#                       1.1·max y), with grid points in (0, a);
+#         coxph_steep — tram::Coxph(time ~ x, order = 6), support (0.5,
+#                       max y), p 0.01 to 0.95 at x = −1, 0, 1 (the setting
+#                       #303 measured), on narrow-spread times: the CDF
+#                       rises over a few grid points, where hyman_filter
+#                       clamps.  SciPy's not-a-knot spline, used before
+#                       #303, misses R here by up to 1.3e-2 (0.22%);
+#         survreg     — tram::Survreg(time ~ x, order = 1,
+#                       dist = "weibull").
 
 suppressPackageStartupMessages({
   library(mlt)
@@ -92,10 +100,11 @@ ap <- suppressWarnings(approx(x_ap, y_ap, xout = xout_ap,
 
 # ---- right-censored qmlt at R's coefficients -------------------------------
 
-prob <- c(0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99)
-nd_x <- c(-1.5, -1, 0, 1)
+prob_all <- c(0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99)
+nd_all <- c(-1.5, -1, 0, 1)
 
-.write_qmlt <- function(tag, fit, y, event, x, a, b) {
+.write_qmlt <- function(tag, fit, y, event, x, a, b, prob = prob_all,
+                        nd_x = nd_all) {
   .path <- function(what) sprintf("hyman_qmlt_%s_%s.txt", tag, what)
   q <- mkgrid(as.mlt(fit), n = 50)[[1]]
   stopifnot(length(q) == 50L, q[1] == 0, abs(q[50] - b) < 1e-12 * b)
@@ -146,3 +155,20 @@ df_sv$time <- Surv(y_sv, event_sv)
 fit_sv <- tram::Survreg(time ~ x, data = df_sv, support = c(a_sv, b_sv),
                         order = 1, dist = "weibull")
 .write_qmlt("survreg", fit_sv, y_sv, event_sv, x_sv, a_sv, b_sv)
+
+set.seed(307)
+n_st <- 200
+x_st <- rnorm(n_st)
+t_st <- exp(2 + 0.3 * x_st + 0.06 * log(rexp(n_st)))
+c_st <- runif(n_st, 9, 30)
+y_st <- pmin(t_st, c_st)
+event_st <- as.integer(t_st <= c_st)
+a_st <- 0.5
+b_st <- max(y_st)
+df_st <- data.frame(x = x_st)
+df_st$time <- Surv(y_st, event_st)
+fit_st <- tram::Coxph(time ~ x, data = df_st, support = c(a_st, b_st),
+                      order = 6)
+.write_qmlt("coxph_steep", fit_st, y_st, event_st, x_st, a_st, b_st,
+            prob = c(0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95),
+            nd_x = c(-1, 0, 1))

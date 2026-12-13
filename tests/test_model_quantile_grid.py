@@ -275,15 +275,20 @@ def _load_hyman(tag: str) -> dict[str, NDArray[np.float64]]:
 
 
 class TestHymanQuantilesMatchR:
-    """``predict(what="quantile")`` at R's coefficients, ``p`` 0.01 to 0.99."""
+    """``predict(what="quantile")`` at R's coefficients, ``p`` 0.01 to 0.99.
 
-    @pytest.fixture(scope="class", params=["coxph", "survreg"])
+    ``coxph_steep`` (#303's measured setting, ``p`` to 0.95) is the case
+    that tells the splines apart: SciPy's not-a-knot cubic misses R there
+    by up to 1.3e-2.  ``survreg`` agrees with it to 1e-6 even before #303.
+    """
+
+    @pytest.fixture(scope="class", params=["coxph", "coxph_steep", "survreg"])
     @classmethod
     def at_r_theta(
         cls, request: pytest.FixtureRequest
     ) -> tuple[ConditionalTransformationModel, dict[str, NDArray[np.float64]]]:
         ref = _load_hyman(request.param)
-        return _BUILDERS[request.param](ref), ref
+        return _BUILDERS[request.param.removesuffix("_steep")](ref), ref
 
     def test_grid_is_r_mkgrid(self, at_r_theta):
         model, ref = at_r_theta
@@ -294,7 +299,7 @@ class TestHymanQuantilesMatchR:
         model, ref = at_r_theta
         probs = ref["prob"]
         assert probs[0] == 0.01
-        assert probs[-1] == 0.99
+        assert probs[-1] >= 0.95
         m = ref["newdata_x"].size
         X_new = np.repeat(ref["newdata_x"], probs.size)[:, None]
         with warnings.catch_warnings():

@@ -876,7 +876,9 @@ A probability left (right) of the table is saturated at `0` (`b`) with the
 existing warning; R returns interval-censored `response` objects there instead.
 At R's coefficients the quantiles match R's `predict(type = "quantile")` to
 `rtol = 1e-6` (`tests/test_model_quantile_grid.py`). SciPy's not-a-knot
-`CubicSpline`, used before #303, differed from R by up to 7.5e-4 (≈2%).
+`CubicSpline`, used before #303, differed from R by up to 7.5e-4 (≈2%) in
+the issue's measurement and 1.3e-2 on the `coxph_steep` reference, where the
+CDF rises over a few grid points and `hyman_filter` clamps.
 
 **Non-monotone grids (departure from R).** A fitted transformation is monotone
 only to the solver's feasibility tolerance, so after step 1 the grid can drop
