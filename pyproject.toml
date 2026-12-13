@@ -54,6 +54,7 @@ docs = [
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
+    "pytest-xdist>=3.6",
     "hypothesis>=6.0",
     "mypy>=1.0",
     "ruff>=0.1",
@@ -70,6 +71,9 @@ mltpy = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Parallel by default (pytest-xdist): `worksteal` rebalances the few
+# long profile tests. Pass `-n 0` to run serially (pdb, logging plugins).
+addopts = "-n auto --dist worksteal"
 markers = [
     "slow: expensive reference calibration (deselect with -m 'not slow')",
 ]

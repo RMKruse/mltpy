@@ -25,6 +25,10 @@ pytest tests/          # full suite
 pytest --cov=mltpy     # with coverage report
 ```
 
+The suite runs in parallel through `pytest-xdist` (`-n auto --dist worksteal`
+in `pyproject.toml`). Pass `-n 0` to run it serially, e.g. for `--pdb` or a
+plugin that logs every fit to one file.
+
 ## Benchmarks
 
 ```bash

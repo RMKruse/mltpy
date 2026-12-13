@@ -24,6 +24,8 @@ sphinx-build -b html -W --keep-going docs/ docs/_build/html
 ```
 
 A change is done only when all of these pass and `ruff format` changes nothing.
+pytest runs in parallel (`-n auto --dist worksteal` in `addopts`); pass `-n 0`
+for `--pdb` and for `research/` plugins that log fits to one file.
 
 ## Code standards
 
