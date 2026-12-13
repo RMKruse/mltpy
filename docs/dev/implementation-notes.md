@@ -20,12 +20,21 @@ The inner solver intentionally differs: mltpy defaults to L-BFGS-B, while the
 pinned alabama 2025.1.0 / mlt 1.8-4 reference stack defaults to BFGS.
 
 `optimize()` is a thin validate-and-dispatch shell. It fails fast on the base
-distribution, then routes to one of three sibling helpers:
+distribution, validates the inputs, and builds the fit's frozen problem once
+(#297): `_ShiftProblem` or `_InteractionProblem`, which hold the rows, the
+prepared designs, the solver weights, the read-only starts, the polish
+problems and the kink gate. Every solver call then gets a fresh `_Run`: the
+resolved config, the RNG, the `_Search`, the centred objective, the
+perturbation, a writable copy of the start and the polish it uses. The four
+solver paths take `(problem, run)`:
 
 - `_optimize_auglag`: shift basis, PHR;
 - `_optimize_scipy`: shift basis, SLSQP / trust-constr;
-- `_optimize_interaction`: dispatches further to `_interaction_auglag` /
-  `_interaction_scipy`.
+- `_interaction_auglag` / `_interaction_scipy`, dispatched by
+  `_optimize_interaction`.
+
+The ADR 0016 fallback reuses its fit's problem with a fresh trust-constr run.
+Nothing holds a problem or a run once `_optimize` returns.
 
 All four solver paths share `_restart_loop`. It first runs every exploration
 start of the search budget `OptimizerConfig.search_budget` (K):
@@ -86,8 +95,8 @@ is fixed) and is otherwise unchanged. Profile refits go through `_optimize`
 and get the same rule.
 
 Exploration starts (#208, contract: decisions 3–8 of #184) are drawn before the
-solver path runs, in `_optimize` (shift) and `_optimize_interaction`, from a
-child generator spawned from the fit's RNG (`_exploration_rng`, #209). Spawning
+solver path runs, when each `_Run` is built (`_Run.shift`,
+`_Run.interaction`), from a child generator spawned from the fit's RNG (`_exploration_rng`, #209). Spawning
 leaves the fit's own stream untouched, so the failure retries after K starts
 draw exactly the K = 1 retries; with a shared stream, starts shifted the
 retries, and one corpus fit lost the retry that verified it. Start `k + 1` is `center + r_k·z`, `z ~ N(0, I)` over all of θ, with
@@ -190,12 +199,13 @@ in `_polish_scipy_attempt`, inside each attempt (`_run` on the shift path,
 `run` in `_interaction_scipy`). It runs whenever the attempt's point is a
 usable candidate, whatever the raw status; an infeasible point is not
 polished, because `F` cannot be evaluated there. It solves on full θ: the
-gate's `ConstraintMatrices` (`_optimize`'s `cm`) with every `fixed_params` pin
+gate's `ConstraintMatrices` (the problem's `rows.matrices`) with every `fixed_params` pin
 as an equality row, although the SciPy route eliminates the pins, and the
 scaled support rows as the nonlinear block. The polished θ maps back to the
 free vector, so the pins hold exactly. `_shift_polish_problem` builds this
-problem for auglag and trust-constr alike; the interaction path builds it once
-in `_optimize_interaction` with the closed-form `_hessian_interaction` (#118).
+problem once per fit, in `_ShiftProblem.build`, for auglag and trust-constr
+alike; `_InteractionProblem.build` builds it with the closed-form
+`_hessian_interaction` (#118).
 Only a converged polish proposes a candidate, and `_polish_competes` (the rule
 `_accept_auglag_polish` also uses) ranks it against the raw point with ADR
 0008's allowance `W·(price + 1e-12)`. An accepted polish keeps the raw status
@@ -214,8 +224,8 @@ kink-aware polish on every attempt (below). The attempts the refinement skips
 are: a raw failure such as `maxiter`, no
 `max_iter` budget left, or more than 1000 constraint rows.
 `_refinement_skips` is that predicate, shared with `_scipy_polish` so the two
-cannot drift apart. `_optimize_scipy` therefore builds the polish problem for
-every trust-constr fit. An attempt the refinement does refine is not
+cannot drift apart. Every trust-constr run therefore carries the polish
+problem. An attempt the refinement does refine is not
 polished, because the refinement already finishes the point there and the
 polish would only add its Hessian and Newton steps (×1.8–2.1 median cost on
 shift fits at n = 10⁴, #258). When the polish proposes no accepted candidate,
@@ -286,7 +296,7 @@ setup; pins that break monotonicity among themselves still get the earlier
 support rows (θ0 fixed, plus every β with a non-zero covariate) and scaled
 support rows, which are constant once θ0 and their β are fixed and either
 `c_0 = 0` or their γ are fixed (`_fixed_only_support_rows`). Since #296 one
-`_rows.FitRows`, built once per `_optimize_held` call, holds the reduced row
+`_rows.FitRows`, built once per fit by its problem builder, holds the reduced row
 set; the gate and start checks, `_optimize_auglag` and `_optimize_scipy` take
 their views from it, so `_A_ineq_` and `mu_ineq` describe it. A `lower` /
 `upper` boundary row on a coefficient that a pin row already fixes is dropped
@@ -460,7 +470,7 @@ BFGS. On designs with exponential support rows an exact Hessian makes the
 Newton iterates leave the support (ADR 0012, Decision 4). On Laplace the
 closed form puts ψ' = 0 off and on the kink, so Newton's model has no
 curvature in `h`, and that route landed at a clearly worse `F`
-(`_optimize_interaction` passes `exact_hessian=False`).
+(`_InteractionProblem.exact_hessian` is `False`).
 
 On both paths an attempt starting at an undefined NLL also retains BFGS and its
 original barrier options, so the finite objective penalty can recover from, for

@@ -7,6 +7,7 @@ import warnings
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -78,7 +79,7 @@ class TestOptimizeInputValidation:
     @pytest.mark.parametrize("bad_weight", [0.0, -1.0, np.nan, np.inf, -np.inf])
     @pytest.mark.parametrize("path", ["shift", "censored", "interaction"])
     def test_invalid_weights(self, solver, bad_weight, path, monkeypatch):
-        def unexpected_dispatch(**kwargs):
+        def unexpected_dispatch(*args, **kwargs):
             pytest.fail("invalid weights reached a solver")
 
         monkeypatch.setattr("mltpy.optimizer._optimize_auglag", unexpected_dispatch)
@@ -126,7 +127,7 @@ class TestOptimizeInputValidation:
         ],
     )
     def test_conflicting_pins(self, solver, kwargs, parameter, monkeypatch):
-        def unexpected_dispatch(**kwargs):
+        def unexpected_dispatch(*args, **kwargs):
             pytest.fail("conflicting pins reached a solver")
 
         monkeypatch.setattr("mltpy.optimizer._optimize_auglag", unexpected_dispatch)
@@ -607,8 +608,8 @@ class TestInitialThetaSupportFloor:
 
         seen: dict[str, np.ndarray] = {}
 
-        def capture(**kwargs: object) -> OptimizationResult:
-            seen["theta_init"] = np.array(kwargs["theta_init"])
+        def capture(problem: object, run: Any) -> OptimizationResult:
+            seen["theta_init"] = np.array(run.start)
             return OptimizationResult(
                 theta=seen["theta_init"],
                 log_likelihood=0.0,

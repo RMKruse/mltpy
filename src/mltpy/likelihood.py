@@ -940,8 +940,9 @@ def _slice_optional(
 # Hessian kernels below read them from a ``_Point`` (exact path) or a
 # ``_Groups`` (censored paths); the dispatchers build these per call, with the
 # same masks and slicing expressions as before, unless a fit passes its
-# :class:`_CensoredDesign`, which built them once. Only the fit's closures hold
-# the design, as ``_InteractionDesign`` for interaction fits.
+# :class:`_CensoredDesign`, which built them once. Only the fit's problem
+# (``optimizer._ShiftProblem``, #297) holds the design, as
+# ``optimizer._InteractionProblem`` holds ``_InteractionDesign``.
 # ---------------------------------------------------------------------------
 
 
@@ -2310,9 +2311,10 @@ class _CensoredDesign:
     dispatchers read them instead of rebuilding the masks and slices on every
     evaluation; without a design they build the same rows themselves.
 
-    Like ``_InteractionDesign``, a fit builds it once and shares it only
-    through its own closures, so it is released when the fit returns. It is
-    never cached, stored on a model or put in a result.
+    Like ``_InteractionDesign``, a fit builds it once, in its problem
+    (``optimizer._ShiftProblem``, #297), and every evaluation of the fit
+    reaches it only through that problem, which nothing holds once the fit
+    returns. It is never cached, stored on a model or put in a result.
 
     A design is tied to the arrays it was built from: the dispatchers check
     each input by identity (:meth:`check`). A fit evaluates with two weight

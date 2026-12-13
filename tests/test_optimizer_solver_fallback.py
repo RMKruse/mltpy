@@ -93,6 +93,31 @@ def test_fallback_returns_the_direct_trust_constr_fit(witness):
     assert direct.solver_message in r.solver_message
 
 
+def test_fallback_reuses_the_fit_problem(witness, monkeypatch):
+    """#297: the fallback is a fresh trust-constr run on the same problem."""
+    built, runs = [], []
+    real_build = opt._ShiftProblem.build
+    real_scipy = opt._optimize_scipy
+
+    def counting_build(*args, **kwargs):
+        built.append(real_build(*args, **kwargs))
+        return built[-1]
+
+    def scipy_spy(problem, run):
+        runs.append((problem, run))
+        return real_scipy(problem, run)
+
+    monkeypatch.setattr(opt._ShiftProblem, "build", counting_build)
+    monkeypatch.setattr(opt, "_optimize_scipy", scipy_spy)
+    r = fit(witness)
+    assert r.solver == "trust-constr"
+    assert len(built) == 1
+    ((problem, run),) = runs
+    assert problem is built[0]
+    assert run.config.solver == "trust-constr"
+    assert run.config.solver_fallback is False
+
+
 def test_fallback_is_off_for_an_explicit_other_solver(witness):
     for solver in ("slsqp", "trust-constr"):
         r = fit(witness, solver=solver)
@@ -251,8 +276,8 @@ def test_without_fallback_the_original_error_propagates(monkeypatch, witness):
 def test_tie_keeps_auglag_point(monkeypatch, witness):
     alone = fit(witness, solver_fallback=False)
 
-    def same_point(*args, search, **kwargs):
-        search.records.append((0.0, alone.theta.copy(), "unverified", 0.0))
+    def same_point(problem, run):
+        run.search.records.append((0.0, alone.theta.copy(), "unverified", 0.0))
         return replace(alone, solver_message="tied (test)")
 
     monkeypatch.setattr(opt, "_optimize_scipy", same_point)

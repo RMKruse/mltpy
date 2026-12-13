@@ -1,7 +1,9 @@
 """The constraint rows and pins of one fit (#296).
 
-:class:`FitRows` is built once per fit, by ``optimizer._optimize_held``
-(each profile refit and the ADR 0016 fallback build their own). It derives
+:class:`FitRows` is built once per fit, by the fit's problem builder
+(``optimizer._ShiftProblem.build`` or ``_InteractionProblem.build``; each
+profile refit builds its own, and the ADR 0016 fallback reuses its fit's,
+#297). It derives
 the fixed coefficients of ADR 0010 (user pins, squeezed, forced) and the
 reduced row set from them; the gate, the active-set polish and every solver
 path take their views from it and build no rows themselves.

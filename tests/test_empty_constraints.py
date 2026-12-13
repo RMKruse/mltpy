@@ -1,5 +1,6 @@
 """Binary ordinal fits have one cutpoint and no monotonicity inequalities."""
 
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import _likelihood_oracle as O
@@ -158,25 +159,39 @@ def test_interaction_scipy_omits_empty_rows(
 
     monkeypatch.setattr(optimizer, "minimize", inspect_constraints)
     cm = build_constraint_matrices(1)
-    result = optimizer._interaction_scipy(
-        obj=quadratic,
-        true_nll=lambda t: quadratic(t)[0],
-        polish_problem=PolishProblem(
-            fun=quadratic,
-            hess=lambda t: 2 * np.eye(1),
-            A=cm.A_ineq,
-            b=cm.b_ineq,
-            C=cm.C_eq,
-            d=cm.d_eq,
-        ),
-        theta_init=np.ones(1),
+    config = OptimizerConfig(solver=solver, max_restarts=0)
+    # The path reads these members of an _InteractionProblem (#297).
+    problem = SimpleNamespace(
         rows=FitRows(n_params=1, total_params=1, matrices=cm),
-        config=OptimizerConfig(solver=solver, max_restarts=0),
-        perturb=lambda t: t,
-        obj_scale=1.0,
-        verification_fn=lambda t: optimizer._verify_point(
+        true_nll=lambda t: quadratic(t)[0],
+        hessian=lambda t: 2 * np.eye(1),
+        verify=lambda t: optimizer._verify_point(
             t, quadratic, build_constraint_matrices(1), np.ones(1), 1.0
         ),
+        weight_sum=1.0,
+        nonneg_lower=False,
+        exact_hessian=False,
+    )
+    polish = PolishProblem(
+        fun=quadratic,
+        hess=lambda t: 2 * np.eye(1),
+        A=cm.A_ineq,
+        b=cm.b_ineq,
+        C=cm.C_eq,
+        d=cm.d_eq,
+    )
+    run = optimizer._Run(
+        config=config,
+        rng=np.random.default_rng(0),
+        search=optimizer._Search(),
+        objective=quadratic,
+        perturb=lambda t: t,
+        start=np.ones(1),
+        polish=polish if solver == "trust-constr" else None,
+        kink_polish=None,
+    )
+    result = optimizer._interaction_scipy(
+        cast(optimizer._InteractionProblem, problem), run
     )
     assert result.converged
     assert_allclose(result.theta, [0.0], rtol=0, atol=1e-8)

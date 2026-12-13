@@ -86,7 +86,7 @@ likelihood.py   (negative_)log_likelihood + gradients, _get_dist
 _kink.py        Laplace kink rows for the polish and the gate (ADRs 0008, 0018)
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
-optimizer.py    OptimizerConfig, optimize()
+optimizer.py    OptimizerConfig, optimize(); per-fit problem and runs (#297)
 model.py        ConditionalTransformationModel, MLT
 tram.py         BoxCox, Coxph, Lehmann, Colr, Lm, Survreg, Polr
 __init__.py     sole public surface
@@ -123,23 +123,35 @@ __init__.py     sole public surface
 - **Bernstein caches** (#219): `fit`, `confint` and `_optimize` (so also
   `optimize`) open a per-call `ContextVar` holder
   (`basis._bernstein_design_holder`; the outermost call owns it) for their
-  `(B, dB)` entries and never read or write the global cache. The global assembled LRU, which serves everything else,
+  `(B, dB)` entries and never read or write the global cache. Each fit's
+  problem (#297) is built and dropped inside `_optimize`, so within the
+  holder. The global assembled LRU, which serves everything else,
   holds at most 64 MiB of arrays plus key bytes and at most 32 entries, under
   a lock; there is no raw cache. Cached and held arrays are read-only. A new
   entry point that evaluates the likelihood repeatedly must open the holder,
   in a `with` block, not as a decorator: a decorator frame moves `stacklevel`
   warnings.
-- **Censored row groups** (#220): every shift `_optimize_held` call (so each
-  profile refit and the ADR 0016 fallback too) builds one
+- **Problem and run** (#297): `_optimize_held` validates, builds the fit's
+  frozen problem once (`_ShiftProblem` or `_InteractionProblem`, siblings)
+  and dispatches. The problem holds the data-derived values (`n`, solver
+  weights, reweighted design, `q_s`, `FitRows`, traits), read-only starts,
+  the polish problems and kink gate; its stateless evaluations are methods.
+  Every solver call gets a fresh `_Run` (resolved config, RNG, `_Search`,
+  centred objective, perturbation, writable start, the polish it uses), and
+  the four solver paths take `(problem, run)`. The ADR 0016 fallback reuses
+  the problem with a new run. Nothing holds the problem or a run once
+  `_optimize` returns: never a result, model, cache or module state.
+- **Censored row groups** (#220): every shift problem (so each profile refit
+  too, and the ADR 0016 fallback shares its fit's) builds one
   `likelihood._CensoredDesign`: the evaluated rows (a `_Point` on the exact
   path, else the censoring `_Groups`), each group's positive-weight rows and
   their slices of the bounds, `X`, `offset`, `scaling` and `weights`, plus
   the truncation rows. It reaches every evaluation of that fit (objective,
-  true NLL, polish, Hessian, gate, kink) only through the fit's closures,
-  never a cache, model or result. The solver-weight closures use
-  `design.reweighted(obj_weights)`: it shares the slices and re-slices only
-  the weights, or rebuilds where rescaling zeroed a subnormal weight. The
-  dispatchers check every input against the design by identity
+  true NLL, polish, Hessian, gate, kink) only through the problem, never a
+  cache, model or result. The solver-weight evaluations use the problem's
+  one `design.reweighted(obj_weights)`: it shares the slices and re-slices
+  only the weights, or rebuilds where rescaling zeroed a subnormal weight.
+  The dispatchers check every input against the design by identity
   (`ValueError`). Without a design, the dispatchers build the same rows per
   call. A new fit-like path that evaluates the likelihood repeatedly passes
   a design.
