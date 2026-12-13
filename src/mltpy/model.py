@@ -25,7 +25,6 @@ from typing import Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.interpolate import CubicSpline
 from scipy.linalg import lapack, qr, solve_triangular
 from scipy.optimize import brentq
 from scipy.special import log_ndtr
@@ -33,6 +32,7 @@ from scipy.stats import chi2, norm
 
 from mltpy._kink import positive_exact_rows
 from mltpy._rows import _feasible_ranges, _range_rows, _RangeRows
+from mltpy._spline import approx_sorted, hyman_spline, regularize_values
 from mltpy.basis import (
     BernsteinBasis,
     InteractionBasis,
@@ -595,29 +595,37 @@ def _invert_shift_groups(
     lower: float,
     upper: float,
 ) -> tuple[NDArray[np.float64], bool]:
-    """Reuse one inverse curve at a time, scattering quantiles to input order."""
+    """Invert each distinct shift's curve once, scattering to input order.
+
+    ``curve(s)`` gives R's ``approx`` table ``(F, y)`` (``F`` strictly
+    increasing) or ``None``.  Each probability is interpolated as R's
+    ``approx(yleft = -Inf, yright = Inf)``; one left (right) of the table,
+    or any with no table, is saturated at ``lower`` (``upper``; ``lower``
+    without a table).
+
+    Returns
+    -------
+    The quantiles, in the order of ``probs``, and whether any was saturated.
+    """
     out = np.empty(probs.size, dtype=np.float64)
+    if probs.size == 0:
+        return out, False
     saturated = False
-    previous: float | None = None
-    current = None
-    for i in np.argsort(shift, kind="stable"):
-        s = float(shift[i])
-        if previous is None or s != previous:
-            current = None
-            current = curve(s)
-            previous = s
-        p = probs[i]
-        if current is None:
-            out[i] = lower
+    values, inverse, counts = np.unique(shift, return_inverse=True, return_counts=True)
+    order = np.argsort(inverse, kind="stable")
+    for s, idx in zip(values, np.split(order, np.cumsum(counts)[:-1]), strict=True):
+        table = curve(float(s))
+        if table is None:
+            out[idx] = lower
             saturated = True
-        elif p < current[0][0]:
-            out[i] = lower
-            saturated = True
-        elif p > current[0][-1]:
-            out[i] = upper
-            saturated = True
-        else:
-            out[i] = float(np.interp(p, current[0], current[1]))
+            continue
+        q = approx_sorted(table[0], table[1], probs[idx])
+        low = q == -np.inf
+        high = q == np.inf
+        q[low] = lower
+        q[high] = upper
+        saturated = saturated or bool(np.any(low | high))
+        out[idx] = q
     return out, saturated
 
 
@@ -712,17 +720,55 @@ def _qmlt_grid_cdf(h_grid: NDArray[np.float64], dist: DistOps) -> NDArray[np.flo
     return cdf
 
 
-def _qmlt_inverse_curve(
-    q_grid: NDArray[np.float64], cdf_grid: NDArray[np.float64]
-) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
-    """Increasing ``(F, y)`` pairs to interpolate ``F⁻¹``, as R's ``.invf``.
+_QMLT_DECREASE_TOL = 1e-7
+"""Largest drop of the ``qmlt`` CDF grid below its running maximum that
+:func:`_qmlt_inverse_curve` treats as roundoff (issue #303)."""
 
-    Drops non-finite grid values and all but the innermost of each flat
-    run at the ends (within ``√eps`` of the extreme CDF values), fits a
-    not-a-knot cubic spline through the rest, evaluates it on ``3×`` as
-    many equally spaced points, and keeps its finite, strictly increasing
-    values.  ``None`` when fewer than two grid points or no spline value
-    remain.
+
+def _qmlt_inverse_curve(
+    q_grid: NDArray[np.float64],
+    cdf_grid: NDArray[np.float64],
+    shift: float = 0.0,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
+    """R's ``approx`` table for ``F⁻¹``, built as R's ``mlt:::.invf`` does.
+
+    Parameters
+    ----------
+    q_grid:
+        The ``qmlt`` grid, increasing.
+    cdf_grid:
+        ``F`` on it.
+    shift:
+        The rows' shift, for the error message only.
+
+    Returns
+    -------
+    ``(F, y)`` with ``F`` strictly increasing, or ``None`` when fewer than
+    two grid points remain.
+
+    Raises
+    ------
+    InfeasibleParameterError
+        If the remaining grid drops more than ``_QMLT_DECREASE_TOL`` below its
+        running maximum.
+
+    Notes
+    -----
+    As ``.invf``: drop non-finite grid values and all but the innermost
+    point of each flat run at the ends (within ``√eps`` of the extreme
+    finite CDF values); fit ``spline(q, F, method = "hyman")``
+    (:func:`mltpy._spline.hyman_spline`, evaluated at ``3n`` equally spaced
+    points); then the table of R's ``approx(x = s$y, y = s$x)``: spline
+    values sorted, tied values merged by the mean of their ``q``.
+
+    Departure from R (issue #303, a maintainer decision; this running
+    maximum is not a monotonicity constraint of the fit, which CLAUDE.md
+    forbids clipping): a fitted transformation is monotone only
+    to the solver's feasibility tolerance, so ``F`` can decrease by a hair,
+    where R's Hyman method stops.  A remaining grid at most
+    ``_QMLT_DECREASE_TOL`` below its running maximum is replaced by that
+    running maximum; a larger drop raises.  Where R returns a result the
+    grid is already non-decreasing and nothing changes.
     """
     finite = np.isfinite(cdf_grid)
     if not np.any(finite):
@@ -745,28 +791,20 @@ def _qmlt_inverse_curve(
     if qk.size < 2:
         return None
 
-    n_spline = max(3 * qk.size, 3)
-    q_s = np.linspace(float(qk[0]), float(qk[-1]), n_spline, dtype=np.float64)
-    c_s = cast(
-        NDArray[np.float64],
-        CubicSpline(qk, ck, bc_type="not-a-knot", extrapolate=False)(q_s),
-    )
-
-    finite_s = np.isfinite(c_s)
-    if not np.any(finite_s):
-        return None
-    q_s = q_s[finite_s]
-    c_s = c_s[finite_s]
-
-    order = np.argsort(c_s)
-    c_s = c_s[order]
-    q_s = q_s[order]
-    uniq = np.concatenate(([True], np.diff(c_s) > 0.0))
-    c_s = c_s[uniq]
-    q_s = q_s[uniq]
-    if c_s.size == 0:
-        return None
-    return c_s, q_s
+    running = np.maximum.accumulate(ck)
+    drop = running - ck
+    worst = int(np.argmax(drop))
+    if drop[worst] > _QMLT_DECREASE_TOL:
+        raise InfeasibleParameterError(
+            "predict(what='quantile') needs a non-decreasing CDF on the "
+            f"right-censored inversion grid, but the fitted theta_ gives F "
+            f"{float(drop[worst]):.4g} below its running maximum at "
+            f"y = {float(qk[worst]):.6g} (shift {shift:.6g}); at most "
+            f"{_QMLT_DECREASE_TOL:g} is treated as roundoff.  theta_ does not "
+            "define a monotone transformation."
+        )
+    xs, ys = hyman_spline(qk, running)
+    return regularize_values(ys, xs)
 
 
 def _invert_right_censored(
@@ -791,7 +829,7 @@ def _invert_right_censored(
     q_grid, h0_grid = _qmlt_grid_baseline(basis, theta_b)
 
     def curve(s: float) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
-        return _qmlt_inverse_curve(q_grid, _qmlt_grid_cdf(h0_grid + s, dist))
+        return _qmlt_inverse_curve(q_grid, _qmlt_grid_cdf(h0_grid + s, dist), s)
 
     return _invert_shift_groups(
         probs, shift, curve, float(q_grid[0]), float(q_grid[-1])
@@ -1952,8 +1990,8 @@ class ConditionalTransformationModel:
         (:func:`_invert_right_censored`, every class including ``Survreg``):
         evaluate the CDF on R's 50-point grid from 0 to ``b`` (``F = 0`` at
         ``y = 0``; ``h_0`` through the response basis, extrapolated linearly
-        in its own coordinate below ``a``) and invert that curve via
-        spline/interpolation.  Saturated points warn once, at the caller of
+        in its own coordinate below ``a``) and invert that curve by R's
+        Hyman spline and ``approx``.  Saturated points warn once, at the caller of
         ``predict()``.
 
         For other censoring types, solve
@@ -1997,7 +2035,7 @@ class ConditionalTransformationModel:
             shift = shift + np.asarray(offset, dtype=np.float64)
 
         # R's qmlt() for right-censored fits (#301): F(h_0(y) + shift) on
-        # R's grid from 0 to b, inverted by spline and interpolation.  This
+        # R's grid from 0 to b, inverted by Hyman spline and approx.  This
         # avoids support-bracket clipping artifacts in Coxph quantiles with
         # covariate shifts.
         if self.censoring is CensoringType.RIGHT:

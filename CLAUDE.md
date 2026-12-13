@@ -79,6 +79,7 @@ for `--pdb` and for `research/` plugins that log fits to one file.
 Each module depends only on those above it:
 
 ```
+_spline.py      R's Hyman spline and approx for the qmlt inversion (#303)
 variables.py    CensoredData, CensoringType, OrderedVariable
 basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
                 Intercept, OneHot, Interaction (a(y) ⊗ b(x))
@@ -128,7 +129,11 @@ __init__.py     sole public surface
   with `F = 0` at `y = 0`. `h_0` comes from the response basis on `[a, b]`.
   On `(0, a)` it is R's linear extrapolation from `a`, in `y` for
   `BernsteinBasis` and in `log y` for `LogBernsteinBasis`. Any other response
-  basis raises `TypeError`.
+  basis raises `TypeError`. The grid is inverted as R's `.invf` does
+  (#303): `_spline.hyman_spline`, then R's `approx`, with tied spline values
+  merged by the mean of their `q`. A grid at most 1e-7 below its running
+  maximum is replaced by it; a larger drop raises `InfeasibleParameterError`,
+  where R stops on both.
 - **Bernstein caches** (#219): `fit`, `confint` and `_optimize` (so also
   `optimize`) open a per-call `ContextVar` holder
   (`basis._bernstein_design_holder`; the outermost call owns it) for their

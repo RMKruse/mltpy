@@ -844,6 +844,53 @@ too if the root search evaluates a refit near θ\*_j that beats ℓ̂ by more th
 the tolerance. Wald-type outputs are centred on θ̂ and use H(θ̂), so they have
 no such property.
 
+## Right-censored quantile inversion (`model.py`, `_spline.py`; #301, #303)
+
+Every right-censored shift fit without scaling (`Survreg` included) inverts
+R `qmlt`'s grid in `model._invert_right_censored`. `F(h_0(y) + s)` is taken on
+R's `mkgrid`: 50 points on `[0, b]`, with `F = 0` at `y = 0`. It is inverted,
+for each distinct shift `s`, as R's `mlt:::.invf` does:
+
+1. Drop non-finite grid values and all but the innermost point of each flat
+   run at the ends (within `√eps` of the extreme finite CDF values).
+2. `spline(q, F, method = "hyman")`, ported in `_spline.hyman_spline` from R
+   4.6.1. The steps:
+   - regularise: sort by `q`, merging tied `q` by the mean of their `F`;
+   - fit FMM coefficients (C `fmm_spline`, including its rules for 2 and 3
+     points);
+   - clamp the slopes with `hyman_filter`;
+   - rebuild `c, d` with `spl_coef_conv`;
+   - evaluate at `seq.int(min q, max q, length.out = 3n)`, where `n` counts
+     the regularised points.
+
+   `spline_eval` copies R's segment walk, including the case where a point
+   exactly on a node stays in the segment before it. R's arm64 build fuses
+   `seq.int`'s `from + i·by` into one multiply-add, so the output points can
+   differ from R's in the last bit.
+3. `approx(x = s$y, y = s$x, xout = p, yleft = -Inf, yright = Inf)`. Spline
+   values are sorted and tied values merged by the mean of their `q`
+   (`regularize_values`). Each `p` then gets R `approx1`'s linear formula,
+   with a node returning its own value (`approx_sorted`).
+
+A probability left (right) of the table is saturated at `0` (`b`) with the
+existing warning; R returns interval-censored `response` objects there instead.
+At R's coefficients the quantiles match R's `predict(type = "quantile")` to
+`rtol = 1e-6` (`tests/test_model_quantile_grid.py`). SciPy's not-a-knot
+`CubicSpline`, used before #303, differed from R by up to 7.5e-4 (≈2%).
+
+**Non-monotone grids (departure from R).** A fitted transformation is monotone
+only to the solver's feasibility tolerance, so after step 1 the grid can drop
+below its running maximum by a hair, and R's Hyman method then stops with
+`'y' must be increasing or decreasing`. mltpy instead replaces a grid that
+drops at most `_QMLT_DECREASE_TOL = 1e-7` below its running maximum by that
+running maximum. A larger drop raises `InfeasibleParameterError`, naming
+`theta_`, the drop, its `y` and the shift. The drop is measured against the
+running maximum, not step by step, so several small steps add up. Where R
+returns a result the grid is already non-decreasing, and nothing changes.
+
+R warns "collapsing to unique 'x' values" when `spline` or `approx` merges
+ties. The port does not.
+
 ## Intentional differences from R
 
 R `mlt` / `tram` / `alabama` are the reference (R 4.6.1, mlt 1.8.4, tram 1.4.7).
@@ -874,6 +921,9 @@ The differences below are decided, not open discrepancies.
   `h(lower|x_i) ≥ −offset_i`, which raw `mlt()` does not, so the two can have
   different feasible sets. The R references are explicit-constraint
   `alabama::auglag` fits (ADR 0005).
+- **Right-censored quantiles on a non-monotone grid.** A CDF grid at most 1e-7
+  below its running maximum is inverted on that running maximum; a larger drop
+  raises `InfeasibleParameterError`. R's Hyman spline stops on both (#303).
 - **Zero-width censored intervals** raise `ValueError`. R's convention for them
   was never established, and no parity is claimed (#196).
 - **Sign of β.** mltpy always fits `h + x·β`. `tram` fits `h − x·β` for

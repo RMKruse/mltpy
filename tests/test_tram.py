@@ -827,10 +827,12 @@ class TestCoxphPredictQuantileReference:
             X_new = np.full((len(probs), 1), float(xv))
             got[i] = model.predict(probs, X_new=X_new, what="quantile")
 
-        # R qmlt() inverts via a grid+spline approximation (not exact root-finding).
-        # We mirror that workflow; small residuals remain due spline backend
-        # differences between R's hyman spline and SciPy's cubic implementation.
-        np.testing.assert_allclose(got, expected, rtol=1e-3, atol=7e-4)
+        # R qmlt() inverts via a grid+spline approximation (not exact root-finding),
+        # which mltpy ports (#303): at R's coefficients the quantiles agree to
+        # 1e-6 (test_model_quantile_grid.py).  Here both sides fit, so what is
+        # left (2.1e-5 at most, down from 6e-4 with SciPy's cubic) is the
+        # difference between the two optimisers' coefficients.
+        np.testing.assert_allclose(got, expected, rtol=1e-4, atol=5e-5)
 
 
 # ---------------------------------------------------------------------------

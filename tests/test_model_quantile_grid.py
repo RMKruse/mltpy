@@ -13,6 +13,12 @@ quantile grid") hold ``predict(type = "trafo")`` on that grid and
 ``(0, a)``) and a Weibull ``Survreg`` (order 1, 2 grid points in ``(0, a)``).
 Both models are evaluated at R's coefficients, so the comparison does not
 depend on where either optimiser stopped.
+
+The grid is inverted as R's ``mlt:::.invf`` does (#303): a Hyman spline
+through the grid (``mltpy._spline``), then R's ``approx`` of the swapped
+pairs, with tied spline values merged by the mean of their ``q``.  The
+``hyman_qmlt_*`` references (``reference/generate_hyman_reference.R``) cover
+``p`` from 0.01 to 0.99.
 """
 
 from __future__ import annotations
@@ -27,13 +33,16 @@ from numpy.typing import NDArray
 from scipy.special import comb
 
 import mltpy.tram
+from mltpy._spline import hyman_spline, r_seq
 from mltpy.basis import BernsteinBasis, LogBernsteinBasis, OrdinalBasis
-from mltpy.likelihood import _get_dist
+from mltpy.likelihood import InfeasibleParameterError, _get_dist
 from mltpy.model import (
     _QMLT_GRID_POINTS,
     ConditionalTransformationModel,
+    _invert_shift_groups,
     _qmlt_grid_baseline,
     _qmlt_grid_cdf,
+    _qmlt_inverse_curve,
 )
 from mltpy.tram import Coxph, Survreg
 from mltpy.variables import CensoredData
@@ -141,9 +150,7 @@ class TestQuantilesMatchR:
                 for xv in ref["newdata_x"]
             ]
         )
-        # R's Hyman spline against SciPy's not-a-knot cubic: the existing
-        # right-censored band (TestCoxphPredictQuantileReference).
-        np.testing.assert_allclose(got, ref["quantile"], rtol=1e-3, atol=7e-4)
+        np.testing.assert_allclose(got, ref["quantile"], rtol=1e-6, atol=1e-10)
 
     def test_some_reference_quantiles_lie_below_a(self, at_r_theta):
         _, ref = at_r_theta
@@ -211,7 +218,7 @@ class TestEdgeCases:
         assert out.shape == (1,)
         j = int(np.flatnonzero(ref["prob"] == 0.5)[0])
         i = int(np.flatnonzero(ref["newdata_x"] == 0.0)[0])
-        np.testing.assert_allclose(out[0], ref["quantile"][i, j], rtol=1e-3)
+        np.testing.assert_allclose(out[0], ref["quantile"][i, j], rtol=1e-6, atol=1e-10)
 
     @pytest.mark.parametrize("builder", ["coxph", "survreg"])
     def test_saturating_shift_returns_lower_end_with_warning(self, builder):
@@ -257,3 +264,154 @@ class TestSingleCopy:
 
     def test_survreg_does_not_override_predict_quantile(self):
         assert "_predict_quantile" not in Survreg.__dict__
+
+
+def _load_hyman(tag: str) -> dict[str, NDArray[np.float64]]:
+    keys = ("y", "event", "x", "support", "theta", "newdata_x", "q", "prob")
+    ref = {k: np.loadtxt(REF_DIR / f"hyman_qmlt_{tag}_{k}.txt", ndmin=1) for k in keys}
+    quant = np.loadtxt(REF_DIR / f"hyman_qmlt_{tag}_quantile.txt")
+    ref["quantile"] = quant.reshape(ref["newdata_x"].size, ref["prob"].size)
+    return ref
+
+
+class TestHymanQuantilesMatchR:
+    """``predict(what="quantile")`` at R's coefficients, ``p`` 0.01 to 0.99."""
+
+    @pytest.fixture(scope="class", params=["coxph", "survreg"])
+    @classmethod
+    def at_r_theta(
+        cls, request: pytest.FixtureRequest
+    ) -> tuple[ConditionalTransformationModel, dict[str, NDArray[np.float64]]]:
+        ref = _load_hyman(request.param)
+        return _BUILDERS[request.param](ref), ref
+
+    def test_grid_is_r_mkgrid(self, at_r_theta):
+        model, ref = at_r_theta
+        q, _ = _qmlt_grid_baseline(model.basis, model.theta_[:-1])
+        np.testing.assert_allclose(q, ref["q"], rtol=1e-6, atol=1e-10)
+
+    def test_quantiles_match_r(self, at_r_theta):
+        model, ref = at_r_theta
+        probs = ref["prob"]
+        assert probs[0] == 0.01
+        assert probs[-1] == 0.99
+        m = ref["newdata_x"].size
+        X_new = np.repeat(ref["newdata_x"], probs.size)[:, None]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            got = model.predict(np.tile(probs, m), X_new=X_new, what="quantile")
+        np.testing.assert_allclose(
+            got.reshape(m, probs.size), ref["quantile"], rtol=1e-6, atol=1e-10
+        )
+
+
+def _monotone_cdf_grid() -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """A 20-point CDF grid from 0 to 9.5, strictly increasing inside."""
+    q = np.linspace(0.0, 9.5, 20)
+    cdf = 1.0 - np.exp(-((q / 4.0) ** 1.5))
+    return q, cdf
+
+
+class TestInverseCurve:
+    def test_is_r_approx_table_of_the_hyman_spline(self):
+        q, cdf = _monotone_cdf_grid()
+        c_s, q_s = _qmlt_inverse_curve(q, cdf)
+        xs, ys = hyman_spline(q, cdf)
+        np.testing.assert_array_equal(c_s, ys)
+        np.testing.assert_array_equal(q_s, xs)
+
+    def test_tied_spline_values_merge_by_mean_q(self):
+        """A flat CDF run gives a flat spline; its ``q`` merge by the mean."""
+        q = np.arange(10.0)
+        cdf = np.array([0.0, 0.1, 0.2, 0.4, 0.4, 0.4, 0.6, 0.8, 0.9, 1.0])
+        c_s, q_s = _qmlt_inverse_curve(q, cdf)
+        xs = r_seq(0.0, 9.0, 30)
+        flat = (xs >= 3.0) & (xs <= 5.0)
+        assert np.count_nonzero(flat) >= 3
+        k = np.flatnonzero(c_s == 0.4)
+        assert k.size == 1
+        np.testing.assert_allclose(q_s[k[0]], np.mean(xs[flat]), rtol=1e-15)
+        assert np.all(np.diff(c_s) > 0.0)
+        out, saturated = _invert_one_curve(c_s, q_s, np.array([0.4]))
+        assert not saturated
+        np.testing.assert_allclose(out, np.mean(xs[flat]), rtol=1e-15)
+
+    def test_flat_ends_keep_the_innermost_point(self):
+        q = np.arange(8.0)
+        cdf = np.array([0.0, 0.0, 0.0, 0.3, 0.6, 1.0, 1.0, 1.0])
+        c_s, q_s = _qmlt_inverse_curve(q, cdf)
+        assert q_s[0] == 2.0
+        assert q_s[-1] == 5.0
+        assert c_s[0] == 0.0
+        # R evaluates the last node from the segment before it: to rounding.
+        np.testing.assert_allclose(c_s[-1], 1.0, rtol=1e-15)
+
+    def test_fewer_than_two_points_is_none(self):
+        q = np.arange(5.0)
+        assert _qmlt_inverse_curve(q, np.zeros(5)) is None
+        assert _qmlt_inverse_curve(q, np.full(5, np.nan)) is None
+
+
+def _invert_one_curve(
+    c_s: NDArray[np.float64], q_s: NDArray[np.float64], probs: NDArray[np.float64]
+) -> tuple[NDArray[np.float64], bool]:
+    """Invert one fixed curve through the model's group inversion."""
+    return _invert_shift_groups(
+        probs,
+        np.zeros(probs.size),
+        lambda _s: (c_s, q_s),
+        float(q_s[0]),
+        float(q_s[-1]),
+    )
+
+
+class TestNonMonotoneGrid:
+    """mltpy's departure from R, whose Hyman method stops on such grids."""
+
+    def test_roundoff_decrease_is_removed_by_running_max(self):
+        q, cdf = _monotone_cdf_grid()
+        bumped = cdf.copy()
+        bumped[7] = cdf[6] - 1e-9
+        removed = cdf.copy()
+        removed[7] = cdf[6]  # the decreasing step removed: F stays flat there
+        got = _qmlt_inverse_curve(q, bumped)
+        want = _qmlt_inverse_curve(q, removed)
+        assert got is not None
+        assert want is not None
+        np.testing.assert_array_equal(got[0], want[0])
+        np.testing.assert_array_equal(got[1], want[1])
+
+    def test_decrease_at_the_tolerance_is_removed(self):
+        q, cdf = _monotone_cdf_grid()
+        bumped = cdf.copy()
+        bumped[12] = cdf[11] - 1e-7
+        assert _qmlt_inverse_curve(q, bumped) is not None
+
+    def test_large_decrease_raises(self):
+        q, cdf = _monotone_cdf_grid()
+        bumped = cdf.copy()
+        bumped[7] = cdf[6] - 1e-3
+        with pytest.raises(InfeasibleParameterError) as info:
+            _qmlt_inverse_curve(q, bumped)
+        msg = str(info.value)
+        assert "theta_" in msg
+        assert "0.001" in msg
+        assert f"y = {q[7]:.6g}" in msg
+        assert isinstance(info.value, ValueError)
+
+    def test_cumulative_decrease_counts_against_the_running_max(self):
+        """Two steps of 6e-8 leave the grid 1.2e-7 below its running max."""
+        q, cdf = _monotone_cdf_grid()
+        bumped = cdf.copy()
+        bumped[7] = cdf[6] - 6e-8
+        bumped[8] = cdf[6] - 1.2e-7
+        with pytest.raises(InfeasibleParameterError, match="theta_"):
+            _qmlt_inverse_curve(q, bumped)
+
+    def test_predict_raises_on_non_monotone_theta(self):
+        model = _coxph_at_r_theta(_load("coxph"))
+        theta = model.theta_.copy()
+        theta[:-1] = theta[:-1][::-1]  # a decreasing baseline h_0
+        model.theta_ = theta
+        with pytest.raises(InfeasibleParameterError, match="theta_"):
+            model.predict(np.array([0.5]), X_new=np.zeros((1, 1)), what="quantile")
