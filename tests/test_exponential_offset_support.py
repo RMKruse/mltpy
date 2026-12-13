@@ -447,7 +447,7 @@ class TestEdgeCases:
     @pytest.mark.parametrize("solver", _SOLVERS)
     @pytest.mark.parametrize("off_val", [-25.0, 25.0])
     def test_large_offset(self, solver: str, off_val: float) -> None:
-        """|offset| near the h clip still lands on the support boundary.
+        """A large |offset| (25) still lands on the support boundary.
 
         The start sits 25 away from the boundary on the degenerate active set
         (see ``_ACTIVE_TOL``).  SLSQP then ends on its line-search failure and

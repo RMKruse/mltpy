@@ -359,7 +359,7 @@ class TestConvenienceSurface:
     def test_extreme_scaling_stays_finite(
         self, fitted_synthetic: Colr, x_s_value: float
     ) -> None:
-        """|x_s| large enough to push h past the ±30 clip stays well-defined."""
+        """|x_s| large enough to push h deep into the tail stays well-defined."""
         x_s = np.full((_Y_GRID.size, 1), x_s_value)
         cdf = fitted_synthetic.predict(
             _Y_GRID, X_new=_X_GRID, X_scale_new=x_s, what="distribution"

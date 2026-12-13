@@ -561,10 +561,20 @@ class TestSandwichVcovRegularize:
         )
         return m
 
-    def test_sandwich_vcov_accepts_regularize_kwarg(self):
-        """sandwich_vcov(regularize='active') and sandwich_vcov(regularize=None) callable."""
-        _ = self.m.sandwich_vcov(regularize="active")
-        _ = self.m.sandwich_vcov(regularize=None)
+    def test_sandwich_vcov_none_equals_active_on_well_conditioned_fit(self):
+        """regularize=None gives the 'active' matrix, finite and symmetric.
+
+        None uses the bare inverse as bread; 'active' reduces to it on this
+        well-conditioned fit, so the two are bit-identical.  Symmetry holds
+        to rounding only: bread @ meat @ bread is symmetric in exact
+        arithmetic, and its float64 product differs from its transpose by
+        about 3e-13 relative here.
+        """
+        V_none = self.m.sandwich_vcov(regularize=None)
+        V_active = self.m.sandwich_vcov(regularize="active")
+        np.testing.assert_array_equal(V_none, V_active)
+        assert np.all(np.isfinite(V_none))
+        np.testing.assert_allclose(V_none, V_none.T, rtol=1e-11, atol=0)
 
     def test_sandwich_vcov_default_is_active(self):
         """sandwich_vcov() == sandwich_vcov(regularize='active') on a well-conditioned fit."""
@@ -1008,10 +1018,23 @@ class TestWaldTestRegularize:
         )
         return m
 
-    def test_wald_test_accepts_regularize_kwarg(self):
-        """wald_test(R, regularize='active') and regularize=None are callable."""
-        _ = self.m.wald_test(self.R, regularize="active")
-        _ = self.m.wald_test(self.R, regularize=None)
+    def test_wald_test_none_equals_active_on_well_conditioned_fit(self):
+        """regularize=None gives the 'active' result, with a finite statistic.
+
+        None uses the bare inverse; 'active' reduces to it on this
+        well-conditioned fit, so every field is bit-identical.  The statistic
+        is a scalar, so symmetry is checked on the matrix it uses,
+        vcov(regularize=None): to rounding (rtol 1e-11), as the inverse of a
+        symmetric matrix computed in float64 is not exactly symmetric.
+        """
+        res_none = self.m.wald_test(self.R, regularize=None)
+        res_active = self.m.wald_test(self.R, regularize="active")
+        assert res_none == res_active
+        assert np.isfinite(res_none.statistic)
+        assert 0.0 <= res_none.p_value <= 1.0
+        V_none = self.m.vcov(regularize=None)
+        assert np.all(np.isfinite(V_none))
+        np.testing.assert_allclose(V_none, V_none.T, rtol=1e-11, atol=0)
 
     def test_wald_test_default_regularize_is_active(self):
         """wald_test(R) == wald_test(R, regularize='active')."""

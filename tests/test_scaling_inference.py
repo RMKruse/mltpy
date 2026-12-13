@@ -961,7 +961,7 @@ def test_confband_scaling_matches_finite_difference_delta(what: str) -> None:
     dist = _get_dist(model.base_distribution)
     x_d = prob["X"][0]
     x_s = prob["X_s"][0]
-    # Interior grid keeps |h| well below the ±30 clip on every `what`.
+    # Interior grid keeps |h| moderate on every `what`.
     grid = np.linspace(prob["y"].min() + 0.1, prob["y"].max() - 0.1, 12)
 
     band = model.confband(

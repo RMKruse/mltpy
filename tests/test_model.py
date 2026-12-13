@@ -2144,11 +2144,11 @@ class TestResidualsIntervalCensoring:
         assert np.all(np.isfinite(r_cs))
 
 
-class TestScalingStub:
-    """ADR 0002 surface: scaling= kwarg behaviour on supported / unsupported
-    paths.  After #71 closes the censoring + base-distribution coverage,
-    every censoring type and every link except ``"exponential"`` accepts
-    ``scaling=``.  InteractionBasis combinations are covered by ADR 0003
+class TestScalingConstructor:
+    """ADR 0002 surface: the ``scaling=`` constructor argument.
+
+    Every censoring type and every link accepts ``scaling=`` at construction
+    (#71, #114).  InteractionBasis combinations are covered by ADR 0003
     (exact data only — see ``tests/test_interaction_scaling.py``).
     """
 

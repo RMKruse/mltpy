@@ -3,18 +3,41 @@
 Tests every analytical gradient in :mod:`mltpy.likelihood` against a
 finite-difference approximation computed via
 :func:`scipy.optimize.approx_fprime`. This is an independent correctness
-check that does not depend on R: it catches bugs that the R-comparison
-validation would miss if both implementations share the same error.
+check that does not depend on R: the R comparisons check outputs (θ, the
+log-likelihood, the CDF), so if R and mltpy shared a wrong gradient they could
+converge to the same wrong answer and still agree. Only a comparison with
+finite differences confirms that the analytical gradient is the derivative of
+the objective.
 
 The test matrix is the full cross-product of:
 
-* censoring type: ``none``, ``right``, ``left``, ``interval``
+* censoring type: ``none``, ``right``, ``left``, ``interval``, each with its
+  own log-likelihood term (``log f(h) + log h'``, ``log S(h)``, ``log F(h)``
+  and ``log(F(h_upper) − F(h_lower))``)
 * base distribution: ``normal``, ``logistic``, ``min_extreme_value``,
-  ``max_extreme_value``, ``exponential``
-* theta position: ``initial``, ``perturbed``, ``converged``
-* covariate mode: without ``X``, with ``X`` (2 covariates)
+  ``max_extreme_value``, ``exponential``, which have different score
+  functions
+* theta position: ``initial`` (the linear start), ``perturbed`` (a random
+  strictly ascending vector inside the feasible region, a mid-optimisation
+  point) and ``converged`` (the fitted ``theta_``, where the gradient is
+  near zero and a sign error is hardest to see)
+* covariate mode: without ``X``, with ``X`` (2 covariates), so the gradient
+  with respect to β is checked as well as that with respect to θ_b
 
-See ``GRADIENT_VALIDATION.md`` for rationale and method.
+Method: the analytical gradient comes from
+``negative_log_likelihood(..., gradient=True)``; the forward-difference
+gradient from ``approx_fprime`` with step ``sqrt(eps)``. They are compared
+component-wise with ``assert_allclose``. ``approx_fprime`` is used rather than
+:func:`scipy.optimize.check_grad` because ``check_grad`` returns one scalar
+error norm, which can hide a failing component; the full vector gives a
+component-wise comparison and a failure message that names the component.
+
+Every test θ_b is strictly ascending, so ``h' > 0`` and ``log h'`` is finite;
+exponential test points are shifted so that ``h ≥ 0``. Two targeted tests
+complement the cross-product: narrow intervals exercise the midpoint branch
+of the interval log-probability, and the gradient at a converged point is
+checked to be near zero, which catches an error that the analytical and
+finite-difference gradients could share by construction.
 """
 
 from __future__ import annotations
