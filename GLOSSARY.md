@@ -253,6 +253,31 @@ is continuous. A jump over the critical value is not an endpoint, and that side
 of the interval is an inner-fit failure.
 _Avoid_: Kink (of the likelihood), discontinuity of the likelihood
 
+**Binding row**:
+A constraint row whose multiplier at the fitted θ exceeds 1e-8 per unit
+weight. The active-set covariance borders on the binding rows; a binding row
+that touches only fixed coefficients constrains nothing once the pins hold and
+is not one. It is distinct from an active row, which the gate counts by its
+distance from the boundary at an activity threshold, whatever its multiplier.
+_Avoid_: Active row (for this sense), tied row
+
+**Active-set covariance**:
+The covariance of the fitted θ conditioned on its binding rows: the top-left
+block of the inverse of the bordered matrix [[H, Aᵀ], [A, 0]], which equals
+Z(ZᵀHZ)⁻¹Zᵀ for Z a basis of the null space of the binding rows. A coordinate
+the binding rows determine gets a variance of zero. R `mlt` has no such form;
+it is used where R's `solve()` refuses H, or always under
+`regularize="auglag"`.
+_Avoid_: Constrained vcov, penalty vcov
+
+**Ridged covariance**:
+R `mlt`'s fallback for a Hessian its `solve()` refuses: the inverse of H + λI,
+λ = 1e-6, else 2e-6, the first that `solve()` accepts. Its variances along the
+singular direction measure λ, not the data. It comes with R's warning "Hessian
+is not invertible, an approximation is used", and a profile interval does not
+seed from it.
+_Avoid_: Regularised vcov, pseudoinverse
+
 **Refused covariance**:
 A covariance matrix with a strictly negative diagonal entry, the case in which
 R `mlt` stops with "Hessian is not invertible". No inference is computed from
