@@ -261,3 +261,22 @@ It is a statement about the matrix, not about the fit, which may still be
 verified. A profile interval does not depend on the covariance, so it is still
 computed there.
 _Avoid_: Negative variance, indefinite vcov
+
+**Transformation**:
+The fitted h(y|x) itself: the baseline transformation times the scale factor
+exp(0.5·x_s·γ), plus the shift x_d·β and the offset. Its value, its
+y-derivative and its derivative in θ describe the same parameters.
+_Avoid_: Fitted transformation (tram's `fitted_transformation()` returns the
+baseline transformation)
+
+**Baseline transformation**:
+The part of the transformation that the scale factor multiplies: h₀(y) on the
+shift layout, a(y)ᵀΘb(x) on the interaction layout. On the shift layout it does
+not depend on x.
+_Avoid_: h₀ (on the interaction layout), fitted transformation
+
+**Parameter layout**:
+How a parameter vector splits into blocks: `[θ_b | β | γ]` on the shift layout,
+`[vec_C(Θ) | γ]` (Θ row-major) on the interaction layout. γ is the trailing
+block on both; the interaction layout has no β.
+_Avoid_: Shift block (for the whole vector), theta split
