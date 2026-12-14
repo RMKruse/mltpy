@@ -15,7 +15,6 @@ from mltpy._auglag import (
     auglag_minimize,
     auglag_reevaluate,
 )
-from mltpy.constraints import ConstraintMatrices, build_constraint_matrices
 
 
 def test_best_iterate_prefers_feasibility(monkeypatch):
@@ -662,61 +661,6 @@ class TestNoneVsZeroRowMatrix:
             obj, np.zeros(2), A_ineq=None, b_ineq=None, C_eq=c_eq, d_eq=d_eq
         )
         np.testing.assert_allclose(r.theta, [2.0, 3.0], atol=1e-5)
-
-
-# ---------------------------------------------------------------------------
-# build_constraint_matrices: monotonicity only (slice 1)
-# ---------------------------------------------------------------------------
-
-
-class TestBuildConstraintMatrices:
-    def test_returns_constraint_matrices(self) -> None:
-        cm = build_constraint_matrices(4)
-        assert isinstance(cm, ConstraintMatrices)
-
-    def test_a_ineq_shape(self) -> None:
-        """A_ineq should be the forward-difference matrix (n_params-1, n_params)."""
-        cm = build_constraint_matrices(4)
-        assert cm.A_ineq.shape == (3, 4)
-
-    def test_b_ineq_zeros(self) -> None:
-        cm = build_constraint_matrices(4)
-        np.testing.assert_array_equal(cm.b_ineq, np.zeros(3))
-
-    def test_c_eq_zero_row(self) -> None:
-        """No equality constraints this slice — C_eq has 0 rows."""
-        cm = build_constraint_matrices(4)
-        assert cm.C_eq.shape[0] == 0
-
-    def test_d_eq_empty(self) -> None:
-        cm = build_constraint_matrices(4)
-        assert cm.d_eq.shape == (0,)
-
-    def test_monotonicity_constraint_values(self) -> None:
-        """A_ineq @ theta >= 0 for a non-decreasing theta."""
-        cm = build_constraint_matrices(3)
-        theta_mono = np.array([0.0, 0.5, 1.0])
-        assert np.all(cm.A_ineq @ theta_mono >= 0)
-
-    def test_monotonicity_constraint_violation(self) -> None:
-        """A_ineq @ theta < 0 for a strictly decreasing theta."""
-        cm = build_constraint_matrices(3)
-        theta_bad = np.array([1.0, 0.5, 0.0])
-        assert np.all(cm.A_ineq @ theta_bad <= 0)
-
-    def test_beta_padding(self) -> None:
-        """total_params > n_params: A_ineq padded with zero columns for beta."""
-        n_params, n_beta = 3, 2
-        total = n_params + n_beta
-        cm = build_constraint_matrices(n_params, total_params=total)
-        assert cm.A_ineq.shape == (n_params - 1, total)
-        # Beta columns must be zero
-        np.testing.assert_array_equal(cm.A_ineq[:, n_params:], 0.0)
-
-    @pytest.mark.parametrize("n_params", [1, 2, 5, 10])
-    def test_shape_parametrized(self, n_params: int) -> None:
-        cm = build_constraint_matrices(n_params)
-        assert cm.A_ineq.shape == (max(n_params - 1, 0), n_params)
 
 
 # ---------------------------------------------------------------------------

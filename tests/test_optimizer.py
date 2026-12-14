@@ -1845,7 +1845,7 @@ class TestFixedParamsScipy:
     @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
     def test_fixed_params_stacks_with_lower_upper(self, solver):
         """``lower`` / ``upper`` boundary pins are equality constraints
-        emitted by :class:`~mltpy.constraints.BoundaryConstraint`.  When the
+        of the fit's rows (``_rows.FitRows``).  When the
         SLSQP / trust-constr branch reduces away ``fixed_params`` indices,
         the boundary equality rows must be sliced through the same shift so
         the pins continue to hold on the reduced subvector."""

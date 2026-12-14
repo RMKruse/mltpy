@@ -28,11 +28,11 @@ import warnings
 
 import numpy as np
 import pytest
+from _fit_rows import shift_rows
 from numpy.typing import NDArray
 from scipy.optimize import LinearConstraint
 
 from mltpy.basis import BernsteinBasis
-from mltpy.constraints import build_constraint_matrices, build_constraints
 from mltpy.likelihood import log_likelihood
 from mltpy.model import ConditionalTransformationModel
 from mltpy.optimizer import OptimizerConfig, _perturb_and_project
@@ -108,7 +108,7 @@ def _h_at_lower_end(
 
 
 # ---------------------------------------------------------------------------
-# Constraint builders
+# Constraint rows
 # ---------------------------------------------------------------------------
 
 
@@ -117,15 +117,15 @@ _OFF3 = np.array([0.5, -1.0, 0.0])
 
 
 class TestSupportRowsRhs:
-    """The support rows carry ``b = −offset`` on all three constraint forms."""
+    """A fit's support rows carry ``b = −offset`` in every constraint form."""
 
     @pytest.mark.parametrize(
         "offset", [_OFF3, np.zeros(3), np.array([1e6, -1e6, 1e-12])]
     )
     def test_auglag_rhs_is_minus_offset(self, offset: NDArray[np.float64]) -> None:
-        cm = build_constraint_matrices(
+        cm = shift_rows(
             _P, total_params=_P + 1, nonneg_lower=True, X=_X3, offset=offset
-        )
+        ).matrices
         np.testing.assert_array_equal(cm.b_ineq[: _P - 1], 0.0)
         np.testing.assert_array_equal(cm.b_ineq[_P - 1 :], -offset)
         # Rows themselves are unchanged by the offset.
@@ -149,9 +149,9 @@ class TestSupportRowsRhs:
     ) -> None:
         if X is not None:
             X = np.zeros((offset.shape[0], 0))
-        cm = build_constraint_matrices(
+        cm = shift_rows(
             _P, total_params=_P, nonneg_lower=True, X=X, offset=offset
-        )
+        ).matrices
         assert cm.A_ineq.shape == (_P, _P)
         np.testing.assert_array_equal(cm.A_ineq[-1], np.eye(_P)[0])
         assert cm.b_ineq[-1] == rhs
@@ -161,28 +161,23 @@ class TestSupportRowsRhs:
         self, X: NDArray[np.float64] | None
     ) -> None:
         total = _P + (0 if X is None else 1)
-        base = build_constraint_matrices(_P, total_params=total, nonneg_lower=True, X=X)
-        zero = build_constraint_matrices(
+        base = shift_rows(_P, total_params=total, nonneg_lower=True, X=X).matrices
+        zero = shift_rows(
             _P, total_params=total, nonneg_lower=True, X=X, offset=np.zeros(3)
-        )
+        ).matrices
         np.testing.assert_array_equal(base.b_ineq, 0.0)
         np.testing.assert_array_equal(zero.b_ineq, base.b_ineq)
         np.testing.assert_array_equal(zero.A_ineq, base.A_ineq)
 
     def test_offset_ignored_without_nonneg_lower(self) -> None:
-        cm = build_constraint_matrices(_P, offset=_OFF3)
+        cm = shift_rows(_P, offset=_OFF3).matrices
         assert cm.A_ineq.shape == (_P - 1, _P)
         np.testing.assert_array_equal(cm.b_ineq, 0.0)
 
     def test_slsqp_support_fun_subtracts_rhs(self) -> None:
-        cons = build_constraints(
-            _P,
-            solver="slsqp",
-            total_params=_P + 1,
-            nonneg_lower=True,
-            X=_X3,
-            offset=_OFF3,
-        )
+        cons = shift_rows(
+            _P, total_params=_P + 1, nonneg_lower=True, X=_X3, offset=_OFF3
+        ).scipy("slsqp")
         support = cons[1]
         theta = np.array([0.2, 0.4, 0.6, 0.8, 0.5])
         h_a = theta[0] + _X3[:, 0] * theta[_P] + _OFF3
@@ -192,14 +187,9 @@ class TestSupportRowsRhs:
         np.testing.assert_array_equal(jac[:, _P:], _X3)
 
     def test_trust_constr_lb_is_minus_offset(self) -> None:
-        cons = build_constraints(
-            _P,
-            solver="trust-constr",
-            total_params=_P + 1,
-            nonneg_lower=True,
-            X=_X3,
-            offset=_OFF3,
-        )
+        cons = shift_rows(
+            _P, total_params=_P + 1, nonneg_lower=True, X=_X3, offset=_OFF3
+        ).scipy("trust-constr")
         support = cons[1]
         assert isinstance(support, LinearConstraint)
         np.testing.assert_array_equal(support.lb, -_OFF3)
@@ -218,14 +208,7 @@ class TestSupportRowsRhs:
     def test_invalid_offset_raises(self, kwargs: dict[str, object], match: str) -> None:
         total = _P + (0 if kwargs["X"] is None else 1)
         with pytest.raises(ValueError, match=match):
-            build_constraint_matrices(
-                _P,
-                total_params=total,
-                nonneg_lower=True,
-                **kwargs,  # type: ignore[arg-type]
-            )
-        with pytest.raises(ValueError, match=match):
-            build_constraints(
+            shift_rows(
                 _P,
                 total_params=total,
                 nonneg_lower=True,

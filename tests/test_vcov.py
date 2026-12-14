@@ -779,7 +779,7 @@ class TestVcovRegularize:
         m.hessian_ = H
 
         # Constraint matrix: forward-difference operator on the first p-2
-        # Bernstein params (mimicking build_constraints output).
+        # Bernstein params (the shape of a fit's monotonicity rows).
         order = p - 2  # 2 covariate params in self.m
         A = np.zeros((order, p))
         for i in range(order):

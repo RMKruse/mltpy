@@ -34,6 +34,7 @@ import warnings
 
 import numpy as np
 import pytest
+from _fit_rows import shift_rows
 from numpy.typing import NDArray
 from scipy.optimize import LinearConstraint, NonlinearConstraint, minimize
 
@@ -42,9 +43,6 @@ from mltpy.basis import BernsteinBasis
 from mltpy.constraints import (
     MonotonicityConstraint,
     ScaledSupportConstraint,
-    build_constraint_matrices,
-    build_constraints,
-    build_scaled_support_constraint,
 )
 from mltpy.likelihood import negative_log_likelihood
 from mltpy.optimizer import OptimizerConfig, optimize
@@ -74,6 +72,32 @@ def _central_jacobian(
     return np.column_stack(cols)
 
 
+def _support_block(
+    n_params: int,
+    X: NDArray[np.float64] | None,
+    X_scale: NDArray[np.float64],
+    offset: NDArray[np.float64] | None,
+    *,
+    total_params: int | None = None,
+) -> ScaledSupportConstraint:
+    """The nonlinear support block of a fit with this design, as ``FitRows``
+    builds it (ADR 0005 Decision 2)."""
+    if total_params is None:
+        q_d = 0 if X is None else X.shape[1]
+        total_params = n_params + q_d + X_scale.shape[1]
+    rows = shift_rows(
+        n_params,
+        total_params=total_params,
+        nonneg_lower=True,
+        X=X,
+        offset=offset,
+        X_scale=X_scale,
+    )
+    g = rows.matrices.nonlinear_ineq
+    assert g is not None
+    return g
+
+
 def _design(
     n: int, q_d: int, q_s: int, seed: int = 0
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
@@ -91,14 +115,14 @@ def _design(
 
 
 class TestScaledSupportConstraint:
-    """``build_scaled_support_constraint`` returns ``θ ↦ (g(θ), J(θ))``."""
+    """A fit's scaled support block is ``θ ↦ (g(θ), J(θ))``."""
 
     def test_known_values(self) -> None:
         """Hand-computed rows: p = 3, one shift and one scaling column."""
         X = np.array([[1.0], [-2.0]])
         X_s = np.array([[0.0], [2.0]])
         offset = np.array([0.5, -0.25])
-        g = build_scaled_support_constraint(3, X, X_s, offset)
+        g = _support_block(3, X, X_s, offset)
         theta = np.array([0.4, 1.0, 2.0, 0.3, np.log(3.0)])  # [θ_b | β | γ]
         values, jac = g(theta)
         # f = (1, exp(log 3)) = (1, 3).
@@ -126,10 +150,10 @@ class TestScaledSupportConstraint:
         p, n = 4, 7
         X, X_s, off = _design(n, q_d, q_s)
         offset = off if with_offset else None
-        g = build_scaled_support_constraint(p, X, X_s, offset)
-        lin = build_constraint_matrices(
+        g = _support_block(p, X, X_s, offset)
+        lin = shift_rows(
             p, total_params=p + q_d, nonneg_lower=True, X=X, offset=offset
-        )
+        ).matrices
         rows, rhs = lin.A_ineq[p - 1 :], lin.b_ineq[p - 1 :]
         rng = np.random.default_rng(1)
         theta_shift = rng.normal(size=p + q_d)
@@ -145,7 +169,7 @@ class TestScaledSupportConstraint:
     ) -> None:
         p, n = 5, 9
         X, X_s, off = _design(n, q_d, q_s, seed)
-        g = build_scaled_support_constraint(p, X, X_s, off)
+        g = _support_block(p, X, X_s, off)
         theta = np.random.default_rng(seed + 10).normal(size=p + q_d + q_s)
         _, jac = g(theta)
         np.testing.assert_allclose(
@@ -155,9 +179,7 @@ class TestScaledSupportConstraint:
         np.testing.assert_array_equal(jac[:, 1:p], 0.0)
 
     def test_single_observation(self) -> None:
-        g = build_scaled_support_constraint(
-            2, np.array([[2.0]]), np.array([[1.0]]), None
-        )
+        g = _support_block(2, np.array([[2.0]]), np.array([[1.0]]), None)
         values, jac = g(np.array([1.0, 2.0, -0.5, 0.0]))
         np.testing.assert_allclose(values, [0.0])
         assert jac.shape == (1, 4)
@@ -165,23 +187,24 @@ class TestScaledSupportConstraint:
     def test_offset_none_equals_zero(self) -> None:
         X, X_s, _ = _design(5, 1, 1)
         theta = np.array([0.2, 1.0, 0.3, 0.7])
-        a = build_scaled_support_constraint(2, X, X_s, None)(theta)
-        b = build_scaled_support_constraint(2, X, X_s, np.zeros(5))(theta)
+        a = _support_block(2, X, X_s, None)(theta)
+        b = _support_block(2, X, X_s, np.zeros(5))(theta)
         np.testing.assert_array_equal(a[0], b[0])
         np.testing.assert_array_equal(a[1], b[1])
 
     def test_scale_only_with_offset(self) -> None:
         """``q_d = 0``: ``g_i = θ_b[0] f_i + offset_i`` (non-zero offset)."""
         X_s = np.array([[0.0], [2.0]])
-        g = build_scaled_support_constraint(2, None, X_s, np.array([0.1, -0.2]))
+        g = _support_block(2, None, X_s, np.array([0.1, -0.2]))
         values, jac = g(np.array([0.5, 1.0, np.log(2.0)]))
         np.testing.assert_allclose(values, [0.6, 0.5 * 2.0 - 0.2])
         np.testing.assert_allclose(jac[:, 0], [1.0, 2.0])
 
     def test_inputs_are_copied(self) -> None:
-        """Mutating the design after building does not change the rows."""
+        """Mutating the design after the fit's rows are built does not change
+        them."""
         X, X_s, off = _design(4, 1, 1)
-        g = build_scaled_support_constraint(2, X, X_s, off)
+        g = _support_block(2, X, X_s, off)
         theta = np.array([0.2, 1.0, 0.3, 0.7])
         before = g(theta)[0].copy()
         X[:] = 99.0
@@ -191,39 +214,30 @@ class TestScaledSupportConstraint:
 
     def test_large_gamma_stays_finite_in_float64(self) -> None:
         """Moderate ``|x_s γ|`` (up to ~700) keeps ``f_i`` finite."""
-        g = build_scaled_support_constraint(
-            2, np.ones((2, 1)), np.array([[1.0], [-1.0]]), None
-        )
+        g = _support_block(2, np.ones((2, 1)), np.array([[1.0], [-1.0]]), None)
         values, jac = g(np.array([1.0, 2.0, 0.0, 1000.0]))
         assert np.all(np.isfinite(values)) and np.all(np.isfinite(jac))
         assert values[1] == pytest.approx(np.exp(-500.0), rel=1e-12)
 
     @pytest.mark.parametrize(
-        ("kwargs", "exc", "match"),
+        ("kwargs", "match"),
         [
-            ({"X_scale": np.ones((3, 0))}, ValueError, "X_scale"),
-            ({"X_scale": np.ones(3)}, ValueError, "X_scale"),
-            ({"X": np.ones((2, 1))}, ValueError, "rows"),
-            ({"X": np.ones(3)}, ValueError, "X"),
-            ({"offset": np.ones(2)}, ValueError, "offset"),
-            ({"offset": np.array([0.0, np.nan, 0.0])}, ValueError, "finite"),
-            ({"X_scale": np.array([[0.0], [np.inf], [1.0]])}, ValueError, "finite"),
-            ({"n_params": 0}, ValueError, "n_params"),
-            ({"n_params": 2.0}, TypeError, "n_params"),
+            ({"X": np.ones((2, 1))}, "rows"),
+            ({"X": np.ones(3)}, "X"),
+            ({"offset": np.ones(2)}, "offset"),
+            ({"offset": np.array([0.0, np.nan, 0.0])}, "finite"),
+            ({"X_scale": np.array([[0.0], [np.inf], [1.0]])}, "finite"),
         ],
     )
-    def test_invalid_inputs(
-        self, kwargs: dict[str, object], exc: type[Exception], match: str
-    ) -> None:
+    def test_invalid_inputs(self, kwargs: dict[str, object], match: str) -> None:
         args: dict[str, object] = {
-            "n_params": 3,
             "X": np.ones((3, 1)),
             "X_scale": np.ones((3, 1)),
             "offset": None,
         }
         args.update(kwargs)
-        with pytest.raises(exc, match=match):
-            build_scaled_support_constraint(**args)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=match):
+            _support_block(3, total_params=5, **args)  # type: ignore[arg-type]
 
     @pytest.mark.parametrize("seed", [0, 1, 2])
     @pytest.mark.parametrize(("q_d", "q_s"), [(1, 1), (0, 2), (2, 3)])
@@ -233,7 +247,7 @@ class TestScaledSupportConstraint:
         """``Σ v_i ∇²g_i`` vs central differences of ``vᵀ J(θ)`` (#116)."""
         p, n = 4, 7
         X, X_s, off = _design(n, max(q_d, 1), q_s, seed=seed)
-        g = build_scaled_support_constraint(p, X[:, :q_d] if q_d else None, X_s, off)
+        g = _support_block(p, X[:, :q_d] if q_d else None, X_s, off)
         rng = np.random.default_rng(seed + 10)
         theta = rng.normal(size=g.n_total)
         v = rng.uniform(0.0, 2.0, size=n)
@@ -249,9 +263,7 @@ class TestScaledSupportConstraint:
 
     def test_hessian_known_values(self) -> None:
         """One row, q_s = 1: cross term 0.5·f·x_s, γγ term 0.25·θ_b[0]·f·x_s²."""
-        g = build_scaled_support_constraint(
-            2, np.array([[1.0]]), np.array([[2.0]]), np.array([0.5])
-        )
+        g = _support_block(2, np.array([[1.0]]), np.array([[2.0]]), np.array([0.5]))
         # θ = [θ_b (2) | β | γ], γ = 0 → f = 1.
         hess = g.hessian(np.array([3.0, 4.0, -1.0, 0.0]), np.array([2.0]))
         expected = np.zeros((4, 4))
@@ -261,52 +273,51 @@ class TestScaledSupportConstraint:
 
     def test_hessian_zero_weights(self) -> None:
         X, X_s, off = _design(4, 1, 2)
-        g = build_scaled_support_constraint(3, X, X_s, off)
+        g = _support_block(3, X, X_s, off)
         hess = g.hessian(np.ones(g.n_total), np.zeros(4))
         np.testing.assert_array_equal(hess, 0.0)
 
     def test_hessian_bad_shapes(self) -> None:
         X, X_s, off = _design(4, 1, 1)
-        g = build_scaled_support_constraint(3, X, X_s, off)
+        g = _support_block(3, X, X_s, off)
         with pytest.raises(ValueError, match="theta must have shape"):
             g.hessian(np.ones(g.n_total + 1), np.ones(4))
         with pytest.raises(ValueError, match="one weight per support row"):
             g.hessian(np.ones(g.n_total), np.ones(3))
 
     def test_wrong_theta_length(self) -> None:
-        g = build_scaled_support_constraint(3, np.ones((2, 1)), np.ones((2, 1)), None)
+        g = _support_block(3, np.ones((2, 1)), np.ones((2, 1)), None)
         with pytest.raises(ValueError, match="theta"):
             g(np.zeros(4))
 
     def test_empty_design(self) -> None:
         """Zero training rows: an empty block (shape (0,) and (0, n))."""
-        g = build_scaled_support_constraint(2, np.ones((0, 1)), np.ones((0, 1)), None)
+        g = _support_block(2, np.ones((0, 1)), np.ones((0, 1)), None)
         values, jac = g(np.zeros(4))
         assert values.shape == (0,) and jac.shape == (0, 4)
 
 
 class TestConstraintMatricesSurface:
-    """``build_constraint_matrices(X_scale=…)`` surfaces the nonlinear block."""
+    """A scaled fit's ``matrices`` surface the nonlinear block."""
 
     def test_shift_block_gives_nonlinear_block(self) -> None:
         p, q_d, q_s, n = 4, 1, 1, 6
         X, X_s, off = _design(n, q_d, q_s)
-        cm = build_constraint_matrices(
+        cm = shift_rows(
             p,
             total_params=p + q_d + q_s,
             nonneg_lower=True,
             X=X,
             offset=off,
-            q_s=q_s,
             X_scale=X_s,
-        )
+        ).matrices
         # Linear block: monotonicity only, γ and β columns zero.
         assert cm.A_ineq.shape == (p - 1, p + q_d + q_s)
         np.testing.assert_array_equal(cm.A_ineq[:, p:], 0.0)
         np.testing.assert_array_equal(cm.b_ineq, 0.0)
         assert isinstance(cm.nonlinear_ineq, ScaledSupportConstraint)
         theta = np.random.default_rng(3).normal(size=p + q_d + q_s)
-        ref = build_scaled_support_constraint(p, X, X_s, off)(theta)
+        ref = ScaledSupportConstraint(p, X, X_s, off)(theta)
         got = cm.nonlinear_ineq(theta)
         np.testing.assert_array_equal(got[0], ref[0])
         np.testing.assert_array_equal(got[1], ref[1])
@@ -314,63 +325,39 @@ class TestConstraintMatricesSurface:
     def test_scale_only_nonzero_offset_gives_nonlinear_block(self) -> None:
         p, q_s, n = 4, 1, 5
         _, X_s, off = _design(n, 1, q_s)
-        cm = build_constraint_matrices(
-            p,
-            total_params=p + q_s,
-            nonneg_lower=True,
-            offset=off,
-            q_s=q_s,
-            X_scale=X_s,
-        )
+        cm = shift_rows(
+            p, total_params=p + q_s, nonneg_lower=True, offset=off, X_scale=X_s
+        ).matrices
         assert cm.A_ineq.shape == (p - 1, p + q_s)
         assert cm.nonlinear_ineq is not None
         assert cm.nonlinear_ineq.n_rows == n
 
-    @pytest.mark.parametrize("with_xs", [False, True])
-    def test_scale_only_zero_offset_stays_linear(self, with_xs: bool) -> None:
-        """The #114 collapse ``θ_b[0] ≥ 0`` is unchanged, with or without X_scale."""
+    def test_scale_only_zero_offset_stays_linear(self) -> None:
+        """The #114 collapse ``θ_b[0] ≥ 0``."""
         p, q_s = 4, 1
-        kw: dict[str, object] = {"X_scale": np.ones((3, q_s))} if with_xs else {}
-        cm = build_constraint_matrices(
-            p,
-            total_params=p + q_s,
-            nonneg_lower=True,
-            q_s=q_s,
-            **kw,  # type: ignore[arg-type]
-        )
+        cm = shift_rows(
+            p, total_params=p + q_s, nonneg_lower=True, X_scale=np.ones((3, q_s))
+        ).matrices
         assert cm.nonlinear_ineq is None
         assert cm.A_ineq.shape == (p, p + q_s)
 
-    def test_shift_block_without_x_scale_raises(self) -> None:
-        with pytest.raises(ValueError, match="X_scale"):
-            build_constraint_matrices(
-                4, total_params=6, nonneg_lower=True, X=np.ones((3, 1)), q_s=1
-            )
-
-    def test_x_scale_column_mismatch_raises(self) -> None:
+    def test_design_column_mismatch_raises(self) -> None:
         with pytest.raises(ValueError, match="q_s"):
-            build_constraint_matrices(
+            shift_rows(
                 4,
                 total_params=6,
                 nonneg_lower=True,
                 X=np.ones((3, 1)),
-                q_s=1,
                 X_scale=np.ones((3, 2)),
             )
 
     def test_without_nonneg_lower_no_block(self) -> None:
-        cm = build_constraint_matrices(
-            4, total_params=6, q_s=1, X_scale=np.ones((3, 1))
-        )
-        assert cm.nonlinear_ineq is None
-
-    def test_default_field_is_none(self) -> None:
-        cm = build_constraint_matrices(4)
+        cm = shift_rows(4, total_params=6, X_scale=np.ones((3, 1))).matrices
         assert cm.nonlinear_ineq is None
 
 
 class TestScipyConstraintForms:
-    """``build_constraints(X_scale=…)`` gives the block in scipy's forms (#116)."""
+    """A scaled fit's ``scipy`` views give the block in SciPy's forms (#116)."""
 
     @staticmethod
     def _build(
@@ -381,17 +368,21 @@ class TestScipyConstraintForms:
         x_d = X[:, :q_d] if q_d else None
         offset = off if with_offset else None
         total = p + q_d + q_s
-        cons = build_constraints(
+        rows = shift_rows(
             p,
-            solver=solver,  # type: ignore[call-overload]
             total_params=total,
             nonneg_lower=True,
             X=x_d,
             offset=offset,
-            q_s=q_s,
             X_scale=X_s,
         )
-        return cons, build_scaled_support_constraint(p, x_d, X_s, offset), total
+        g = ScaledSupportConstraint(
+            p,
+            np.zeros((n, 0)) if x_d is None else x_d,
+            X_s,
+            np.zeros(n) if offset is None else offset,
+        )
+        return rows.scipy(solver), g, total  # type: ignore[call-overload]
 
     @pytest.mark.parametrize(("q_d", "with_offset"), [(1, True), (2, False), (0, True)])
     def test_slsqp_dict(self, q_d: int, with_offset: bool) -> None:
@@ -428,19 +419,17 @@ class TestScipyConstraintForms:
         """At γ = 0 the SLSQP block equals the unscaled linear support rows."""
         p, q_s, n = 4, 1, 5
         X, X_s, off = _design(n, 1, q_s, seed=9)
-        scaled = build_constraints(
+        scaled = shift_rows(
             p,
-            solver="slsqp",
             total_params=p + 1 + q_s,
             nonneg_lower=True,
             X=X,
             offset=off,
-            q_s=q_s,
             X_scale=X_s,
-        )
-        linear = build_constraints(
-            p, solver="slsqp", total_params=p + 1, nonneg_lower=True, X=X, offset=off
-        )
+        ).scipy("slsqp")
+        linear = shift_rows(
+            p, total_params=p + 1, nonneg_lower=True, X=X, offset=off
+        ).scipy("slsqp")
         theta = np.array([0.3, 0.5, 0.9, 1.2, -0.4])
         np.testing.assert_allclose(
             scaled[1]["fun"](np.append(theta, 0.0)),
@@ -450,55 +439,34 @@ class TestScipyConstraintForms:
         )
 
     def test_scale_only_zero_offset_stays_linear(self) -> None:
-        """The #114 collapse is unchanged when X_scale is passed."""
-        cons = build_constraints(
-            4,
-            solver="trust-constr",
-            total_params=5,
-            nonneg_lower=True,
-            q_s=1,
-            X_scale=np.ones((3, 1)),
-        )
+        """The #114 collapse in the trust-constr form."""
+        cons = shift_rows(
+            4, total_params=5, nonneg_lower=True, X_scale=np.ones((3, 1))
+        ).scipy("trust-constr")
         assert all(isinstance(c, LinearConstraint) for c in cons)
         assert len(cons) == 2
 
-    @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
-    def test_missing_x_scale_raises(self, solver: str) -> None:
-        with pytest.raises(ValueError, match="X_scale"):
-            build_constraints(
-                4,
-                solver=solver,  # type: ignore[call-overload]
-                total_params=6,
-                nonneg_lower=True,
-                X=np.ones((3, 1)),
-                q_s=1,
-            )
-
     def test_x_scale_row_mismatch_raises(self) -> None:
         with pytest.raises(ValueError, match="same number of rows"):
-            build_constraints(
+            shift_rows(
                 4,
-                solver="slsqp",
                 total_params=6,
                 nonneg_lower=True,
                 X=np.ones((3, 1)),
-                q_s=1,
                 X_scale=np.ones((4, 1)),
             )
 
     def test_boundary_rows_follow_support(self) -> None:
         """``lower`` / ``upper`` pins come after the nonlinear block."""
-        cons = build_constraints(
+        cons = shift_rows(
             4,
             1.0,
             2.0,
-            solver="trust-constr",
             total_params=6,
             nonneg_lower=True,
             X=np.ones((3, 1)),
-            q_s=1,
             X_scale=np.ones((3, 1)),
-        )
+        ).scipy("trust-constr")
         assert isinstance(cons[1], NonlinearConstraint)
         assert isinstance(cons[2], LinearConstraint)
 
@@ -638,7 +606,7 @@ def _support_values(
     offset: NDArray[np.float64] | None,
 ) -> NDArray[np.float64]:
     """``h(a|x_i)`` from the fitted θ, offset included."""
-    g = build_scaled_support_constraint(_P, x_d, x_s, offset)
+    g = _support_block(_P, x_d, x_s, offset)
     return g(model.theta_)[0]
 
 
@@ -1090,7 +1058,7 @@ class TestSolverDispatch:
         assert res.constraint_A_ineq.shape == (_P - 1 + n, _P + 2)
         assert res.mu_ineq.shape == (_P - 1 + n,)
         # Reported support rows are the Jacobian J(θ̂) at the returned θ.
-        g = build_scaled_support_constraint(_P, ref["x_d"], ref["x_s"], ref["offset"])
+        g = _support_block(_P, ref["x_d"], ref["x_s"], ref["offset"])
         np.testing.assert_array_equal(res.constraint_A_ineq[_P - 1 :], g(res.theta)[1])
         np.testing.assert_array_equal(
             res.constraint_A_ineq[: _P - 1],

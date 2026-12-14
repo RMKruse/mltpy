@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Removed
+
+- From the documented `mltpy.constraints` module (none was in `__all__`):
+  `build_constraints`, `build_constraint_matrices`, `BoundaryConstraint`,
+  `build_scaled_support_constraint` and the SciPy conversions
+  `MonotonicityConstraint.as_scipy_constraint` / `.as_LinearConstraint`.
+  No fit used them: every solver and the gate read a fit's rows from
+  `_rows.FitRows`, which now builds its row blocks once and its pins once.
+  `MonotonicityConstraint.as_matrix`, `ConstraintMatrices`,
+  `ScaledSupportConstraint`, `build_constraint_matrices_interaction`,
+  `fixed_only_rows` and `ConstantRowError` remain. (#316)
+
 ### Fixed
 
 - `survival()` on `Coxph`, `Lehmann` and `Survreg` returns

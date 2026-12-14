@@ -596,7 +596,7 @@ class TestProfileRefitsKeepUserPins:
     def test_every_refit_carries_the_user_pin(self, solver):
         """Each refit pins θ2 = c and its own coefficient; at v = c the
         coefficients squeezed between them are fixed too (θ4 = c forces
-        θ3 = c), which ``_parameter_pins`` derives (ADR 0010 Decision 9)."""
+        θ3 = c), which ``FitRows`` derives (ADR 0010 Decision 9)."""
         _, configs = _witness_profile(solver)
         assert configs
         squeezed = 0
@@ -1401,18 +1401,20 @@ class TestModelReadsResultPins:
         assert m.n_free_params_ == m.theta_.size - len(pins)
 
     def test_fit_derives_no_pins_of_its_own(self, monkeypatch):
-        """``fit()`` calls ``_parameter_pins`` exactly as often as the
-        optimize() call it wraps: only inside ``FitRows``."""
+        """``fit()`` derives pins (``_squeezed_coefficients``) exactly as
+        often as the optimize() call it wraps: only inside ``FitRows``."""
         calls: list[int] = []
-        real = rows_module._parameter_pins
+        real = rows_module._squeezed_coefficients
 
         def counting(*args: Any, **kwargs: Any) -> dict[int, float]:
             calls.append(1)
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(rows_module, "_parameter_pins", counting)
+        monkeypatch.setattr(rows_module, "_squeezed_coefficients", counting)
         # A by-name import into the model would bypass the patch above.
-        monkeypatch.setattr(model_module, "_parameter_pins", counting, raising=False)
+        monkeypatch.setattr(
+            model_module, "_squeezed_coefficients", counting, raising=False
+        )
         y = _forced_y()
         basis = BernsteinBasis(order=3, support=(0.0, float(y.max() + 0.1)))
         config = OptimizerConfig(fixed_params={1: 0.0}, random_state=0)

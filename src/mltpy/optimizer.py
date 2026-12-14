@@ -67,8 +67,8 @@ from mltpy.basis import (
 )
 from mltpy.constraints import (
     ConstraintMatrices,
-    MonotonicityConstraint,
     ScaledSupportConstraint,
+    _difference_matrix,
     _scaled_support_is_nonlinear,
 )
 from mltpy.likelihood import (
@@ -946,11 +946,10 @@ def _make_objective(
         centered negative log-likelihood (and optionally its gradient vector).
     """
     n_params = design.basis.order + 1
-    # Forward-difference matrix D: monotonicity is D @ theta_b >= 0.  Identical
-    # to MonotonicityConstraint(n_params).as_matrix(); built inline to avoid a
-    # cross-module coupling in the hot path.  Shape (n_params-1, n_params);
-    # empty when n_params < 2 (order=0 — monotonicity is vacuous).
-    _D = np.diff(np.eye(n_params), axis=0) if n_params >= 2 else None
+    # Forward-difference matrix D: monotonicity is D @ theta_b >= 0.  Shape
+    # (n_params-1, n_params); None when n_params < 2 (order=0 — monotonicity
+    # is vacuous).
+    _D = _difference_matrix(n_params) if n_params >= 2 else None
     center = _objective_center()
 
     if use_gradient:
@@ -3752,7 +3751,7 @@ def _increment_auglag(
         )
     # T: θ ↦ δ (first differences on θ_b); T_inv: cumulative sums on δ_b.
     T = np.eye(total_params, dtype=np.float64)
-    T[1:n_params, :n_params] = MonotonicityConstraint(n_params).as_matrix()
+    T[1:n_params, :n_params] = _difference_matrix(n_params)
     T_inv = np.eye(total_params, dtype=np.float64)
     T_inv[:n_params, :n_params] = np.tril(np.ones((n_params, n_params)))
     lb = np.full(total_params, -np.inf)

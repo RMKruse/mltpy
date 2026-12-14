@@ -302,11 +302,10 @@ ends the failure retries, ranks as verified, counts towards
 warning; no consumer distinguishes the two qualifications.
 
 **Constant rows (ADR 0010 Decision 7, #232).** A constraint row whose
-non-zeros all fall on fixed coefficients (`_rows._parameter_pins`) takes
+non-zeros all fall on fixed coefficients (`FitRows.pins`) takes
 one value wherever the pins hold, so it holds everywhere or nowhere on the
-feasible set. `build_constraint_matrices(fixed=)` and
-`build_constraints(fixed=)` check each such row at the fixed values, exactly,
-and drop it: an exact presolve that leaves the feasible set unchanged, as R's
+feasible set. `FitRows.shift` checks each such row at the fixed values
+(`_ConstraintParts.reduced`), exactly, and drops it: an exact presolve that leaves the feasible set unchanged, as R's
 `.mlt_setup` drops rows whose `ui` columns all belong to `fixed` (without
 checking them). A violated one raises `ConstantRowError`, a `ValueError` naming
 the row, its form, the bound and the value, from `_optimize` before solver
@@ -685,7 +684,7 @@ the free coordinates, a rank-deficient active Jacobian, and the gate reported
 the refit `inconclusive` on every solver. `_squeezed_coefficients` pins such
 coefficients to `c` as well. This is an exact presolve, like Decision 7: the
 feasible set is unchanged, and #232's presolve then drops the constant rows.
-Since #245 the rule is part of `_parameter_pins`, so a user fit with the same
+Since #245 the rule is part of `FitRows.shift`, so a user fit with the same
 squeeze (`fixed_params={2: c, 4: c}`) fixes θ3 too (ADR 0010, Decision 9).
 Profiles of fits without fixed coefficients
 take the old path unchanged: a replay of 21 unpinned fits (63 outputs: θ̂,
@@ -698,7 +697,7 @@ that bound a single coefficient: linear ones, or `_ScaledRows` for scaled rows
 with a shift block or an offset. `_feasible_ranges` finds each coefficient's
 minimum and maximum over them, monotonicity and the pins by HiGHS LP; scaled
 rows enter through their linear relaxation, whose ends are valid but may be
-slack. Two callers use it. `_parameter_pins` runs it on fits with at least one
+slack. Two callers use it. `FitRows.shift` runs it on fits with at least one
 pin, and pins every coefficient whose range is at most `1e-8·max(1, |c|)` wide
 (`_forced_coefficients`), so the pin set depends on the data there.
 `_profile_bounds` runs it for each profiled coefficient, with or without a pin,
@@ -1034,7 +1033,7 @@ trust-constr (ADR 0016, see Solver dispatch).
 
 ### Shift basis, no scaling (#160)
 
-`build_constraint_matrices` / `build_constraints(offset=...)` add the rows
+The fit's rows (`FitRows.shift`, from `constraints._constraint_parts`) add
 `θ_b[0] + x_i·β ≥ −offset_i`. Without covariates this collapses to a single row,
 `θ_b[0] ≥ max_i(−offset_i)`. Starts and restarts lift `θ_b[0]` to
 `max(0, max_i(−offset_i))`.
@@ -1061,7 +1060,7 @@ keep the solve in θ coordinates.
 
 The rule is nonlinear in γ: `θ_b[0]·exp(0.5·x_s,i·γ) + x_d,i·β + offset_i ≥ 0`.
 
-- **Building the rows:** `build_constraint_matrices(..., X_scale=)` returns them
+- **Building the rows:** `FitRows.shift` (with the scaling design) returns them
   as `ConstraintMatrices.nonlinear_ineq` (`ScaledSupportConstraint`, with an
   analytic Jacobian). At `γ = 0` they equal the linear #160 rows.
 - **Auglag:** it carries them through `auglag_minimize(nonlinear_ineq=…)`.
@@ -1071,7 +1070,7 @@ The rule is nonlinear in γ: `θ_b[0]·exp(0.5·x_s,i·γ) + x_d,i·β + offset_
   `δ = (θ_b[0], Δθ_b, β, γ)`, so `D θ_b ≥ 0` is a hard box in every inner solve.
   Without this, censored rows (which have no `log h'` barrier) let the NLL fall
   exponentially in γ once monotonicity is violated.
-- **Other solvers (#116):** `build_constraints(..., X_scale=)` passes the same
+- **Other solvers (#116):** `FitRows.scipy(solver)` passes the same
   rows natively: an SLSQP `ineq` dict, or a trust-constr
   `NonlinearConstraint` with `jac=J` and the closed-form
   `hess=ScaledSupportConstraint.hessian`. The BFGS default for the constraint

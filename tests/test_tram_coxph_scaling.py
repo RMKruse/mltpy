@@ -23,6 +23,7 @@ import warnings
 
 import numpy as np
 import pytest
+from _fit_rows import shift_rows
 
 from mltpy import CompetingSolutionsWarning
 from mltpy.optimizer import OptimizerConfig
@@ -205,7 +206,6 @@ def test_audit_nonstationary_cox_stall_is_rejected(
 
     from mltpy._auglag import auglag_minimize
     from mltpy.basis import BernsteinBasis
-    from mltpy.constraints import build_constraint_matrices
     from mltpy.likelihood import negative_log_likelihood
     from mltpy.variables import CensoringType
 
@@ -241,7 +241,8 @@ def test_audit_nonstationary_cox_stall_is_rejected(
         )
         return value + constant, grad
 
-    cm = build_constraint_matrices(ref["p"], total_params=len(theta), q_s=1)
+    # The fit's rows: monotonicity, with β and γ free.
+    cm = shift_rows(ref["p"], total_params=len(theta)).matrices
     assert np.min(cm.A_ineq @ theta - cm.b_ineq) > 1e-6
     assert np.max(np.abs(objective(theta)[1])) == pytest.approx(0.0242477144677)
     monkeypatch.setattr(

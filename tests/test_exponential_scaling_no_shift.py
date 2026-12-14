@@ -32,12 +32,12 @@ import warnings
 
 import numpy as np
 import pytest
+from _fit_rows import shift_rows
 from numpy.typing import NDArray
 from scipy.optimize import LinearConstraint
 
 from mltpy import MLT
 from mltpy.basis import BernsteinBasis, InteractionBasis
-from mltpy.constraints import build_constraint_matrices, build_constraints
 from mltpy.likelihood import (
     InfeasibleParameterError,
     _get_dist,
@@ -284,9 +284,9 @@ class TestConstraintRows:
 
     @pytest.mark.parametrize("q_s", [1, 3])
     def test_matrices_single_support_row(self, q_s: int) -> None:
-        cm = build_constraint_matrices(
-            _P, total_params=_P + q_s, nonneg_lower=True, q_s=q_s
-        )
+        cm = shift_rows(
+            _P, total_params=_P + q_s, nonneg_lower=True, X_scale=np.ones((3, q_s))
+        ).matrices
         assert cm.A_ineq.shape == (_P - 1 + 1, _P + q_s)
         expected = np.zeros(_P + q_s)
         expected[0] = 1.0
@@ -294,17 +294,15 @@ class TestConstraintRows:
         np.testing.assert_array_equal(cm.b_ineq, np.zeros(_P))
         # Monotonicity rows leave γ free.
         np.testing.assert_array_equal(cm.A_ineq[:, _P:], 0.0)
+        assert cm.nonlinear_ineq is None
 
     @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
     def test_scipy_forms_single_support_row(self, solver: str) -> None:
         q_s = 2
-        cons = build_constraints(
-            _P,
-            solver=solver,  # type: ignore[call-overload]
-            total_params=_P + q_s,
-            nonneg_lower=True,
-            q_s=q_s,
+        rows = shift_rows(
+            _P, total_params=_P + q_s, nonneg_lower=True, X_scale=np.ones((3, q_s))
         )
+        cons = rows.scipy(solver)  # type: ignore[call-overload]
         theta = np.array([-0.5, 0.0, 1.0, 2.0, 3.0, 9.0, -9.0])
         if solver == "slsqp":
             assert cons[1]["fun"](theta).tolist() == [-0.5]
@@ -315,43 +313,24 @@ class TestConstraintRows:
             assert np.asarray(lc.lb).tolist() == [0.0]
 
     def test_zero_offset_accepted(self) -> None:
-        cm = build_constraint_matrices(
-            _P, total_params=_P + 1, nonneg_lower=True, q_s=1, offset=np.zeros(4)
-        )
+        cm = shift_rows(
+            _P,
+            total_params=_P + 1,
+            nonneg_lower=True,
+            offset=np.zeros(4),
+            X_scale=np.ones((4, 1)),
+        ).matrices
         assert cm.b_ineq[-1] == 0.0
-
-    def test_nonzero_offset_with_scaling_needs_x_scale(self) -> None:
-        """Issue #116: the scipy builder carries a non-zero offset as the
-        nonlinear block, which needs the scaling design (formerly a
-        ``NotImplementedError``; covered in ``test_exponential_scaling_shift``).
-        """
-        with pytest.raises(ValueError, match="X_scale"):
-            build_constraints(
-                _P,
-                total_params=_P + 1,
-                nonneg_lower=True,
-                q_s=1,
-                offset=np.array([0.0, 0.1]),
-            )
-
-    @pytest.mark.parametrize("q_s", [-1, 2.0])
-    def test_invalid_q_s(self, q_s: object) -> None:
-        with pytest.raises((ValueError, TypeError), match="q_s"):
-            build_constraint_matrices(
-                _P,
-                total_params=_P + 1,
-                nonneg_lower=True,
-                q_s=q_s,  # type: ignore[arg-type]
-            )
+        assert cm.nonlinear_ineq is None
 
     def test_q_s_exceeding_total_rejected(self) -> None:
         with pytest.raises(ValueError, match="q_s"):
-            build_constraint_matrices(_P, total_params=_P, nonneg_lower=True, q_s=1)
+            shift_rows(_P, total_params=_P, nonneg_lower=True, X_scale=np.ones((3, 1)))
 
     def test_q_s_ignored_without_nonneg_lower(self) -> None:
         """``q_s`` only shapes the support row; monotonicity is unchanged."""
-        a = build_constraint_matrices(_P, total_params=_P + 1)
-        b = build_constraint_matrices(_P, total_params=_P + 1, q_s=1)
+        a = shift_rows(_P, total_params=_P + 1).matrices
+        b = shift_rows(_P, total_params=_P + 1, X_scale=np.ones((3, 1))).matrices
         np.testing.assert_array_equal(a.A_ineq, b.A_ineq)
 
 

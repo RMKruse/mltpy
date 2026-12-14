@@ -13,13 +13,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from _fit_rows import shift_rows
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy import stats
 
 import mltpy.optimizer as opt
 from mltpy._convergence import primal_violation
 from mltpy.basis import BernsteinBasis
-from mltpy.constraints import build_constraint_matrices
 from mltpy.likelihood import _get_dist
 from mltpy.optimizer import OptimizerConfig, optimize
 from mltpy.variables import CensoredData, CensoringType
@@ -294,9 +294,9 @@ def test_pins_hold_exactly(data):
 def test_exponential_support_rows_hold_after_the_lift(data):
     kwargs = exponential_kwargs(data)
     raw = pre_lift(kwargs, "exponential")
-    cm = build_constraint_matrices(
+    cm = shift_rows(
         5, total_params=6, nonneg_lower=True, X=data.X[:, :1], offset=data.offset
-    )
+    ).matrices
     anchor = linear_start(5, data.X[:, :1], support_floor=0.0)
     assert primal_violation(raw, cm, anchor) > 0.0  # the lift is needed
     start, _ = package_start(kwargs)
@@ -391,7 +391,7 @@ def test_search_set_order_and_radii(budget, radii, data):
         assert_array_equal(perturbed[0][1], linear_start(5, data.X))
     # Perturbations are drawn around the data-driven start from the child
     # stream, the radius cycle taken from its beginning.
-    cm = build_constraint_matrices(5, total_params=7)
+    cm = shift_rows(5, total_params=7).matrices
     child = opt._exploration_rng(np.random.default_rng(4), budget)
     expected = opt._draw_starts(
         dd,

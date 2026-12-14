@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from _fit_rows import shift_rows
 from numpy.linalg import LinAlgError
 from numpy.testing import assert_array_equal
 
@@ -13,7 +14,6 @@ import mltpy.optimizer as opt
 from mltpy import MLT, CompetingSolutionsWarning, SearchDiagnostics
 from mltpy._convergence import primal_violation
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
-from mltpy.constraints import build_constraint_matrices
 from mltpy.likelihood import negative_log_likelihood
 from mltpy.optimizer import OptimizerConfig, optimize
 from mltpy.variables import CensoredData, CensoringType
@@ -308,7 +308,7 @@ def test_distinct_objectives_and_runner_up_gap(values, weight_sum, groups, gap):
 )
 def test_projection_is_monotone_and_holds_pins_exactly(pins):
     rng = np.random.default_rng(0)
-    cm = build_constraint_matrices(5, total_params=7)
+    cm = shift_rows(5, total_params=7).matrices
     for _ in range(200):
         t = opt._project_shift_start(rng.normal(0, 3, 7), 5, pins, cm)
         assert np.all(np.diff(t[:5]) >= 0.0)
@@ -323,15 +323,14 @@ def test_projection_satisfies_exponential_support_rows(offset_scale, scaled):
     n = 30
     X = rng.normal(size=(n, 2))
     offset = rng.normal(0.0, offset_scale, n) if offset_scale else None
-    cm = build_constraint_matrices(
+    cm = shift_rows(
         4,
         total_params=4 + 1 + int(scaled),
         nonneg_lower=True,
         X=X[:, :1],
         offset=offset,
-        q_s=int(scaled),
         X_scale=X[:, 1:] if scaled else None,
-    )
+    ).matrices
     anchor = np.r_[np.linspace(0, 1, 4) + 60.0, np.zeros(1 + int(scaled))]
     for _ in range(100):
         t = opt._project_shift_start(anchor + rng.normal(0, 1, anchor.size), 4, {}, cm)

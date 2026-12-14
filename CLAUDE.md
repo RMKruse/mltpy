@@ -88,7 +88,7 @@ _spline.py      R's Hyman spline and approx for the qmlt inversion (#303)
 variables.py    CensoredData, CensoringType, OrderedVariable
 basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
                 Intercept, OneHot, Interaction (a(y) ⊗ b(x))
-constraints.py  monotonicity / boundary / scaled-support constraints
+constraints.py  monotonicity / support row blocks and their reduction (#316)
 _rows.py        FitRows: one fit's pins and Reduced row set, range LPs (#296)
 likelihood.py   (negative_)log_likelihood + gradients, _get_dist
 _kink.py        Laplace kink rows for the polish and the gate (ADRs 0008, 0018)

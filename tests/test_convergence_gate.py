@@ -11,6 +11,7 @@ from pathlib import Path
 import _solver_checker as S
 import numpy as np
 import pytest
+from _fit_rows import shift_rows
 from numpy.testing import assert_allclose
 from scipy.optimize import OptimizeResult, brentq
 from test_optimizer_weight_scale import PATHS, SOLVERS, problem
@@ -579,17 +580,14 @@ def test_complementarity_is_sum_and_negative_multipliers_fail(monkeypatch):
     "violation,verdict", [(0.999e-8, "verified"), (1.001e-8, "rejected")]
 )
 def test_each_canonical_row_at_feasibility_boundary(kind, violation, verdict):
-    from mltpy.constraints import build_constraint_matrices
-
-    cm = build_constraint_matrices(
+    cm = shift_rows(
         2,
         total_params=3,
         nonneg_lower="support" in kind,
         X=np.array([[3.0]]) if kind == "linear_support" else None,
         offset=np.array([-2.0]) if "support" in kind else None,
-        q_s=1 if kind == "scaled_support" else 0,
         X_scale=np.ones((1, 1)) if kind == "scaled_support" else None,
-    )
+    ).matrices
     anchor, point = np.array([2.0, 4.0, 0.0]), np.array([2.0, 4.0, 0.0])
     if kind == "bound":
         cm = replace(cm, A_ineq=np.array([[1.0, 0.0, 0.0]]), b_ineq=np.array([2.0]))

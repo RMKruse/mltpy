@@ -28,8 +28,8 @@ The target distribution Z follows one of:
                              this reduces to ``theta_b[0] >= 0``; with
                              covariates a per-row inequality
                              ``theta_b[0] + X_i · β >= 0`` is added for each
-                             training observation (see
-                             :func:`mltpy.constraints.build_constraints`).
+                             training observation (the support rows of
+                             :mod:`mltpy.constraints`).
                              This is the lower-support-end rule
                              ``h(a|x_i) >= 0`` of ADR 0005.  Where
                              ``h(a|x) > 0`` the model has a support atom at
@@ -391,7 +391,7 @@ def _get_dist(base_distribution: str) -> DistOps:
       if ``h(T) ~ MaxExtrVal`` then ``-log F(t) = h(t) + x'beta``.
     * ``"exponential"``        — :data:`scipy.stats.expon`, the standard
       exponential (rate 1).  Support is ``[0, ∞)``; the optimiser enforces
-      ``h(y|x) >= 0`` via :func:`mltpy.constraints.build_constraints`.  With
+      ``h(y|x) >= 0`` with the support rows of :mod:`mltpy.constraints`.  With
       no covariates this collapses to ``theta_b[0] >= 0``; with covariates,
       one inequality ``theta_b[0] + X_i · β >= 0`` is added per training row
       (the lower-support-end rule of ADR 0005).  ``h(a|x) > 0`` gives a
