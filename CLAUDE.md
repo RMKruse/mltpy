@@ -88,6 +88,8 @@ _spline.py      R's Hyman spline and approx for the qmlt inversion (#303)
 variables.py    CensoredData, CensoringType, OrderedVariable
 basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
                 Intercept, OneHot, Interaction (a(y) ⊗ b(x))
+_transformation.py  fitted transformation h(y|x), h', ∂h/∂θ at given θ;
+                the θ splitters (#317)
 constraints.py  monotonicity / support row blocks and their reduction (#316)
 _rows.py        FitRows: one fit's pins and Reduced row set, range LPs (#296)
 likelihood.py   (negative_)log_likelihood + gradients, _get_dist
@@ -112,6 +114,15 @@ __init__.py     sole public surface
   - Interaction: `theta_ = [vec_C(Θ) | γ]` (Θ flattened row-major), with no β
     block; the matrix is exposed as `Theta_`.
   - Never slice `theta_[:p]` without an `InteractionBasis` guard.
+  - `_transformation.py` is the single place where the layout is split
+    (`fitted_transformation`, built on demand by the model's
+    `_transformation()`, never stored; `_split_theta_scaled` for the
+    likelihood). `predict`'s non-quantile shift path evaluates through it.
+    Callers not yet moved (quantiles, `residuals`, `simulate`, `confband`,
+    tram, the interaction path: #318–#321) keep their own code or the thin
+    wrapper `_split_fitted_theta` until then. The constraint-row builders
+    (`optimizer.py`, the model's `_profile_rows` / `_profile_bounds`) still
+    take `p = basis.order + 1` for the row geometry; they do not split θ.
 - **Monotonicity:**
   - Shift: `D θ_b ≥ 0`.
   - Interaction: `(D ⊗ I_q) vec(Θ) ≥ 0`, valid only for non-negative

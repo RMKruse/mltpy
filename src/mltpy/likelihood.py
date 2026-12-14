@@ -110,6 +110,7 @@ from scipy.stats import laplace as _laplace
 from scipy.stats import logistic as _logistic
 from scipy.stats import norm
 
+from mltpy._transformation import _split_theta, _split_theta_scaled
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.variables import CensoredData, CensoringType
 
@@ -833,69 +834,8 @@ def _interval_derivatives(
 
 
 # ---------------------------------------------------------------------------
-# Helpers: split theta, apply shift, compute score
+# Helpers: apply shift, compute score (the θ splitters live in _transformation)
 # ---------------------------------------------------------------------------
-
-
-def _split_theta(
-    theta: NDArray[np.float64], p: int, X: NDArray[np.float64] | None
-) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]:
-    """Split the full parameter vector `theta` into basis coefficients and
-    regression shifts.
-
-    Parameters
-    ----------
-    theta : NDArray[np.float64]
-        Fitted parameter vector of shape `(p + q,)` where `p` is the order of the
-        Bernstein basis + 1, and `q` is the number of covariates (if any).
-    p : int
-        Number of Bernstein basis coefficients (`order + 1`).
-    X : NDArray[np.float64] | None
-        Covariate matrix of shape `(n, q)`, or None if no covariates are used.
-
-    Returns
-    -------
-    tuple[NDArray[np.float64], NDArray[np.float64] | None]
-        A tuple `(theta_b, beta)` where `theta_b` is the vector of basis coefficients
-        and `beta` is the vector of regression coefficients (if `X` is provided).
-    """
-    theta_b = theta[:p]
-    beta = theta[p:] if X is not None else None
-    return theta_b, beta
-
-
-def _split_theta_scaled(
-    theta: NDArray[np.float64],
-    p: int,
-    q_d: int,
-    q_s: int,
-) -> tuple[
-    NDArray[np.float64],
-    NDArray[np.float64] | None,
-    NDArray[np.float64] | None,
-]:
-    """Split ``theta = [theta_b | beta | gamma]`` (ADR 0002, Decision 2).
-
-    Generalised three-way split used by the scaled-likelihood path.  Reduces
-    to the existing shift split when ``q_s = 0`` (``gamma is None``), so the
-    new branch is dead code for every non-scaling call site.
-
-    Parameters
-    ----------
-    theta:
-        Parameter vector of length ``p + q_d + q_s``.
-    p:
-        Number of Bernstein basis coefficients (``basis.order + 1``).
-    q_d:
-        Number of shift-design columns (``X.shape[1]``; ``0`` if no ``X``).
-    q_s:
-        Number of scaling-design columns (``scaling.shape[1]``; ``0`` if
-        ``scaling is None``).
-    """
-    theta_b = theta[:p]
-    beta = theta[p : p + q_d] if q_d > 0 else None
-    gamma = theta[p + q_d : p + q_d + q_s] if q_s > 0 else None
-    return theta_b, beta, gamma
 
 
 def _weighted_mask(

@@ -1,0 +1,472 @@
+"""The fitted-transformation module on the shift layout (#317).
+
+``h(y|x) = a(y)ᵀθ_b · exp(0.5·x_sᵀγ) + x_dᵀβ + offset`` at a fixed θ,
+checked against R ``mlt`` (``predict(type = "trafo")`` on unfitted
+``ctm``s, ``reference/generate_transformation_reference.R``), against the
+closed form, and its θ-gradients against finite differences.
+"""
+
+import json
+import pathlib
+
+import numpy as np
+import pytest
+from numpy.testing import assert_allclose, assert_array_equal
+
+from mltpy._transformation import (
+    ArgNames,
+    Evaluation,
+    ShiftTransformation,
+    _split_theta_scaled,
+    fitted_transformation,
+)
+from mltpy.basis import (
+    BernsteinBasis,
+    InteractionBasis,
+    LogBernsteinBasis,
+)
+
+REFERENCE = pathlib.Path(__file__).parent.parent / "reference" / "transformation"
+DESIGNS = [
+    "bernstein_none",
+    "bernstein_shift",
+    "bernstein_shift_scale",
+    "log_bernstein_shift",
+]
+
+
+def _load(name: str) -> dict:
+    return json.loads((REFERENCE / f"{name}.json").read_text())
+
+
+def _from_reference(ref: dict) -> tuple[ShiftTransformation, dict]:
+    inp = ref["input"]
+    cls = LogBernsteinBasis if inp["basis"] == "log_bernstein" else BernsteinBasis
+    basis = cls(order=inp["order"], support=tuple(inp["support"]))
+    X = None if inp["X"] is None else np.array(inp["X"], dtype=float)
+    X_s = None if inp["X_scale"] is None else np.array(inp["X_scale"], dtype=float)
+    t = fitted_transformation(basis, np.array(inp["theta"], dtype=float), X_s)
+    assert isinstance(t, ShiftTransformation)
+    args = {"y": np.array(inp["y"], dtype=float), "X": X, "X_s": X_s}
+    return t, args
+
+
+@pytest.fixture
+def scaled() -> ShiftTransformation:
+    """Order 3 on (0, 10), two shift and two scaling coefficients."""
+    basis = BernsteinBasis(order=3, support=(0.0, 10.0))
+    theta = np.array([-2.0, -0.5, 0.7, 1.9, 0.3, -0.8, 0.6, -0.35])
+    t = fitted_transformation(basis, theta, np.zeros((1, 2)))
+    assert isinstance(t, ShiftTransformation)
+    return t
+
+
+@pytest.fixture
+def rows() -> dict[str, np.ndarray]:
+    return {
+        "y": np.array([0.0, 2.5, 6.1, 10.0]),
+        "X": np.array([[0.3, 1.0], [-1.0, 2.0], [0.5, 0.0], [1.4, -0.5]]),
+        "X_s": np.array([[0.4, 0.1], [-0.2, 0.9], [1.0, -0.6], [0.0, 0.3]]),
+        "offset": np.array([0.25, -1.0, 0.0, 3.5]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The factory and the blocks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("q_s", "n_theta", "q_d"),
+    [(0, 4, 0), (0, 6, 2), (2, 6, 0), (2, 9, 3)],
+)
+def test_factory_block_sizes(q_s: int, n_theta: int, q_d: int) -> None:
+    basis = BernsteinBasis(order=3, support=(0.0, 1.0))
+    theta = np.arange(n_theta, dtype=float)
+    scaling = None if q_s == 0 else np.zeros((5, q_s))
+    t = fitted_transformation(basis, theta, scaling)
+    assert isinstance(t, ShiftTransformation)
+    assert (t.p, t.q_d, t.q_s, t.n_params) == (4, q_d, q_s, n_theta)
+    assert_array_equal(t.theta_b, theta[:4])
+    assert_array_equal(t.beta, theta[4 : 4 + q_d])
+    assert_array_equal(t.gamma, theta[4 + q_d :])
+    # Absent blocks are arrays of length zero, not None.
+    assert t.beta.shape == (q_d,)
+    assert t.gamma.shape == (q_s,)
+
+
+def test_factory_copies_theta_read_only() -> None:
+    basis = BernsteinBasis(order=1, support=(0.0, 1.0))
+    theta = np.array([0.0, 1.0, 2.0])
+    t = fitted_transformation(basis, theta, None)
+    theta[0] = 99.0
+    assert t.theta[0] == 0.0
+    assert not t.theta.flags.writeable
+
+
+def test_factory_negative_remainder_raises() -> None:
+    basis = BernsteinBasis(order=3, support=(0.0, 1.0))
+    with pytest.raises(ValueError, match=r"q_d = -1 would be negative"):
+        fitted_transformation(basis, np.zeros(5), np.zeros((2, 2)))
+
+
+def test_factory_interaction_not_implemented() -> None:
+    basis = InteractionBasis(
+        y_basis=BernsteinBasis(order=2, support=(0.0, 1.0)),
+        x_basis=BernsteinBasis(order=1, support=(0.0, 1.0)),
+    )
+    with pytest.raises(NotImplementedError, match=r"\[vec_C\(Theta\) \| gamma\]"):
+        fitted_transformation(basis, np.zeros(6), None)
+
+
+def test_shift_transformation_rejects_wrong_theta_length() -> None:
+    basis = BernsteinBasis(order=1, support=(0.0, 1.0))
+    with pytest.raises(ValueError, match="length p \\+ q_d \\+ q_s = 3"):
+        ShiftTransformation(basis=basis, theta=np.zeros(4), p=2, q_d=1, q_s=0)
+
+
+@pytest.mark.parametrize(("q_d", "q_s"), [(0, 0), (2, 0), (0, 1), (2, 1)])
+def test_split_theta_scaled_keeps_none_contract(q_d: int, q_s: int) -> None:
+    theta = np.arange(3 + q_d + q_s, dtype=float)
+    theta_b, beta, gamma = _split_theta_scaled(theta, 3, q_d, q_s)
+    assert_array_equal(theta_b, theta[:3])
+    assert (beta is None) == (q_d == 0)
+    assert (gamma is None) == (q_s == 0)
+
+
+# ---------------------------------------------------------------------------
+# R reference
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", DESIGNS)
+def test_evaluate_matches_r(name: str) -> None:
+    ref = _load(name)
+    t, args = _from_reference(ref)
+    ev = t.evaluate(args["y"], args["X"], args["X_s"], None)
+    assert_allclose(ev.h, ref["expected"]["h"], rtol=1e-6, atol=1e-10)
+    assert_allclose(ev.h_prime, ref["expected"]["h_prime"], rtol=1e-6, atol=1e-10)
+
+
+@pytest.mark.parametrize("name", DESIGNS)
+def test_offset_adds_to_r_h(name: str) -> None:
+    """``h`` with an offset is R's ``h`` plus the offset; ``h'`` ignores it."""
+    ref = _load(name)
+    t, args = _from_reference(ref)
+    offset = np.linspace(-1.5, 2.0, args["y"].size)
+    ev = t.evaluate(args["y"], args["X"], args["X_s"], offset)
+    expected = np.asarray(ref["expected"]["h"]) + offset
+    assert_allclose(ev.h, expected, rtol=1e-6, atol=1e-10)
+    assert_allclose(ev.h_prime, ref["expected"]["h_prime"], rtol=1e-6, atol=1e-10)
+
+
+@pytest.mark.parametrize("name", DESIGNS)
+def test_row_terms_and_baseline_compose_to_h(name: str) -> None:
+    ref = _load(name)
+    t, args = _from_reference(ref)
+    s, m = t.row_terms(args["X"], args["X_s"], None)
+    g = t.baseline(args["y"], args["X"])
+    assert_allclose(g * s + m, ref["expected"]["h"], rtol=1e-6, atol=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# Closed form
+# ---------------------------------------------------------------------------
+
+
+def test_evaluate_closed_form(scaled: ShiftTransformation, rows: dict) -> None:
+    ev = scaled.evaluate(rows["y"], rows["X"], rows["X_s"], rows["offset"])
+    B = scaled.basis.evaluate(rows["y"])
+    D = scaled.basis.derivative(rows["y"])
+    s = np.exp(0.5 * rows["X_s"] @ scaled.gamma)
+    h = (B @ scaled.theta_b) * s + rows["X"] @ scaled.beta + rows["offset"]
+    assert_allclose(ev.h, h, rtol=1e-14)
+    assert_allclose(ev.h_prime, (D @ scaled.theta_b) * s, rtol=1e-14)
+    assert ev.dh_dtheta is None
+    assert ev.dhprime_dtheta is None
+
+
+def test_row_terms_defaults_without_inputs() -> None:
+    basis = BernsteinBasis(order=2, support=(0.0, 1.0))
+    t = fitted_transformation(basis, np.array([0.0, 1.0, 2.0]), None)
+    s, m = t.row_terms(None, None, None)
+    assert_array_equal(s, [1.0])
+    assert_array_equal(m, [0.0])
+
+
+def test_row_terms_offset_only() -> None:
+    basis = BernsteinBasis(order=2, support=(0.0, 1.0))
+    t = fitted_transformation(basis, np.array([0.0, 1.0, 2.0]), None)
+    s, m = t.row_terms(None, None, np.array([0.5, -1.0]))
+    assert_array_equal(s, [1.0, 1.0])
+    assert_array_equal(m, [0.5, -1.0])
+
+
+def test_evaluate_without_covariates_is_baseline() -> None:
+    basis = LogBernsteinBasis(order=3, support=(0.5, 20.0))
+    t = fitted_transformation(basis, np.array([-2.0, -0.5, 0.7, 1.9]), None)
+    y = np.array([0.5, 3.0, 20.0])
+    ev = t.evaluate(y, None, None, None)
+    assert_array_equal(ev.h, t.baseline(y, None))
+
+
+# ---------------------------------------------------------------------------
+# Jacobians
+# ---------------------------------------------------------------------------
+
+
+def _fd_jacobian(
+    t: ShiftTransformation, rows: dict, attr: str, step: float = 1e-6
+) -> np.ndarray:
+    """Central differences of ``h`` or ``h'`` in θ (test reference only)."""
+    cols = []
+    for j in range(t.n_params):
+        e = np.zeros(t.n_params)
+        e[j] = step
+        vals = []
+        for sign in (1.0, -1.0):
+            tj = ShiftTransformation(
+                basis=t.basis, theta=t.theta + sign * e, p=t.p, q_d=t.q_d, q_s=t.q_s
+            )
+            ev = tj.evaluate(rows["y"], rows["X"], rows["X_s"], rows["offset"])
+            vals.append(getattr(ev, attr))
+        cols.append((vals[0] - vals[1]) / (2.0 * step))
+    return np.column_stack(cols)
+
+
+@pytest.mark.parametrize(
+    ("q_d", "q_s"), [(0, 0), (2, 0), (0, 2), (2, 2)], ids=["none", "d", "s", "ds"]
+)
+def test_jacobians_match_finite_differences(q_d: int, q_s: int, rows: dict) -> None:
+    basis = BernsteinBasis(order=3, support=(0.0, 10.0))
+    theta = np.array([-2.0, -0.5, 0.7, 1.9, 0.3, -0.8, 0.6, -0.35])
+    theta = np.concatenate([theta[:4], theta[4 : 4 + q_d], theta[6 : 6 + q_s]])
+    t = fitted_transformation(basis, theta, np.zeros((1, q_s)) if q_s else None)
+    assert isinstance(t, ShiftTransformation)
+    r = dict(rows)
+    r["X"] = rows["X"] if q_d else None
+    r["X_s"] = rows["X_s"] if q_s else None
+    ev = t.evaluate(r["y"], r["X"], r["X_s"], r["offset"], jacobian=True)
+    assert ev.dh_dtheta is not None
+    assert ev.dhprime_dtheta is not None
+    assert ev.dh_dtheta.shape == (4, t.n_params)
+    assert_allclose(ev.dh_dtheta, _fd_jacobian(t, r, "h"), rtol=1e-7, atol=1e-8)
+    assert_allclose(
+        ev.dhprime_dtheta, _fd_jacobian(t, r, "h_prime"), rtol=1e-7, atol=1e-8
+    )
+    # h and h' do not change with jacobian=True.
+    plain = t.evaluate(r["y"], r["X"], r["X_s"], r["offset"])
+    assert_array_equal(ev.h, plain.h)
+    assert_array_equal(ev.h_prime, plain.h_prime)
+
+
+def test_jacobian_of_log_bernstein_matches_finite_differences() -> None:
+    ref = _load("log_bernstein_shift")
+    t, args = _from_reference(ref)
+    r = {**args, "offset": None}
+    ev = t.evaluate(r["y"], r["X"], None, None, jacobian=True)
+    assert_allclose(ev.dh_dtheta, _fd_jacobian(t, r, "h"), rtol=1e-7, atol=1e-8)
+    assert_allclose(
+        ev.dhprime_dtheta, _fd_jacobian(t, r, "h_prime"), rtol=1e-7, atol=1e-8
+    )
+
+
+# ---------------------------------------------------------------------------
+# Edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_empty_input(scaled: ShiftTransformation) -> None:
+    ev = scaled.evaluate(
+        np.empty(0), np.empty((0, 2)), np.empty((0, 2)), np.empty(0), jacobian=True
+    )
+    assert ev.h.shape == (0,)
+    assert ev.h_prime.shape == (0,)
+    assert ev.dh_dtheta is not None
+    assert ev.dh_dtheta.shape == (0, scaled.n_params)
+    assert ev.dhprime_dtheta is not None
+    assert ev.dhprime_dtheta.shape == (0, scaled.n_params)
+
+
+def test_empty_y_broadcasts_single_row(scaled: ShiftTransformation, rows: dict) -> None:
+    ev = scaled.evaluate(np.empty(0), rows["X"][:1], rows["X_s"][:1], None)
+    assert ev.h.shape == (0,)
+
+
+def test_one_observation(scaled: ShiftTransformation, rows: dict) -> None:
+    full = scaled.evaluate(rows["y"], rows["X"], rows["X_s"], rows["offset"])
+    one = scaled.evaluate(
+        rows["y"][2:3], rows["X"][2:3], rows["X_s"][2:3], rows["offset"][2:3]
+    )
+    assert one.h.shape == (1,)
+    assert_allclose(one.h, full.h[2:3], rtol=1e-15)
+    assert_allclose(one.h_prime, full.h_prime[2:3], rtol=1e-15)
+
+
+@pytest.mark.parametrize("which", ["X", "X_s", "offset", "all"])
+def test_single_row_broadcasts(
+    scaled: ShiftTransformation, rows: dict, which: str
+) -> None:
+    keys = ["X", "X_s", "offset"] if which == "all" else [which]
+    single = {k: rows[k][1:2] if k in keys else None for k in ["X", "X_s", "offset"]}
+    tiled = {
+        k: np.repeat(rows[k][1:2], 4, axis=0) if k in keys else rows[k]
+        for k in ["X", "X_s", "offset"]
+    }
+    for k in ["X", "X_s", "offset"]:
+        if single[k] is None:
+            single[k] = rows[k]
+    got = scaled.evaluate(
+        rows["y"], single["X"], single["X_s"], single["offset"], jacobian=True
+    )
+    want = scaled.evaluate(
+        rows["y"], tiled["X"], tiled["X_s"], tiled["offset"], jacobian=True
+    )
+    assert_array_equal(got.h, want.h)
+    assert_array_equal(got.h_prime, want.h_prime)
+    assert_array_equal(got.dh_dtheta, want.dh_dtheta)
+    assert_array_equal(got.dhprime_dtheta, want.dhprime_dtheta)
+
+
+def test_row_terms_broadcast_single_row(
+    scaled: ShiftTransformation, rows: dict
+) -> None:
+    s, m = scaled.row_terms(rows["X"], rows["X_s"][:1], None)
+    assert s.shape == (4,)
+    assert_allclose(s, np.exp(0.5 * rows["X_s"][0] @ scaled.gamma))
+    assert_allclose(m, rows["X"] @ scaled.beta)
+
+
+def test_nan_in_y_propagates(scaled: ShiftTransformation, rows: dict) -> None:
+    y = rows["y"].copy()
+    y[1] = np.nan
+    ev = scaled.evaluate(y, rows["X"], rows["X_s"], rows["offset"], jacobian=True)
+    assert np.isnan(ev.h[1])
+    assert np.isnan(ev.h_prime[1])
+    assert np.all(np.isfinite(np.delete(ev.h, 1)))
+    assert ev.dh_dtheta is not None
+    assert np.all(np.isnan(ev.dh_dtheta[1, : scaled.p]))
+    assert np.all(np.isfinite(np.delete(ev.dh_dtheta, 1, axis=0)))
+
+
+def test_boundary_values_are_coefficient_ends() -> None:
+    """``h_0(a) = θ_b[0]`` and ``h_0(b) = θ_b[-1]`` on a Bernstein basis."""
+    basis = BernsteinBasis(order=4, support=(-2.0, 3.0))
+    theta_b = np.array([-1.0, -0.2, 0.4, 1.1, 2.5])
+    t = fitted_transformation(basis, theta_b, None)
+    assert_allclose(t.baseline(np.array([-2.0, 3.0]), None), [-1.0, 2.5], rtol=1e-15)
+
+
+def test_large_scaling_stays_finite_in_log_scale() -> None:
+    """A large ``x_sᵀγ`` overflows only past exp's range, never earlier."""
+    basis = BernsteinBasis(order=1, support=(0.0, 1.0))
+    t = fitted_transformation(basis, np.array([-1.0, 1.0, 2.0]), np.zeros((1, 1)))
+    ev = t.evaluate(np.array([0.25, 0.75]), None, np.array([[600.0], [-600.0]]), None)
+    assert_allclose(ev.h, [-0.5 * np.exp(600.0), 0.5 * np.exp(-600.0)], rtol=1e-13)
+    assert np.all(ev.h_prime > 0)
+
+
+def test_evaluation_is_frozen() -> None:
+    ev = Evaluation(h=np.zeros(1), h_prime=np.zeros(1))
+    with pytest.raises(AttributeError):
+        ev.h = np.ones(1)  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def plain() -> ShiftTransformation:
+    """Order 2, no shift, no scaling."""
+    t = fitted_transformation(
+        BernsteinBasis(order=2, support=(0.0, 1.0)), np.array([0.0, 1.0, 2.0]), None
+    )
+    assert isinstance(t, ShiftTransformation)
+    return t
+
+
+def test_x_on_model_without_shift_raises(plain: ShiftTransformation) -> None:
+    with pytest.raises(ValueError, match=r"^X must be None.*shape \(2, 1\)"):
+        plain.evaluate(np.array([0.1, 0.2]), np.ones((2, 1)), None, None)
+
+
+def test_x_scale_on_model_without_scaling_raises(plain: ShiftTransformation) -> None:
+    with pytest.raises(ValueError, match=r"^X_scale must be None"):
+        plain.evaluate(np.array([0.1]), None, np.ones((1, 1)), None)
+
+
+def test_missing_x_raises(scaled: ShiftTransformation, rows: dict) -> None:
+    with pytest.raises(ValueError, match=r"^X must be provided.*shape \(m, 2\).*None"):
+        scaled.evaluate(rows["y"], None, rows["X_s"], None)
+
+
+def test_missing_x_scale_raises(scaled: ShiftTransformation, rows: dict) -> None:
+    with pytest.raises(ValueError, match=r"^X_scale must be provided"):
+        scaled.row_terms(rows["X"], None, None)
+
+
+@pytest.mark.parametrize("shape", [(4, 3), (4,), (4, 2, 1)])
+def test_wrong_column_count_raises(
+    scaled: ShiftTransformation, rows: dict, shape: tuple[int, ...]
+) -> None:
+    with pytest.raises(ValueError, match=r"^X must have shape \(m, 2\)"):
+        scaled.evaluate(rows["y"], np.ones(shape), rows["X_s"], None)
+
+
+def test_row_count_mismatch_raises(scaled: ShiftTransformation, rows: dict) -> None:
+    with pytest.raises(ValueError, match=r"^X has 3 rows, expected 1 or 4"):
+        scaled.evaluate(rows["y"], rows["X"][:3], rows["X_s"], None)
+
+
+def test_row_terms_mismatch_raises(scaled: ShiftTransformation, rows: dict) -> None:
+    with pytest.raises(ValueError, match=r"^X_scale has 3 rows, expected 1 or 4"):
+        scaled.row_terms(rows["X"], rows["X_s"][:3], None)
+
+
+def test_single_y_does_not_broadcast_against_rows(
+    scaled: ShiftTransformation, rows: dict
+) -> None:
+    with pytest.raises(ValueError, match=r"^X has 4 rows, expected 1 or 1"):
+        scaled.evaluate(rows["y"][:1], rows["X"], rows["X_s"][:1], None)
+
+
+@pytest.mark.parametrize(
+    ("offset", "match"),
+    [
+        (np.ones((2, 1)), r"^offset must be 1-D"),
+        (np.array([0.0, np.nan]), r"^offset must be finite.*1 non-finite.*index 1"),
+        (np.array([0.0, np.inf]), r"^offset must be finite"),
+        (np.ones(3), r"^offset has 3 rows, expected 1 or 2"),
+    ],
+)
+def test_bad_offset_raises(
+    plain: ShiftTransformation, offset: np.ndarray, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        plain.evaluate(np.array([0.1, 0.2]), None, None, offset)
+
+
+def test_baseline_validates_x(plain: ShiftTransformation) -> None:
+    with pytest.raises(ValueError, match=r"^X must be None"):
+        plain.baseline(np.array([0.1]), np.ones((1, 1)))
+
+
+def test_y_outside_support_raises(plain: ShiftTransformation) -> None:
+    with pytest.raises(ValueError, match="outside support"):
+        plain.evaluate(np.array([1.5]), None, None, None)
+
+
+def test_errors_use_caller_names(scaled: ShiftTransformation, rows: dict) -> None:
+    names = ArgNames(y="y_new", X="X_new", X_scale="X_scale_new", offset="off_new")
+    with pytest.raises(ValueError, match=r"^X_new must be provided"):
+        scaled.evaluate(rows["y"], None, rows["X_s"], None, names=names)
+    with pytest.raises(
+        ValueError, match=r"^X_scale_new has 2 rows, .* the 4 values of y_new\.$"
+    ):
+        scaled.evaluate(rows["y"], rows["X"], rows["X_s"][:2], None, names=names)
+    with pytest.raises(ValueError, match=r"^off_new must be finite"):
+        scaled.evaluate(
+            rows["y"], rows["X"], rows["X_s"], np.full(4, np.nan), names=names
+        )

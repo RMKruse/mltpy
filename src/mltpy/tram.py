@@ -293,12 +293,15 @@ class _TramModel(MLT):
         return [ax_cdf, ax_pdf]
 
     def fitted_transformation(self, y: NDArray[np.float64]) -> NDArray[np.float64]:
-        """Evaluate the baseline transformation h(y) = B_k(y) @ theta_b.
+        """Return the baseline transformation ``h₀(y) = B_k(y) @ theta_b``.
 
-        This is the monotone function that maps the observed response scale
-        to the latent scale of the base distribution.  Useful for
-        visualising the shape of the estimated transformation.  It carries
-        no shift and no scaling.  On :class:`Survreg` the basis is the
+        Despite its name, this is the baseline transformation, not the
+        transformation ``h(y|x)``: it carries no shift, no scaling and no
+        offset (see ``GLOSSARY.md``).  It is the monotone function that maps
+        the observed response scale to the latent scale of the base
+        distribution, useful for visualising the shape of the estimated
+        transformation; :meth:`predict` with ``what="trafo"`` returns
+        ``h(y|x)``.  On :class:`Survreg` the basis is the
         log-time :class:`~mltpy.basis.LogBernsteinBasis`, so the result is
         ``h₀(y) = B(log y) @ theta_b``.
 

@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `predict()` on a shift-basis model, for every `what` but `"quantile"`,
+  raises a `ValueError` naming `X_new` where it used to pass silently or fail
+  with a raw numpy error: `X_new` omitted on a fit with covariates (`x·β` was
+  dropped), `X_new` given on a fit without covariates (it was ignored), or
+  `X_new` with the wrong number of columns. Values on valid input are
+  unchanged bit for bit; they now come from the new private
+  fitted-transformation module, the single place where the parameter layout
+  is split. (#317)
 - `survival()` on `Coxph`, `Lehmann` and `Survreg` returns
   `predict(what="survivor")`, the base distribution's survivor function at
   `h`, instead of `1 − predict(what="distribution")`. In the upper tail,

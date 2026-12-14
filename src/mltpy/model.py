@@ -33,6 +33,12 @@ from scipy.stats import chi2, norm
 from mltpy._kink import positive_exact_rows
 from mltpy._rows import _feasible_ranges, _range_rows, _RangeRows
 from mltpy._spline import approx_sorted, hyman_spline, regularize_values
+from mltpy._transformation import (
+    ArgNames,
+    FittedTransformation,
+    ShiftTransformation,
+    fitted_transformation,
+)
 from mltpy.basis import (
     BernsteinBasis,
     InteractionBasis,
@@ -48,7 +54,6 @@ from mltpy.likelihood import (
     _get_dist,
     _log_tail_weight,
     _neg_score,
-    _split_theta_scaled,
     _tail_curvature,
     _tail_weight,
     _validate_nonempty,
@@ -1320,6 +1325,31 @@ class ConditionalTransformationModel:
             raise RuntimeError("Unexpected None γ block for a scaled fit")
         return gamma
 
+    def _transformation(self) -> FittedTransformation:
+        """The fitted transformation ``h(y|x)`` at :attr:`theta_`.
+
+        Built on demand by :func:`mltpy._transformation.fitted_transformation`,
+        which alone splits the parameter layout (``p`` from the basis,
+        ``q_s`` from ``scaling.shape[1]``, ``q_d`` the remainder); never
+        cached or stored on the model.
+
+        Raises
+        ------
+        RuntimeError
+            If ``theta_`` is missing (model not fitted).
+        ValueError
+            If ``theta_`` is too short for the basis and scaling blocks.
+        NotImplementedError
+            On an :class:`~mltpy.basis.InteractionBasis` model, whose
+            ``[vec_C(Θ) | γ]`` layout is not supported yet (#320).
+        """
+        if self.theta_ is None:
+            raise RuntimeError(
+                "Model parameters (theta_) are unexpectedly missing; the model "
+                "must be fitted before its transformation can be built."
+            )
+        return fitted_transformation(self.basis, self.theta_, self.scaling)
+
     def _split_fitted_theta(
         self,
     ) -> tuple[
@@ -1332,23 +1362,16 @@ class ConditionalTransformationModel:
     ]:
         """Decompose the fitted ``theta_`` into its ``[theta_b | β | γ]`` blocks.
 
-        Single source of truth for the shift-path parameter layout
-        ``theta_ = [theta_b (p) | β (q_d, shift) | γ (q_s, scaling)]``
-        (ADR 0002).  The actual slicing is delegated to
-        :func:`mltpy.likelihood._split_theta_scaled`, the same helper the
-        likelihood path uses, so the predict / Cox-Snell / confband / summary
-        call sites cannot drift apart (the failure mode behind the confband
-        and Cox-Snell scaling bugs fixed in this codebase's history).
+        A thin wrapper over :class:`~mltpy._transformation.ShiftTransformation`
+        for the callers not yet moved to :meth:`_transformation` (#318–#321);
+        whichever removes the last of them deletes it.
 
         Returns
         -------
         tuple
             ``(theta_b, beta, gamma, p, q_d, q_s)``.  ``beta`` is ``None`` when
             there are no shift covariates (``q_d == 0``); ``gamma`` is ``None``
-            when the model was fitted without ``scaling=`` (``q_s == 0``).  The
-            three integer sizes are returned alongside so callers that also
-            need the counts (Jacobian assembly, ``X``-shape validation) do not
-            re-derive them.
+            when the model was fitted without ``scaling=`` (``q_s == 0``).
 
         Raises
         ------
@@ -1358,21 +1381,21 @@ class ConditionalTransformationModel:
             If called on an :class:`~mltpy.basis.InteractionBasis` model, whose
             layout is ``[vec_C(Θ) | γ]`` with no contiguous shift block.
         """
-        if self.theta_ is None:
-            raise RuntimeError(
-                "Model parameters (theta_) are unexpectedly missing; the model "
-                "must be fitted before its parameter blocks can be split."
-            )
-        if isinstance(self.basis, InteractionBasis):
+        t = self._transformation()
+        if not isinstance(t, ShiftTransformation):
             raise NotImplementedError(
-                "_split_fitted_theta() is only valid on the shift-basis path; "
-                "InteractionBasis uses the [vec_C(Theta) | gamma] layout."
+                "_split_fitted_theta() is only valid on the shift layout "
+                "[theta_b | beta | gamma]; got "
+                f"{type(t).__name__}."
             )
-        p = self.basis.order + 1
-        q_s = 0 if self.scaling is None else self.scaling.shape[1]
-        q_d = self.theta_.size - p - q_s
-        theta_b, beta, gamma = _split_theta_scaled(self.theta_, p, q_d, q_s)
-        return theta_b, beta, gamma, p, q_d, q_s
+        return (
+            t.theta_b,
+            t.beta if t.q_d > 0 else None,
+            t.gamma if t.q_s > 0 else None,
+            t.p,
+            t.q_d,
+            t.q_s,
+        )
 
     def _check_is_fitted(self) -> None:
         """Raise :exc:`NotFittedError` if the model has not been fitted yet."""
@@ -1778,7 +1801,11 @@ class ConditionalTransformationModel:
             For ``what="quantile"``: probabilities in ``(0, 1)``.
             For all other ``what``: response values in ``basis.support``.
         X_new:
-            Optional covariate matrix of shape ``(m, q)``.
+            Covariate matrix of shape ``(m, q)``: required exactly when the
+            model was fitted with covariates, and ``None`` otherwise.  A
+            1-D array is one column.  On the shift basis, for every
+            ``what`` but ``"quantile"``, a single row is broadcast against
+            the ``m`` values of ``y_new``.
         offset_new:
             Optional per-observation offset of shape ``(m,)``.  Added to
             ``h(y|x)`` before distribution calls.
@@ -1819,7 +1846,11 @@ class ConditionalTransformationModel:
         NotFittedError
             If called before :meth:`fit`.
         ValueError
-            If ``what`` is not one of the valid options.
+            If ``what`` is not one of the valid options; or, on the shift
+            basis and for every ``what`` but ``"quantile"``, if ``X_new`` is
+            omitted on a fit with covariates, given on a fit without them,
+            has the wrong number of columns, or has neither 1 nor ``m``
+            rows.
 
         Warns
         -----
@@ -1988,16 +2019,16 @@ class ConditionalTransformationModel:
         # ------------------------------------------------------------------
         # Standard (shift) basis path
         # ------------------------------------------------------------------
-        theta_b, beta_fit, gamma_fit, p, q_d, q_s = self._split_fitted_theta()
-        # Scaling factor f_i = exp(0.5 · x_s,i · γ).  Same convention as
-        # likelihood._ll_none (and R `mlt:::tmlt`), so γ is sign- and
-        # magnitude-aligned with R `tram`'s scaling block.
-        scale_factor: NDArray[np.float64] | None = None
-        if gamma_fit is not None and X_scale_arr is not None:
-            scale_factor = np.exp(0.5 * (X_scale_arr @ gamma_fit))
+        theta_b, beta_fit, gamma_fit, _, q_d, _ = self._split_fitted_theta()
         check_support = self.base_distribution == "exponential"
 
         if what == "quantile":
+            # Scaling factor f_i = exp(0.5 · x_s,i · γ).  Same convention as
+            # likelihood._ll_none (and R `mlt:::tmlt`), so γ is sign- and
+            # magnitude-aligned with R `tram`'s scaling block.
+            scale_factor: NDArray[np.float64] | None = None
+            if gamma_fit is not None and X_scale_arr is not None:
+                scale_factor = np.exp(0.5 * (X_scale_arr @ gamma_fit))
             xbeta: NDArray[np.float64] | None = None
             if q_d > 0:
                 if X_arr is None:
@@ -2041,36 +2072,25 @@ class ConditionalTransformationModel:
                 y_arr, theta_b, xbeta=xbeta, offset=offset_arr
             )
 
-        # Evaluate transformation and its derivative
-        B = self.basis.evaluate(y_arr)  # (m, p)
-        D = self.basis.derivative(y_arr, order=1)  # (m, p)
-        h = B @ theta_b  # (m,)
-        hp = D @ theta_b  # (m,)
-        if scale_factor is not None:
-            h = h * scale_factor
-            hp = hp * scale_factor
-
-        xbeta_d: NDArray[np.float64] | None = None
-        if X_arr is not None and beta_fit is not None:
-            xbeta_d = X_arr @ beta_fit
-            h = h + xbeta_d
-
-        if offset_arr is not None:
-            h = h + offset_arr
-
+        # h and h' from the fitted transformation (#317), which validates
+        # X_new against the layout and names the caller's arguments.
+        trafo = self._transformation()
+        names = ArgNames(
+            y="y_new", X="X_new", X_scale="X_scale_new", offset="offset_new"
+        )
+        ev = trafo.evaluate(y_arr, X_new, X_scale_arr, offset_arr, names=names)
         if check_support:
+            # h(a|x) = h_0(a)·s + m with h_0(a) = θ_b[0] (ADR 0005), from the
+            # row terms; one row broadcasts against the m values of y_new.
+            s_rows, m_rows = trafo.row_terms(
+                X_new, X_scale_arr, offset_arr, names=names
+            )
             _warn_exponential_support(
-                _shift_h_at_lower_end(
-                    float(theta_b[0]),
-                    m,
-                    f_scale=scale_factor,
-                    xbeta=xbeta_d,
-                    offset=offset_arr,
-                )
+                np.broadcast_to(float(theta_b[0]) * s_rows + m_rows, (m,))
             )
 
         dist = _get_dist(self.base_distribution)
-        return _apply_what(what, h, hp, dist)
+        return _apply_what(what, ev.h, ev.h_prime, dist)
 
     def _predict_quantile(
         self,
