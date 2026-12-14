@@ -272,14 +272,14 @@ def test_transformation_refuses_interaction_layout() -> None:
         model._split_fitted_theta()
 
 
-def test_split_fitted_theta_refuses_a_non_shift_transformation(
+def test_shift_transformation_refuses_a_non_shift_layout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import mltpy.model as model_mod
 
     model, _, _ = _fit("shift")
     monkeypatch.setattr(model_mod, "fitted_transformation", lambda *a: object())
-    with pytest.raises(NotImplementedError, match="only valid on the shift layout"):
+    with pytest.raises(NotImplementedError, match="Expected the shift layout"):
         model._split_fitted_theta()
 
 
@@ -293,3 +293,53 @@ def test_split_fitted_theta_contract(case: str) -> None:
     assert (gamma is None) == (not has_s)
     parts = [theta_b] + [b for b in (beta, gamma) if b is not None]
     assert_array_equal(np.concatenate(parts), model.theta_)
+
+
+# ---------------------------------------------------------------------------
+# offset_new and X_scale_new on the shift path (validated by the module)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("what", ["trafo", "logdensity"])
+def test_single_row_offset_and_x_scale_broadcast(what: str) -> None:
+    model, _, _ = _fit("shift_scale")
+    y = np.linspace(0.05, 0.95, 5)
+    X = np.linspace(-1.0, 1.0, 10).reshape(5, 2)
+    got = model.predict(
+        y, X, what=what, offset_new=np.array([0.3]), X_scale_new=np.array([[0.4]])
+    )
+    want = _old_predict(model, y, X, what, np.full(5, 0.3), np.full((5, 1), 0.4))
+    assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"offset_new": np.zeros(3)}, r"^offset_new has 3 rows, expected 1 or 2"),
+        ({"offset_new": np.zeros((2, 1))}, r"^offset_new must be 1-D"),
+        ({"offset_new": np.array([0.0, np.inf])}, r"^offset_new must be finite"),
+        ({"X_scale_new": None}, r"^X_scale_new must be provided"),
+        ({"X_scale_new": np.ones((3, 1))}, r"^X_scale_new has 3 rows"),
+        ({"X_scale_new": np.ones((2, 2))}, r"^X_scale_new must have shape \(m, 1\)"),
+    ],
+)
+def test_bad_offset_or_x_scale_names_the_argument(
+    kwargs: dict[str, Any], match: str
+) -> None:
+    model, _, _ = _fit("scale")
+    args: dict[str, Any] = {"X_scale_new": np.ones((2, 1)), **kwargs}
+    with pytest.raises(ValueError, match=match):
+        model.predict(np.array([0.2, 0.5]), what="distribution", **args)
+
+
+def test_x_scale_new_on_fit_without_scaling_raises() -> None:
+    model, _, _ = _fit("shift")
+    with pytest.raises(ValueError, match=r"^X_scale_new must be None"):
+        model.predict(np.array([0.2]), np.ones((1, 2)), X_scale_new=np.ones((1, 1)))
+
+
+def test_exponential_warning_points_at_the_caller() -> None:
+    model, _, _ = _fit("exponential")
+    with pytest.warns(UserWarning, match=r"h\(a\|x\) < 0") as rec:
+        model.predict(np.full(2, 0.5), np.zeros((2, 2)), offset_new=np.full(2, -1e3))
+    assert rec[0].filename == __file__

@@ -802,7 +802,9 @@ class TestOffsetPredict:
         rng = np.random.default_rng(45)
         y = rng.uniform(0.05, 0.95, 20)
         m, _ = _simple_fit(n=60)
-        with pytest.raises(ValueError, match="offset must have shape"):
+        with pytest.raises(
+            ValueError, match=r"offset_new has 5 rows, expected 1 or 20"
+        ):
             m.predict(y, offset_new=np.zeros(5))
 
     def test_wrong_shape_offset_quantile_raises(self) -> None:

@@ -24,10 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   raises a `ValueError` naming `X_new` where it used to pass silently or fail
   with a raw numpy error: `X_new` omitted on a fit with covariates (`x·β` was
   dropped), `X_new` given on a fit without covariates (it was ignored), or
-  `X_new` with the wrong number of columns. Values on valid input are
-  unchanged bit for bit; they now come from the new private
-  fitted-transformation module, the single place where the parameter layout
-  is split. (#317)
+  `X_new` with the wrong number of columns. On the same targets a single row
+  of `X_new`, `offset_new` or `X_scale_new` broadcasts against the `m` values
+  of `y_new`, and a wrong `offset_new` or `X_scale_new` raises a message that
+  names it (`offset_new has 5 rows, expected 1 or 20 …` in place of
+  `offset must have shape (20,) …`). Values on valid input are unchanged bit
+  for bit; they now come from the new private fitted-transformation module,
+  the single place where the parameter layout is split. (#317)
 - `survival()` on `Coxph`, `Lehmann` and `Survreg` returns
   `predict(what="survivor")`, the base distribution's survivor function at
   `h`, instead of `1 − predict(what="distribution")`. In the upper tail,

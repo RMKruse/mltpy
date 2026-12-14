@@ -74,7 +74,7 @@ class TestSurvivalMixinSignature:
         grid = np.linspace(0.05, 0.95, 10)
         # X_scale= is now an accepted keyword (was an unexpected-kwarg TypeError)
         # and, since Lehmann has no scaling, a non-None value is rejected.
-        with pytest.raises(ValueError, match="scaling="):
+        with pytest.raises(ValueError, match="X_scale_new must be None"):
             model.survival(grid, X_scale=np.ones((10, 1)))
 
     def test_lehmann_survival_default_still_works(self):

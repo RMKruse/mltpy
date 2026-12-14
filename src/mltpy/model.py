@@ -476,7 +476,7 @@ def _shift_h_at_lower_end(
     return h_a
 
 
-def _warn_exponential_support(h_a: NDArray[np.float64]) -> None:
+def _warn_exponential_support(h_a: NDArray[np.float64], *, stacklevel: int = 3) -> None:
     """Warn when ``h(a|x) < 0`` at prediction rows under the exponential link.
 
     Parameters
@@ -500,7 +500,8 @@ def _warn_exponential_support(h_a: NDArray[np.float64]) -> None:
     clamping at ``max(h, 0)`` would turn the model into the observed-point
     threshold model at predict time.  Emitted with ``stacklevel=3`` so that,
     when :meth:`ConditionalTransformationModel.predict` calls it directly,
-    the warning points at the caller of ``predict``.
+    the warning points at the caller of ``predict``; a helper one frame
+    deeper passes ``stacklevel=4``.
     """
     bad = np.flatnonzero(h_a < -_EXPON_SUPPORT_TOL)
     if bad.size == 0:
@@ -517,7 +518,7 @@ def _warn_exponential_support(h_a: NDArray[np.float64]) -> None:
         "is negative near the lower support end a.  Values are returned "
         "unclamped.",
         UserWarning,
-        stacklevel=3,
+        stacklevel=stacklevel,
     )
 
 
@@ -1350,6 +1351,27 @@ class ConditionalTransformationModel:
             )
         return fitted_transformation(self.basis, self.theta_, self.scaling)
 
+    def _shift_transformation(self) -> ShiftTransformation:
+        """:meth:`_transformation` on a model with the shift layout.
+
+        Raises
+        ------
+        RuntimeError
+            If ``theta_`` is missing (model not fitted).
+        NotImplementedError
+            If the model's layout is not ``[θ_b | β | γ]``: today the factory
+            refuses an :class:`~mltpy.basis.InteractionBasis` itself; once it
+            builds the interaction transformation (#320), this check keeps
+            the shift-only callers refusing it.
+        """
+        t = self._transformation()
+        if not isinstance(t, ShiftTransformation):
+            raise NotImplementedError(
+                "Expected the shift layout [theta_b | beta | gamma], got a "
+                f"{type(t).__name__}."
+            )
+        return t
+
     def _split_fitted_theta(
         self,
     ) -> tuple[
@@ -1381,13 +1403,7 @@ class ConditionalTransformationModel:
             If called on an :class:`~mltpy.basis.InteractionBasis` model, whose
             layout is ``[vec_C(Θ) | γ]`` with no contiguous shift block.
         """
-        t = self._transformation()
-        if not isinstance(t, ShiftTransformation):
-            raise NotImplementedError(
-                "_split_fitted_theta() is only valid on the shift layout "
-                "[theta_b | beta | gamma]; got "
-                f"{type(t).__name__}."
-            )
+        t = self._shift_transformation()
         return (
             t.theta_b,
             t.beta if t.q_d > 0 else None,
@@ -1804,11 +1820,12 @@ class ConditionalTransformationModel:
             Covariate matrix of shape ``(m, q)``: required exactly when the
             model was fitted with covariates, and ``None`` otherwise.  A
             1-D array is one column.  On the shift basis, for every
-            ``what`` but ``"quantile"``, a single row is broadcast against
-            the ``m`` values of ``y_new``.
+            ``what`` but ``"quantile"``, a single row of ``X_new``,
+            ``offset_new`` or ``X_scale_new`` is broadcast against the ``m``
+            values of ``y_new``.
         offset_new:
-            Optional per-observation offset of shape ``(m,)``.  Added to
-            ``h(y|x)`` before distribution calls.
+            Optional finite per-observation offset of shape ``(m,)``.  Added
+            to ``h(y|x)`` before distribution calls.
         X_scale_new:
             New-data scaling-design matrix of shape ``(m, q_s)``, required
             when the model was fitted with ``scaling=``.  Enters via
@@ -1847,10 +1864,12 @@ class ConditionalTransformationModel:
             If called before :meth:`fit`.
         ValueError
             If ``what`` is not one of the valid options; or, on the shift
-            basis and for every ``what`` but ``"quantile"``, if ``X_new`` is
-            omitted on a fit with covariates, given on a fit without them,
-            has the wrong number of columns, or has neither 1 nor ``m``
-            rows.
+            basis and for every ``what`` but ``"quantile"``, if ``X_new`` or
+            ``X_scale_new`` is omitted on a fit with that block, given on a
+            fit without it, or has the wrong number of columns, or if
+            ``X_new``, ``X_scale_new`` or ``offset_new`` has neither 1 nor
+            ``m`` rows; the message names the argument.  Elsewhere, if
+            ``offset_new`` or ``X_scale_new`` has the wrong shape.
 
         Warns
         -----
@@ -1913,6 +1932,14 @@ class ConditionalTransformationModel:
             raise ValueError(f"what={what!r} is invalid. Allowed: {_VALID_WHAT}")
 
         y_arr = np.asarray(y_new, dtype=float).ravel()
+        if what != "quantile" and not isinstance(self.basis, InteractionBasis):
+            return self._predict_shift(
+                y_arr, what, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
+            )
+
+        # ------------------------------------------------------------------
+        # Interaction basis and shift quantile paths
+        # ------------------------------------------------------------------
         m = y_arr.shape[0]
         offset_arr: NDArray[np.float64] | None = (
             _validate_offset(offset_new, m) if offset_new is not None else None
@@ -1926,7 +1953,7 @@ class ConditionalTransformationModel:
         # ------------------------------------------------------------------
         # Scaling-design validation (ADR 0002; required when the model was
         # fit with ``scaling=``).  Validated here so the same check fires
-        # before either the interaction or shift dispatch.
+        # on the interaction path and the shift quantile path.
         # ------------------------------------------------------------------
         X_scale_arr: NDArray[np.float64] | None = None
         if self.scaling is not None:
@@ -2017,77 +2044,87 @@ class ConditionalTransformationModel:
             return _apply_what(what, h, hp, dist)
 
         # ------------------------------------------------------------------
-        # Standard (shift) basis path
+        # Standard (shift) basis path: quantiles (#318 moves them)
         # ------------------------------------------------------------------
         theta_b, beta_fit, gamma_fit, _, q_d, _ = self._split_fitted_theta()
         check_support = self.base_distribution == "exponential"
 
-        if what == "quantile":
-            # Scaling factor f_i = exp(0.5 · x_s,i · γ).  Same convention as
-            # likelihood._ll_none (and R `mlt:::tmlt`), so γ is sign- and
-            # magnitude-aligned with R `tram`'s scaling block.
-            scale_factor: NDArray[np.float64] | None = None
-            if gamma_fit is not None and X_scale_arr is not None:
-                scale_factor = np.exp(0.5 * (X_scale_arr @ gamma_fit))
-            xbeta: NDArray[np.float64] | None = None
-            if q_d > 0:
-                if X_arr is None:
-                    raise ValueError(
-                        "Model was fitted with covariates; X_new must be "
-                        "provided for conditional quantile prediction."
-                    )
-                if X_arr.shape[0] != y_arr.shape[0]:
-                    raise ValueError(
-                        f"X_new has {X_arr.shape[0]} rows but y_new has "
-                        f"{y_arr.shape[0]} elements; they must match for "
-                        "quantile prediction."
-                    )
-                assert beta_fit is not None
-                if X_arr.shape[1] != beta_fit.shape[0]:
-                    raise ValueError(
-                        f"X_new has {X_arr.shape[1]} columns but the fitted "
-                        f"model has {beta_fit.shape[0]} covariate coefficients."
-                    )
-                xbeta = X_arr @ beta_fit
-            if check_support:
-                _warn_exponential_support(
-                    _shift_h_at_lower_end(
-                        float(theta_b[0]),
-                        m,
-                        f_scale=scale_factor,
-                        xbeta=xbeta,
-                        offset=offset_arr,
-                    )
+        # Scaling factor f_i = exp(0.5 · x_s,i · γ).  Same convention as
+        # likelihood._ll_none (and R `mlt:::tmlt`), so γ is sign- and
+        # magnitude-aligned with R `tram`'s scaling block.
+        scale_factor: NDArray[np.float64] | None = None
+        if gamma_fit is not None and X_scale_arr is not None:
+            scale_factor = np.exp(0.5 * (X_scale_arr @ gamma_fit))
+        xbeta: NDArray[np.float64] | None = None
+        if q_d > 0:
+            if X_arr is None:
+                raise ValueError(
+                    "Model was fitted with covariates; X_new must be "
+                    "provided for conditional quantile prediction."
                 )
-            if gamma_fit is not None and X_scale_arr is not None:
-                return self._predict_quantile_scaling(
-                    y_arr,
-                    theta_b,
-                    gamma_fit,
-                    X_scale_arr,
+            if X_arr.shape[0] != y_arr.shape[0]:
+                raise ValueError(
+                    f"X_new has {X_arr.shape[0]} rows but y_new has "
+                    f"{y_arr.shape[0]} elements; they must match for "
+                    "quantile prediction."
+                )
+            assert beta_fit is not None
+            if X_arr.shape[1] != beta_fit.shape[0]:
+                raise ValueError(
+                    f"X_new has {X_arr.shape[1]} columns but the fitted "
+                    f"model has {beta_fit.shape[0]} covariate coefficients."
+                )
+            xbeta = X_arr @ beta_fit
+        if check_support:
+            _warn_exponential_support(
+                _shift_h_at_lower_end(
+                    float(theta_b[0]),
+                    m,
+                    f_scale=scale_factor,
                     xbeta=xbeta,
                     offset=offset_arr,
                 )
-            return self._predict_quantile(
-                y_arr, theta_b, xbeta=xbeta, offset=offset_arr
             )
+        if gamma_fit is not None and X_scale_arr is not None:
+            return self._predict_quantile_scaling(
+                y_arr,
+                theta_b,
+                gamma_fit,
+                X_scale_arr,
+                xbeta=xbeta,
+                offset=offset_arr,
+            )
+        return self._predict_quantile(y_arr, theta_b, xbeta=xbeta, offset=offset_arr)
 
-        # h and h' from the fitted transformation (#317), which validates
-        # X_new against the layout and names the caller's arguments.
-        trafo = self._transformation()
+    def _predict_shift(
+        self,
+        y_arr: NDArray[np.float64],
+        what: str,
+        *,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
+    ) -> NDArray[np.float64]:
+        """:meth:`predict` for every ``what`` but ``"quantile"``, shift layout.
+
+        ``h`` and ``h'`` come from the fitted transformation (#317), which
+        validates ``X_new``, ``X_scale_new`` and ``offset_new`` against the
+        layout (a single row broadcasts against the ``m`` values of
+        ``y_new``) and names them in its errors.  Under the exponential base
+        it warns where ``h(a|x) = θ_b[0]·s + m < 0`` (ADR 0005: ``h_0(a) =
+        θ_b[0]``, the fit's own support rule), from the row terms.
+        """
+        trafo = self._shift_transformation()
         names = ArgNames(
             y="y_new", X="X_new", X_scale="X_scale_new", offset="offset_new"
         )
-        ev = trafo.evaluate(y_arr, X_new, X_scale_arr, offset_arr, names=names)
-        if check_support:
-            # h(a|x) = h_0(a)·s + m with h_0(a) = θ_b[0] (ADR 0005), from the
-            # row terms; one row broadcasts against the m values of y_new.
+        ev = trafo.evaluate(y_arr, X_new, X_scale_new, offset_new, names=names)
+        if self.base_distribution == "exponential":
             s_rows, m_rows = trafo.row_terms(
-                X_new, X_scale_arr, offset_arr, names=names
+                X_new, X_scale_new, offset_new, names=names
             )
-            _warn_exponential_support(
-                np.broadcast_to(float(theta_b[0]) * s_rows + m_rows, (m,))
-            )
+            h_a = float(trafo.theta_b[0]) * s_rows + m_rows
+            _warn_exponential_support(np.broadcast_to(h_a, y_arr.shape), stacklevel=4)
 
         dist = _get_dist(self.base_distribution)
         return _apply_what(what, ev.h, ev.h_prime, dist)
@@ -3784,13 +3821,14 @@ class ConditionalTransformationModel:
         """
         if self.theta_ is None or isinstance(self.basis, InteractionBasis):
             return None
+        t = self._shift_transformation()
         return _range_rows(
-            self.basis.order + 1,
-            int(self.theta_.size),
+            t.p,
+            t.n_params,
             nonneg_lower=self.base_distribution == "exponential",
             X=self._X_train_,
             offset=self._offset_train_,
-            q_s=self.scaling.shape[1] if self.scaling is not None else 0,
+            q_s=t.q_s,
             X_scale=self.scaling,
         )
 
@@ -3843,7 +3881,7 @@ class ConditionalTransformationModel:
             )
         if isinstance(self.basis, InteractionBasis):
             return None, None
-        n_params = self.basis.order + 1
+        n_params = self._shift_transformation().p
         pins = dict(self.result_.fixed_coefficients)
         rows = self._profile_rows()
         if rows is not None:

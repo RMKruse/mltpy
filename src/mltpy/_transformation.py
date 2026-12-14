@@ -308,6 +308,14 @@ class _Rows:
     xbeta: NDArray[np.float64] | None
     offset: NDArray[np.float64] | None
 
+    def add_terms(self, h: NDArray[np.float64]) -> NDArray[np.float64]:
+        """``h + x_dᵀβ + offset``, adding the present terms in that order."""
+        if self.xbeta is not None:
+            h = h + self.xbeta
+        if self.offset is not None:
+            h = h + self.offset
+        return h
+
 
 @dataclass(frozen=True, slots=True)
 class ShiftTransformation:
@@ -431,12 +439,7 @@ class ShiftTransformation:
         """
         rows, n = self._rows(X, X_s, offset, None, names)
         s = np.ones(n) if rows.s is None else rows.s
-        m = np.zeros(n)
-        if rows.xbeta is not None:
-            m = m + rows.xbeta
-        if rows.offset is not None:
-            m = m + rows.offset
-        return s, m
+        return s, rows.add_terms(np.zeros(n))
 
     def baseline(
         self,
@@ -531,10 +534,7 @@ class ShiftTransformation:
         if rows.s is not None:
             h = h * rows.s
             hp = hp * rows.s
-        if rows.xbeta is not None:
-            h = h + rows.xbeta
-        if rows.offset is not None:
-            h = h + rows.offset
+        h = rows.add_terms(h)
         if not jacobian:
             return Evaluation(h=h, h_prime=hp)
 
