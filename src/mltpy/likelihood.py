@@ -110,7 +110,11 @@ from scipy.stats import laplace as _laplace
 from scipy.stats import logistic as _logistic
 from scipy.stats import norm
 
-from mltpy._transformation import _split_theta, _split_theta_scaled
+from mltpy._transformation import (
+    _split_interaction_theta,
+    _split_theta,
+    _split_theta_scaled,
+)
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.variables import CensoredData, CensoringType
 
@@ -3682,8 +3686,7 @@ def _interaction_baseline_factor(
     """
     if scaling is None:
         return theta, None
-    theta_T = theta[:pq]
-    gamma = theta[pq:]
+    theta_T, gamma = _split_interaction_theta(theta, pq)
     f = np.exp(0.5 * (scaling @ gamma))
     return theta_T, f
 

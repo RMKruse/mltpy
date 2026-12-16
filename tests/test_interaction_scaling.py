@@ -391,7 +391,7 @@ class TestScaledInteractionPredictInteracting:
         self, scaled_bs_bs_model: ConditionalTransformationModel
     ) -> None:
         y_new = np.array([1.0, 2.0])
-        with pytest.raises(ValueError, match="X_scale_new has 2 columns"):
+        with pytest.raises(ValueError, match=r"^X_scale_new must have shape \(m, 1\)"):
             scaled_bs_bs_model.predict(
                 y_new, X_new=np.full((2, 1), 0.5), X_scale_new=np.zeros((2, 2))
             )

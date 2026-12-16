@@ -36,6 +36,7 @@ from mltpy._spline import approx_sorted, hyman_spline, regularize_values
 from mltpy._transformation import (
     ArgNames,
     FittedTransformation,
+    InteractionTransformation,
     ShiftTransformation,
     fitted_transformation,
 )
@@ -450,8 +451,8 @@ def _warn_exponential_support(h_a: NDArray[np.float64], *, stacklevel: int = 3) 
         ``h(a|x)`` at the lower support end ``a`` of the response basis, one
         entry per prediction row, offset included.  Shift basis:
         ``θ_b[0]·s + m`` from the row terms of the fitted transformation
-        (``h_0(a) = θ_b[0]``).  Interaction basis:
-        ``(a(a) ⊗ b(x))ᵀ vec(Θ) + offset`` from the design at ``y = a``.
+        (``h_0(a) = θ_b[0]``).  Interaction basis: ``g(a|x)·s + offset``,
+        with ``g(a|x) = a(a)ᵀΘ b(x)`` from the transformation's row baseline.
 
     Notes
     -----
@@ -1218,15 +1219,18 @@ class ConditionalTransformationModel:
         """Coefficient matrix ``Θ`` of shape ``(p, q)`` for interaction models.
 
         ``None`` before :meth:`fit` or for non-interaction models.
-        ``theta_[i*q + j] = Θ[i, j]`` (row-major layout).
+        ``theta_[i*q + j] = Θ[i, j]`` (row-major layout), read from the
+        fitted transformation (#320) as a read-only array.
         """
         if self.theta_ is None or not isinstance(self.basis, InteractionBasis):
             return None
-        p = self.basis.n_y_params
-        q = self.basis.n_x_params
-        # On the scaled-interaction path theta_ = [vec_C(Θ) | γ]; reshape only
-        # the leading p·q block (ADR 0003 Decision 1).
-        return self.theta_[: p * q].reshape(p, q)
+        t = self._transformation()
+        if not isinstance(t, InteractionTransformation):
+            raise RuntimeError(
+                "Expected the interaction layout [vec_C(Theta) | gamma] for an "
+                f"InteractionBasis model, got a {type(t).__name__}."
+            )
+        return t.Theta
 
     @property
     def gamma_(self) -> NDArray[np.float64]:
@@ -1238,6 +1242,10 @@ class ConditionalTransformationModel:
         matches the other fitted-coefficient accessors (``coef_``, ``sigma_``,
         ``intercept_``).
 
+        The trailing block of either parameter layout, ``[θ_b | β | γ]`` or
+        ``[vec_C(Θ) | γ]``, read from the fitted transformation as a
+        read-only array.
+
         Raises
         ------
         NotFittedError
@@ -1248,18 +1256,7 @@ class ConditionalTransformationModel:
         self._check_is_fitted()
         if self.scaling is None:
             raise ValueError("Model was not fitted with scaling=; gamma_ is undefined.")
-        if self.theta_ is None:
-            raise RuntimeError("Unexpected None theta_ for fitted model")
-        if isinstance(self.basis, InteractionBasis):
-            # Interaction layout is [vec_C(Θ) | γ]; γ is the trailing q_s block
-            # (ADR 0003).  No contiguous shift block, so _split_fitted_theta
-            # does not apply here.
-            n_theta = self.basis.n_y_params * self.basis.n_x_params
-            return self.theta_[n_theta:]
-        _, _, gamma, _, _, _ = self._split_fitted_theta()
-        if gamma is None:
-            raise RuntimeError("Unexpected None γ block for a scaled fit")
-        return gamma
+        return self._transformation().gamma
 
     def _transformation(self) -> FittedTransformation:
         """The fitted transformation ``h(y|x)`` at :attr:`theta_`.
@@ -1274,10 +1271,7 @@ class ConditionalTransformationModel:
         RuntimeError
             If ``theta_`` is missing (model not fitted).
         ValueError
-            If ``theta_`` is too short for the basis and scaling blocks.
-        NotImplementedError
-            On an :class:`~mltpy.basis.InteractionBasis` model, whose
-            ``[vec_C(Θ) | γ]`` layout is not supported yet (#320).
+            If ``theta_`` does not fit the basis and scaling blocks.
         """
         if self.theta_ is None:
             raise RuntimeError(
@@ -1294,10 +1288,9 @@ class ConditionalTransformationModel:
         RuntimeError
             If ``theta_`` is missing (model not fitted).
         NotImplementedError
-            If the model's layout is not ``[θ_b | β | γ]``: today the factory
-            refuses an :class:`~mltpy.basis.InteractionBasis` itself; once it
-            builds the interaction transformation (#320), this check keeps
-            the shift-only callers refusing it.
+            If the model's layout is not ``[θ_b | β | γ]`` (an
+            :class:`~mltpy.basis.InteractionBasis` model): the shift-only
+            callers refuse it.
         """
         t = self._transformation()
         if not isinstance(t, ShiftTransformation):
@@ -1754,9 +1747,11 @@ class ConditionalTransformationModel:
         X_new:
             Covariate matrix of shape ``(m, q)``: required exactly when the
             model was fitted with covariates, and ``None`` otherwise.  A
-            1-D array is one column.  On the shift basis a single row of
-            ``X_new``, ``offset_new`` or ``X_scale_new`` is broadcast
-            against the ``m`` values of ``y_new``.
+            1-D array is one column.  On an ``InteractionBasis`` model it is
+            the x-basis covariate, always required, of shape ``(m,)`` or
+            ``(m, 1)``.  A single row of ``X_new``, ``offset_new`` or
+            ``X_scale_new`` is broadcast against the ``m`` values of
+            ``y_new``.
         offset_new:
             Optional finite per-observation offset of shape ``(m,)``.  Added
             to ``h(y|x)`` before distribution calls.
@@ -1797,13 +1792,13 @@ class ConditionalTransformationModel:
         NotFittedError
             If called before :meth:`fit`.
         ValueError
-            If ``what`` is not one of the valid options; or, on the shift
-            basis, if ``X_new`` or ``X_scale_new`` is omitted on a fit with
-            that block, given on a fit without it, or has the wrong number
-            of columns, or if ``X_new``, ``X_scale_new`` or ``offset_new``
-            has neither 1 nor ``m`` rows, or ``offset_new`` is not 1-D and
-            finite; the message names the argument.  On the interaction
-            basis, if ``offset_new`` or ``X_scale_new`` has the wrong shape.
+            If ``what`` is not one of the valid options; if ``X_new`` or
+            ``X_scale_new`` is omitted on a fit with that block (on an
+            ``InteractionBasis`` model ``X_new`` is always required), given
+            on a fit without it, or has the wrong number of columns; if
+            ``X_new``, ``X_scale_new`` or ``offset_new`` has neither 1 nor
+            ``m`` rows, or ``offset_new`` is not 1-D and finite; the message
+            names the argument.
 
         Warns
         -----
@@ -1843,8 +1838,8 @@ class ConditionalTransformationModel:
         form ``θ_b[0]·e^{0.5·x_s·γ} + x_d·β + offset``; that is convex in
         ``x``, so once ``scaling=`` is supported with this link it can also
         fire inside the hull.  On an :class:`~mltpy.basis.InteractionBasis`
-        the check uses ``h(a|x) = (a(a) ⊗ b(x))ᵀ vec(Θ) + offset`` from the
-        design at ``y = a``; ``b(x)`` is non-linear in ``x``, so it can fire
+        the check uses ``h(a|x) = a(a)ᵀΘ b(x)·e^{0.5·x_s·γ} + offset``;
+        ``b(x)`` is non-linear in ``x``, so it can fire
         between training points too (#158).  The density-scale targets (``"density"``,
         ``"hazard"``, …) describe the continuous part only and use the smooth
         extension ``log f = −h``, which stays finite for ``h < 0``; they
@@ -1875,104 +1870,82 @@ class ConditionalTransformationModel:
                 y_arr, what, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
             )
 
-        # ------------------------------------------------------------------
-        # Interaction basis path
-        # ------------------------------------------------------------------
-        m = y_arr.shape[0]
-        offset_arr: NDArray[np.float64] | None = (
-            _validate_offset(offset_new, m) if offset_new is not None else None
-        )
-        X_arr: NDArray[np.float64] | None = None
-        if X_new is not None:
-            X_arr = np.asarray(X_new, dtype=float)
-            if X_arr.ndim == 1:
-                X_arr = X_arr[:, None]
-
-        # ------------------------------------------------------------------
-        # Scaling-design validation (ADR 0002; required when the model was
-        # fit with ``scaling=``).
-        # ------------------------------------------------------------------
-        X_scale_arr: NDArray[np.float64] | None = None
-        if self.scaling is not None:
-            if X_scale_new is None:
-                raise ValueError(
-                    "Model was fitted with scaling=; X_scale_new must be "
-                    f"provided (shape (m, {self.scaling.shape[1]}))."
-                )
-            X_scale_arr = np.asarray(X_scale_new, dtype=float)
-            if X_scale_arr.ndim == 1:
-                X_scale_arr = X_scale_arr[:, None]
-            if X_scale_arr.ndim != 2:
-                raise ValueError(
-                    "X_scale_new must be a 2-D array of shape (m, q_s); "
-                    f"got shape {X_scale_arr.shape}."
-                )
-            if X_scale_arr.shape[0] != m:
-                raise ValueError(
-                    f"X_scale_new has {X_scale_arr.shape[0]} rows but y_new "
-                    f"has {m} elements; both must match."
-                )
-            if X_scale_arr.shape[1] != self.scaling.shape[1]:
-                raise ValueError(
-                    f"X_scale_new has {X_scale_arr.shape[1]} columns but the "
-                    f"fitted model has q_s={self.scaling.shape[1]} scaling "
-                    "coefficients."
-                )
-        elif X_scale_new is not None:
-            raise ValueError(
-                "Model was not fitted with scaling=; X_scale_new must be None."
-            )
-
-        if X_arr is None:
-            raise ValueError("InteractionBasis model requires X_new for prediction.")
-        if X_arr.shape[0] != y_arr.shape[0]:
-            raise ValueError(
-                f"X_new has {X_arr.shape[0]} rows but y_new has "
-                f"{y_arr.shape[0]} elements; they must match for "
-                "InteractionBasis prediction."
-            )
-        x_1d = self.basis._coerce_x(X_arr)
-        # θ = [vec_C(Θ) | γ] (ADR 0003): the design only spans vec_C(Θ).
-        pq = self.basis.n_params
-        theta_vec = self.theta_[:pq]
-        # Scaling factor f_i = exp(0.5 · x_s,i · γ) multiplies the
-        # interacting baseline and its y-derivative alike; the offset
-        # enters after scaling, as in the likelihood.
-        ia_scale: NDArray[np.float64] | None = None
-        if X_scale_arr is not None:
-            ia_scale = np.exp(0.5 * (X_scale_arr @ self.theta_[pq:]))
-        if self.base_distribution == "exponential":
-            # ADR 0005 on the interaction path (#158): h(a|x) =
-            # (a(a) ⊗ b(x))ᵀ vec(Θ) is non-linear in x, so the training
-            # support rows do not cover new x even inside the hull.
-            y_lower = self.basis.support[0]
-            h_a = self.basis.evaluate(np.full(m, y_lower), x_1d) @ theta_vec
-            if ia_scale is not None:
-                h_a = h_a * ia_scale
-            if offset_arr is not None:
-                h_a = h_a + offset_arr
-            _warn_exponential_support(h_a)
         if what == "quantile":
             return self._predict_quantile_interaction(
-                y_arr, X_arr, offset=offset_arr, X_scale=X_scale_arr
+                y_arr, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
             )
-        A, dA = self.basis.y_basis.evaluate_with_derivative(y_arr)  # (m, p)
-        Theta = theta_vec.reshape(self.basis.n_y_params, self.basis.n_x_params)
-        # Contract x first, as in quantile prediction, avoiding (m, p*q).
-        theta_rows = self.basis.x_basis.evaluate(x_1d) @ Theta.T  # (m, p)
-        h = np.einsum("ij,ij->i", A, theta_rows)
-        hp = np.einsum("ij,ij->i", dA, theta_rows)
-        if ia_scale is not None:
-            h = h * ia_scale
-            hp = hp * ia_scale
-        if offset_arr is not None:
-            h = h + offset_arr
+        return self._predict_interaction(
+            y_arr, what, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
+        )
 
-        # `what` is already validated against _VALID_WHAT at the top of
-        # predict(), and "quantile" returned above — so every remaining
-        # value is a distribution-scale target the shared ladder handles.
+    def _interaction_transformation(self) -> InteractionTransformation:
+        """:meth:`_transformation` on an :class:`~mltpy.basis.InteractionBasis`.
+
+        Raises
+        ------
+        RuntimeError
+            If ``theta_`` is missing, or the layout is not ``[vec_C(Θ) | γ]``
+            (an internal invariant violation).
+        """
+        t = self._transformation()
+        if not isinstance(t, InteractionTransformation):
+            raise RuntimeError(
+                "Expected the interaction layout [vec_C(Theta) | gamma], got a "
+                f"{type(t).__name__}; this is an internal invariant violation."
+            )
+        return t
+
+    def _warn_interaction_support(
+        self,
+        trafo: InteractionTransformation,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
+        m: int,
+    ) -> None:
+        """ADR 0005 on the interaction path (#158), under the exponential base.
+
+        Warns where ``h(a|x) = g(a|x)·s + offset < 0``.  ``g(a|x) =
+        Θ[0, :]·b(x)`` is non-linear in ``x``, so the training support rows do
+        not cover new ``x`` even inside the hull.  Called by a ``predict``
+        helper, so the warning points at the caller of :meth:`predict`.
+        """
+        if self.base_distribution != "exponential":
+            return
+        names = _PREDICT_NAMES
+        s, shift = trafo.row_terms(
+            X_new, X_scale_new, offset_new, n_rows=m, names=names
+        )
+        g_a = trafo.row_baseline(X_new, n_rows=m, names=names).at(
+            trafo.basis.support[0]
+        )
+        # stacklevel 5: helper -> this method -> predict helper -> predict()
+        # -> its caller.
+        _warn_exponential_support(g_a * s + shift, stacklevel=5)
+
+    def _predict_interaction(
+        self,
+        y_arr: NDArray[np.float64],
+        what: str,
+        *,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
+    ) -> NDArray[np.float64]:
+        """:meth:`predict` for every ``what`` but ``"quantile"``, interaction.
+
+        ``h`` and ``h'`` come from the fitted transformation (#320), which
+        validates ``X_new`` (required: the x-basis covariate), ``X_scale_new``
+        and ``offset_new`` against the layout (a single row broadcasts against
+        the ``m`` values of ``y_new``) and names them in its errors.
+        """
+        trafo = self._interaction_transformation()
+        self._warn_interaction_support(
+            trafo, X_new, X_scale_new, offset_new, y_arr.shape[0]
+        )
+        ev = trafo.evaluate(y_arr, X_new, X_scale_new, offset_new, names=_PREDICT_NAMES)
         dist = _get_dist(self.base_distribution)
-        return _apply_what(what, h, hp, dist)
+        return _apply_what(what, ev.h, ev.h_prime, dist)
 
     def _predict_shift(
         self,
@@ -2114,81 +2087,55 @@ class ConditionalTransformationModel:
     def _predict_quantile_interaction(
         self,
         probs: NDArray[np.float64],
-        X: NDArray[np.float64],
-        offset: NDArray[np.float64] | None = None,
-        X_scale: NDArray[np.float64] | None = None,
+        *,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
     ) -> NDArray[np.float64]:
         """Row-wise quantile inversion for ``InteractionBasis`` models.
 
-        For each row ``i``, solve ``h(q_i | x_i) = F⁻¹(probs_i) − offset_i``
-        where ``h(y|x) = a(y)ᵀ Θ b(x)`` and ``F⁻¹`` is the base-distribution
-        quantile.  Per-row bracket: ``[h(a, x_i) + ε, h(b, x_i) − ε]``.
+        The fitted transformation (#320) gives the row terms ``(s, m)`` and
+        the per-row baseline ``g(y | x_i) = a(y)ᵀ Θ b(x_i)``, with ``h(y|x) =
+        g(y|x)·s + m``, ``s = exp(0.5·x_sᵀγ)`` (ones without scaling) and
+        ``m`` the offset (zeros without one).  For each row it solves
 
-        For scaled models (ADR 0003) ``h(y|x, x_s) = a(y)ᵀ Θ b(x) · f_i`` with
-        ``f_i = exp(0.5 · x_s,i · γ) > 0``; the target is divided by ``f_i``
-        so inversion runs against the unscaled baseline and its bracket.
+        .. math::
+
+            g(q_i \\mid x_i) = z_i = (F^{-1}(p_i) - m_i) / s_i
+
+        by vectorised bisection on ``[a, b]``; ``s_i > 0``, so dividing by
+        it leaves the per-row bracket ``[g(a|x_i) + ε, g(b|x_i) − ε]``.
+        A target outside it is clipped with a warning.  Under the
+        exponential base it first warns where ``h(a|x) < 0`` (ADR 0005).
 
         Parameters
         ----------
         probs:
             Probabilities in ``(0, 1)``, shape ``(m,)``.
-        X:
-            Covariate matrix, shape ``(m, ?)`` — already validated to match
-            the y-length and to be 2-D by the caller.
-        offset:
-            Optional per-row offset added to ``h`` before inversion,
-            shape ``(m,)`` or ``None``.
-        X_scale:
-            Scaling-design matrix of shape ``(m, q_s)`` for models fitted
-            with ``scaling=``; ``None`` otherwise.
+        X_new, X_scale_new, offset_new:
+            As in :meth:`predict`; a single row broadcasts against ``probs``.
 
         Returns
         -------
         NDArray of shape ``(m,)`` with values in ``basis.support``.
         """
-        if not isinstance(self.basis, InteractionBasis):
-            raise RuntimeError(
-                "_predict_quantile_interaction requires an InteractionBasis; "
-                "this is an internal invariant violation."
-            )
-        if self.theta_ is None:
-            raise RuntimeError(
-                "Model parameters (theta_) are missing; fit() must run first."
-            )
-        a, b = self.basis.support
-        probs_arr = np.asarray(probs, dtype=np.float64)
-        m = probs_arr.shape[0]
+        trafo = self._interaction_transformation()
+        names = _PREDICT_NAMES
+        m = probs.shape[0]
+        s, shift = trafo.row_terms(
+            X_new, X_scale_new, offset_new, n_rows=m, names=names
+        )
+        g = trafo.row_baseline(X_new, n_rows=m, names=names)
+        self._warn_interaction_support(trafo, X_new, X_scale_new, offset_new, m)
         if m == 0:
             return np.empty(0, dtype=float)
 
-        p = self.basis.n_y_params
-        q = self.basis.n_x_params
-        # θ = [vec_C(Θ) | γ]: only the leading p·q block reshapes to Θ.
-        Theta = self.theta_[: p * q].reshape(p, q)  # (p, q)
-
-        x_1d = self.basis._coerce_x(X)
-        B_x = self.basis.x_basis.evaluate(x_1d)  # (m, q)
-        # Per-row baseline-θ vector along the y-axis: theta_rows[i] = Θ · b(x_i).
-        theta_rows = B_x @ Theta.T  # (m, p)
-
-        # Endpoint values h(a, x_i) and h(b, x_i) define the per-row bracket.
-        A_a = self.basis.y_basis.evaluate(np.full(1, a, dtype=float))[0]  # (p,)
-        A_b = self.basis.y_basis.evaluate(np.full(1, b, dtype=float))[0]  # (p,)
-        h_a = theta_rows @ A_a  # (m,)
-        h_b = theta_rows @ A_b  # (m,)
-        z_min = h_a + _BRENTQ_EPS
-        z_max = h_b - _BRENTQ_EPS
-
+        a, b = trafo.basis.support
+        z_min = g.at(a) + _BRENTQ_EPS
+        z_max = g.at(b) - _BRENTQ_EPS
         dist = _get_dist(self.base_distribution)
-        shift: NDArray[np.float64] = (
-            np.zeros(m, dtype=np.float64)
-            if offset is None
-            else np.asarray(offset, dtype=np.float64)
-        )
-        z_raw = dist.ppf(probs_arr) - shift
-        if X_scale is not None:
-            z_raw = z_raw / np.exp(0.5 * (X_scale @ self.theta_[p * q :]))
-        # Under the exponential link z_raw < h(a, x_i) ⇔ F⁻¹(p) < h(a|x_i) ⇔
+        z_raw = (dist.ppf(probs) - shift) / s
+        # Under the exponential link z_raw < g(a|x_i) ⇔ F⁻¹(p) < h(a|x_i) ⇔
         # p < F(a|x_i): the support-atom case, same as the shift path.
         _warn_quantile_saturation(
             z_raw,
@@ -2200,19 +2147,7 @@ class ConditionalTransformationModel:
             exponential=self.base_distribution == "exponential",
         )
         z = np.clip(z_raw, z_min, z_max)
-
-        # Vectorised bisection: at each midpoint evaluate the y-basis once and
-        # take the row-wise inner product with the per-row baseline-θ.
-        # Midpoints are used once; avoid derivatives and shared-cache retention.
-        evaluate_mid = getattr(
-            self.basis.y_basis, "_evaluate_uncached", self.basis.y_basis.evaluate
-        )
-
-        def h_at(mid: NDArray[np.float64]) -> NDArray[np.float64]:
-            A_mid = evaluate_mid(mid)  # (m, p)
-            return cast(NDArray[np.float64], np.einsum("ij,ij->i", A_mid, theta_rows))
-
-        return _bisect_quantile(h_at, z, a, b)
+        return _bisect_quantile(g, z, a, b)
 
     def score(
         self,

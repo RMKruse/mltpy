@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from numpy.testing import assert_allclose
+from numpy.testing import assert_allclose, assert_array_equal
 
 from mltpy import ConditionalTransformationModel, InteractionBasis
 from mltpy.basis import (
@@ -199,15 +199,15 @@ def test_nonpositive_derivative_still_raises(what: str) -> None:
 @pytest.mark.parametrize(
     "inputs,error",
     [
-        ({"X_new": None}, "requires X_new"),
-        ({"X_new": np.zeros(1)}, "rows but y_new"),
-        ({"X_new": np.zeros((2, 2))}, "must be 1-D"),
+        ({"X_new": None}, r"^X_new must be provided"),
+        ({"X_new": np.zeros(3)}, r"^X_new has 3 rows, .*the 2 values of y_new\.$"),
+        ({"X_new": np.zeros((2, 2))}, r"^X_new must have shape \(m,\) or \(m, 1\)"),
         ({"X_new": np.array([-0.1, 0.5])}, "outside support"),
         ({"y_new": np.array([-0.1, 0.5])}, "outside support"),
         ({"y_new": np.array([np.inf, 0.5])}, "outside support"),
-        ({"offset_new": np.zeros(1)}, "offset"),
-        ({"offset_new": np.array([np.nan, 0.0])}, "offset"),
-        ({"X_scale_new": np.ones((2, 1))}, "not fitted with scaling"),
+        ({"offset_new": np.zeros(3)}, r"^offset_new has 3 rows"),
+        ({"offset_new": np.array([np.nan, 0.0])}, r"^offset_new must be finite"),
+        ({"X_scale_new": np.ones((2, 1))}, r"^X_scale_new must be None"),
     ],
 )
 def test_invalid_prediction_inputs(inputs: dict, error: str, what: str) -> None:
@@ -225,3 +225,26 @@ def test_invalid_prediction_inputs(inputs: dict, error: str, what: str) -> None:
     kwargs.update(inputs)
     with pytest.raises(ValueError, match=error):
         model.predict(**kwargs)
+
+
+@pytest.mark.parametrize("what", ["distribution", "density", "quantile", "trafo"])
+@pytest.mark.parametrize("which", ["X_new", "X_scale_new", "offset_new"])
+def test_single_row_broadcasts(what: str, which: str) -> None:
+    """A single row of X_new, X_scale_new or offset_new broadcasts against
+    y_new, as on the shift path (#320)."""
+    basis = InteractionBasis(
+        BernsteinBasis(2, (0.0, 1.0)), BernsteinBasis(1, (0.0, 1.0))
+    )
+    model = ConditionalTransformationModel(basis, scaling=np.zeros((1, 1)))
+    model.theta_ = np.concatenate([np.repeat([-1.0, 0.0, 1.0], 2), [-0.4]])
+    model.is_fitted_ = True
+    y = np.array([0.2, 0.5, 0.8])
+    full = {
+        "X_new": np.array([0.3, 0.3, 0.3]),
+        "X_scale_new": np.full((3, 1), -0.7),
+        "offset_new": np.full(3, 0.1),
+    }
+    single = {**full, which: full[which][:1]}
+    assert_array_equal(
+        model.predict(y, what=what, **single), model.predict(y, what=what, **full)
+    )

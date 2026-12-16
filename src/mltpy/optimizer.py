@@ -59,6 +59,7 @@ from mltpy._convergence import (
 from mltpy._kink import LaplaceKinkRows, laplace_kink_rows
 from mltpy._polish import PolishProblem, active_set_polish
 from mltpy._rows import FitRows, _validate_parameter_pins
+from mltpy._transformation import _split_interaction_theta
 from mltpy.basis import (
     BernsteinBasis,
     InteractionBasis,
@@ -2324,9 +2325,9 @@ class _InteractionProblem:
 
     def project(self, theta: NDArray[np.float64]) -> NDArray[np.float64]:
         """Restore ``(D ⊗ I_q) vec(Θ) ≥ 0`` and the support lift; γ is free."""
-        pq = self.p * self.q
-        Theta_try = np.maximum.accumulate(theta[:pq].reshape(self.p, self.q), axis=0)
-        return np.concatenate([self.lift(Theta_try).ravel(), theta[pq:]])
+        vec, gamma = _split_interaction_theta(theta, self.p * self.q)
+        Theta_try = np.maximum.accumulate(vec.reshape(self.p, self.q), axis=0)
+        return np.concatenate([self.lift(Theta_try).ravel(), gamma])
 
     def start_feasible(self, theta: NDArray[np.float64]) -> bool:
         """Whether a start satisfies every row of the fit."""
@@ -2409,15 +2410,15 @@ def _interaction_perturb(
 ) -> Callable[[NDArray[np.float64]], NDArray[np.float64]]:
     """An interaction run's failure-retry perturbation of the vec(Θ) block."""
     p, q = problem.p, problem.q
-    pq = p * q
 
     def perturb(theta_seed: NDArray[np.float64]) -> NDArray[np.float64]:
         # Perturb-and-project only the vec(Θ) block; leave γ untouched.
-        Theta_try = theta_seed[:pq].reshape(p, q) + rng.normal(0.0, 0.1, size=(p, q))
+        vec, gamma = _split_interaction_theta(theta_seed, p * q)
+        Theta_try = vec.reshape(p, q) + rng.normal(0.0, 0.1, size=(p, q))
         for j in range(q):
             Theta_try[:, j] = np.maximum.accumulate(Theta_try[:, j])
         Theta_try = problem.lift(Theta_try)
-        return np.concatenate([Theta_try.ravel(), theta_seed[pq:]])
+        return np.concatenate([Theta_try.ravel(), gamma])
 
     return perturb
 

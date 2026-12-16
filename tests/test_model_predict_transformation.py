@@ -19,6 +19,7 @@ import pytest
 from numpy.testing import assert_array_equal
 
 from mltpy import MLT, Survreg
+from mltpy._transformation import InteractionTransformation
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.likelihood import _get_dist
 from mltpy.model import _VALID_WHAT, ConditionalTransformationModel, _apply_what
@@ -259,16 +260,19 @@ def test_transformation_requires_fit() -> None:
         MLT(order=3)._transformation()
 
 
-def test_transformation_refuses_interaction_layout() -> None:
+def test_transformation_builds_interaction_layout() -> None:
+    """The factory builds the interaction adapter (#320); the shift-only
+    callers still refuse it."""
     basis = InteractionBasis(
         y_basis=BernsteinBasis(order=2, support=(0.0, 1.0)),
         x_basis=BernsteinBasis(order=1, support=(0.0, 1.0)),
     )
     model = ConditionalTransformationModel(basis=basis)
-    model.theta_ = np.zeros(6)
-    with pytest.raises(NotImplementedError, match=r"\[vec_C\(Theta\) \| gamma\]"):
-        model._transformation()
-    with pytest.raises(NotImplementedError, match=r"\[vec_C\(Theta\) \| gamma\]"):
+    model.theta_ = np.arange(6.0)
+    t = model._transformation()
+    assert isinstance(t, InteractionTransformation)
+    assert_array_equal(t.Theta, np.arange(6.0).reshape(3, 2))
+    with pytest.raises(NotImplementedError, match="Expected the shift layout"):
         model._split_fitted_theta()
 
 
@@ -281,6 +285,48 @@ def test_shift_transformation_refuses_a_non_shift_layout(
     monkeypatch.setattr(model_mod, "fitted_transformation", lambda *a: object())
     with pytest.raises(NotImplementedError, match="Expected the shift layout"):
         model._split_fitted_theta()
+
+
+def _interaction_model(q_s: int) -> ConditionalTransformationModel:
+    basis = InteractionBasis(
+        y_basis=BernsteinBasis(order=2, support=(0.0, 1.0)),
+        x_basis=BernsteinBasis(order=1, support=(0.0, 1.0)),
+    )
+    model = ConditionalTransformationModel(
+        basis=basis, scaling=np.zeros((1, q_s)) if q_s else None
+    )
+    model.theta_ = np.arange(6.0 + q_s)
+    model.is_fitted_ = True
+    return model
+
+
+@pytest.mark.parametrize("q_s", [0, 2])
+def test_interaction_theta_and_gamma_come_from_the_module(q_s: int) -> None:
+    """``Theta_`` and ``gamma_`` read the ``[vec_C(Θ) | γ]`` blocks (#320)."""
+    model = _interaction_model(q_s)
+    Theta = model.Theta_
+    assert Theta is not None
+    assert_array_equal(Theta, np.arange(6.0).reshape(3, 2))
+    assert not Theta.flags.writeable
+    if q_s:
+        assert_array_equal(model.gamma_, [6.0, 7.0])
+        assert not model.gamma_.flags.writeable
+    else:
+        with pytest.raises(ValueError, match="not fitted with scaling="):
+            _ = model.gamma_
+
+
+def test_interaction_callers_refuse_a_non_interaction_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import mltpy.model as model_mod
+
+    model = _interaction_model(0)
+    monkeypatch.setattr(model_mod, "fitted_transformation", lambda *a: object())
+    with pytest.raises(RuntimeError, match=r"Expected the interaction layout"):
+        _ = model.Theta_
+    with pytest.raises(RuntimeError, match=r"Expected the interaction layout"):
+        model.predict(np.array([0.5]), X_new=np.array([0.5]))
 
 
 @pytest.mark.parametrize("case", ["baseline", "shift", "scale", "shift_scale"])

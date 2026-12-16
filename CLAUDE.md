@@ -89,7 +89,7 @@ variables.py    CensoredData, CensoringType, OrderedVariable
 basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
                 Intercept, OneHot, Interaction (a(y) ⊗ b(x))
 _transformation.py  fitted transformation h(y|x), h', ∂h/∂θ at given θ;
-                the θ splitters (#317)
+                shift and interaction adapters, the θ splitters (#317, #320)
 constraints.py  monotonicity / support row blocks and their reduction (#316)
 _rows.py        FitRows: one fit's pins and Reduced row set, range LPs (#296)
 likelihood.py   (negative_)log_likelihood + gradients, _get_dist
@@ -116,14 +116,17 @@ __init__.py     sole public surface
   - Never slice `theta_[:p]` without an `InteractionBasis` guard.
   - `_transformation.py` is the single place where the layout is split
     (`fitted_transformation`, built on demand by the model's
-    `_transformation()`, never stored; `_split_theta_scaled` for the
-    likelihood). `predict`'s shift path evaluates through it, quantiles
+    `_transformation()`, never stored; `_split_theta_scaled` and
+    `_split_interaction_theta` for the likelihood and the interaction
+    projection). `predict`'s shift path evaluates through it, quantiles
     included (one bisection for scaled and unscaled fits; R `qmlt`'s grid
     reads `h_0` from it, #318), as do `residuals`' Cox-Snell and deviance
     h and `confband`, which takes ∂h/∂θ and ∂h′/∂θ from it and builds no
     Jacobian of its own (#319); `simulate` inverts through `predict`.
-    Callers not yet moved (tram, the interaction path: #320–#321) keep
-    their own code or the thin wrapper `_split_fitted_theta` until then.
+    On the interaction layout `predict`, its per-row quantile bracket
+    (`row_baseline`), `Theta_` and `gamma_` read it too (#320). Callers not
+    yet moved (tram: #321) keep their own code or the thin wrapper
+    `_split_fitted_theta` until then.
     The model's profile rows and bounds take `p`, `n_params` and `q_s` from
     it. `optimizer.py` builds the layout forward from the basis, `X` and
     `scaling` before any θ exists, and takes `p = basis.order + 1` there.

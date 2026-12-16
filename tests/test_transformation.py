@@ -1,6 +1,8 @@
-"""The fitted-transformation module on the shift layout (#317).
+"""The fitted-transformation module (#317, #320).
 
-``h(y|x) = a(y)ᵀθ_b · exp(0.5·x_sᵀγ) + x_dᵀβ + offset`` at a fixed θ,
+On the shift layout ``h(y|x) = a(y)ᵀθ_b · exp(0.5·x_sᵀγ) + x_dᵀβ + offset``
+and on the interaction layout ``h(y|x) = a(y)ᵀΘ b(x) · exp(0.5·x_sᵀγ) +
+offset``, at a fixed θ,
 checked against R ``mlt`` (``predict(type = "trafo")`` on unfitted
 ``ctm``s, ``reference/generate_transformation_reference.R``), against the
 closed form, and its θ-gradients against finite differences.
@@ -17,7 +19,10 @@ from numpy.testing import assert_allclose, assert_array_equal
 from mltpy._transformation import (
     ArgNames,
     Evaluation,
+    InteractionTransformation,
+    RowBaseline,
     ShiftTransformation,
+    _split_interaction_theta,
     _split_theta_scaled,
     fitted_transformation,
 )
@@ -112,15 +117,6 @@ def test_factory_negative_remainder_raises() -> None:
     basis = BernsteinBasis(order=3, support=(0.0, 1.0))
     with pytest.raises(ValueError, match=r"q_d = -1 would be negative"):
         fitted_transformation(basis, np.zeros(5), np.zeros((2, 2)))
-
-
-def test_factory_interaction_not_implemented() -> None:
-    basis = InteractionBasis(
-        y_basis=BernsteinBasis(order=2, support=(0.0, 1.0)),
-        x_basis=BernsteinBasis(order=1, support=(0.0, 1.0)),
-    )
-    with pytest.raises(NotImplementedError, match=r"\[vec_C\(Theta\) \| gamma\]"):
-        fitted_transformation(basis, np.zeros(6), None)
 
 
 def test_shift_transformation_rejects_wrong_theta_length() -> None:
@@ -589,3 +585,391 @@ def test_baseline_leaves_the_global_cache_untouched(
         assert len(_bernstein_assembled_cache) == 0
     finally:
         _clear_bernstein_assembled_cache()
+
+
+# ===========================================================================
+# The interaction layout [vec_C(Θ) | γ] (#320)
+# ===========================================================================
+
+IA_THETA = np.array(
+    [
+        [-2.0, -1.4, -2.6],
+        [-0.5, 0.1, -0.9],
+        [0.7, 1.2, 0.3],
+        [1.9, 2.8, 1.1],
+    ]
+)
+IA_GAMMA = np.array([0.45, -0.3])
+
+
+def _ia_basis() -> InteractionBasis:
+    """Bernstein y (order 3 on (0, 10)) x Bernstein x (order 2 on (-1, 2))."""
+    return InteractionBasis(
+        y_basis=BernsteinBasis(order=3, support=(0.0, 10.0)),
+        x_basis=BernsteinBasis(order=2, support=(-1.0, 2.0)),
+    )
+
+
+def _ia(q_s: int) -> InteractionTransformation:
+    theta = np.concatenate([IA_THETA.ravel(), IA_GAMMA[:q_s]])
+    t = fitted_transformation(_ia_basis(), theta, np.zeros((1, q_s)) if q_s else None)
+    assert isinstance(t, InteractionTransformation)
+    return t
+
+
+@pytest.fixture
+def ia_ref() -> dict:
+    return _load("interaction_bernstein")
+
+
+@pytest.fixture
+def ia_rows(ia_ref: dict) -> dict[str, np.ndarray]:
+    y = np.array(ia_ref["input"]["y"], dtype=float)
+    return {
+        "y": y,
+        "X": np.array(ia_ref["input"]["x"], dtype=float),
+        "X_s": np.column_stack(
+            [np.linspace(-1.3, 1.0, y.size), np.linspace(0.9, -1.0, y.size)]
+        ),
+        "offset": np.linspace(-0.75, 1.5, y.size),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The factory and the blocks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("q_s", [0, 2])
+def test_factory_builds_interaction(q_s: int) -> None:
+    t = _ia(q_s)
+    assert t.n_params == 12 + q_s
+    assert t.Theta.shape == (4, 3)
+    assert_array_equal(t.Theta, IA_THETA)
+    # theta[i*q + j] = Θ[i, j] (row-major).
+    assert t.theta[1 * 3 + 2] == IA_THETA[1, 2]
+    assert_array_equal(t.gamma, IA_GAMMA[:q_s])
+    assert t.gamma.shape == (q_s,)
+    assert not t.theta.flags.writeable
+    assert not t.Theta.flags.writeable
+    # The shift-only blocks do not exist on the interaction layout.
+    for name in ("theta_b", "beta", "p", "q_d"):
+        assert not hasattr(t, name)
+
+
+def test_factory_interaction_copies_theta() -> None:
+    theta = IA_THETA.ravel().copy()
+    t = fitted_transformation(_ia_basis(), theta, None)
+    theta[0] = 99.0
+    assert t.theta[0] == IA_THETA[0, 0]
+
+
+@pytest.mark.parametrize(
+    ("n_theta", "scaling"), [(11, None), (13, None), (12, np.zeros((1, 2)))]
+)
+def test_factory_interaction_wrong_length_raises(
+    n_theta: int, scaling: np.ndarray | None
+) -> None:
+    with pytest.raises(ValueError, match=r"^theta must be 1-D of length p·q \+ q_s"):
+        fitted_transformation(_ia_basis(), np.zeros(n_theta), scaling)
+
+
+@pytest.mark.parametrize("q_s", [0, 2])
+def test_split_interaction_theta(q_s: int) -> None:
+    theta = np.arange(12 + q_s, dtype=float)
+    vec, gamma = _split_interaction_theta(theta, 12)
+    assert_array_equal(vec, theta[:12])
+    assert_array_equal(gamma, theta[12:])
+    assert gamma.shape == (q_s,)
+
+
+# ---------------------------------------------------------------------------
+# R reference (an unscaled interacting ctm; R's predict() fails on scaled
+# ones, see reference/generate_transformation_reference.R)
+# ---------------------------------------------------------------------------
+
+
+def test_interaction_matches_r(ia_ref: dict, ia_rows: dict) -> None:
+    t = _ia(0)
+    assert_array_equal(t.theta, ia_ref["input"]["theta"])
+    ev = t.evaluate(ia_rows["y"], ia_rows["X"], None, None)
+    assert_allclose(ev.h, ia_ref["expected"]["h"], rtol=1e-6, atol=1e-10)
+    assert_allclose(ev.h_prime, ia_ref["expected"]["h_prime"], rtol=1e-6, atol=1e-10)
+    assert_allclose(
+        t.baseline(ia_rows["y"], ia_rows["X"]),
+        ia_ref["expected"]["h"],
+        rtol=1e-6,
+        atol=1e-10,
+    )
+    assert_allclose(
+        t.baseline_derivative(ia_rows["y"], ia_rows["X"]),
+        ia_ref["expected"]["h_prime"],
+        rtol=1e-6,
+        atol=1e-10,
+    )
+
+
+def test_interaction_scaled_and_offset_against_r(ia_ref: dict, ia_rows: dict) -> None:
+    """``h = h_R · exp(0.5·x_sᵀγ) + offset`` and ``h' = h'_R · exp(0.5·x_sᵀγ)``."""
+    t = _ia(2)
+    r = ia_rows
+    ev = t.evaluate(r["y"], r["X"], r["X_s"], r["offset"])
+    s = np.exp(0.5 * r["X_s"] @ IA_GAMMA)
+    h_r = np.asarray(ia_ref["expected"]["h"])
+    hp_r = np.asarray(ia_ref["expected"]["h_prime"])
+    assert_allclose(ev.h, h_r * s + r["offset"], rtol=1e-6, atol=1e-10)
+    assert_allclose(ev.h_prime, hp_r * s, rtol=1e-6, atol=1e-10)
+    s_rows, m_rows = t.row_terms(r["X"], r["X_s"], r["offset"])
+    assert_allclose(s_rows, s, rtol=1e-15)
+    assert_array_equal(m_rows, r["offset"])
+
+
+def test_interaction_boundary_values_are_theta_rows(ia_rows: dict) -> None:
+    """``g(a|x) = Θ[0, :]·b(x)`` and ``g(b|x) = Θ[-1, :]·b(x)``."""
+    t = _ia(0)
+    x = ia_rows["X"]
+    b_x = t.basis.x_basis.evaluate(x)
+    rb = t.row_baseline(x)
+    assert isinstance(rb, RowBaseline)
+    assert_allclose(rb.at(0.0), b_x @ IA_THETA[0], rtol=1e-14)
+    assert_allclose(rb.at(10.0), b_x @ IA_THETA[-1], rtol=1e-14)
+    assert_allclose(
+        t.baseline(np.full(x.size, 10.0), x), b_x @ IA_THETA[-1], rtol=1e-14
+    )
+
+
+# ---------------------------------------------------------------------------
+# Closed form and Jacobians
+# ---------------------------------------------------------------------------
+
+
+def test_interaction_closed_form_against_kronecker_design(ia_rows: dict) -> None:
+    t = _ia(2)
+    r = ia_rows
+    ev = t.evaluate(r["y"], r["X"], r["X_s"], r["offset"])
+    s = np.exp(0.5 * r["X_s"] @ IA_GAMMA)
+    vec = IA_THETA.ravel()
+    design = t.basis.evaluate(r["y"], r["X"])
+    d_design = t.basis.derivative(r["y"], r["X"])
+    assert_allclose(ev.h, (design @ vec) * s + r["offset"], rtol=1e-13)
+    assert_allclose(ev.h_prime, (d_design @ vec) * s, rtol=1e-13)
+    assert ev.dh_dtheta is None
+    assert ev.dhprime_dtheta is None
+
+
+def _fd_jacobian_ia(
+    t: InteractionTransformation, rows: dict, attr: str, step: float = 1e-6
+) -> np.ndarray:
+    """Central differences of ``h`` or ``h'`` in θ (test reference only)."""
+    cols = []
+    for j in range(t.n_params):
+        e = np.zeros(t.n_params)
+        e[j] = step
+        vals = []
+        for sign in (1.0, -1.0):
+            tj = InteractionTransformation(
+                basis=t.basis, theta=t.theta + sign * e, q_s=t.q_s
+            )
+            ev = tj.evaluate(rows["y"], rows["X"], rows["X_s"], rows["offset"])
+            vals.append(getattr(ev, attr))
+        cols.append((vals[0] - vals[1]) / (2.0 * step))
+    return np.column_stack(cols)
+
+
+@pytest.mark.parametrize("q_s", [0, 2])
+def test_interaction_jacobians_match_finite_differences(
+    q_s: int, ia_rows: dict
+) -> None:
+    t = _ia(q_s)
+    r = {**ia_rows, "X_s": ia_rows["X_s"] if q_s else None}
+    ev = t.evaluate(r["y"], r["X"], r["X_s"], r["offset"], jacobian=True)
+    assert ev.dh_dtheta is not None
+    assert ev.dhprime_dtheta is not None
+    assert ev.dh_dtheta.shape == (r["y"].size, t.n_params)
+    assert_allclose(ev.dh_dtheta, _fd_jacobian_ia(t, r, "h"), rtol=1e-7, atol=1e-8)
+    assert_allclose(
+        ev.dhprime_dtheta, _fd_jacobian_ia(t, r, "h_prime"), rtol=1e-7, atol=1e-8
+    )
+    plain = t.evaluate(r["y"], r["X"], r["X_s"], r["offset"])
+    assert_array_equal(ev.h, plain.h)
+    assert_array_equal(ev.h_prime, plain.h_prime)
+
+
+def test_interaction_baseline_derivative_matches_finite_differences(
+    ia_rows: dict,
+) -> None:
+    t = _ia(0)
+    y = np.array([1.0, 4.2, 8.5])
+    x = ia_rows["X"][:3]
+    step = 1e-6
+    fd = (t.baseline(y + step, x) - t.baseline(y - step, x)) / (2.0 * step)
+    assert_allclose(t.baseline_derivative(y, x), fd, rtol=1e-8)
+
+
+# ---------------------------------------------------------------------------
+# Edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_interaction_empty_input() -> None:
+    t = _ia(2)
+    ev = t.evaluate(
+        np.empty(0), np.empty(0), np.empty((0, 2)), np.empty(0), jacobian=True
+    )
+    assert ev.h.shape == ev.h_prime.shape == (0,)
+    assert ev.dh_dtheta is not None
+    assert ev.dh_dtheta.shape == (0, 14)
+    assert ev.dhprime_dtheta is not None
+    assert ev.dhprime_dtheta.shape == (0, 14)
+    s, m = t.row_terms(np.array([0.5]), np.zeros((1, 2)), None, n_rows=0)
+    assert s.shape == m.shape == (0,)
+    assert t.baseline(np.empty(0), np.array([0.5])).shape == (0,)
+
+
+def test_interaction_one_observation(ia_rows: dict) -> None:
+    t = _ia(2)
+    r = ia_rows
+    full = t.evaluate(r["y"], r["X"], r["X_s"], r["offset"])
+    one = t.evaluate(r["y"][2:3], r["X"][2:3], r["X_s"][2:3], r["offset"][2:3])
+    assert one.h.shape == (1,)
+    # Matrix products block differently with one row: rounding differs.
+    assert_allclose(one.h, full.h[2:3], rtol=1e-13)
+    assert_allclose(one.h_prime, full.h_prime[2:3], rtol=1e-13)
+
+
+@pytest.mark.parametrize("which", ["X", "X_s", "offset", "all"])
+def test_interaction_single_row_broadcasts(ia_rows: dict, which: str) -> None:
+    t = _ia(2)
+    keys = ["X", "X_s", "offset"] if which == "all" else [which]
+    m = ia_rows["y"].size
+    single = {
+        k: ia_rows[k][1:2] if k in keys else ia_rows[k]
+        for k in keys + ["X", "X_s", "offset"]
+    }
+    tiled = {
+        k: np.repeat(ia_rows[k][1:2], m, axis=0) if k in keys else ia_rows[k]
+        for k in ["X", "X_s", "offset"]
+    }
+    got = t.evaluate(
+        ia_rows["y"], single["X"], single["X_s"], single["offset"], jacobian=True
+    )
+    want = t.evaluate(
+        ia_rows["y"], tiled["X"], tiled["X_s"], tiled["offset"], jacobian=True
+    )
+    assert_array_equal(got.h, want.h)
+    assert_array_equal(got.h_prime, want.h_prime)
+    assert_array_equal(got.dh_dtheta, want.dh_dtheta)
+    assert_array_equal(got.dhprime_dtheta, want.dhprime_dtheta)
+
+
+def test_interaction_column_x_equals_flat_x(ia_rows: dict) -> None:
+    t = _ia(0)
+    flat = t.evaluate(ia_rows["y"], ia_rows["X"], None, None)
+    column = t.evaluate(ia_rows["y"], ia_rows["X"][:, None], None, None)
+    assert_array_equal(flat.h, column.h)
+
+
+def test_interaction_nan_in_y_propagates(ia_rows: dict) -> None:
+    t = _ia(2)
+    y = ia_rows["y"].copy()
+    y[1] = np.nan
+    ev = t.evaluate(y, ia_rows["X"], ia_rows["X_s"], ia_rows["offset"], jacobian=True)
+    assert np.isnan(ev.h[1])
+    assert np.isnan(ev.h_prime[1])
+    assert np.all(np.isfinite(np.delete(ev.h, 1)))
+    assert ev.dh_dtheta is not None
+    assert np.all(np.isnan(ev.dh_dtheta[1, :12]))
+    assert np.all(np.isfinite(np.delete(ev.dh_dtheta, 1, axis=0)))
+
+
+def test_interaction_large_scaling_stays_finite() -> None:
+    t = _ia(2)
+    ev = t.evaluate(
+        np.array([2.0, 8.0]),
+        np.array([0.5, 0.5]),
+        np.array([[600.0, 0.0], [-600.0, 0.0]]),
+        None,
+    )
+    g = t.baseline(np.array([2.0, 8.0]), np.array([0.5]))
+    s = np.exp(0.5 * 0.45 * np.array([600.0, -600.0]))
+    assert_allclose(ev.h, g * s, rtol=1e-13)
+    assert np.all(ev.h_prime > 0)
+
+
+def test_row_baseline_leaves_the_global_cache_untouched() -> None:
+    t = _ia(0)
+    rb = t.row_baseline(np.array([0.5, 1.5]))
+    _clear_bernstein_assembled_cache()
+    try:
+        rb(np.array([2.0, 7.0]))
+        assert len(_bernstein_assembled_cache) == 0
+    finally:
+        _clear_bernstein_assembled_cache()
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+def test_interaction_missing_x_raises(ia_rows: dict) -> None:
+    t = _ia(0)
+    with pytest.raises(ValueError, match=r"^X must be provided.*\(m,\) or \(m, 1\)"):
+        t.evaluate(ia_rows["y"], None, None, None)
+    with pytest.raises(ValueError, match=r"^X must be provided"):
+        t.row_terms(None, None, None)
+    with pytest.raises(ValueError, match=r"^X must be provided"):
+        t.baseline(ia_rows["y"], None)
+
+
+@pytest.mark.parametrize("shape", [(6, 2), (6, 1, 1), ()])
+def test_interaction_x_shape_raises(ia_rows: dict, shape: tuple[int, ...]) -> None:
+    t = _ia(0)
+    with pytest.raises(ValueError, match=r"^X must have shape \(m,\) or \(m, 1\)"):
+        t.evaluate(ia_rows["y"], np.zeros(shape), None, None)
+
+
+def test_interaction_x_scale_errors(ia_rows: dict) -> None:
+    r = ia_rows
+    with pytest.raises(ValueError, match=r"^X_scale must be None"):
+        _ia(0).evaluate(r["y"], r["X"], r["X_s"], None)
+    with pytest.raises(ValueError, match=r"^X_scale must be provided"):
+        _ia(2).evaluate(r["y"], r["X"], None, None)
+    with pytest.raises(ValueError, match=r"^X_scale must have shape \(m, 2\)"):
+        _ia(2).evaluate(r["y"], r["X"], np.ones((6, 3)), None)
+
+
+def test_interaction_row_count_mismatch_raises(ia_rows: dict) -> None:
+    t = _ia(2)
+    r = ia_rows
+    with pytest.raises(ValueError, match=r"^X has 3 rows, expected 1 or 6"):
+        t.evaluate(r["y"], r["X"][:3], r["X_s"], None)
+    with pytest.raises(ValueError, match=r"^X_scale has 2 rows, expected 1 or 6"):
+        t.evaluate(r["y"], r["X"], r["X_s"][:2], None)
+    with pytest.raises(ValueError, match=r"^offset has 4 rows, expected 1 or 6"):
+        t.evaluate(r["y"], r["X"], r["X_s"], r["offset"][:4])
+    with pytest.raises(ValueError, match=r"^X has 6 rows, expected 1 or 2"):
+        t.row_baseline(r["X"], n_rows=2)
+
+
+def test_interaction_errors_use_caller_names(ia_rows: dict) -> None:
+    t = _ia(2)
+    names = ArgNames(y="y_new", X="X_new", X_scale="X_scale_new", offset="off_new")
+    r = ia_rows
+    with pytest.raises(ValueError, match=r"^X_new must be provided"):
+        t.evaluate(r["y"], None, r["X_s"], None, names=names)
+    with pytest.raises(
+        ValueError, match=r"^X_scale_new has 2 rows, .* the 6 values of y_new\.$"
+    ):
+        t.evaluate(r["y"], r["X"], r["X_s"][:2], None, names=names)
+    with pytest.raises(ValueError, match=r"^off_new must be finite"):
+        t.evaluate(r["y"], r["X"], r["X_s"], np.full(6, np.nan), names=names)
+
+
+@pytest.mark.parametrize("which", ["y", "X"])
+def test_interaction_outside_support_raises(ia_rows: dict, which: str) -> None:
+    t = _ia(0)
+    y = np.array([11.0]) if which == "y" else np.array([5.0])
+    x = np.array([3.0]) if which == "X" else np.array([0.5])
+    with pytest.raises(ValueError, match="outside support"):
+        t.evaluate(y, x, None, None)
