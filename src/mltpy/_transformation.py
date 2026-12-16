@@ -12,7 +12,10 @@ shift and ``q_s`` scaling coefficients, the transformation is
     \\qquad s(x_s) = \\exp(0.5\\, x_s^\\top γ),
 
 with the baseline transformation ``g = h_0`` and its y-derivative
-``h'(y \\mid x) = a'(y)^\\top θ_b\\, s(x_s)``.  The interaction layout
+``h'(y \\mid x) = a'(y)^\\top θ_b\\, s(x_s)``.  Quantile inversion (#318)
+solves ``g(q) = (F^{-1}(p) − m)/s`` from :meth:`ShiftTransformation.row_terms`
+``(s, m)`` and the value-only :meth:`ShiftTransformation.baseline`.  The
+interaction layout
 ``[vec_C(Θ) | γ]`` follows in #320; until then :func:`fitted_transformation`
 refuses it.
 
@@ -24,7 +27,7 @@ warnings from its output.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -197,6 +200,7 @@ class FittedTransformation(Protocol):
         X_s: NDArray[np.float64] | None,
         offset: NDArray[np.float64] | None,
         *,
+        n_rows: int | None = None,
         names: ArgNames = _DEFAULT_NAMES,
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """``(s, m)`` per row, so that ``h = g·s + m``."""
@@ -209,7 +213,17 @@ class FittedTransformation(Protocol):
         *,
         names: ArgNames = _DEFAULT_NAMES,
     ) -> NDArray[np.float64]:
-        """The baseline transformation ``g`` at ``y``."""
+        """The baseline transformation ``g`` at ``y``, value only."""
+        ...
+
+    def baseline_derivative(
+        self,
+        y: NDArray[np.float64],
+        X: NDArray[np.float64] | None,
+        *,
+        names: ArgNames = _DEFAULT_NAMES,
+    ) -> NDArray[np.float64]:
+        """The baseline's y-derivative ``g'`` at ``y``."""
         ...
 
 
@@ -405,6 +419,7 @@ class ShiftTransformation:
         X_s: NDArray[np.float64] | None,
         offset: NDArray[np.float64] | None,
         *,
+        n_rows: int | None = None,
         names: ArgNames = _DEFAULT_NAMES,
     ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
         """Per-row scale ``s`` and additive term ``m``, so ``h = g·s + m``.
@@ -419,6 +434,12 @@ class ShiftTransformation:
             ``q_s == 0``.
         offset:
             Offset, shape ``(n,)``, or ``None``.
+        n_rows:
+            The number of response values the rows belong to, such as the
+            probabilities a quantile is sought for, or ``None``.  Each input
+            then has ``n_rows`` rows or a single row, broadcast to
+            ``n_rows``, as in :meth:`evaluate`; ``names.y`` names the
+            responses in errors.
         names:
             The caller's parameter names for error messages.
 
@@ -427,8 +448,9 @@ class ShiftTransformation:
         tuple
             ``(s, m)``, each of shape ``(n,)``: ``s = exp(0.5·x_sᵀγ)`` (ones
             without scaling) and ``m = x_dᵀβ + offset`` (zeros when both
-            are absent).  ``n`` is the common row count of the inputs; one
-            row broadcasts against the others, and with no input ``n = 1``.
+            are absent).  ``n`` is ``n_rows`` when given; otherwise
+            the common row count of the inputs, one row broadcasting
+            against the others, and with no input ``n = 1``.
 
         Raises
         ------
@@ -437,7 +459,7 @@ class ShiftTransformation:
             one, has the wrong column count, the row counts disagree, or the
             offset is not 1-D and finite.
         """
-        rows, n = self._rows(X, X_s, offset, None, names)
+        rows, n = self._rows(X, X_s, offset, n_rows, names)
         s = np.ones(n) if rows.s is None else rows.s
         return s, rows.add_terms(np.zeros(n))
 
@@ -449,6 +471,13 @@ class ShiftTransformation:
         names: ArgNames = _DEFAULT_NAMES,
     ) -> NDArray[np.float64]:
         """The baseline transformation ``g(y) = h_0(y) = a(y)ᵀθ_b``.
+
+        A value-only evaluation for one-use points, such as quantile
+        bisection midpoints and the ``qmlt`` grid: it uses the basis's
+        uncached ``_evaluate_uncached`` where the basis has one (Bernstein
+        and log-Bernstein), so those points neither build derivatives nor
+        enter the shared Bernstein caches, and ``evaluate`` otherwise.  The
+        values equal ``basis.evaluate(y) @ θ_b`` bit for bit.
 
         Parameters
         ----------
@@ -473,7 +502,42 @@ class ShiftTransformation:
         if X is not None:
             _as_design(X, self.q_d, names.X, "shift")
         y_arr = np.asarray(y, dtype=np.float64).ravel()
-        return self.basis.evaluate(y_arr) @ self.theta_b
+        evaluate = getattr(self.basis, "_evaluate_uncached", self.basis.evaluate)
+        return cast(NDArray[np.float64], evaluate(y_arr) @ self.theta_b)
+
+    def baseline_derivative(
+        self,
+        y: NDArray[np.float64],
+        X: NDArray[np.float64] | None = None,
+        *,
+        names: ArgNames = _DEFAULT_NAMES,
+    ) -> NDArray[np.float64]:
+        """The baseline's y-derivative ``g'(y) = a'(y)ᵀθ_b``.
+
+        Parameters
+        ----------
+        y:
+            Response values in the basis support, shape ``(m,)``.
+        X:
+            Not used on the shift layout; validated against ``q_d`` when
+            given, as in :meth:`baseline`.
+        names:
+            The caller's parameter names for error messages.
+
+        Returns
+        -------
+        NDArray of shape ``(m,)``; ``h'(y|x) = g'(y)·s(x_s)``.
+
+        Raises
+        ------
+        ValueError
+            If ``y`` leaves the basis support, or ``X`` is given with the
+            wrong shape or on a model without shift coefficients.
+        """
+        if X is not None:
+            _as_design(X, self.q_d, names.X, "shift")
+        y_arr = np.asarray(y, dtype=np.float64).ravel()
+        return self.basis.derivative(y_arr, order=1) @ self.theta_b
 
     def evaluate(
         self,

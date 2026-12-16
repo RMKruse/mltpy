@@ -774,7 +774,7 @@ class TestPredictQuantileConditional:
         model, _, _ = _fit_mlt_with_covariate()
         probs = np.array([0.25, 0.5, 0.75])
         X_bad = np.zeros((3, 2))  # 2 cols vs 1 beta
-        with pytest.raises(ValueError, match="columns"):
+        with pytest.raises(ValueError, match=r"^X_new must have shape \(m, 1\)"):
             model.predict(probs, X_new=X_bad, what="quantile")
 
     def test_X_actually_shifts_quantiles(self):

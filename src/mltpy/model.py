@@ -373,6 +373,11 @@ _VALID_CONFBAND_WHAT = (
     "hazard",
 )
 
+# predict()'s own parameter names, for the errors of the fitted transformation.
+_PREDICT_NAMES = ArgNames(
+    y="y_new", X="X_new", X_scale="X_scale_new", offset="offset_new"
+)
+
 # Small epsilon used for bracket safety in the quantile bisection
 _BRENTQ_EPS = 1e-10
 
@@ -436,46 +441,6 @@ def _warn_competing_solutions(result: OptimizationResult, weight_sum: float) -> 
     )
 
 
-def _shift_h_at_lower_end(
-    theta_b0: float,
-    m: int,
-    *,
-    f_scale: NDArray[np.float64] | None,
-    xbeta: NDArray[np.float64] | None,
-    offset: NDArray[np.float64] | None,
-) -> NDArray[np.float64]:
-    """``h(a|x)`` at the lower support end ``a`` on the shift basis.
-
-    Parameters
-    ----------
-    theta_b0:
-        First Bernstein coefficient ``θ_b[0]``; ``h_0(a) = θ_b[0]`` because
-        ``B_k(a) = e_0`` at the lower support end ``a``.
-    m:
-        Number of prediction rows.
-    f_scale:
-        Per-row scaling factor ``exp(0.5·x_s·γ)``, shape ``(m,)``, or ``None``
-        for unscaled fits.
-    xbeta:
-        Per-row shift ``x_d·β``, shape ``(m,)``, or ``None``.
-    offset:
-        Per-row offset, shape ``(m,)``, or ``None``.
-
-    Returns
-    -------
-    NDArray of shape ``(m,)``
-        ``θ_b[0]·exp(0.5·x_s·γ) + x_d·β + offset``.
-    """
-    h_a = np.full(m, theta_b0, dtype=np.float64)
-    if f_scale is not None:
-        h_a = h_a * f_scale
-    if xbeta is not None:
-        h_a = h_a + xbeta
-    if offset is not None:
-        h_a = h_a + offset
-    return h_a
-
-
 def _warn_exponential_support(h_a: NDArray[np.float64], *, stacklevel: int = 3) -> None:
     """Warn when ``h(a|x) < 0`` at prediction rows under the exponential link.
 
@@ -484,7 +449,8 @@ def _warn_exponential_support(h_a: NDArray[np.float64], *, stacklevel: int = 3) 
     h_a:
         ``h(a|x)`` at the lower support end ``a`` of the response basis, one
         entry per prediction row, offset included.  Shift basis:
-        :func:`_shift_h_at_lower_end`.  Interaction basis:
+        ``θ_b[0]·s + m`` from the row terms of the fitted transformation
+        (``h_0(a) = θ_b[0]``).  Interaction basis:
         ``(a(a) ⊗ b(x))ᵀ vec(Θ) + offset`` from the design at ``y = a``.
 
     Notes
@@ -561,7 +527,8 @@ def _warn_quantile_saturation(
     rows get their own wording and the :class:`_SupportAtomWarning` category
     (which ``simulate()`` drops); every other clip (the upper end, or any clip
     under another link) keeps the basis-endpoint wording.  Emitted with
-    ``stacklevel=4`` (this helper → ``_predict_quantile*`` → ``predict``) so
+    ``stacklevel=4`` (this helper → ``_predict_quantile`` or
+    ``_predict_quantile_interaction`` → ``predict``) so
     that, for a direct call to :meth:`ConditionalTransformationModel.predict`,
     the warnings point at its caller.  The right-censored grid inversion in
     ``_predict_quantile`` does not route through this helper.
@@ -636,18 +603,18 @@ def _invert_shift_groups(
 
 
 def _qmlt_grid_baseline(
-    basis: BernsteinBasis | LogBernsteinBasis | InteractionBasis,
-    theta_b: NDArray[np.float64],
+    trafo: ShiftTransformation,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """R's ``qmlt`` grid for a right-censored shift fit, and ``h_0`` on it.
 
     Parameters
     ----------
-    basis:
-        The fit's response basis, a ``BernsteinBasis`` or a
-        ``LogBernsteinBasis`` with support ``[a, b]``, ``b > 0``.
-    theta_b:
-        Baseline coefficients of length ``order + 1``.
+    trafo:
+        The fitted transformation.  Its response basis is a
+        ``BernsteinBasis`` or a ``LogBernsteinBasis`` with support
+        ``[a, b]``, ``b > 0``; ``h_0`` and its slope are read through
+        :meth:`~mltpy._transformation.ShiftTransformation.baseline` and
+        :meth:`~mltpy._transformation.ShiftTransformation.baseline_derivative`.
 
     Returns
     -------
@@ -656,10 +623,9 @@ def _qmlt_grid_baseline(
         spaced points from its lower bound 0 to ``b``.
     h0_grid:
         ``h_0`` at ``q_grid``: ``−inf`` at ``y = 0`` (R's ``h(0) = −Inf``),
-        the basis's value evaluation ``a(y)ᵀ θ_b`` on ``[a, b]``, and on
-        ``(0, a)`` R's linear extrapolation from ``a`` in the basis's own
-        coordinate, from the value and slope ``evaluate_with_derivative``
-        returns at ``a``.
+        the baseline ``a(y)ᵀ θ_b`` on ``[a, b]``, and on ``(0, a)`` R's
+        linear extrapolation from ``a`` in the basis's own coordinate, from
+        the baseline's value and y-derivative at ``a``.
 
     Raises
     ------
@@ -678,6 +644,7 @@ def _qmlt_grid_baseline(
     ``a·h_0'(a)`` is the slope in ``log y``.  A support with ``a ≤ 0``
     has no point in ``(0, a)``; the grid then covers only ``[0, b]``.
     """
+    basis = trafo.basis
     if isinstance(basis, LogBernsteinBasis):
         log_scale = True
     elif isinstance(basis, BernsteinBasis):
@@ -697,12 +664,12 @@ def _qmlt_grid_baseline(
     inside = positive >= a
     h_pos = np.empty(positive.size, dtype=np.float64)
     if np.any(inside):
-        h_pos[inside] = basis._evaluate_uncached(positive[inside]) @ theta_b
+        h_pos[inside] = trafo.baseline(positive[inside])
     below = ~inside
     if np.any(below):
-        B_a, dB_a = basis.evaluate_with_derivative(np.array([a], dtype=np.float64))
-        h_a = float(B_a[0] @ theta_b)
-        dh_a = float(dB_a[0] @ theta_b)
+        y_a = np.array([a], dtype=np.float64)
+        h_a = float(trafo.baseline(y_a)[0])
+        dh_a = float(trafo.baseline_derivative(y_a)[0])
         y_below = positive[below]
         h_pos[below] = (
             h_a + a * dh_a * (np.log(y_below) - math.log(a))
@@ -816,8 +783,7 @@ def _qmlt_inverse_curve(
 def _invert_right_censored(
     probs: NDArray[np.float64],
     shift: NDArray[np.float64],
-    basis: BernsteinBasis | LogBernsteinBasis | InteractionBasis,
-    theta_b: NDArray[np.float64],
+    trafo: ShiftTransformation,
     dist: DistOps,
 ) -> tuple[NDArray[np.float64], bool]:
     """Quantiles of a right-censored shift fit by R's ``qmlt`` inversion.
@@ -832,7 +798,7 @@ def _invert_right_censored(
     The quantiles, in the order of ``probs``, and whether any was saturated
     at a grid end (``0`` or ``b``).
     """
-    q_grid, h0_grid = _qmlt_grid_baseline(basis, theta_b)
+    q_grid, h0_grid = _qmlt_grid_baseline(trafo)
 
     def curve(s: float) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
         return _qmlt_inverse_curve(q_grid, _qmlt_grid_cdf(h0_grid + s, dist), s)
@@ -885,37 +851,6 @@ def _bisect_quantile(
         hi = np.where(below, hi, mid)
         mid = 0.5 * (lo + hi)
     return cast(NDArray[np.float64], mid)
-
-
-def _shift_baseline_evaluator(
-    basis: BernsteinBasis | InteractionBasis,
-    theta_b: NDArray[np.float64],
-) -> Callable[[NDArray[np.float64]], NDArray[np.float64]]:
-    """``h_0(y) = a(y)ᵀ θ_b`` through the response basis, value-only.
-
-    Uses the basis's uncached value-only evaluation where it has one (one-use
-    bisection midpoints neither need derivatives nor belong in the shared
-    caches), else ``evaluate``, as the interaction path does for its y-basis.
-    ``basis`` is the fit's response basis (annotated ``BernsteinBasis``, but
-    any shift-path basis such as ``LogBernsteinBasis``).
-
-    Raises
-    ------
-    RuntimeError
-        If ``basis`` is an ``InteractionBasis``: the shift path never holds
-        one, so this is an internal invariant violation.
-    """
-    if isinstance(basis, InteractionBasis):
-        raise RuntimeError(
-            "_shift_baseline_evaluator requires a shift-path response basis, "
-            "got an InteractionBasis; this is an internal invariant violation."
-        )
-    evaluate = getattr(basis, "_evaluate_uncached", basis.evaluate)
-
-    def h_at(y: NDArray[np.float64]) -> NDArray[np.float64]:
-        return cast(NDArray[np.float64], evaluate(y) @ theta_b)
-
-    return h_at
 
 
 def _apply_what(
@@ -1385,7 +1320,7 @@ class ConditionalTransformationModel:
         """Decompose the fitted ``theta_`` into its ``[theta_b | β | γ]`` blocks.
 
         A thin wrapper over :class:`~mltpy._transformation.ShiftTransformation`
-        for the callers not yet moved to :meth:`_transformation` (#318–#321);
+        for the callers not yet moved to :meth:`_transformation` (#319–#321);
         whichever removes the last of them deletes it.
 
         Returns
@@ -1819,10 +1754,9 @@ class ConditionalTransformationModel:
         X_new:
             Covariate matrix of shape ``(m, q)``: required exactly when the
             model was fitted with covariates, and ``None`` otherwise.  A
-            1-D array is one column.  On the shift basis, for every
-            ``what`` but ``"quantile"``, a single row of ``X_new``,
-            ``offset_new`` or ``X_scale_new`` is broadcast against the ``m``
-            values of ``y_new``.
+            1-D array is one column.  On the shift basis a single row of
+            ``X_new``, ``offset_new`` or ``X_scale_new`` is broadcast
+            against the ``m`` values of ``y_new``.
         offset_new:
             Optional finite per-observation offset of shape ``(m,)``.  Added
             to ``h(y|x)`` before distribution calls.
@@ -1864,12 +1798,12 @@ class ConditionalTransformationModel:
             If called before :meth:`fit`.
         ValueError
             If ``what`` is not one of the valid options; or, on the shift
-            basis and for every ``what`` but ``"quantile"``, if ``X_new`` or
-            ``X_scale_new`` is omitted on a fit with that block, given on a
-            fit without it, or has the wrong number of columns, or if
-            ``X_new``, ``X_scale_new`` or ``offset_new`` has neither 1 nor
-            ``m`` rows; the message names the argument.  Elsewhere, if
-            ``offset_new`` or ``X_scale_new`` has the wrong shape.
+            basis, if ``X_new`` or ``X_scale_new`` is omitted on a fit with
+            that block, given on a fit without it, or has the wrong number
+            of columns, or if ``X_new``, ``X_scale_new`` or ``offset_new``
+            has neither 1 nor ``m`` rows, or ``offset_new`` is not 1-D and
+            finite; the message names the argument.  On the interaction
+            basis, if ``offset_new`` or ``X_scale_new`` has the wrong shape.
 
         Warns
         -----
@@ -1932,13 +1866,17 @@ class ConditionalTransformationModel:
             raise ValueError(f"what={what!r} is invalid. Allowed: {_VALID_WHAT}")
 
         y_arr = np.asarray(y_new, dtype=float).ravel()
-        if what != "quantile" and not isinstance(self.basis, InteractionBasis):
+        if not isinstance(self.basis, InteractionBasis):
+            if what == "quantile":
+                return self._predict_quantile(
+                    y_arr, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
+                )
             return self._predict_shift(
                 y_arr, what, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
             )
 
         # ------------------------------------------------------------------
-        # Interaction basis and shift quantile paths
+        # Interaction basis path
         # ------------------------------------------------------------------
         m = y_arr.shape[0]
         offset_arr: NDArray[np.float64] | None = (
@@ -1952,8 +1890,7 @@ class ConditionalTransformationModel:
 
         # ------------------------------------------------------------------
         # Scaling-design validation (ADR 0002; required when the model was
-        # fit with ``scaling=``).  Validated here so the same check fires
-        # on the interaction path and the shift quantile path.
+        # fit with ``scaling=``).
         # ------------------------------------------------------------------
         X_scale_arr: NDArray[np.float64] | None = None
         if self.scaling is not None:
@@ -1986,115 +1923,56 @@ class ConditionalTransformationModel:
                 "Model was not fitted with scaling=; X_scale_new must be None."
             )
 
-        # ------------------------------------------------------------------
-        # Interaction basis path
-        # ------------------------------------------------------------------
-        if isinstance(self.basis, InteractionBasis):
-            if X_arr is None:
-                raise ValueError(
-                    "InteractionBasis model requires X_new for prediction."
-                )
-            if X_arr.shape[0] != y_arr.shape[0]:
-                raise ValueError(
-                    f"X_new has {X_arr.shape[0]} rows but y_new has "
-                    f"{y_arr.shape[0]} elements; they must match for "
-                    "InteractionBasis prediction."
-                )
-            x_1d = self.basis._coerce_x(X_arr)
-            # θ = [vec_C(Θ) | γ] (ADR 0003): the design only spans vec_C(Θ).
-            pq = self.basis.n_params
-            theta_vec = self.theta_[:pq]
-            # Scaling factor f_i = exp(0.5 · x_s,i · γ) multiplies the
-            # interacting baseline and its y-derivative alike; the offset
-            # enters after scaling, as in the likelihood.
-            ia_scale: NDArray[np.float64] | None = None
-            if X_scale_arr is not None:
-                ia_scale = np.exp(0.5 * (X_scale_arr @ self.theta_[pq:]))
-            if self.base_distribution == "exponential":
-                # ADR 0005 on the interaction path (#158): h(a|x) =
-                # (a(a) ⊗ b(x))ᵀ vec(Θ) is non-linear in x, so the training
-                # support rows do not cover new x even inside the hull.
-                y_lower = self.basis.support[0]
-                h_a = self.basis.evaluate(np.full(m, y_lower), x_1d) @ theta_vec
-                if ia_scale is not None:
-                    h_a = h_a * ia_scale
-                if offset_arr is not None:
-                    h_a = h_a + offset_arr
-                _warn_exponential_support(h_a)
-            if what == "quantile":
-                return self._predict_quantile_interaction(
-                    y_arr, X_arr, offset=offset_arr, X_scale=X_scale_arr
-                )
-            A, dA = self.basis.y_basis.evaluate_with_derivative(y_arr)  # (m, p)
-            Theta = theta_vec.reshape(self.basis.n_y_params, self.basis.n_x_params)
-            # Contract x first, as in quantile prediction, avoiding (m, p*q).
-            theta_rows = self.basis.x_basis.evaluate(x_1d) @ Theta.T  # (m, p)
-            h = np.einsum("ij,ij->i", A, theta_rows)
-            hp = np.einsum("ij,ij->i", dA, theta_rows)
+        if X_arr is None:
+            raise ValueError("InteractionBasis model requires X_new for prediction.")
+        if X_arr.shape[0] != y_arr.shape[0]:
+            raise ValueError(
+                f"X_new has {X_arr.shape[0]} rows but y_new has "
+                f"{y_arr.shape[0]} elements; they must match for "
+                "InteractionBasis prediction."
+            )
+        x_1d = self.basis._coerce_x(X_arr)
+        # θ = [vec_C(Θ) | γ] (ADR 0003): the design only spans vec_C(Θ).
+        pq = self.basis.n_params
+        theta_vec = self.theta_[:pq]
+        # Scaling factor f_i = exp(0.5 · x_s,i · γ) multiplies the
+        # interacting baseline and its y-derivative alike; the offset
+        # enters after scaling, as in the likelihood.
+        ia_scale: NDArray[np.float64] | None = None
+        if X_scale_arr is not None:
+            ia_scale = np.exp(0.5 * (X_scale_arr @ self.theta_[pq:]))
+        if self.base_distribution == "exponential":
+            # ADR 0005 on the interaction path (#158): h(a|x) =
+            # (a(a) ⊗ b(x))ᵀ vec(Θ) is non-linear in x, so the training
+            # support rows do not cover new x even inside the hull.
+            y_lower = self.basis.support[0]
+            h_a = self.basis.evaluate(np.full(m, y_lower), x_1d) @ theta_vec
             if ia_scale is not None:
-                h = h * ia_scale
-                hp = hp * ia_scale
+                h_a = h_a * ia_scale
             if offset_arr is not None:
-                h = h + offset_arr
-
-            # `what` is already validated against _VALID_WHAT at the top of
-            # predict(), and "quantile" returned above — so every remaining
-            # value is a distribution-scale target the shared ladder handles.
-            dist = _get_dist(self.base_distribution)
-            return _apply_what(what, h, hp, dist)
-
-        # ------------------------------------------------------------------
-        # Standard (shift) basis path: quantiles (#318 moves them)
-        # ------------------------------------------------------------------
-        theta_b, beta_fit, gamma_fit, _, q_d, _ = self._split_fitted_theta()
-        check_support = self.base_distribution == "exponential"
-
-        # Scaling factor f_i = exp(0.5 · x_s,i · γ).  Same convention as
-        # likelihood._ll_none (and R `mlt:::tmlt`), so γ is sign- and
-        # magnitude-aligned with R `tram`'s scaling block.
-        scale_factor: NDArray[np.float64] | None = None
-        if gamma_fit is not None and X_scale_arr is not None:
-            scale_factor = np.exp(0.5 * (X_scale_arr @ gamma_fit))
-        xbeta: NDArray[np.float64] | None = None
-        if q_d > 0:
-            if X_arr is None:
-                raise ValueError(
-                    "Model was fitted with covariates; X_new must be "
-                    "provided for conditional quantile prediction."
-                )
-            if X_arr.shape[0] != y_arr.shape[0]:
-                raise ValueError(
-                    f"X_new has {X_arr.shape[0]} rows but y_new has "
-                    f"{y_arr.shape[0]} elements; they must match for "
-                    "quantile prediction."
-                )
-            assert beta_fit is not None
-            if X_arr.shape[1] != beta_fit.shape[0]:
-                raise ValueError(
-                    f"X_new has {X_arr.shape[1]} columns but the fitted "
-                    f"model has {beta_fit.shape[0]} covariate coefficients."
-                )
-            xbeta = X_arr @ beta_fit
-        if check_support:
-            _warn_exponential_support(
-                _shift_h_at_lower_end(
-                    float(theta_b[0]),
-                    m,
-                    f_scale=scale_factor,
-                    xbeta=xbeta,
-                    offset=offset_arr,
-                )
+                h_a = h_a + offset_arr
+            _warn_exponential_support(h_a)
+        if what == "quantile":
+            return self._predict_quantile_interaction(
+                y_arr, X_arr, offset=offset_arr, X_scale=X_scale_arr
             )
-        if gamma_fit is not None and X_scale_arr is not None:
-            return self._predict_quantile_scaling(
-                y_arr,
-                theta_b,
-                gamma_fit,
-                X_scale_arr,
-                xbeta=xbeta,
-                offset=offset_arr,
-            )
-        return self._predict_quantile(y_arr, theta_b, xbeta=xbeta, offset=offset_arr)
+        A, dA = self.basis.y_basis.evaluate_with_derivative(y_arr)  # (m, p)
+        Theta = theta_vec.reshape(self.basis.n_y_params, self.basis.n_x_params)
+        # Contract x first, as in quantile prediction, avoiding (m, p*q).
+        theta_rows = self.basis.x_basis.evaluate(x_1d) @ Theta.T  # (m, p)
+        h = np.einsum("ij,ij->i", A, theta_rows)
+        hp = np.einsum("ij,ij->i", dA, theta_rows)
+        if ia_scale is not None:
+            h = h * ia_scale
+            hp = hp * ia_scale
+        if offset_arr is not None:
+            h = h + offset_arr
+
+        # `what` is already validated against _VALID_WHAT at the top of
+        # predict(), and "quantile" returned above — so every remaining
+        # value is a distribution-scale target the shared ladder handles.
+        dist = _get_dist(self.base_distribution)
+        return _apply_what(what, h, hp, dist)
 
     def _predict_shift(
         self,
@@ -2115,9 +1993,7 @@ class ConditionalTransformationModel:
         θ_b[0]``, the fit's own support rule), from the row terms.
         """
         trafo = self._shift_transformation()
-        names = ArgNames(
-            y="y_new", X="X_new", X_scale="X_scale_new", offset="offset_new"
-        )
+        names = _PREDICT_NAMES
         ev = trafo.evaluate(y_arr, X_new, X_scale_new, offset_new, names=names)
         if self.base_distribution == "exponential":
             s_rows, m_rows = trafo.row_terms(
@@ -2132,68 +2008,77 @@ class ConditionalTransformationModel:
     def _predict_quantile(
         self,
         probs: NDArray[np.float64],
-        theta_b: NDArray[np.float64],
-        xbeta: NDArray[np.float64] | None = None,
-        offset: NDArray[np.float64] | None = None,
+        *,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
     ) -> NDArray[np.float64]:
-        """Numerically invert the fitted distribution for quantile prediction.
+        """:meth:`predict` for ``what="quantile"`` on the shift layout.
 
-        For right-censored models, follow R ``mlt::qmlt`` semantics
+        The one inversion for scaled and unscaled shift fits (#318).  The
+        fitted transformation (#317) gives the row terms ``(s, m)``, with
+        ``h(y|x) = g(y)·s + m``, ``g = h_0`` the baseline, ``s =
+        exp(0.5·x_sᵀγ)`` (ones without scaling) and ``m = x_dᵀβ + offset``;
+        it validates ``X_new``, ``X_scale_new`` and ``offset_new`` against
+        the layout, a single row broadcasting against the ``m``
+        probabilities.
+
+        Right-censored fits without scaling follow R ``mlt::qmlt``
         (:func:`_invert_right_censored`, every class including ``Survreg``):
-        evaluate the CDF on R's 50-point grid from 0 to ``b`` (``F = 0`` at
-        ``y = 0``; ``h_0`` through the response basis, extrapolated linearly
-        in its own coordinate below ``a``) and invert that curve by R's
-        Hyman spline and ``approx``.  Saturated points warn once, at the caller of
-        ``predict()``.
+        ``F(h_0(y) + m)`` on R's 50-point grid from 0 to ``b`` (``F = 0`` at
+        ``y = 0``; ``h_0`` from the transformation's baseline, extrapolated
+        linearly in the basis's own coordinate below ``a``), inverted by R's
+        Hyman spline and ``approx``.  Saturated points warn once.
 
-        For other censoring types, solve
-        ``h_baseline(q_i) = F⁻¹(p_i) − xbeta[i] − offset[i]`` directly via
-        vectorised bisection, where ``h_baseline(y) = a(y)ᵀ theta_b`` is
-        evaluated through the response basis ``a`` (so at ``log y`` for a
-        ``LogBernsteinBasis``) and ``F⁻¹`` is the base-distribution quantile
-        function.
+        Every other fit solves, row by row,
+
+        .. math::
+
+            g(q_i) = z_i = (F^{-1}(p_i) - m_i) / s_i
+
+        by vectorised bisection on ``[a, b]``, with ``g`` evaluated through
+        the response basis (so at ``log y`` for a ``LogBernsteinBasis``).
+        ``s_i > 0``, so ``h(q_i|x_i) = F⁻¹(p_i)`` holds exactly when it
+        does; folding ``s_i`` into the target leaves the bracket the ends
+        of ``θ_b``, ``[θ_b[0]+ε, θ_b[-1]−ε]``, on every row.  Without
+        scaling ``s_i = 1`` and the division is exact.  A target outside
+        the bracket is clipped with a warning (:func:`_warn_quantile_saturation`).
+
+        Under the exponential base it first warns where ``h(a|x) = θ_b[0]·s
+        + m < 0`` (ADR 0005), as :meth:`_predict_shift` does.  Every warning
+        points at the caller of :meth:`predict`.
 
         Parameters
         ----------
         probs:
-            Probabilities in (0, 1).
-        theta_b:
-            Bernstein coefficient vector of length ``order + 1``.
-        xbeta:
-            Per-row linear predictor ``X @ beta`` of shape ``(len(probs),)``,
-            or ``None`` for the baseline (no-covariate) case.
-        offset:
-            Per-row offset of shape ``(len(probs),)``, or ``None``.
+            Probabilities in ``(0, 1)``, shape ``(m,)``.
+        X_new, X_scale_new, offset_new:
+            As in :meth:`predict`.
 
         Returns
         -------
-        NDArray of same length as ``probs``.
+        NDArray of shape ``(m,)``.
         """
-        a, b = self.basis.support
-        theta_b = np.asarray(theta_b, dtype=float)
-        probs_arr = np.asarray(probs, dtype=np.float64)
-
-        n_probs = len(probs_arr)
-        if n_probs == 0:
-            return np.empty(0, dtype=float)
+        trafo = self._shift_transformation()
+        names = _PREDICT_NAMES
+        s, shift = trafo.row_terms(
+            X_new, X_scale_new, offset_new, n_rows=probs.size, names=names
+        )
+        theta_b = trafo.theta_b
+        exponential = self.base_distribution == "exponential"
+        if exponential:
+            # stacklevel 4: helper -> this method -> predict() -> its caller.
+            _warn_exponential_support(float(theta_b[0]) * s + shift, stacklevel=4)
+        if probs.size == 0:
+            return np.empty(0, dtype=np.float64)
 
         dist = _get_dist(self.base_distribution)
-        shift: NDArray[np.float64] = (
-            np.zeros(n_probs, dtype=np.float64)
-            if xbeta is None
-            else np.asarray(xbeta, dtype=np.float64)
-        )
-        if offset is not None:
-            shift = shift + np.asarray(offset, dtype=np.float64)
-
         # R's qmlt() for right-censored fits (#301): F(h_0(y) + shift) on
         # R's grid from 0 to b, inverted by Hyman spline and approx.  This
         # avoids support-bracket clipping artifacts in Coxph quantiles with
         # covariate shifts.
-        if self.censoring is CensoringType.RIGHT:
-            out, saturated = _invert_right_censored(
-                probs_arr, shift, self.basis, theta_b, dist
-            )
+        if self.censoring is CensoringType.RIGHT and trafo.q_s == 0:
+            out, saturated = _invert_right_censored(probs, shift, trafo, dist)
             if saturated:
                 # stacklevel 3: this method -> predict() -> predict's caller.
                 warnings.warn(
@@ -2204,113 +2089,27 @@ class ConditionalTransformationModel:
                 )
             return out
 
-        # Bracket-clip range for h_baseline — independent of xbeta.
+        a, b = trafo.basis.support
         z_min = float(theta_b[0]) + _BRENTQ_EPS
         z_max = float(theta_b[-1]) - _BRENTQ_EPS
-
-        z_raw = dist.ppf(probs_arr) - shift
-        _warn_quantile_saturation(
-            z_raw,
-            z_min,
-            z_max,
-            target="F⁻¹(p) − xβ",
-            bracket="[θ_b[0]+ε, θ_b[-1]−ε]",
-            lower_end=a,
-            exponential=self.base_distribution == "exponential",
-        )
-        z = np.clip(z_raw, z_min, z_max)
-
-        # h_0 through the response basis (#302): a LogBernsteinBasis maps
-        # y → log y before the Bernstein polynomial.
-        return _bisect_quantile(_shift_baseline_evaluator(self.basis, theta_b), z, a, b)
-
-    def _predict_quantile_scaling(
-        self,
-        probs: NDArray[np.float64],
-        theta_b: NDArray[np.float64],
-        gamma: NDArray[np.float64],
-        X_scale: NDArray[np.float64],
-        xbeta: NDArray[np.float64] | None = None,
-        offset: NDArray[np.float64] | None = None,
-    ) -> NDArray[np.float64]:
-        """Row-wise quantile inversion for scaled-baseline models (ADR 0002).
-
-        For each row ``i``, solve
-
-            h_0(q_i) · exp(0.5 · x_s,i · γ) + x_d,i · β + offset_i = F⁻¹(p_i)
-
-        for ``q_i`` via vectorised bisection.  Equivalently,
-
-            h_0(q_i) = (F⁻¹(p_i) − x_d,i·β − offset_i) / exp(0.5 · x_s,i · γ)
-                     =: z_i,
-
-        and ``z_i`` is bracketed by ``[θ_b[0]+ε, θ_b[-1]−ε]`` — *the same*
-        bracket as the shift-only path, because the scaling factor is folded
-        into ``z`` rather than into the bracket itself.  Saturation outside
-        that bracket triggers the same warning text used by the shift path.
-
-        Parameters
-        ----------
-        probs:
-            Probabilities in ``(0, 1)``, shape ``(m,)``.
-        theta_b:
-            Bernstein coefficient vector, length ``order + 1``.
-        gamma:
-            Scaling coefficients ``γ`` of length ``q_s``.
-        X_scale:
-            Scaling-design matrix of shape ``(m, q_s)``.
-        xbeta:
-            Optional per-row linear predictor ``X · β``, shape ``(m,)``.
-        offset:
-            Optional per-row offset, shape ``(m,)``.
-
-        Returns
-        -------
-        NDArray of shape ``(m,)`` with values in ``basis.support``.
-        """
-        a, b = self.basis.support
-        probs_arr = np.asarray(probs, dtype=np.float64)
-        m = probs_arr.shape[0]
-        if m == 0:
-            return np.empty(0, dtype=float)
-
-        dist = _get_dist(self.base_distribution)
-        shift: NDArray[np.float64] = (
-            np.zeros(m, dtype=np.float64)
-            if xbeta is None
-            else np.asarray(xbeta, dtype=np.float64)
-        )
-        if offset is not None:
-            shift = shift + np.asarray(offset, dtype=np.float64)
-
-        # f_i = exp(0.5 · x_s,i · γ); strictly positive.  Re-scale the
-        # F⁻¹(p)−xβ target into the baseline-h scale so the existing bracket
-        # [θ_b[0]+ε, θ_b[-1]−ε] applies row-wise without change.
-        f_scale = np.exp(0.5 * (X_scale @ gamma))
-        z_min = float(theta_b[0]) + _BRENTQ_EPS
-        z_max = float(theta_b[-1]) - _BRENTQ_EPS
-        z_raw = (dist.ppf(probs_arr) - shift) / f_scale
+        z_raw = (dist.ppf(probs) - shift) / s
         # Under the exponential link z_raw < θ_b[0] ⇔ F⁻¹(p) < h(a|x) ⇔
-        # p < F(a|x): the support-atom case, same as the shift path.
+        # p < F(a|x): the support atom, scaled or not.
         _warn_quantile_saturation(
             z_raw,
             z_min,
             z_max,
-            target="(F⁻¹(p) − xβ − offset) / exp(0.5·x_s·γ)",
+            target=(
+                "F⁻¹(p) − xβ"
+                if trafo.q_s == 0
+                else "(F⁻¹(p) − xβ − offset) / exp(0.5·x_s·γ)"
+            ),
             bracket="[θ_b[0]+ε, θ_b[-1]−ε]",
             lower_end=a,
-            exponential=self.base_distribution == "exponential",
+            exponential=exponential,
         )
         z = np.clip(z_raw, z_min, z_max)
-
-        # The same bisection as ``_predict_quantile``, h_0 through the
-        # response basis (#302).
-        return _bisect_quantile(
-            _shift_baseline_evaluator(self.basis, np.asarray(theta_b, dtype=float)),
-            z,
-            a,
-            b,
-        )
+        return _bisect_quantile(trafo.baseline, z, a, b)
 
     def _predict_quantile_interaction(
         self,

@@ -117,13 +117,14 @@ __init__.py     sole public surface
   - `_transformation.py` is the single place where the layout is split
     (`fitted_transformation`, built on demand by the model's
     `_transformation()`, never stored; `_split_theta_scaled` for the
-    likelihood). `predict`'s non-quantile shift path evaluates through it.
-    Callers not yet moved (quantiles, `residuals`, `simulate`, `confband`,
-    tram, the interaction path: #318–#321) keep their own code or the thin
-    wrapper `_split_fitted_theta` until then. The model's profile rows and
-    bounds take `p`, `n_params` and `q_s` from it. `optimizer.py` builds the
-    layout forward from the basis, `X` and `scaling` before any θ exists, and
-    takes `p = basis.order + 1` there.
+    likelihood). `predict`'s shift path evaluates through it, quantiles
+    included (one bisection for scaled and unscaled fits; R `qmlt`'s grid
+    reads `h_0` from it, #318). Callers not yet moved (`residuals`,
+    `simulate`, `confband`, tram, the interaction path: #319–#321) keep
+    their own code or the thin wrapper `_split_fitted_theta` until then.
+    The model's profile rows and bounds take `p`, `n_params` and `q_s` from
+    it. `optimizer.py` builds the layout forward from the basis, `X` and
+    `scaling` before any θ exists, and takes `p = basis.order + 1` there.
 - **Monotonicity:**
   - Shift: `D θ_b ≥ 0`.
   - Interaction: `(D ⊗ I_q) vec(Θ) ≥ 0`, valid only for non-negative

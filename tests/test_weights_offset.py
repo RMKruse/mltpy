@@ -810,7 +810,9 @@ class TestOffsetPredict:
     def test_wrong_shape_offset_quantile_raises(self) -> None:
         m, _ = _simple_fit(n=60)
         probs = np.array([0.1, 0.5, 0.9])
-        with pytest.raises(ValueError, match="offset must have shape"):
+        with pytest.raises(
+            ValueError, match=r"^offset_new has 10 rows, expected 1 or 3"
+        ):
             m.predict(probs, what="quantile", offset_new=np.zeros(10))
 
     def test_nonfinite_offset_predict_raises(self) -> None:

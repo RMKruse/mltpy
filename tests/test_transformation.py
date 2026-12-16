@@ -8,6 +8,7 @@ closed form, and its θ-gradients against finite differences.
 
 import json
 import pathlib
+from typing import Any
 
 import numpy as np
 import pytest
@@ -24,6 +25,9 @@ from mltpy.basis import (
     BernsteinBasis,
     InteractionBasis,
     LogBernsteinBasis,
+    PolynomialBasis,
+    _bernstein_assembled_cache,
+    _clear_bernstein_assembled_cache,
 )
 
 REFERENCE = pathlib.Path(__file__).parent.parent / "reference" / "transformation"
@@ -470,3 +474,118 @@ def test_errors_use_caller_names(scaled: ShiftTransformation, rows: dict) -> Non
         scaled.evaluate(
             rows["y"], rows["X"], rows["X_s"], np.full(4, np.nan), names=names
         )
+
+
+# ---------------------------------------------------------------------------
+# The quantile path's needs (#318): row terms against m responses, the
+# baseline's y-derivative, and value-only baseline evaluations
+# ---------------------------------------------------------------------------
+
+
+def test_row_terms_broadcast_to_m(scaled: ShiftTransformation, rows: dict) -> None:
+    s, m = scaled.row_terms(rows["X"][:1], rows["X_s"][:1], None, n_rows=4)
+    assert s.shape == m.shape == (4,)
+    assert_array_equal(s, np.full(4, np.exp(0.5 * rows["X_s"][0] @ scaled.gamma)))
+    assert_array_equal(m, np.full(4, rows["X"][0] @ scaled.beta))
+
+
+def test_row_terms_without_inputs_fill_m(plain: ShiftTransformation) -> None:
+    s, m = plain.row_terms(None, None, None, n_rows=3)
+    assert_array_equal(s, np.ones(3))
+    assert_array_equal(m, np.zeros(3))
+
+
+def test_row_terms_with_m_zero(scaled: ShiftTransformation, rows: dict) -> None:
+    s, m = scaled.row_terms(rows["X"][:1], rows["X_s"][:1], None, n_rows=0)
+    assert s.shape == m.shape == (0,)
+
+
+def test_row_terms_with_m_match_evaluate(
+    scaled: ShiftTransformation, rows: dict
+) -> None:
+    s, m = scaled.row_terms(rows["X"], rows["X_s"], rows["offset"], n_rows=4)
+    ev = scaled.evaluate(rows["y"], rows["X"], rows["X_s"], rows["offset"])
+    # m = x_dᵀβ + offset is summed before g·s is added: only rounding differs.
+    assert_allclose(scaled.baseline(rows["y"]) * s + m, ev.h, rtol=1e-14)
+
+
+def test_row_terms_with_m_mismatch_names_y(
+    scaled: ShiftTransformation, rows: dict
+) -> None:
+    names = ArgNames(y="y_new", X="X_new", X_scale="X_scale_new", offset="off_new")
+    with pytest.raises(
+        ValueError, match=r"^X_new has 4 rows, expected 1 or 2 to match the 2 values"
+    ):
+        scaled.row_terms(rows["X"], rows["X_s"][:1], None, n_rows=2, names=names)
+
+
+@pytest.mark.parametrize("name", DESIGNS)
+def test_baseline_derivative_matches_r(name: str) -> None:
+    """R's ``h' = g'·s``: the baseline derivative times the row scale."""
+    ref = _load(name)
+    t, args = _from_reference(ref)
+    s, _ = t.row_terms(args["X"], args["X_s"], None, n_rows=args["y"].size)
+    gp = t.baseline_derivative(args["y"], args["X"])
+    assert_allclose(gp * s, ref["expected"]["h_prime"], rtol=1e-6, atol=1e-10)
+
+
+@pytest.mark.parametrize(
+    "basis",
+    [
+        BernsteinBasis(order=3, support=(0.0, 10.0)),
+        LogBernsteinBasis(order=3, support=(0.5, 20.0)),
+    ],
+    ids=["bernstein", "log_bernstein"],
+)
+def test_baseline_derivative_is_h_prime_without_scaling(basis: Any) -> None:
+    t = fitted_transformation(basis, np.array([-2.0, -0.5, 0.7, 1.9]), None)
+    lo, hi = basis.support
+    y = np.array([lo, 0.5 * (lo + hi), hi])
+    ev = t.evaluate(y, None, None, None)
+    assert_array_equal(t.baseline_derivative(y), ev.h_prime)
+    assert_array_equal(t.baseline_derivative(y), basis.derivative(y) @ t.theta_b)
+
+
+def test_baseline_derivative_matches_finite_differences(
+    scaled: ShiftTransformation,
+) -> None:
+    y = np.array([1.0, 4.2, 8.5])
+    step = 1e-6
+    fd = (scaled.baseline(y + step) - scaled.baseline(y - step)) / (2.0 * step)
+    assert_allclose(scaled.baseline_derivative(y), fd, rtol=1e-8)
+
+
+def test_baseline_derivative_empty_and_errors(plain: ShiftTransformation) -> None:
+    assert plain.baseline_derivative(np.empty(0)).shape == (0,)
+    with pytest.raises(ValueError, match=r"^X must be None"):
+        plain.baseline_derivative(np.array([0.1]), np.ones((1, 1)))
+    with pytest.raises(ValueError, match="outside support"):
+        plain.baseline_derivative(np.array([1.5]))
+
+
+@pytest.mark.parametrize(
+    "basis",
+    [
+        BernsteinBasis(order=3, support=(0.0, 10.0)),
+        LogBernsteinBasis(order=3, support=(0.5, 20.0)),
+        PolynomialBasis(order=3, support=(0.0, 10.0)),
+    ],
+    ids=["bernstein", "log_bernstein", "polynomial"],
+)
+def test_baseline_equals_the_cached_design(basis: Any) -> None:
+    """Value-only evaluation, bit for bit the basis design times ``θ_b``."""
+    t = fitted_transformation(basis, np.array([-2.0, -0.5, 0.7, 1.9]), None)
+    lo, hi = basis.support
+    y = np.linspace(lo, hi, 7)
+    assert_array_equal(t.baseline(y), basis.evaluate(y) @ t.theta_b)
+
+
+def test_baseline_leaves_the_global_cache_untouched(
+    plain: ShiftTransformation,
+) -> None:
+    _clear_bernstein_assembled_cache()
+    try:
+        plain.baseline(np.linspace(0.0, 1.0, 11))
+        assert len(_bernstein_assembled_cache) == 0
+    finally:
+        _clear_bernstein_assembled_cache()
