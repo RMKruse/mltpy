@@ -2819,23 +2819,19 @@ class ConditionalTransformationModel:
 
         # Cox-Snell / deviance: evaluate -log S(y|x) at a single point per
         # observation.  Pick the point per censoring status of each row.
-        y_eval = self._cox_snell_eval_points()
-        # Parameter layout: theta_ = [theta_b (p) | beta (q_d, shift) |
-        # gamma (q_s, scaling)].  Split exactly as predict()/transform() do so
-        # the scaling block is honoured rather than mis-read as shift
-        # coefficients (ADR 0002).
-        theta_b, beta_fit, gamma_fit, _, _, _ = self._split_fitted_theta()
-        B = self.basis.evaluate(y_eval)
-        h = B @ theta_b
-        # Scaling factor f_i = exp(0.5 · x_s,i · γ); same convention as
-        # transform() and likelihood._ll_none.  Applies to h_0 before the
-        # shift and offset are added.
-        if gamma_fit is not None and self.scaling is not None:
-            h = h * np.exp(0.5 * (self.scaling @ gamma_fit))
-        if beta_fit is not None and self._X_train_ is not None:
-            h = h + self._X_train_ @ beta_fit
-        if self._offset_train_ is not None:
-            h = h + self._offset_train_
+        # h(y|x) = h_0(y)·exp(0.5·x_s·γ) + x_d·β + offset at the training
+        # rows, from the fitted-transformation module, which alone splits
+        # the parameter layout (ADR 0002, #319).
+        h = (
+            self._shift_transformation()
+            .evaluate(
+                self._cox_snell_eval_points(),
+                self._X_train_,
+                self.scaling,
+                self._offset_train_,
+            )
+            .h
+        )
         dist = _get_dist(self.base_distribution)
         r = -dist.logsf(h)
 
@@ -4383,12 +4379,11 @@ class ConditionalTransformationModel:
                 f"what={what!r} is invalid. Allowed: {_VALID_CONFBAND_WHAT}."
             )
 
-        # Parameter layout: theta_ = [theta_b (p) | beta (q_d, shift) |
-        # gamma (q_s, scaling)] (ADR 0002).  vcov() returns the matching full
-        # block, so the Jacobian below is assembled in the same
-        # [theta_b | beta | gamma] column order.
-        theta_b, beta, gamma, p, q_d, q_s = self._split_fitted_theta()
-        n_par = p + q_d + q_s
+        # The fitted-transformation module alone splits the parameter layout
+        # theta_ = [θ_b | β | γ] (ADR 0002) and gives ∂h/∂θ and ∂h'/∂θ in
+        # theta_'s column order, the order of vcov()'s full block (#319).
+        trafo = self._shift_transformation()
+        q_d, q_s = trafo.q_d, trafo.q_s
 
         # Validate X (shift profile) versus the fitted parameter layout.
         if q_d == 0:
@@ -4436,13 +4431,6 @@ class ConditionalTransformationModel:
                 )
             xs_row = Xs_arr[0]
 
-        # Scale factor s = exp(0.5·x_s·γ) > 0 (constant across y_grid for a
-        # single profile); s = 1 on the shift-only path.
-        if xs_row is not None and gamma is not None:
-            s = float(np.exp(0.5 * (xs_row @ gamma)))
-        else:
-            s = 1.0
-
         y_arr = np.asarray(y_grid, dtype=float).ravel()
         m = y_arr.size
         offset_arr: NDArray[np.float64] | None = (
@@ -4452,21 +4440,25 @@ class ConditionalTransformationModel:
         self._warn_if_laplace_kink_fit("confband")
         V = self._vcov("active")
 
-        B = self.basis.evaluate(y_arr)  # (m, p)
-        D = self.basis.derivative(y_arr, order=1)  # (m, p)
-        h0 = B @ theta_b  # baseline transformation h_0(y)
-        hp0 = D @ theta_b  # baseline derivative h_0'(y)
-        # Scaled transformation and its y-derivative: h = h_0·s + x_d·β,
-        # h' = h_0'·s.  s = 1 reduces to the shift-only model exactly.
-        h = h0 * s
-        hp = hp0 * s
-        if x_row is not None and beta is not None:
-            h = h + float(x_row @ beta)
+        # h = h_0·s + x_d·β + offset and h' = h_0'·s, with s = exp(0.5·x_s·γ),
+        # and their θ-gradients (m, n_θ); the single profile row broadcasts
+        # across y_grid.
+        ev = trafo.evaluate(
+            y_arr,
+            None if x_row is None else x_row[None, :],
+            None if xs_row is None else xs_row[None, :],
+            offset_arr,
+            jacobian=True,
+            names=ArgNames(y="y_grid"),
+        )
+        h, hp = ev.h, ev.h_prime
+        dh, dhp = ev.dh_dtheta, ev.dhprime_dtheta
+        if dh is None or dhp is None:
+            raise RuntimeError(
+                "Expected evaluate(jacobian=True) to return dh_dtheta and "
+                "dhprime_dtheta, got None."
+            )
 
-        if offset_arr is not None:
-            h = h + offset_arr
-
-        # Assemble per-grid-point Jacobian J of shape (m, n_par).
         # For scales whose η involves log h', also validate h' > 0.
         if what in ("density", "hazard") and np.any(hp <= 0.0):
             raise RuntimeError(
@@ -4479,16 +4471,8 @@ class ConditionalTransformationModel:
         dist = _get_dist(self.base_distribution)
 
         if what in ("trafo", "distribution", "survivor"):
-            # η = h = h_0·s + x_d·β.  Jacobian columns, in [θ_b | β | γ] order:
-            #   ∂η/∂θ_b = s · B(y)
-            #   ∂η/∂β   = x_d                       (broadcast across y_grid)
-            #   ∂η/∂γ_k = h_0 · s · 0.5 · x_s,k     (since ∂s/∂γ_k = 0.5·x_s,k·s)
-            J = np.empty((m, n_par), dtype=np.float64)
-            J[:, :p] = s * B
-            if q_d > 0 and x_row is not None:
-                J[:, p : p + q_d] = x_row[None, :]
-            if q_s > 0 and xs_row is not None:
-                J[:, p + q_d :] = (0.5 * s * h0)[:, None] * xs_row[None, :]
+            # η = h, so J = ∂h/∂θ.
+            J = dh
             eta = h
         else:
             # "density" or "hazard":
@@ -4496,15 +4480,12 @@ class ConditionalTransformationModel:
             #   hazard :  η = log f(h) + log h' - log S(h)
             #   ∂/∂h  of log f(h)   = ψ(h)
             #   ∂/∂h  of (-log S(h)) = λ(h) = f(h)/S(h)
-            # With h = h_0·s + x_d·β and log h' = log h_0' + 0.5·x_s·γ,
-            # the chain rule gives (columns in [θ_b | β | γ] order):
-            #   dη/dθ_b = coeff · s · B(y) + D(y) / h_0'
-            #   dη/dβ   = coeff · x_d
-            #   dη/dγ_k = 0.5 · x_s,k · (coeff · h_0 · s + 1)
-            #             └ from log f(h) ┘   └ from log h' ┘
+            # so, by the chain rule,
+            #   J = coeff · ∂h/∂θ + (∂h'/∂θ) / h'
             # with coeff = ψ(h)         (density)
             #      coeff = ψ(h) + λ(h)  (hazard)
-            # The "+1" on the γ term is ∂(0.5·x_s·γ)/∂γ_k from log h'.
+            # On the γ block (∂h'/∂γ)/h' = 0.5·x_s, the derivative of
+            # log h' = log h_0' + 0.5·x_s·γ.
             psi = -_neg_score(h, dist)  # ψ(h) = d log f(h)/dh
             if what == "hazard":
                 # λ(h) = f(h)/S(h); compute in log-space for tail stability.
@@ -4522,15 +4503,7 @@ class ConditionalTransformationModel:
             else:
                 coeff = psi
 
-            # Empty β/γ blocks are simply skipped (n_par == p when both absent).
-            J = np.empty((m, n_par), dtype=np.float64)
-            J[:, :p] = coeff[:, None] * (s * B) + D / hp0[:, None]
-            if q_d > 0 and x_row is not None:
-                J[:, p : p + q_d] = coeff[:, None] * x_row[None, :]
-            if q_s > 0 and xs_row is not None:
-                J[:, p + q_d :] = (0.5 * (coeff * h0 * s + 1.0))[:, None] * xs_row[
-                    None, :
-                ]
+            J = coeff[:, None] * dh + dhp / hp[:, None]
 
             if what == "density":
                 eta = dist.logpdf(h) + np.log(hp)
@@ -4672,7 +4645,7 @@ class ConditionalTransformationModel:
             Seed or :class:`numpy.random.Generator` for reproducibility.
         X_scale:
             Scaling-design matrix of shape ``(n, q_s)``.  Required when the
-            model was fitted with ``scaling=``; ignored otherwise.  Each
+            model was fitted with ``scaling=``; must be ``None`` otherwise.  Each
             row yields one heteroskedastic conditional draw via
             ``q_i = h_0⁻¹((Φ⁻¹(u_i) − x_d,i·β) / exp(0.5·x_s,i·γ))``.
 
@@ -4686,7 +4659,9 @@ class ConditionalTransformationModel:
             If called before :meth:`fit`.
         ValueError
             If ``X`` is provided but its number of rows does not equal ``n``,
-            or if ``X_scale`` shape is inconsistent with the fit.
+            or if ``X`` or ``X_scale`` is missing, given or shaped
+            inconsistently with the fit (raised by the internal ``predict``,
+            naming ``X_new`` or ``X_scale_new``).
 
         Warns
         -----
