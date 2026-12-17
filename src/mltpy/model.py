@@ -29,7 +29,14 @@ from scipy.optimize import brentq
 from scipy.special import log_ndtr
 from scipy.stats import chi2, norm
 
-from mltpy._covariance import covariance
+from mltpy._covariance import (
+    covariance,
+    delta_method_variance,
+    restrictions,
+    sandwich,
+    standard_errors,
+    wald,
+)
 from mltpy._kink import positive_exact_rows
 from mltpy._rows import _feasible_ranges, _range_rows, _RangeRows
 from mltpy._spline import approx_sorted, hyman_spline, regularize_values
@@ -249,6 +256,20 @@ _HP_REQUIRING_WHAT = frozenset({"density", "logdensity", "hazard", "loghazard"})
 
 # Maximum number of row indices listed in the exponential-support warning.
 _MAX_WARN_ROWS = 10
+
+
+def _total_weight_of(n: int, weights: NDArray[np.float64] | None) -> float:
+    """Total training weight ``W``: the sum of the weights, else the row count.
+
+    The model computes it here only (#323): :meth:`ConditionalTransformationModel.fit`
+    reads it for the competing-solutions warning, and the fitted model's
+    ``_total_weight()`` for the covariance's binding rows and the profile
+    tolerances.  The optimiser's solver weights (``optimizer._solver_weights``)
+    scale the objective by the same ``W``, computed below the model.
+    """
+    if weights is None:
+        return float(n)
+    return float(np.sum(weights))
 
 
 def _warn_competing_solutions(result: OptimizationResult, weight_sum: float) -> None:
@@ -1164,11 +1185,10 @@ class ConditionalTransformationModel:
     def _warn_if_unverified(self, method: str) -> None:
         """Emit one :class:`ConvergenceWarning` if :attr:`theta_` is unverified.
 
-        Each public inference entry point calls this once, before computing;
-        they delegate to private implementations, so a call nested inside
-        another entry point stays silent. ``method="profile"`` selects the
-        profile-interval text: its reference likelihood can only widen the
-        intervals.
+        Each public inference entry point calls this once, before computing,
+        and none calls another (#323), so each call warns once.
+        ``method="profile"`` selects the profile-interval text: its reference
+        likelihood can only widen the intervals.
         """
         detail = self._unverified_detail()
         if detail is None:
@@ -1427,9 +1447,7 @@ class ConditionalTransformationModel:
                     ConvergenceWarning,
                     stacklevel=2,
                 )
-            _warn_competing_solutions(
-                result, float(n if weights_clean is None else np.sum(weights_clean))
-            )
+            _warn_competing_solutions(result, _total_weight_of(n, weights_clean))
 
             self.theta_ = result.theta
             self.result_ = result
@@ -2230,19 +2248,24 @@ class ConditionalTransformationModel:
     def _vcov(
         self, regularize: str | None, *, refuse_ridge: bool = False
     ) -> NDArray[np.float64]:
-        """:meth:`vcov` without the per-call fit warnings, for internal callers.
+        """The fit's covariance, from :func:`mltpy._covariance.covariance`.
 
         The single path every covariance consumer takes, and the only caller
         of :func:`mltpy._covariance.covariance`, which applies the ADR 0014
         and ADR 0010 rules to the fitted Hessian, rows, multipliers, fixed
-        coefficients and total weight.  Each consumer so inherits R's refusal
-        (ADR 0014, Decision 8): a strictly negative diagonal entry anywhere
-        in the returned matrix raises :class:`_VcovRefusedError`, a
+        coefficients and total weight.  Each public consumer (:meth:`vcov`,
+        :meth:`standard_errors`, Wald :meth:`confint`, :meth:`sandwich_vcov`,
+        :meth:`sandwich_se`, :meth:`wald_test`, :meth:`confband`) emits its
+        fit warnings and then calls this once, from its own body, never
+        through another consumer (#323).  Each so inherits R's refusal (ADR
+        0014, Decision 8): a strictly negative diagonal entry anywhere in the
+        returned matrix raises :class:`_VcovRefusedError`, a
         ``RuntimeError``, with a message that names the fit's verdict.  Where
         the matrix is R's ridge ``inv(H + λ·I)`` (Decision 2) this emits R's
-        warning, or, with ``refuse_ridge=True``, raises
-        :class:`_VcovRidgedError` instead of warning; that is for the profile
-        bracket seed, which does not use a ridged covariance (Decision 12).
+        warning once, attributed to the consumer's caller, or, with
+        ``refuse_ridge=True``, raises :class:`_VcovRidgedError` instead of
+        warning; that is for the profile bracket seed, which does not use a
+        ridged covariance (Decision 12).
         """
         self._check_is_fitted()
         if self.hessian_ is None:
@@ -2261,7 +2284,7 @@ class ConditionalTransformationModel:
         if result.ridge_message is not None:
             if refuse_ridge:
                 raise _VcovRidgedError(result.ridge_message)
-            # _vcov ← vcov ← caller
+            # _vcov ← the public consumer ← its caller
             warnings.warn(result.ridge_message, UserWarning, stacklevel=3)
         if result.refused:
             raise _VcovRefusedError(
@@ -2502,15 +2525,7 @@ class ConditionalTransformationModel:
         self._check_is_fitted()
         self._warn_if_unverified("standard_errors")
         self._warn_if_laplace_kink_fit("standard_errors")
-        return self._standard_errors(regularize)
-
-    def _standard_errors(self, regularize: str | None) -> NDArray[np.float64]:
-        """:meth:`standard_errors` without the per-call fit warnings.
-
-        :meth:`_vcov` has refused any negative diagonal entry, so the square
-        root is real.
-        """
-        return cast(NDArray[np.float64], np.sqrt(np.diag(self._vcov(regularize))))
+        return standard_errors(self._vcov(regularize))
 
     def _is_verified(self) -> bool:
         """Whether :attr:`theta_` passed the library gate (``converged``)."""
@@ -2638,15 +2653,7 @@ class ConditionalTransformationModel:
         self._check_is_fitted()
         self._warn_if_unverified("sandwich_vcov")
         self._warn_if_laplace_kink_fit("sandwich_vcov")
-        return self._sandwich_vcov(regularize)
-
-    def _sandwich_vcov(self, regularize: str | None) -> NDArray[np.float64]:
-        """:meth:`sandwich_vcov` without the per-call fit warnings."""
-        self._check_is_fitted()
-        bread = self._vcov(regularize)
-        ef = self.estfun()
-        meat = ef.T @ ef
-        return bread @ meat @ bread
+        return sandwich(self._vcov(regularize), self.estfun())
 
     def sandwich_se(self, regularize: str | None = "active") -> NDArray[np.float64]:
         """Sandwich (robust) standard errors for :attr:`theta_`.
@@ -2694,7 +2701,7 @@ class ConditionalTransformationModel:
         self._check_is_fitted()
         self._warn_if_unverified("sandwich_se")
         self._warn_if_laplace_kink_fit("sandwich_se")
-        diag = np.diag(self._sandwich_vcov(regularize))
+        diag = np.diag(sandwich(self._vcov(regularize), self.estfun()))
         if np.any(diag < 0):
             msg = (
                 f"sandwich_vcov(regularize={regularize!r}) contains negative "
@@ -2803,37 +2810,17 @@ class ConditionalTransformationModel:
             raise RuntimeError(
                 "Model parameters (theta_) are unexpectedly missing after fitting."
             )
-        R = np.atleast_2d(np.asarray(R, dtype=np.float64))
-        k, p = R.shape
-        if p != self.theta_.size:
-            raise ValueError(
-                f"R has {p} columns but model has {self.theta_.size} parameters."
-            )
-        if r is None:
-            r_vec = np.zeros(k, dtype=np.float64)
-        else:
-            r_vec = np.asarray(r, dtype=np.float64).ravel()
-            if r_vec.size != k:
-                raise ValueError(f"r has {r_vec.size} elements but R has {k} rows.")
+        R, r_vec = restrictions(R, r, self.theta_.size)
         self._check_restrictions_on_free(R)
         self._warn_if_unverified("wald_test")
         self._warn_if_laplace_kink_fit("wald_test")
-        if vcov == "information":
-            V = self._vcov(regularize)
-        else:
-            V = self._sandwich_vcov(regularize)
-        diff = R @ self.theta_ - r_vec
-        RVR = R @ V @ R.T
-        try:
-            RVR_inv = np.linalg.inv(RVR)
-        except np.linalg.LinAlgError as exc:
-            raise RuntimeError(
-                "wald_test(): R V R^T is singular — the restrictions may be "
-                "collinear or the model is not identified."
-            ) from exc
-        W = float(diff @ RVR_inv @ diff)
-        p_value = float(chi2.sf(W, df=k))
-        return WaldTestResult(statistic=W, df=k, p_value=p_value, vcov_type=vcov)
+        V = self._vcov(regularize)
+        if vcov != "information":
+            V = sandwich(V, self.estfun())
+        W, p_value = wald(self.theta_, V, R, r_vec)
+        return WaldTestResult(
+            statistic=W, df=R.shape[0], p_value=p_value, vcov_type=vcov
+        )
 
     def _check_restrictions_on_free(self, R: NDArray[np.float64]) -> None:
         """Reject a restriction row whose non-zeros all fall on fixed coefficients.
@@ -3153,7 +3140,7 @@ class ConditionalTransformationModel:
             self._warn_if_unverified("confint")
             self._warn_if_laplace_kink_fit("confint")
             if np.any(free_rows):
-                se = self._standard_errors("active")
+                se = standard_errors(self._vcov("active"))
                 z = float(norm.ppf(0.5 * (1.0 + level)))
                 est = self.theta_[idx[free_rows]]
                 half = z * se[idx[free_rows]]
@@ -3281,10 +3268,8 @@ class ConditionalTransformationModel:
         return lower, upper
 
     def _total_weight(self) -> float:
-        """Total training weight ``W``, the number of rows without weights."""
-        if self._weights_train_ is None:
-            return float(self.n_obs_ or 0)
-        return float(np.sum(self._weights_train_))
+        """Total training weight ``W`` of the fit (:func:`_total_weight_of`)."""
+        return _total_weight_of(self.n_obs_ or 0, self._weights_train_)
 
     def _profile_loglik_at(self, j: int, v: float) -> float:
         """Maximised log-likelihood with ``theta_[j]`` pinned to ``v``.
@@ -4097,10 +4082,10 @@ class ConditionalTransformationModel:
             else:  # hazard
                 eta = _log_tail_weight(h, dist, survival=True) + np.log(hp)
 
-        # Var(η_i) = J_i · V · J_i^T, vectorised across grid points.  Not
-        # clipped: V has passed R's rule in _vcov (ADR 0014, Decision 8), and
-        # no fit in the suite or the #252 corpus rounds J V Jᵀ below zero.
-        var_eta = np.einsum("ij,jk,ik->i", J, V, J)
+        # Var(η_i) = J_i · V · J_i^T.  Not clipped: V has passed R's rule in
+        # _vcov (ADR 0014, Decision 8), and no fit in the suite or the #252
+        # corpus rounds J V Jᵀ below zero.
+        var_eta = delta_method_variance(J, V)
         se_eta = np.sqrt(var_eta)
 
         z = float(norm.ppf(0.5 * (1.0 + level)))

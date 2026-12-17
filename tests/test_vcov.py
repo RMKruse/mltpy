@@ -1377,13 +1377,16 @@ class TestVerifiedNonPositiveDefiniteError:
         assert "held there" not in text
 
     @pytest.mark.parametrize("verified", [True, False])
-    def test_sandwich_se_splits_on_verdict(self, verified: bool) -> None:
+    def test_sandwich_se_splits_on_verdict(
+        self, monkeypatch: pytest.MonkeyPatch, verified: bool
+    ) -> None:
         """B M B is positive semidefinite in exact arithmetic; a negative
-        diagonal entry names the verdict as standard_errors() does."""
+        diagonal entry names the verdict as standard_errors() does. The
+        module's sandwich is scripted to round one variance negative."""
         base = _trunc_fit("auglag")
         model = copy.copy(base) if verified else _unverified_copy(base)
         bad = np.diag([1.0, -2e-17, 1.0, 1.0, 1.0])
-        model._sandwich_vcov = lambda regularize: bad  # type: ignore[method-assign]
+        monkeypatch.setattr("mltpy.model.sandwich", lambda bread, scores: bad)
         text, _ = _non_pd_error(lambda: model.sandwich_se(regularize="auglag"))
         assert text.startswith(
             "sandwich_vcov(regularize='auglag') contains negative diagonal "
@@ -2001,11 +2004,10 @@ class TestVcovPolicy:
             value = call(_floor_fit())
         assert [str(w.message) for w in caught] == [_SCRIPTED_RIDGE.ridge_message]
         assert caught[0].category is UserWarning
-        if value.ndim == 2:
-            # stacklevel points at the caller of vcov(), not at mltpy
-            # internals. standard_errors() reaches _vcov one frame deeper,
-            # so its warning is attributed inside mltpy, unchanged by #322.
-            assert caught[0].filename == __file__
+        # stacklevel points at the caller, not at mltpy internals: every
+        # public consumer calls _vcov from its own body (#323; before it,
+        # standard_errors() reached _vcov one frame deeper).
+        assert caught[0].filename == __file__
         V = value if value.ndim == 2 else np.diag(value**2)
         np.testing.assert_allclose(V, _SCRIPTED_RIDGE.matrix, rtol=1e-15)
 

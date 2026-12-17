@@ -23,6 +23,7 @@ import pytest
 from scipy.stats import norm
 
 from mltpy import MLT, CensoredData, ConvergenceWarning, NotFittedError
+from mltpy._covariance import Covariance
 from mltpy.constraints import ConstantRowError
 from mltpy.tram import BoxCox, Colr, Coxph
 
@@ -560,18 +561,19 @@ def test_confband_density_hazard_unclipped(what):
 
 
 @pytest.mark.parametrize("tail", [1e8, 1e10])
-def test_normal_hazard_band_retains_tail_sensitivity(tail):
+def test_normal_hazard_band_retains_tail_sensitivity(tail, monkeypatch):
     y = np.linspace(0.1, 0.9, 20)
     X = np.tile([[-1.0], [1.0]], (10, 1))
     model = MLT(order=1, support=(0.0, 1.0)).fit(y, X=X)
     model.theta_ = np.array([0.0, 1.0, 0.0])
     # Isolate shift uncertainty: d log(hazard)/d beta ~ 1/h, Var(beta)=h².
-    # The covariance is injected directly: as a Hessian, diag(1e20, 1e20,
-    # 1/tail²) is computationally singular for R's solve() even after
+    # The covariance module's result is scripted: as a Hessian, diag(1e20,
+    # 1e20, 1/tail²) is computationally singular for R's solve() even after
     # vcov.mlt's ridge (ADR 0014), and this test is about the band's tail
     # arithmetic, not about inverting H.
     cov = np.diag([1e-20, 1e-20, tail**2])
-    model._vcov = lambda regularize: cov  # type: ignore[method-assign]
+    scripted = Covariance(matrix=cov, form="inverse", ridge_message=None, refused=False)
+    monkeypatch.setattr("mltpy.model.covariance", lambda *a, **k: scripted)
     band = model.confband(
         np.array([0.5]), X=np.array([1.0]), what="hazard", offset=np.array([tail - 0.5])
     )
@@ -1346,7 +1348,7 @@ def test_profile_witness_auglag_zero_se_seeds_the_far_side():
     model = _support_floor_fit("auglag")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        se = model._standard_errors("active")
+        se = model.standard_errors("active")
     assert se[0] == 0.0
     assert np.isfinite(_profile_quietly(model, parm=[0])).all()
 

@@ -6,13 +6,19 @@ refusal) and ADR 0010 (fixed coefficients: ``V = P (Pᵀ H P)⁻¹ Pᵀ``) in on
 function, :func:`covariance`, on plain matrices.  The inputs are the same on
 the shift and interaction layouts.
 
+The covariance consumers' arithmetic lives here too (#323), also on plain
+matrices: the HC0 sandwich ``B M B`` (:func:`sandwich`), the Wald
+chi-square of ``Rθ = r`` (:func:`restrictions`, :func:`wald`), the standard
+errors ``sqrt(diag(V))`` (:func:`standard_errors`) and the
+delta-method variance ``diag(J V Jᵀ)`` of a band (:func:`delta_method_variance`).
+
 The module never warns, and it reports R's ridge and R's refusal in its
 result rather than raising: their messages and warnings belong to the
 model's ``_vcov``, the single path every covariance consumer takes and the
 only caller of :func:`covariance`.  It raises only where the text does not
 depend on the fit: ``RuntimeError`` for a singular Hessian under
-``regularize=None`` and for R's ridge refused at both steps, and
-``ValueError`` for invalid input.
+``regularize=None``, for R's ridge refused at both steps and for a singular
+``R V Rᵀ``, and ``ValueError`` for invalid input.
 """
 
 from __future__ import annotations
@@ -24,6 +30,7 @@ from typing import Literal, cast
 import numpy as np
 from numpy.typing import NDArray
 from scipy.linalg import lapack, qr, solve_triangular
+from scipy.stats import chi2
 
 __all__ = [
     "ACTIVE_MULTIPLIER_TOL",
@@ -32,7 +39,12 @@ __all__ = [
     "binding_rows",
     "bordered_covariance",
     "covariance",
+    "delta_method_variance",
+    "restrictions",
+    "sandwich",
     "solve_rcond",
+    "standard_errors",
+    "wald",
 ]
 
 # R's solve() refuses a matrix whose reciprocal condition number is below
@@ -327,6 +339,215 @@ def covariance(
         ridge_message=ridge_message,
         refused=bool(np.any(np.diag(V) < 0.0)),
     )
+
+
+def sandwich(
+    bread: NDArray[np.float64], scores: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """HC0 sandwich covariance ``B M B`` with ``M = Sᵀ S``.
+
+    Parameters
+    ----------
+    bread:
+        ``(n, n)`` bread ``B``, the covariance :func:`covariance` returns.
+    scores:
+        ``(n_obs, n)`` per-observation scores ``S``, row ``i`` the gradient
+        of observation ``i``'s log-likelihood at θ̂ (``estfun``).
+
+    Returns
+    -------
+    NDArray[np.float64]
+        ``(n, n)``, ``B (Σᵢ sᵢ sᵢᵀ) B``; zero without observations.
+
+    Raises
+    ------
+    ValueError
+        If ``bread`` is not square or ``scores`` has not ``n`` columns.
+
+    Notes
+    -----
+    R ``sandwich::sandwich`` on an ``mlt`` fit is
+    ``bread · meat · bread / n`` with ``bread = n·vcov()`` and
+    ``meat = SᵀS / n``, which is this with ``B = vcov()``.  A bread that R's
+    rule refuses never gets here: the model refuses it first (ADR 0014,
+    Decision 8).
+    """
+    B = _square(bread, "bread")
+    S = np.asarray(scores, dtype=np.float64)
+    if S.ndim != 2 or S.shape[1] != B.shape[0]:
+        raise ValueError(
+            f"scores must have shape (n_obs, {B.shape[0]}), one column per "
+            f"coefficient of bread, got shape {S.shape}."
+        )
+    meat = S.T @ S
+    return B @ meat @ B
+
+
+def standard_errors(V: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Standard errors ``sqrt(diag(V))`` of a covariance R's rule has passed.
+
+    Parameters
+    ----------
+    V:
+        ``(n, n)`` covariance of θ̂.  Where the model calls this, ``V`` has
+        passed R's rule (ADR 0014, Decision 8), so its diagonal is not
+        negative and the root is real; a negative entry gives ``nan``.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        ``(n,)``; ``0.0`` on the zero rows of fixed coefficients (ADR 0010).
+
+    Raises
+    ------
+    ValueError
+        If ``V`` is not square.
+    """
+    return cast(NDArray[np.float64], np.sqrt(np.diag(_square(V, "V"))))
+
+
+def delta_method_variance(
+    J: NDArray[np.float64], V: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Delta-method variances ``Var(ηᵢ) = Jᵢ V Jᵢᵀ`` of ``m`` functions of θ̂.
+
+    Parameters
+    ----------
+    J:
+        ``(m, n)`` Jacobian, row ``i`` the gradient ``∂ηᵢ/∂θ`` at θ̂.
+    V:
+        ``(n, n)`` covariance of θ̂.
+
+    Returns
+    -------
+    NDArray[np.float64]
+        ``(m,)``, the diagonal of ``J V Jᵀ``, not clipped: ``V`` has passed
+        R's rule (ADR 0014, Decision 8) where the model calls this.
+
+    Raises
+    ------
+    ValueError
+        If ``V`` is not square or ``J`` has not ``n`` columns.
+    """
+    V_ = _square(V, "V")
+    J_ = np.asarray(J, dtype=np.float64)
+    if J_.ndim != 2 or J_.shape[1] != V_.shape[0]:
+        raise ValueError(
+            f"J must have shape (m, {V_.shape[0]}), one column per coefficient "
+            f"of V, got shape {J_.shape}."
+        )
+    return cast(NDArray[np.float64], np.einsum("ij,jk,ik->i", J_, V_, J_))
+
+
+def restrictions(
+    R: NDArray[np.float64] | Sequence[float],
+    r: NDArray[np.float64] | Sequence[float] | None,
+    n: int,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """The linear restrictions ``Rθ = r`` of a Wald test, validated.
+
+    Parameters
+    ----------
+    R:
+        ``(k, n)`` contrast matrix, or one restriction as a vector.
+    r:
+        ``(k,)`` null values (any shape with ``k`` entries), or ``None`` for
+        zero.
+    n:
+        The number of coefficients.
+
+    Returns
+    -------
+    tuple[NDArray[np.float64], NDArray[np.float64]]
+        ``R`` as a two-dimensional float array and ``r`` as a vector.
+
+    Raises
+    ------
+    ValueError
+        If ``R`` has not ``n`` columns or ``r`` has not ``k`` entries.
+    """
+    R_ = np.atleast_2d(np.asarray(R, dtype=np.float64))
+    k, p = R_.shape
+    if p != n:
+        raise ValueError(f"R has {p} columns but model has {n} parameters.")
+    if r is None:
+        return R_, np.zeros(k, dtype=np.float64)
+    r_ = np.asarray(r, dtype=np.float64).ravel()
+    if r_.size != k:
+        raise ValueError(f"r has {r_.size} elements but R has {k} rows.")
+    return R_, r_
+
+
+def wald(
+    theta: NDArray[np.float64],
+    V: NDArray[np.float64],
+    R: NDArray[np.float64] | Sequence[float],
+    r: NDArray[np.float64] | Sequence[float] | None,
+) -> tuple[float, float]:
+    """Wald chi-square statistic of ``Rθ = r`` and its p-value.
+
+    Parameters
+    ----------
+    theta:
+        ``(n,)`` estimate θ̂.
+    V:
+        ``(n, n)`` covariance of θ̂: :func:`covariance`'s matrix or the
+        :func:`sandwich`.
+    R, r:
+        The restrictions, as :func:`restrictions` takes them.
+
+    Returns
+    -------
+    tuple[float, float]
+        The statistic ``W`` and ``P(χ²_k > W)``, ``k`` the number of rows of
+        ``R``.
+
+    Raises
+    ------
+    ValueError
+        If ``V`` is not ``(n, n)``, or as :func:`restrictions`.
+    RuntimeError
+        If ``R V Rᵀ`` is singular (``np.linalg.inv`` refuses it).
+
+    Notes
+    -----
+    .. math::
+        W = (R\\hat\\theta - r)^\\top \\bigl[R V R^\\top\\bigr]^{-1}
+            (R\\hat\\theta - r) \\sim \\chi^2_k,
+
+    as ``summary(multcomp::glht(fit, linfct = R, rhs = r), test =
+    Chisqtest())`` computes it from ``vcov()``.
+    """
+    theta_ = np.asarray(theta, dtype=np.float64).ravel()
+    n = theta_.size
+    V_ = np.asarray(V, dtype=np.float64)
+    if V_.shape != (n, n):
+        raise ValueError(
+            f"V must have shape ({n}, {n}), one row and column per coefficient "
+            f"of theta, got shape {V_.shape}."
+        )
+    R_, r_ = restrictions(R, r, n)
+    k = R_.shape[0]
+    diff = R_ @ theta_ - r_
+    RVR = R_ @ V_ @ R_.T
+    try:
+        RVR_inv = np.linalg.inv(RVR)
+    except np.linalg.LinAlgError as exc:
+        raise RuntimeError(
+            "wald_test(): R V R^T is singular — the restrictions may be "
+            "collinear or the model is not identified."
+        ) from exc
+    statistic = float(diff @ RVR_inv @ diff)
+    return statistic, float(chi2.sf(statistic, df=k))
+
+
+def _square(A: NDArray[np.float64], name: str) -> NDArray[np.float64]:
+    out = np.asarray(A, dtype=np.float64)
+    if out.ndim != 2 or out.shape[0] != out.shape[1]:
+        raise ValueError(
+            f"{name} must be a square two-dimensional matrix, got shape {out.shape}."
+        )
+    return out
 
 
 def _free_covariance(

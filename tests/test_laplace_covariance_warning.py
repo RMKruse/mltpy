@@ -30,6 +30,7 @@ from mltpy import (
     CensoredData,
     CensoringType,
     ConditionalTransformationModel,
+    ConvergenceWarning,
     InteractionBasis,
     NotFittedError,
     OptimizerConfig,
@@ -261,6 +262,51 @@ def test_comes_in_addition_to_the_refusal(fits: dict[str, Any], entry: str) -> N
             with pytest.raises(RuntimeError, match="not positive definite"):
                 ENTRY_POINTS[entry][1](fits["shift"])
     assert len(_matching(caught, LAPLACE)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Every warning once per call, at the caller (#323)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("design", "entry"), DESIGN_ENTRIES)
+def test_every_warning_once_at_the_caller(
+    monkeypatch: pytest.MonkeyPatch, fits: dict[str, Any], design: str, entry: str
+) -> None:
+    """An unverified fit whose covariance is R's ridge: each public consumer
+    emits the unverified-fit warning, this one and R's ridge warning, each
+    once and in that order, all attributed to its caller. Each consumer
+    reaches the covariance once, straight from its own body."""
+    method, call = ENTRY_POINTS[entry]
+    model = _with_verdict(fits[design], converged=False)
+    ridge = Covariance(
+        matrix=np.eye(model.theta_.size) / 50.0,
+        form="ridge",
+        ridge_message=f"{RIDGE}: scripted",
+        refused=False,
+    )
+    monkeypatch.setattr("mltpy.model.covariance", lambda *args, **kwargs: ridge)
+    _, caught = _record(lambda: call(model))
+
+    assert [str(w.message).split(" (", 1)[0] for w in caught] == [
+        UNVERIFIED,
+        f"theta_ is a {LAPLACE}, whose |h| terms the Hessian omits, so the "
+        f"standard errors behind `{method}` are not valid. Use "
+        'confint(type="profile"), which does not rely on the Hessian.'
+        if design != "interaction"
+        else f"theta_ is a {LAPLACE}, whose |h| terms the Hessian omits, so the "
+        f"standard errors behind `{method}` are not valid. "
+        'confint(type="profile") does not use the Hessian, but it does not '
+        "support InteractionBasis models.",
+        f"{RIDGE}: scripted",
+    ]
+    assert f"`{method}` treats it" in str(caught[0].message)
+    assert [w.category for w in caught] == [
+        ConvergenceWarning,
+        UserWarning,
+        UserWarning,
+    ]
+    assert all(w.filename == __file__ for w in caught)
 
 
 # ---------------------------------------------------------------------------

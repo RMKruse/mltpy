@@ -592,8 +592,16 @@ Hessian, `_A_ineq_`, `result_.mu_ineq`, `_fixed_idx_` and `_total_weight()`,
 emits R's ridge warning (or raises `_VcovRidgedError` under `refuse_ridge=True`)
 and turns `refused` into `_VcovRefusedError` with the message for the fit's
 verdict. A row is *binding* when `mu / W > 1e-8` (`_covariance.binding_rows`,
-`ACTIVE_MULTIPLIER_TOL`). The rule tests are in `tests/test_covariance.py`; the
-model's tests keep the wiring and the policy.
+`ACTIVE_MULTIPLIER_TOL`); the model computes `W` in one place,
+`_total_weight_of(n, weights)`, which `fit()` also reads for its
+competing-solutions warning (the optimiser's solver weights compute their own,
+below the model). The consumers' arithmetic is in the module too
+(#323), on plain matrices: the HC0 sandwich `B (SᵀS) B` (`sandwich`), the
+Wald restrictions and chi-square (`restrictions`, `wald`, with R `multcomp`'s
+`Chisqtest` as reference), the standard errors `sqrt(diag(V))`
+(`standard_errors`) and `confband()`'s delta-method `diag(J V Jᵀ)`
+(`delta_method_variance`). The rule tests are in `tests/test_covariance.py`;
+the model's tests keep the wiring and the policy.
 
 **Singular Hessians (ADR 0014, #241).** `vcov()` calls a matrix singular when
 R's `solve()` would refuse it: its LAPACK reciprocal condition number (1-norm,
@@ -834,10 +842,12 @@ optimiser's error as `__cause__`.
 `profile.tram` never read `convergence`. Each public call of `confint` (both
 types), `vcov`, `standard_errors`, `sandwich_vcov`, `sandwich_se`, `wald_test`
 and `confband` emits one `ConvergenceWarning` naming the verdict and reason
-from `result_.verification`. Nothing is refused and values are unchanged. The
-entry points delegate to private implementations (`_vcov`, `_standard_errors`,
-`_sandwich_vcov`), so calls between them, and the tram and `Polr` `summary()`,
-stay silent. The refusal of `_vcov` below also names the verdict.
+from `result_.verification`. Nothing is refused and values are unchanged. No
+entry point calls another: each emits its fit warnings, then calls `_vcov`
+once from its own body and applies the module's arithmetic (#323), so every
+warning comes once per call and R's ridge warning is attributed to the
+caller. The tram and `Polr` `summary()` call `_vcov` directly and stay silent
+on the fit. The refusal of `_vcov` below also names the verdict.
 
 **The refusal (ADR 0014, Decisions 7–8, #253).** `_vcov` raises a
 `RuntimeError` (`_VcovRefusedError`) when any diagonal entry of the matrix it

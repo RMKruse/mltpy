@@ -34,6 +34,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.stats import norm as _norm
 
+from mltpy._covariance import standard_errors
 from mltpy._transformation import ShiftTransformation
 from mltpy.basis import (
     BernsteinBasis,
@@ -188,7 +189,7 @@ class _TramModel(MLT):
             return None
 
         try:
-            se = self._standard_errors("active")
+            se = standard_errors(self._vcov("active"))
         except RuntimeError:
             return "  [Standard errors not available: Hessian matrix is singular.]"
 
@@ -1709,7 +1710,7 @@ class Polr(ConditionalTransformationModel):
         beta = t.beta
         if beta.size:
             try:
-                se = self._standard_errors("active")
+                se = standard_errors(self._vcov("active"))
                 names = self.feature_names_in_ or [
                     f"X{j + 1}" for j in range(beta.size)
                 ]

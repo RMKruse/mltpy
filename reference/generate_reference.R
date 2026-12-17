@@ -4456,3 +4456,65 @@ writeLines(sprintf("%.17g", c(s_tail, log_s_tail)),
            con = file.path(out_dir, "survival_tail_coxph_expected.txt"))
 cat(sprintf("survival tail ref: S = %.6g, log S = %.6g\n", s_tail, log_s_tail))
 .Random.seed <- .seed_tail
+
+# ---------------------------------------------------------------------------
+# Sandwich and Wald chi-square on plain matrices (#323).
+#
+# Refits the vcov_boxcox_* BoxCox (same seed, data and call) and sets its
+# coefficients to vcov_boxcox_theta.txt, as the survival-tail block does for
+# Coxph, so that the block runs on its own; change both copies together.
+# vcov(), sandwich::estfun() and sandwich::sandwich() are evaluated there, in
+# mlt's parametrisation (no sign flip). The Wald statistic of K θ = rhs is
+# multcomp's chi-square test, with vcov() and with the sandwich.
+#
+#   sandwich_wald_boxcox_theta.txt    — coef(fit)
+#   sandwich_wald_boxcox_vcov.txt     — vcov(fit), flattened row-major
+#   sandwich_wald_boxcox_estfun.txt   — sandwich::estfun(fit), row-major
+#   sandwich_wald_boxcox_sandwich.txt — sandwich::sandwich(fit), row-major
+#   sandwich_wald_boxcox_K.txt        — (2, 6) contrast matrix, row-major
+#   sandwich_wald_boxcox_rhs.txt      — rhs
+#   sandwich_wald_boxcox_expected.txt — statistic and p-value with vcov(),
+#                                       then with the sandwich
+# The RNG state is restored afterwards so later blocks are unaffected.
+# ---------------------------------------------------------------------------
+
+suppressPackageStartupMessages({
+  library(sandwich)
+  library(multcomp)
+})
+.seed_sw <- .Random.seed
+set.seed(101)
+n_sw <- 150
+x_sw <- rnorm(n_sw)
+y_sw <- 1.0 + 0.8 * x_sw + rnorm(n_sw, sd = 0.6)
+fit_sw <- tram::BoxCox(y ~ x, data = data.frame(y = y_sw, x = x_sw),
+                       support = c(min(y_sw) - 0.1, max(y_sw) + 0.1),
+                       order = 4)
+mlt_sw <- as.mlt(fit_sw)
+coef(mlt_sw) <- as.numeric(readLines(file.path(out_dir,
+                                               "vcov_boxcox_theta.txt")))
+V_sw <- vcov(mlt_sw)
+E_sw <- sandwich::estfun(mlt_sw)
+S_sw <- sandwich::sandwich(mlt_sw)
+K_sw <- rbind(c(0, 0, 0, 0, 0, 1), c(-1, 1, 0, 0, 0, 0))
+rhs_sw <- c(0.5, 1)
+.chisq_sw <- function(vc) {
+  test <- summary(glht(mlt_sw, linfct = K_sw, rhs = rhs_sw, vcov = vc),
+                  test = Chisqtest())$test
+  c(as.numeric(test$SSH), as.numeric(test$pvalue))
+}
+.write_sw <- function(values, name) {
+  writeLines(sprintf("%.17g", values),
+             con = file.path(out_dir, paste0("sandwich_wald_boxcox_", name,
+                                             ".txt")))
+}
+.write_sw(coef(mlt_sw), "theta")
+.write_sw(flatten_row_major(V_sw), "vcov")
+.write_sw(flatten_row_major(E_sw), "estfun")
+.write_sw(flatten_row_major(S_sw), "sandwich")
+.write_sw(flatten_row_major(K_sw), "K")
+.write_sw(rhs_sw, "rhs")
+.write_sw(c(.chisq_sw(vcov), .chisq_sw(sandwich)), "expected")
+cat(sprintf("sandwich/Wald ref: W = %.6g (vcov), %.6g (sandwich)\n",
+            .chisq_sw(vcov)[1], .chisq_sw(sandwich)[1]))
+.Random.seed <- .seed_sw

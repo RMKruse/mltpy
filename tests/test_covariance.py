@@ -1,4 +1,4 @@
-"""The covariance rules of ``mltpy._covariance`` on plain matrices (#322).
+"""The covariance rules of ``mltpy._covariance`` on plain matrices (#322, #323).
 
 ADR 0014: a matrix is singular when R's ``solve()`` refuses it; the
 active-set form borders ``H`` on the binding rows and is evaluated as
@@ -18,7 +18,9 @@ import pathlib
 
 import numpy as np
 import pytest
+from scipy.stats import chi2, norm
 
+from mltpy import BernsteinBasis
 from mltpy._covariance import (
     ACTIVE_MULTIPLIER_TOL,
     MACHINE_EPS,
@@ -26,7 +28,12 @@ from mltpy._covariance import (
     binding_rows,
     bordered_covariance,
     covariance,
+    delta_method_variance,
+    restrictions,
+    sandwich,
     solve_rcond,
+    standard_errors,
+    wald,
 )
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
@@ -675,3 +682,279 @@ class TestValidation:
         out = _cov(np.eye(2))
         with pytest.raises(AttributeError):
             out.form = "ridge"  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# The covariance consumers' arithmetic on plain matrices (#323): the HC0
+# sandwich, the Wald chi-square and the delta-method variance. The model's
+# wiring (warnings, refusal, which bread) is tested in tests/test_vcov.py.
+# R references: the "Sandwich and Wald chi-square" block (sandwich::sandwich,
+# multcomp's Chisqtest) and the confband baseline block.
+# ---------------------------------------------------------------------------
+
+
+def _sw_ref(name: str) -> np.ndarray:
+    return _ref(f"sandwich_wald_boxcox_{name}")
+
+
+def _sw_matrix(name: str, n_cols: int) -> np.ndarray:
+    return _sw_ref(name).reshape(-1, n_cols)
+
+
+def _sym(n: int, seed: int) -> np.ndarray:
+    A = np.random.default_rng(seed).normal(size=(n, n))
+    return 0.5 * (A + A.T)
+
+
+class TestSandwich:
+    def test_is_bread_meat_bread(self) -> None:
+        B = _sym(4, 1)
+        S = np.random.default_rng(2).normal(size=(30, 4))
+        expected = sum(B @ np.outer(s, s) @ B for s in S)
+        np.testing.assert_allclose(sandwich(B, S), expected, rtol=1e-12, atol=1e-12)
+
+    def test_matches_R(self) -> None:
+        V = _sw_matrix("vcov", 6)
+        E = _sw_matrix("estfun", 6)
+        np.testing.assert_allclose(
+            sandwich(V, E), _sw_matrix("sandwich", 6), rtol=1e-6, atol=1e-10
+        )
+
+    def test_symmetric_bread_gives_a_symmetric_matrix(self) -> None:
+        out = sandwich(_sym(5, 3), np.random.default_rng(4).normal(size=(9, 5)))
+        np.testing.assert_allclose(out, out.T, rtol=1e-13, atol=1e-13)
+
+    @pytest.mark.parametrize(
+        ("n_obs", "n"),
+        [(0, 3), (1, 3), (4, 0)],
+        ids=["no-observation", "one-observation", "no-coefficient"],
+    )
+    def test_edge_cases(self, n_obs: int, n: int) -> None:
+        B = _sym(n, 5) if n else np.zeros((0, 0))
+        S = np.random.default_rng(6).normal(size=(n_obs, n))
+        out = sandwich(B, S)
+        assert out.shape == (n, n)
+        expected = B @ S.T @ S @ B if n_obs else np.zeros((n, n))
+        np.testing.assert_allclose(out, expected, rtol=1e-14, atol=1e-14)
+
+    @pytest.mark.parametrize("power", [-600, 600])
+    def test_power_of_two_scaling_is_exact(self, power: int) -> None:
+        """M = SᵀS scales by c², exactly for c a power of two, far from
+        under- and overflow of the products."""
+        B = _sym(3, 7)
+        S = np.random.default_rng(8).normal(size=(10, 3))
+        c = 2.0 ** (power // 4)
+        np.testing.assert_array_equal(sandwich(B, c * S), c**2 * sandwich(B, S))
+
+    def test_nan_score_propagates(self) -> None:
+        S = np.ones((3, 2))
+        S[1, 0] = np.nan
+        assert np.all(np.isnan(sandwich(np.eye(2), S)))
+
+    @pytest.mark.parametrize(
+        ("bread", "scores", "match"),
+        [
+            (np.ones((2, 3)), np.ones((4, 3)), "bread must be a square"),
+            (np.ones(3), np.ones((4, 3)), "bread must be a square"),
+            (np.eye(3), np.ones((4, 2)), r"scores must have shape \(n_obs, 3\)"),
+            (np.eye(3), np.ones(3), r"scores must have shape \(n_obs, 3\)"),
+        ],
+    )
+    def test_validation(
+        self, bread: np.ndarray, scores: np.ndarray, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            sandwich(bread, scores)
+
+
+class TestStandardErrors:
+    def test_is_the_root_of_the_diagonal(self) -> None:
+        V = _spd(4, 19)
+        np.testing.assert_array_equal(standard_errors(V), np.sqrt(np.diag(V)))
+
+    def test_matches_R(self) -> None:
+        """R's Wald ``confint`` is ``coef ± z·sqrt(diag(vcov(as.mlt(fit))))``."""
+        theta = _sw_ref("theta")
+        V = _sw_matrix("vcov", 6)
+        z = float(norm.ppf(0.975))
+        half = z * standard_errors(V)
+        expected = _ref("confint_boxcox").reshape(-1, 2)
+        np.testing.assert_allclose(
+            np.column_stack((theta - half, theta + half)),
+            expected,
+            rtol=1e-6,
+            atol=1e-10,
+        )
+
+    @pytest.mark.parametrize(
+        ("V", "expected"),
+        [
+            (np.zeros((0, 0)), np.zeros(0)),
+            (np.array([[4.0]]), np.array([2.0])),
+            (_embed(np.array([[9.0]]), np.array([1]), 3), np.array([0.0, 3.0, 0.0])),
+        ],
+        ids=["empty", "one-coefficient", "fixed-rows"],
+    )
+    def test_edge_cases(self, V: np.ndarray, expected: np.ndarray) -> None:
+        np.testing.assert_array_equal(standard_errors(V), expected)
+
+    def test_tiny_and_huge_variances(self) -> None:
+        V = np.diag([1e-300, 1e300])
+        np.testing.assert_allclose(standard_errors(V), [1e-150, 1e150], rtol=1e-15)
+
+    def test_negative_or_nan_variance_gives_nan(self) -> None:
+        with np.errstate(invalid="ignore"):
+            out = standard_errors(np.diag([-1.0, np.nan, 1.0]))
+        assert np.isnan(out[0]) and np.isnan(out[1]) and out[2] == 1.0
+
+    @pytest.mark.parametrize("V", [np.ones((2, 3)), np.ones(3)])
+    def test_validation(self, V: np.ndarray) -> None:
+        with pytest.raises(ValueError, match="V must be a square"):
+            standard_errors(V)
+
+
+class TestDeltaMethodVariance:
+    def test_is_the_diagonal_of_J_V_Jt(self) -> None:
+        J = np.random.default_rng(9).normal(size=(7, 4))
+        V = _spd(4, 10)
+        expected = np.array([row @ V @ row for row in J])
+        np.testing.assert_allclose(
+            delta_method_variance(J, V), expected, rtol=1e-13, atol=0
+        )
+
+    def test_trafo_band_matches_R(self) -> None:
+        """R's confband baseline: ``h ± z·sqrt(rowSums((B V) * B))``."""
+        theta = _ref("confband_baseline_theta")
+        V = _ref("confband_baseline_vcov").reshape(theta.size, theta.size)
+        grid = _ref("confband_baseline_y_grid")
+        band = _ref("confband_baseline_trafo").reshape(-1, 3)
+        B = BernsteinBasis(order=theta.size - 1, support=(0.0, 1.0)).evaluate(grid)
+        z = float(norm.ppf(0.975))
+        half = z * np.sqrt(delta_method_variance(B, V))
+        h = B @ theta
+        np.testing.assert_allclose(
+            np.column_stack((h, h - half, h + half)), band, rtol=1e-6, atol=1e-10
+        )
+
+    @pytest.mark.parametrize(
+        ("m", "n"), [(0, 3), (1, 3), (5, 1)], ids=["empty", "one-row", "one-coef"]
+    )
+    def test_edge_cases(self, m: int, n: int) -> None:
+        J = np.random.default_rng(11).normal(size=(m, n))
+        V = _spd(n, 12)
+        out = delta_method_variance(J, V)
+        assert out.shape == (m,)
+        np.testing.assert_allclose(out, np.diag(J @ V @ J.T), rtol=1e-13, atol=0)
+
+    def test_zero_rows_of_fixed_coefficients_contribute_nothing(self) -> None:
+        J = np.random.default_rng(13).normal(size=(6, 3))
+        V = _embed(_spd(2, 14), np.array([0, 2]), 3)
+        J_free = J.copy()
+        J_free[:, 1] = 1e300
+        np.testing.assert_array_equal(
+            delta_method_variance(J_free, V), delta_method_variance(J, V)
+        )
+
+    @pytest.mark.parametrize("power", [-500, 500])
+    def test_power_of_two_scaling_is_exact(self, power: int) -> None:
+        J = np.random.default_rng(15).normal(size=(4, 3))
+        V = _spd(3, 16)
+        c = 2.0 ** (power // 4)
+        np.testing.assert_array_equal(
+            delta_method_variance(c * J, V), c**2 * delta_method_variance(J, V)
+        )
+
+    @pytest.mark.parametrize(
+        ("J", "V", "match"),
+        [
+            (np.ones(3), np.eye(3), r"J must have shape \(m, 3\)"),
+            (np.ones((2, 2)), np.eye(3), r"J must have shape \(m, 3\)"),
+            (np.ones((2, 3)), np.ones((3, 2)), "V must be a square"),
+        ],
+    )
+    def test_validation(self, J: np.ndarray, V: np.ndarray, match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            delta_method_variance(J, V)
+
+
+class TestWald:
+    def test_is_the_chi_square_statistic(self) -> None:
+        theta = np.array([0.3, -1.2, 2.0, 0.7])
+        V = _spd(4, 17)
+        R = np.array([[1.0, -1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 1.0]])
+        r = np.array([0.5, 1.0])
+        d = R @ theta - r
+        expected = float(d @ np.linalg.solve(R @ V @ R.T, d))
+        statistic, p_value = wald(theta, V, R, r)
+        assert statistic == pytest.approx(expected, rel=1e-12)
+        assert p_value == float(chi2.sf(statistic, df=2))
+
+    @pytest.mark.parametrize(("vcov", "column"), [("information", 0), ("sandwich", 2)])
+    def test_matches_R(self, vcov: str, column: int) -> None:
+        theta = _sw_ref("theta")
+        V = _sw_matrix("vcov", 6)
+        if vcov == "sandwich":
+            V = sandwich(V, _sw_matrix("estfun", 6))
+        expected = _sw_ref("expected")[column : column + 2]
+        out = wald(theta, V, _sw_matrix("K", 6), _sw_ref("rhs"))
+        np.testing.assert_allclose(out, expected, rtol=1e-6, atol=1e-10)
+
+    def test_default_null_is_zero(self) -> None:
+        theta = np.array([0.4, -0.2])
+        V = np.diag([0.04, 0.01])
+        statistic, _ = wald(theta, V, np.eye(2), None)
+        assert statistic == pytest.approx(0.4**2 / 0.04 + 0.2**2 / 0.01, rel=1e-14)
+
+    def test_one_restriction_as_a_vector(self) -> None:
+        theta = np.array([1.0, 3.0])
+        V = np.diag([4.0, 9.0])
+        statistic, p_value = wald(theta, V, np.array([0.0, 1.0]), np.array([0.0]))
+        assert statistic == pytest.approx(1.0, rel=1e-15)
+        assert p_value == pytest.approx(float(chi2.sf(1.0, df=1)), rel=1e-15)
+
+    @pytest.mark.parametrize("power", [-400, 400])
+    def test_row_scaling_leaves_the_statistic(self, power: int) -> None:
+        """Rθ = r and (cR)θ = cr are one hypothesis: W is invariant."""
+        theta = np.array([0.3, -1.2, 2.0])
+        V = _spd(3, 18)
+        R = np.array([[1.0, -1.0, 0.0], [0.0, 1.0, 1.0]])
+        r = np.array([0.1, 0.2])
+        c = 2.0 ** (power // 4)
+        np.testing.assert_allclose(
+            wald(theta, V, c * R, c * r), wald(theta, V, R, r), rtol=1e-13
+        )
+
+    def test_nan_estimate_propagates(self) -> None:
+        statistic, p_value = wald(np.array([np.nan, 1.0]), np.eye(2), np.eye(2), None)
+        assert np.isnan(statistic) and np.isnan(p_value)
+
+    def test_singular_restrictions_raise(self) -> None:
+        R = np.array([[1.0, 0.0], [2.0, 0.0]])
+        with pytest.raises(RuntimeError, match=r"R V R\^T is singular"):
+            wald(np.zeros(2), np.eye(2), R, None)
+
+    @pytest.mark.parametrize(
+        ("R", "r", "match"),
+        [
+            (np.ones((1, 3)), None, "R has 3 columns but model has 2 parameters"),
+            (np.ones((2, 2)), np.ones(3), "r has 3 elements but R has 2 rows"),
+        ],
+    )
+    def test_restrictions_validation(
+        self, R: np.ndarray, r: np.ndarray | None, match: str
+    ) -> None:
+        with pytest.raises(ValueError, match=match):
+            restrictions(R, r, 2)
+        with pytest.raises(ValueError, match=match):
+            wald(np.zeros(2), np.eye(2), R, r)
+
+    def test_restrictions_normalise(self) -> None:
+        R, r = restrictions(np.array([1, 0, 2]), None, 3)
+        assert R.dtype == np.float64 and R.shape == (1, 3)
+        np.testing.assert_array_equal(r, np.zeros(1))
+        _, r = restrictions(np.eye(2), [[1.0], [2.0]], 2)
+        np.testing.assert_array_equal(r, [1.0, 2.0])
+
+    def test_covariance_must_match_the_estimate(self) -> None:
+        with pytest.raises(ValueError, match=r"V must have shape \(2, 2\)"):
+            wald(np.zeros(2), np.eye(3), np.eye(2), None)

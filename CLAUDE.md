@@ -100,7 +100,8 @@ _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
 _attempt.py     finish_attempt: each SciPy attempt's candidate (#298)
 optimizer.py    OptimizerConfig, optimize(); per-fit problem and runs (#297)
-_covariance.py  covariance(): ADR 0014 / 0010 rules on plain matrices (#322)
+_covariance.py  covariance(): ADR 0014 / 0010 rules on plain matrices (#322);
+                sandwich, Wald, delta-method variance (#323)
 model.py        ConditionalTransformationModel, MLT
 tram.py         BoxCox, Coxph, Lehmann, Colr, Lm, Survreg, Polr
 __init__.py     sole public surface
@@ -319,7 +320,11 @@ __init__.py     sole public surface
   alone calls it, emits R's ridge warning and raises the refusal with the
   fit's verdict; every consumer (SEs, Wald `confint`, sandwich, `wald_test`,
   `confband`, the profile seed) goes through `_vcov`, and no other library
-  code calls `covariance()`. Profile `confint()` alone does not inherit
+  code calls `covariance()`. No public consumer calls another or a private
+  twin (#323): each emits its fit warnings, calls `_vcov` once from its own
+  body (so R's ridge warning reaches its caller) and takes the sandwich,
+  Wald statistic and delta-method variance from the module (`sandwich`,
+  `wald`, `delta_method_variance`). Profile `confint()` alone does not inherit
   the refusal: where `_vcov` raises `_VcovRefusedError`, or with
   `refuse_ridge=True` `_VcovRidgedError` for R's ridge, the bracket is
   seeded with `1e-4·max(1, |θ̂_j|)` and nothing warns (Decisions 11–12).
