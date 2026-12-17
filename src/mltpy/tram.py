@@ -34,6 +34,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.stats import norm as _norm
 
+from mltpy._transformation import ShiftTransformation
 from mltpy.basis import (
     BernsteinBasis,
     InteractionBasis,
@@ -174,12 +175,15 @@ class _TramModel(MLT):
         """
         if self.theta_ is None:
             return None
-        if isinstance(self.basis, InteractionBasis):
-            beta, p, q_d = None, 0, 0
-            q_s = 0 if self.scaling is None else self.scaling.shape[1]
-            gamma = self.gamma_ if q_s > 0 else None
+        t = self._transformation()
+        # γ is the trailing block on both layouts; only the shift layout
+        # has a β block.
+        gamma = t.gamma
+        q_s = gamma.size
+        if isinstance(t, ShiftTransformation):
+            beta, p, q_d = t.beta, t.p, t.q_d
         else:
-            _, beta, gamma, p, q_d, q_s = self._split_fitted_theta()
+            beta, p, q_d = gamma[:0], 0, 0
         if q_d <= 0 and q_s <= 0:
             return None
 
@@ -189,10 +193,10 @@ class _TramModel(MLT):
             return "  [Standard errors not available: Hessian matrix is singular.]"
 
         sections: list[str] = []
-        if q_d > 0 and beta is not None:
+        if q_d > 0:
             names = self.feature_names_in_ or [f"X{j + 1}" for j in range(q_d)]
             sections.append(_format_wald_table(names, beta, se[p : p + q_d]))
-        if q_s > 0 and gamma is not None:
+        if q_s > 0:
             s_names = self.scaling_feature_names_in_ or [
                 f"X{j + 1}" for j in range(q_s)
             ]
@@ -323,8 +327,6 @@ class _TramModel(MLT):
             which has no contiguous ``theta_b`` block.
         """
         self._check_is_fitted()
-        if self.theta_ is None:
-            raise RuntimeError("Unexpected None theta_ for fitted model")
         if isinstance(self.basis, InteractionBasis):
             raise NotImplementedError(
                 "fitted_transformation() is not supported for InteractionBasis "
@@ -332,11 +334,7 @@ class _TramModel(MLT):
                 "shift-basis model (BernsteinBasis, or Survreg's "
                 "LogBernsteinBasis)."
             )
-        p = self.basis.order + 1
-        theta_b = self.theta_[:p]
-        y_arr = np.asarray(y, dtype=float).ravel()
-        B = self.basis.evaluate(y_arr)  # (m, p)
-        return B @ theta_b
+        return self._shift_transformation().baseline(y)
 
     @property
     def feature_names_scaling_(self) -> list[str]:
@@ -1075,9 +1073,8 @@ class Lm(_TramModel):
     def _baseline(self) -> tuple[float, float]:
         """Return the two baseline Bernstein coefficients (theta_0, theta_1)."""
         self._check_is_fitted()
-        if self.theta_ is None:
-            raise RuntimeError("Unexpected None theta_ for fitted model")
-        return float(self.theta_[0]), float(self.theta_[1])
+        theta_b = self._shift_transformation().theta_b
+        return float(theta_b[0]), float(theta_b[1])
 
     _SCALING_NOT_IMPLEMENTED_MSG = (
         "{prop} is undefined under scaling=: the constant-variance "
@@ -1186,9 +1183,7 @@ class Lm(_TramModel):
             — see :attr:`sigma_`.
         """
         self._check_closed_form("coef_")
-        if self.theta_ is None:
-            raise RuntimeError("Unexpected None theta_ for fitted model")
-        beta_ctm = self.theta_[2:]
+        beta_ctm = self._shift_transformation().beta
         return -self.sigma_ * beta_ctm
 
 
@@ -1462,11 +1457,13 @@ class Polr(ConditionalTransformationModel):
 
     @property
     def cutpoints_(self) -> NDArray[np.float64]:
-        """Estimated cutpoints ``θ_1, ..., θ_{K-1}``."""
+        """Estimated cutpoints ``θ_1, ..., θ_{K-1}``.
+
+        The ``θ_b`` block of the shift layout: the ordinal basis has
+        ``order + 1 = K − 1`` coefficients.
+        """
         self._check_is_fitted()
-        if self.theta_ is None or self._ordvar is None:
-            raise RuntimeError("Unexpected None theta_/_ordvar for fitted model")
-        return self.theta_[: self._ordvar.K - 1].copy()
+        return self._shift_transformation().theta_b.copy()
 
     @property
     def coef_(self) -> NDArray[np.float64]:
@@ -1478,9 +1475,7 @@ class Polr(ConditionalTransformationModel):
         compare.
         """
         self._check_is_fitted()
-        if self.theta_ is None or self._ordvar is None:
-            raise RuntimeError("Unexpected None theta_/_ordvar for fitted model")
-        return self.theta_[self._ordvar.K - 1 :].copy()
+        return self._shift_transformation().beta.copy()
 
     # ------------------------------------------------------------------
     # Fit / predict
@@ -1624,53 +1619,36 @@ class Polr(ConditionalTransformationModel):
         Parameters
         ----------
         X:
-            Optional covariate matrix of shape ``(m, q)``.  Must be supplied
-            iff the model was fitted with covariates.
+            Covariate matrix of shape ``(m, q)``; a 1-D array is one column.
+            Required exactly when the model was fitted with covariates.
         offset:
-            Optional offset of shape ``(m,)`` added to the linear predictor.
+            Optional 1-D, finite offset of shape ``(m,)`` added to the
+            linear predictor.  A single row of ``X`` or ``offset``
+            broadcasts against the other.
 
         Returns
         -------
-        NDArray of shape ``(m, K)``.  Rows sum to 1.
+        NDArray of shape ``(m, K)``; ``m = 1`` when neither ``X`` nor
+        ``offset`` is given.  Rows sum to 1.
+
+        Raises
+        ------
+        NotFittedError
+            If called before :meth:`fit`.
+        ValueError
+            If ``X`` is omitted on a fit with covariates, given on a fit
+            without them or with the wrong column count, if ``offset`` is
+            not 1-D and finite, or if their row counts differ and neither
+            is 1.
         """
         self._check_is_fitted()
-        if self.theta_ is None or self._ordvar is None:
-            raise RuntimeError("Unexpected None theta_/_ordvar for fitted model")
-
-        K = self._ordvar.K
-        cutpoints = self.theta_[: K - 1]
-        beta = self.theta_[K - 1 :]
-
-        if X is None:
-            if beta.size > 0:
-                raise ValueError(
-                    f"Model was fitted with {beta.size} covariates; "
-                    "X must be provided to predict_proba()."
-                )
-            xbeta = np.zeros(1, dtype=np.float64)
-            m = 1
-        else:
-            X_arr = np.asarray(X, dtype=float)
-            if X_arr.ndim == 1:
-                X_arr = X_arr[:, None]
-            if X_arr.shape[1] != beta.size:
-                raise ValueError(
-                    f"X has {X_arr.shape[1]} columns but the fitted model "
-                    f"has {beta.size} covariate coefficients."
-                )
-            xbeta = X_arr @ beta if beta.size > 0 else np.zeros(X_arr.shape[0])
-            m = X_arr.shape[0]
-
-        if offset is not None:
-            offset_arr = np.asarray(offset, dtype=float).ravel()
-            if offset_arr.shape != (m,):
-                raise ValueError(
-                    f"offset must have shape ({m},), got {offset_arr.shape}."
-                )
-            xbeta = xbeta + offset_arr
+        t = self._shift_transformation()
+        # Per-row ``x_iᵀβ + o_i``; the shift layout has no scaling (s = 1).
+        _, xbeta = t.row_terms(X, None, offset)
 
         # Linear predictors at each cutpoint, shape (m, K-1).
-        eta = cutpoints[None, :] + xbeta[:, None]
+        m = xbeta.shape[0]
+        eta = t.theta_b[None, :] + xbeta[:, None]
         dist = _get_dist(self._distribution)
         # Evaluate tails and interior levels on the same log-probability route
         # as the ordinal likelihood, retaining representable upper-tail mass.
@@ -1702,6 +1680,7 @@ class Polr(ConditionalTransformationModel):
         """Multi-line summary with cutpoints and a Wald table for ``β``."""
         if not self.is_fitted_ or self._ordvar is None or self.theta_ is None:
             return f"Polr(distribution={self._distribution!r}, fitted=False)"
+        t = self._shift_transformation()
         K = self._ordvar.K
         lines = [
             "Model:        Polr",
@@ -1716,7 +1695,7 @@ class Polr(ConditionalTransformationModel):
                 f"BIC:          {self.bic():.4f}",
                 f"Converged:    {'Yes' if self.result_.converged else 'No'}",
             ]
-        cuts = self.theta_[: K - 1]
+        cuts = t.theta_b
         cut_names = [
             f"{self._ordvar.levels[i]}|{self._ordvar.levels[i + 1]}"
             for i in range(K - 1)
@@ -1727,7 +1706,7 @@ class Polr(ConditionalTransformationModel):
             cut_lines.append(f"  {name:<{cut_width}}  {val:>10.4f}")
         lines += cut_lines
 
-        beta = self.theta_[K - 1 :]
+        beta = t.beta
         if beta.size:
             try:
                 se = self._standard_errors("active")
@@ -1735,7 +1714,7 @@ class Polr(ConditionalTransformationModel):
                     f"X{j + 1}" for j in range(beta.size)
                 ]
                 lines += ["", "Coefficients (note: mltpy sign — negate for R):"]
-                lines.append(_format_wald_table(names, beta, se[K - 1 :]))
+                lines.append(_format_wald_table(names, beta, se[t.p :]))
             except RuntimeError:
                 lines += [
                     "",

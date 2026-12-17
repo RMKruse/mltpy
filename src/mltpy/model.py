@@ -1300,47 +1300,6 @@ class ConditionalTransformationModel:
             )
         return t
 
-    def _split_fitted_theta(
-        self,
-    ) -> tuple[
-        NDArray[np.float64],
-        NDArray[np.float64] | None,
-        NDArray[np.float64] | None,
-        int,
-        int,
-        int,
-    ]:
-        """Decompose the fitted ``theta_`` into its ``[theta_b | β | γ]`` blocks.
-
-        A thin wrapper over :class:`~mltpy._transformation.ShiftTransformation`
-        for the callers not yet moved to :meth:`_transformation` (#319–#321);
-        whichever removes the last of them deletes it.
-
-        Returns
-        -------
-        tuple
-            ``(theta_b, beta, gamma, p, q_d, q_s)``.  ``beta`` is ``None`` when
-            there are no shift covariates (``q_d == 0``); ``gamma`` is ``None``
-            when the model was fitted without ``scaling=`` (``q_s == 0``).
-
-        Raises
-        ------
-        RuntimeError
-            If ``theta_`` is missing (model not fitted).
-        NotImplementedError
-            If called on an :class:`~mltpy.basis.InteractionBasis` model, whose
-            layout is ``[vec_C(Θ) | γ]`` with no contiguous shift block.
-        """
-        t = self._shift_transformation()
-        return (
-            t.theta_b,
-            t.beta if t.q_d > 0 else None,
-            t.gamma if t.q_s > 0 else None,
-            t.p,
-            t.q_d,
-            t.q_s,
-        )
-
     def _check_is_fitted(self) -> None:
         """Raise :exc:`NotFittedError` if the model has not been fitted yet."""
         if not self.is_fitted_:

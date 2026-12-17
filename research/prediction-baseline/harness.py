@@ -699,7 +699,8 @@ def rstyle(
 
 
 def rstyle_setup(model: Any, inp: Inputs) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
-    theta_b, beta, _g, _p, q_d, _qs = model._split_fitted_theta()
+    t = model._shift_transformation()
+    theta_b, beta, q_d = t.theta_b, t.beta, t.q_d
     probs = np.asarray(inp["y_new"], dtype=float)
     shift = np.zeros(probs.size)
     if q_d > 0:

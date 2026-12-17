@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import _survreg_residual_ref
@@ -1194,3 +1195,51 @@ def test_documented_polr_formula_and_sign(sign_data):
     got = np.cumsum(model.predict_proba(X_eval), axis=1)[:, :-1]
     np.testing.assert_allclose(got, _logistic.cdf(eta), rtol=1e-10, atol=1e-12)
     assert model.coef_[0] < 0.0
+
+
+# ---------------------------------------------------------------------------
+# The wrappers read theta_ through the fitted-transformation module (#321)
+# ---------------------------------------------------------------------------
+
+
+class _FactoryCalled(Exception):
+    """Raised by the patched factory: proves a wrapper went through it."""
+
+
+def _routed_readers() -> list[tuple[str, Any]]:
+    rng = np.random.default_rng(21)
+    X = rng.standard_normal((60, 1))
+    y = np.clip(0.5 + 0.1 * X[:, 0] + rng.normal(scale=0.1, size=60), 0.02, 0.98)
+    boxcox = BoxCox(support=(0.0, 1.0)).fit(y, X=X)
+    lm = Lm(support=(-0.5, 1.5)).fit(y, X=X)
+    polr = Polr().fit(np.digitize(y, [0.45, 0.55]), X=X)
+    return [
+        ("fitted_transformation", lambda: boxcox.fitted_transformation(y[:3])),
+        ("tram summary", boxcox.summary),
+        ("Lm.sigma_", lambda: lm.sigma_),
+        ("Lm.intercept_", lambda: lm.intercept_),
+        ("Lm.coef_", lambda: lm.coef_),
+        ("Polr.cutpoints_", lambda: polr.cutpoints_),
+        ("Polr.coef_", lambda: polr.coef_),
+        ("Polr.predict_proba", lambda: polr.predict_proba(X[:3])),
+        ("Polr.summary", polr.summary),
+    ]
+
+
+def test_wrappers_read_theta_through_the_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No tram wrapper slices ``theta_`` itself: each builds the fitted
+    transformation (#321)."""
+    import mltpy.model as model_mod
+
+    readers = _routed_readers()
+
+    def factory(*args: Any) -> Any:
+        raise _FactoryCalled
+
+    monkeypatch.setattr(model_mod, "fitted_transformation", factory)
+    for name, read in readers:
+        with pytest.raises(_FactoryCalled):
+            read()
+            pytest.fail(f"{name} did not build the fitted transformation")

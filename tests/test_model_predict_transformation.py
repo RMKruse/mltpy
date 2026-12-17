@@ -251,7 +251,7 @@ def test_x_new_row_mismatch_raises() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The model's factory and the _split_fitted_theta wrapper
+# The model's factory and its shift-layout narrowing
 # ---------------------------------------------------------------------------
 
 
@@ -273,7 +273,7 @@ def test_transformation_builds_interaction_layout() -> None:
     assert isinstance(t, InteractionTransformation)
     assert_array_equal(t.Theta, np.arange(6.0).reshape(3, 2))
     with pytest.raises(NotImplementedError, match="Expected the shift layout"):
-        model._split_fitted_theta()
+        model._shift_transformation()
 
 
 def test_shift_transformation_refuses_a_non_shift_layout(
@@ -284,7 +284,7 @@ def test_shift_transformation_refuses_a_non_shift_layout(
     model, _, _ = _fit("shift")
     monkeypatch.setattr(model_mod, "fitted_transformation", lambda *a: object())
     with pytest.raises(NotImplementedError, match="Expected the shift layout"):
-        model._split_fitted_theta()
+        model._shift_transformation()
 
 
 def _interaction_model(q_s: int) -> ConditionalTransformationModel:
@@ -327,18 +327,6 @@ def test_interaction_callers_refuse_a_non_interaction_layout(
         _ = model.Theta_
     with pytest.raises(RuntimeError, match=r"Expected the interaction layout"):
         model.predict(np.array([0.5]), X_new=np.array([0.5]))
-
-
-@pytest.mark.parametrize("case", ["baseline", "shift", "scale", "shift_scale"])
-def test_split_fitted_theta_contract(case: str) -> None:
-    model, has_x, has_s = _fit(case)
-    theta_b, beta, gamma, p, q_d, q_s = model._split_fitted_theta()
-    assert p == 5
-    assert (q_d, q_s) == (2 if has_x else 0, 1 if has_s else 0)
-    assert (beta is None) == (not has_x)
-    assert (gamma is None) == (not has_s)
-    parts = [theta_b] + [b for b in (beta, gamma) if b is not None]
-    assert_array_equal(np.concatenate(parts), model.theta_)
 
 
 # ---------------------------------------------------------------------------

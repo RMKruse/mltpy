@@ -274,8 +274,42 @@ class TestPolrSmoke:
     def test_predict_proba_X_shape_mismatch(self):
         y, X, levels = _make_synthetic_polr(seed=7)
         m = Polr(levels=levels).fit(y, X)
-        with pytest.raises(ValueError, match="covariate coefficients"):
+        with pytest.raises(ValueError, match=r"^X must have shape \(m, 2\)"):
             m.predict_proba(np.zeros((4, X.shape[1] + 1)))
+
+    def test_predict_proba_refuses_X_without_covariates(self):
+        """Validated by the fitted-transformation module (#321)."""
+        y, _, levels = _make_synthetic_polr(q=0, seed=4)
+        m = Polr(levels=levels).fit(y)
+        with pytest.raises(ValueError, match=r"^X must be None"):
+            m.predict_proba(np.zeros((3, 0)))
+
+    @pytest.mark.parametrize("bad", [np.nan, np.inf])
+    def test_predict_proba_refuses_non_finite_offset(self, bad):
+        y, X, levels = _make_synthetic_polr(seed=6)
+        m = Polr(levels=levels).fit(y, X)
+        with pytest.raises(ValueError, match=r"^offset must be finite"):
+            m.predict_proba(X[:2], offset=np.array([0.0, bad]))
+
+    def test_predict_proba_refuses_row_mismatch(self):
+        y, X, levels = _make_synthetic_polr(seed=6)
+        m = Polr(levels=levels).fit(y, X)
+        with pytest.raises(ValueError, match=r"^offset has 2 rows, expected 1 or 3"):
+            m.predict_proba(X[:3], offset=np.zeros(2))
+
+    @pytest.mark.parametrize("single", ["X", "offset"])
+    def test_predict_proba_broadcasts_a_single_row(self, single):
+        """One row of ``X`` or ``offset`` broadcasts against the other."""
+        y, X, levels = _make_synthetic_polr(seed=6)
+        m = Polr(levels=levels).fit(y, X)
+        X3 = X[:3] if single == "offset" else np.repeat(X[:1], 3, axis=0)
+        off3 = np.array([0.1, -0.2, 0.3]) if single == "X" else np.full(3, 0.1)
+        want = m.predict_proba(X3, offset=off3)
+        if single == "X":
+            got = m.predict_proba(X[:1], offset=off3)
+        else:
+            got = m.predict_proba(X3, offset=np.array([0.1]))
+        np.testing.assert_array_equal(got, want)
 
     def test_invalid_distribution_raises(self):
         with pytest.raises(ValueError):

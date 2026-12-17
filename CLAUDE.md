@@ -124,9 +124,11 @@ __init__.py     sole public surface
     h and `confband`, which takes ∂h/∂θ and ∂h′/∂θ from it and builds no
     Jacobian of its own (#319); `simulate` inverts through `predict`.
     On the interaction layout `predict`, its per-row quantile bracket
-    (`row_baseline`), `Theta_` and `gamma_` read it too (#320). Callers not
-    yet moved (tram: #321) keep their own code or the thin wrapper
-    `_split_fitted_theta` until then.
+    (`row_baseline`), `Theta_` and `gamma_` read it too (#320), as do the
+    tram wrappers: `fitted_transformation`, the summary tables, `Lm`'s
+    closed-form accessors and `Polr` (an `OrdinalBasis` is a shift basis
+    with `p = K − 1`), whose `predict_proba` takes `x·β + offset` from
+    `row_terms` and so validates `X` and `offset` as `predict` does (#321).
     The model's profile rows and bounds take `p`, `n_params` and `q_s` from
     it. `optimizer.py` builds the layout forward from the basis, `X` and
     `scaling` before any θ exists, and takes `p = basis.order + 1` there.
