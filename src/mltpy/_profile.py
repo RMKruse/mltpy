@@ -267,10 +267,10 @@ def _profile_root(
     step: float,
     j: int,
     side: Side,
+    strict: bool,
     warning: type[Warning],
-    strict: bool = True,
-    bound: float | None = None,
-    anchor_max: float = 0.0,
+    bound: float | None,
+    anchor_max: float,
 ) -> float:
     """Adaptive bracket then ``brentq`` for one side of one parameter.
 

@@ -1609,19 +1609,19 @@ class TestProfileWhereVcovIsRefusedOrRidged:
                 model.vcov()
 
     def test_seed_is_the_small_step(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Both sides start at 1e-4·max(1, |θ̂_j|), ADR 0010 Decision 11's
-        zero-SE seed, with the same three-fold first bracket multiplier."""
+        """The search gets no SE, so both sides start at 1e-4·max(1, |θ̂_j|),
+        ADR 0010 Decision 11's zero-SE seed
+        (``test_profile.py::test_absent_se_seeds_with_the_small_step``)."""
         model = _exp_vertex_fit("slsqp", scaled=True)
-        steps: list[float] = []
+        seeds: list[tuple[int, float | None]] = []
 
-        def record(f: Any, *, step: float, **kwargs: Any) -> float:
-            steps.append(step)
-            return 0.0
+        def record(refit: Any, *, j: int, se: float | None, **kwargs: Any) -> Any:
+            seeds.append((j, se))
+            return (0.0, 0.0)
 
-        monkeypatch.setattr("mltpy._profile._profile_root", record)
+        monkeypatch.setattr("mltpy.model.profile_interval", record)
         model.confint(type="profile", parm=[0, 6])
-        expected = [1e-4] * 2 + [1e-4 * abs(model.theta_[6])] * 2
-        assert steps == expected
+        assert seeds == [(0, None), (6, None)]
 
     def test_seed_keeps_the_standard_errors_elsewhere(self) -> None:
         """Where ``vcov()`` is ``inv(H)`` or the active-set form, the seed is
