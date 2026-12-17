@@ -1618,7 +1618,7 @@ class TestProfileWhereVcovIsRefusedOrRidged:
             steps.append(step)
             return 0.0
 
-        monkeypatch.setattr(model, "_profile_root", record)
+        monkeypatch.setattr("mltpy._profile._profile_root", record)
         model.confint(type="profile", parm=[0, 6])
         expected = [1e-4] * 2 + [1e-4 * abs(model.theta_[6])] * 2
         assert steps == expected

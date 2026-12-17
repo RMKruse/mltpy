@@ -321,7 +321,7 @@ class TestThetaStart:
         likelihood BFGS then warns ``delta_grad == 0.0``. Projected starts
         are feasible, so refits keep the exact Hessian and never warn."""
         from mltpy import MLT
-        from mltpy.model import _ProfileInnerFailure
+        from mltpy._profile import InnerFitFailure
 
         y = np.random.default_rng(3).uniform(0.05, 0.95, size=30)
         model = MLT(
@@ -345,7 +345,7 @@ class TestThetaStart:
             for j, v in ((2, theta[2] + 10.8), (3, theta[3] - 10.8)):
                 try:
                     model._profile_loglik_at(j, float(v))
-                except _ProfileInnerFailure:
+                except InnerFitFailure:
                     pass  # unverified refits are fine; the warning is not
         assert hessians
         assert all(h is not None for h in hessians)

@@ -45,10 +45,18 @@ import pytest
 from scipy.stats import chi2, norm
 from test_rows import _config_pins, _true_floor
 
+import mltpy._profile as _profile
 import mltpy._rows as rows_module
 import mltpy.model as model_module
 import mltpy.optimizer as optimizer_module
-from mltpy import MLT, OptimizerConfig, anova, hessian, negative_log_likelihood
+from mltpy import (
+    MLT,
+    ConvergenceWarning,
+    OptimizerConfig,
+    anova,
+    hessian,
+    negative_log_likelihood,
+)
 from mltpy._covariance import binding_rows
 from mltpy.basis import BernsteinBasis
 from mltpy.optimizer import optimize
@@ -713,9 +721,14 @@ class TestProfileEndpointAtFixedNeighbour:
         def no_refit(v: float) -> float:
             raise AssertionError(f"refit at {v}")
 
-        m = _witness("interior", "auglag")
-        out = m._profile_root(
-            no_refit, anchor=anchor, step=0.1, j=1, side=side, bound=2.0
+        out = _profile._profile_root(
+            no_refit,
+            anchor=anchor,
+            step=0.1,
+            j=1,
+            side=side,
+            warning=ConvergenceWarning,
+            bound=2.0,
         )
         assert out == 2.0
 

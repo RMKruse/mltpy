@@ -692,7 +692,8 @@ model and raised "better solution found". The interval is the likelihood-ratio
 set inside the parameter space. Monotonicity makes the nearest fixed basis
 coefficients bound a free basis coefficient, `c_l ≤ θ_j ≤ c_r`
 (`_profile_bounds`, from the base fit's `result_.fixed_coefficients`), and every `v` in that range is
-feasible for the monotonicity rows. `_profile_root` moves a bracket endpoint
+feasible for the monotonicity rows. The search (`mltpy._profile`, #324)
+moves a bracket endpoint
 past `c` onto `c`. If `f(c) ≤ 0`, the endpoint is `c`; otherwise brentq runs on
 `[θ̂_j, c]`. When `θ̂_j` lies on `c`, or past it by rounding, the endpoint is
 `c` without a refit. None of this warns, as for coefficients tied by active
@@ -750,7 +751,8 @@ a margin of 1e-8 per unit weight that keeps same-basin refits bit for bit.
 auglag and SLSQP return to θ̂ on their own.
 
 A refit at another `v` can still change basin, on every solver, and `f` jumps
-there. `_check_profile_crossing` reads `f` just inside brentq's root. Below
+there. The search's `_check_profile_crossing` reads `f` just inside brentq's
+root. Below
 −0.1, after a finer bracket has ruled out a steep continuous profile, the side
 is an inner-fit failure. A jump of at most 0.1 and a jump before the root stay
 silent. The witness is `trunc_exact_n100_o4_s0_w0_t1_seed43` on auglag: θ₂'s
@@ -762,7 +764,8 @@ rejected: on auglag it leaves 10 of 13 short sides (ADR 0019, amendment of
 
 **Failed bracket points (ADR 0019, Decisions 5–9, #286).** Where the SE is
 large against the profile, the refit at `θ̂_j ± 3·se_j` fails although the
-endpoint exists. `_profile_root` then bisects between the failed point and
+endpoint exists. The search (`_profile._profile_root`) then bisects between
+the failed point and
 the last one with `f ≤ 0`, at first `θ̂_j`. A later failure moves the outer
 point in, `f ≤ 0` moves the inner point out, and `f > 0` hands over to brentq.
 Doublings and bisections share the 24 bracket points. The end of the feasible
@@ -806,6 +809,16 @@ inconclusive certificate is a failure. A refit on a Laplace kink counts when
 the kink certificate verifies it (ADR 0018, Decision 8). There is no separate
 KKT threshold or pin-drift tolerance.
 
+The search itself is `mltpy._profile.profile_interval` (#324). Its input is a
+refit `v ↦ ℓ_p(v)` that raises `InnerFitFailure` where no verified refit
+exists, with `θ̂_j`, `ℓ̂`, the total weight, the seed SE and the coefficient's
+range; it reads no model. The model's `_profile_loglik_at` is the one adapter:
+it refits through `_optimize` and classifies the result as above. The module
+owns the likelihood-ratio excess `f`, "better solution found", the anchor
+shortfall, the jump check, and the warnings and errors below; the model passes
+`ConvergenceWarning` as the warning category, since that class lives in
+`model.py`. Tests script the refit (`tests/test_profile.py`).
+
 The profile fails when:
 
 - the bracket does not bracket although no refit failed (`parm is None`:
@@ -823,12 +836,13 @@ The profile fails when:
   (#282, #284). `ValueError`, `TypeError` (pin conflicts,
   bad input) and `NotImplementedError` (pins on an `InteractionBasis`)
   propagate unchanged;
-- the refit at `θ̂_j` falls more than `_PROFILE_BETTER_TOL` per unit of total
+- the refit at `θ̂_j` falls more than `_profile._PROFILE_BETTER_TOL` per unit of total
   weight short of `ℓ̂`, or so far that `f(θ̂_j) > 0`, or the profile jumps over
   zero at the root (ADR 0019): an inner-fit failure too;
 - a verified refit's log-likelihood exceeds `ℓ̂` by more than
   `_PROFILE_BETTER_TOL = 1e-4` nats per unit of total weight, "better solution
-  found". This raises `RuntimeError` for any `parm`, because every interval's
+  found", checked by the search on every refit value. This raises
+  `RuntimeError` for any `parm`, because every interval's
   reference is wrong. The threshold is the agreed competing-minima gap; refits
   pinned near `θ̂` on the R-parity fixtures exceed `ℓ̂` by at most about 2e-10
   per observation.

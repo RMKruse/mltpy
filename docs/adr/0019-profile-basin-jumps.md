@@ -208,7 +208,8 @@ bisect inward (ADR 0010, implementation record of #262).
    search saw no sign change, and hide the failure. This includes the retreat
    from the end of the range, whose exhausted budget gave `±inf` until now.
    `±inf` remains for a search without any failed refit.
-9. **The budget stays** at `_PROFILE_BRACKET_MAX_DOUBLINGS = 24` points, shared by
+9. **The budget stays** at `_PROFILE_BRACKET_MAX_DOUBLINGS = 24` points (a constant of
+   `mltpy._profile` since #324), shared by
    doublings and bisections. A successful retreat does not warn: its endpoint
    comes from verified refits, like any other.
 
@@ -252,7 +253,7 @@ pays for the first such refit. This is a known limit, not changed here.
 
 ### Implementation record (2026-12-11, #286)
 
-Decisions 5–9 are in `_profile_root`. The retreat from the end of the feasible
+Decisions 5–9 are in `_profile_root`, in `mltpy._profile` since #324. The retreat from the end of the feasible
 range is a case of the same rule. Choices the decisions left open:
 
 - The first failed bracket point evaluates `f(θ̂_j)`. If that refit fails or

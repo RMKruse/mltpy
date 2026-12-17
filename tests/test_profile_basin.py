@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from scipy.optimize import OptimizeResult
 
+import mltpy._profile as _profile
 import mltpy.optimizer as opt
 from mltpy import (
     ConditionalTransformationModel,
@@ -126,13 +127,13 @@ def test_warm_start_runs_only_on_a_callers_start(
 def _root(
     f: Callable[[float], float], side: str, *, strict: bool = True, **kwargs: float
 ) -> float:
-    model = ConditionalTransformationModel(BernsteinBasis(order=3, support=(0, 1)))
-    return model._profile_root(
+    return _profile._profile_root(
         f,
         anchor=0.0,
         step=1.0,
         j=2,
         side=side,  # type: ignore[arg-type]
+        warning=ConvergenceWarning,
         strict=strict,
         **kwargs,
     )

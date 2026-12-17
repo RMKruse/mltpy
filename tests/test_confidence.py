@@ -504,7 +504,7 @@ def test_confint_profile_baseline_matches_R():
     np.testing.assert_allclose(ci, ref["ci"], rtol=1e-3, atol=1e-6)
 
 
-def test_confint_profile_bracket_failure_raises():
+def test_confint_profile_bracket_failure_raises(monkeypatch):
     """Bracket search that cannot widen far enough must raise actionably.
 
     Shrinks the initial bracket multiplier to a tiny value and caps the
@@ -517,8 +517,8 @@ def test_confint_profile_bracket_failure_raises():
     ref = _load_profile_ci_baseline()
     model = MLT(order=4, support=(0.0, 1.0)).fit(ref["y"])
     # Squeeze the bracket so f never crosses zero within the budget.
-    model._PROFILE_BRACKET_INIT = 1e-12
-    model._PROFILE_BRACKET_MAX_DOUBLINGS = 1
+    monkeypatch.setattr("mltpy._profile._PROFILE_BRACKET_INIT", 1e-12)
+    monkeypatch.setattr("mltpy._profile._PROFILE_BRACKET_MAX_DOUBLINGS", 1)
     with pytest.raises(RuntimeError, match=r"parameter 0.*\|f\|"):
         model.confint(level=0.95, parm=[0], type="profile")
 
@@ -723,14 +723,14 @@ def test_profile_ci_inner_failure_under_parm_explicit_raises(
     parameter — #89 acceptance criterion 1, strict side: an explicit caller
     gets the hard failure to inspect.
     """
-    from mltpy.model import _ProfileInnerFailure
+    from mltpy._profile import InnerFitFailure
 
     model = small_mlt_for_profile
     real_loglik_at = model._profile_loglik_at
 
     def patched(j, v):
         if j == 0:
-            raise _ProfileInnerFailure(j=j, diagnostic="synthetic unverified refit")
+            raise InnerFitFailure("synthetic unverified refit")
         return real_loglik_at(j, v)
 
     monkeypatch.setattr(model, "_profile_loglik_at", patched)
@@ -800,7 +800,7 @@ def _patch_refits(monkeypatch, transform, *, only_j=None):
 
 def _forbid_brentq(monkeypatch):
     """Fail if any interval root search starts (it would use refit values)."""
-    import mltpy.model as pm
+    import mltpy._profile as pm
 
     def no_brentq(*args, **kwargs):
         raise AssertionError("interval construction started")
@@ -893,12 +893,12 @@ def test_profile_inner_failure_message_carries_verdict_and_solver_message(
     backend message, so an unverified refit can be diagnosed."""
     model = _boxcox_for_profile("slsqp")
     _patch_refits(monkeypatch, _with_certificate("inconclusive_kink"))
-    from mltpy.model import _ProfileInnerFailure
+    from mltpy._profile import InnerFitFailure
 
-    with pytest.raises(_ProfileInnerFailure) as excinfo:
+    with pytest.raises(InnerFitFailure) as excinfo:
         model._profile_loglik_at(1, float(model.theta_[1]))
     text = str(excinfo.value)
-    assert excinfo.value.j == 1
+    assert "theta[1]=" in text
     assert "verdict 'inconclusive'" in text
     assert "kink certificate: pass/fail depends" in text
     assert "solver message:" in text
@@ -928,55 +928,6 @@ def test_profile_better_solution_found_raises(solver, parm, monkeypatch):
         RuntimeError, match=rf"better solution found for parameter {first}"
     ):
         model.confint(level=0.95, type="profile", parm=parm)
-
-
-@pytest.mark.parametrize(
-    ("excess", "raises"),
-    [(0.0, False), (0.5e-4, False), (0.99e-4, False), (1.01e-4, True), (1.0, True)],
-)
-def test_profile_better_solution_threshold(excess, raises, monkeypatch):
-    """Excesses up to 1e-4 nats per unit weight are same-basin noise and
-    are returned as computed; beyond it the refit raises."""
-    model = _boxcox_for_profile("auglag")
-    ll_hat = float(model.result_.log_likelihood)
-    target = ll_hat + excess * float(model.n_obs_)
-
-    def shifted(result, j, v):
-        result.log_likelihood = target
-        return result
-
-    _patch_refits(monkeypatch, shifted)
-    v = float(model.theta_[1])
-    if raises:
-        with pytest.raises(RuntimeError, match="better solution found"):
-            model._profile_loglik_at(1, v)
-    else:
-        assert model._profile_loglik_at(1, v) == target
-
-
-def test_profile_better_solution_threshold_uses_total_weight(monkeypatch):
-    """The tolerance is per unit of *total weight*: tripling every weight
-    triples the allowed excess in nats (original likelihood units)."""
-    rng = np.random.default_rng(8917)
-    y = rng.lognormal(size=120)
-    model = BoxCox(order=4, support=(float(y.min() - 0.05), float(y.max() + 0.05))).fit(
-        y, weights=np.full(y.size, 3.0)
-    )
-    ll_hat = float(model.result_.log_likelihood)
-    W = 3.0 * y.size
-
-    def shifted(excess):
-        def transform(result, j, v):
-            result.log_likelihood = ll_hat + excess
-            return result
-
-        return transform
-
-    _patch_refits(monkeypatch, shifted(0.9e-4 * W))
-    model._profile_loglik_at(1, float(model.theta_[1]))
-    _patch_refits(monkeypatch, shifted(1.1e-4 * W))
-    with pytest.raises(RuntimeError, match="better solution found"):
-        model._profile_loglik_at(1, float(model.theta_[1]))
 
 
 @pytest.mark.parametrize("solver", PROFILE_SOLVERS)
@@ -1212,14 +1163,13 @@ def test_profile_no_usable_candidate_raises_under_explicit_parm(
 def test_profile_loglik_at_chains_optimiser_runtime_error(monkeypatch):
     """The inner failure is for (j, v), chained from the optimiser's error,
     and its diagnostic carries the pin and the original message."""
-    from mltpy.model import _ProfileInnerFailure
+    from mltpy._profile import InnerFitFailure
 
     model = _boxcox_for_profile("slsqp")
     v = float(model.theta_[1]) - 1.0
     _no_usable_candidate(monkeypatch, model, j=1, side="lower")
-    with pytest.raises(_ProfileInnerFailure) as excinfo:
+    with pytest.raises(InnerFitFailure) as excinfo:
         model._profile_loglik_at(1, v)
-    assert excinfo.value.j == 1
     original = excinfo.value.__cause__
     assert isinstance(original, RuntimeError)
     assert NO_CANDIDATE in str(original)
@@ -1389,14 +1339,14 @@ def test_profile_failure_at_every_bisection_point_is_an_inner_fit_failure(
 ):
     """If the refits inside the range fail too, the side is an inner-fit
     failure: no endpoint is built from an unverified refit."""
-    from mltpy.model import _ProfileInnerFailure
+    from mltpy._profile import InnerFitFailure
 
     model = _support_floor_fit("slsqp")
     real = model._profile_loglik_at
 
     def failing(j, v):
         if j == 3 and v < model.theta_[3]:
-            raise _ProfileInnerFailure(j=j, diagnostic="injected")
+            raise InnerFitFailure("injected")
         return real(j, v)
 
     monkeypatch.setattr(model, "_profile_loglik_at", failing)

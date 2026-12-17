@@ -102,6 +102,8 @@ _attempt.py     finish_attempt: each SciPy attempt's candidate (#298)
 optimizer.py    OptimizerConfig, optimize(); per-fit problem and runs (#297)
 _covariance.py  covariance(): ADR 0014 / 0010 rules on plain matrices (#322);
                 sandwich, Wald, delta-method variance (#323)
+_profile.py     profile_interval(): the ADR 0019 search for one coefficient,
+                on a refit v → ℓ_p(v) or InnerFitFailure (#324)
 model.py        ConditionalTransformationModel, MLT
 tram.py         BoxCox, Coxph, Lehmann, Colr, Lm, Survreg, Polr
 __init__.py     sole public surface
@@ -277,7 +279,8 @@ __init__.py     sole public surface
   it, on a bracket about 1e-9 wide. Smaller jumps and jumps before the root
   stay silent (documented). A refit starts only from θ̂ with entry j pinned;
   continuation from solved refits was measured and rejected (ADR 0019).
-- **Profile bracket search** (ADR 0019, Decisions 5–9): a failed bracket
+- **Profile bracket search** (ADR 0019, Decisions 5–9; `_profile.py`, whose
+  refit the model's `_profile_loglik_at` adapts): a failed bracket
   point, whatever the inner-fit failure, makes the search bisect between it
   and the last point with `f ≤ 0`, at first θ̂_j, whose refit must succeed.
   Doublings and bisections share 24 points. So no failed refit lies between

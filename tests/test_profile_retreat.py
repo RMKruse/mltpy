@@ -15,19 +15,20 @@ from functools import lru_cache
 import numpy as np
 import pytest
 
+import mltpy._profile as _profile
 from mltpy import (
     ConditionalTransformationModel,
     ConvergenceWarning,
     OptimizerConfig,
 )
+from mltpy._profile import InnerFitFailure
 from mltpy.basis import BernsteinBasis
-from mltpy.model import _ProfileInnerFailure
 from mltpy.variables import CensoredData, CensoringType
 
 CRIT = 3.841458820694124
 ROOT = math.sqrt(CRIT)
 SIDES = ["lower", "upper"]
-BUDGET = ConditionalTransformationModel._PROFILE_BRACKET_MAX_DOUBLINGS
+BUDGET = _profile._PROFILE_BRACKET_MAX_DOUBLINGS
 
 
 # ---------------------------------------------------------------------------
@@ -35,8 +36,8 @@ BUDGET = ConditionalTransformationModel._PROFILE_BRACKET_MAX_DOUBLINGS
 # ---------------------------------------------------------------------------
 
 
-def _failure(v: float, *, chained: bool = False) -> _ProfileInnerFailure:
-    exc = _ProfileInnerFailure(j=2, diagnostic=f"pinned refit at theta[2]={v:.6g} bad")
+def _failure(v: float, *, chained: bool = False) -> InnerFitFailure:
+    exc = InnerFitFailure(f"pinned refit at theta[2]={v:.6g} bad")
     if chained:
         exc.__cause__ = RuntimeError("no finite, feasible candidate")
     return exc
@@ -70,13 +71,13 @@ def _root(
     step: float = 1.0,
     **kwargs: float,
 ) -> float:
-    model = ConditionalTransformationModel(BernsteinBasis(order=3, support=(0, 1)))
-    return model._profile_root(
+    return _profile._profile_root(
         f,
         anchor=0.0,
         step=step,
         j=2,
         side=side,  # type: ignore[arg-type]
+        warning=ConvergenceWarning,
         strict=strict,
         **kwargs,
     )
@@ -148,7 +149,7 @@ def test_retreat_without_a_crossing_is_an_inner_fit_failure(
     if chained:
         assert "no finite, feasible candidate" in str(cause)
     else:
-        assert isinstance(cause, _ProfileInnerFailure)
+        assert isinstance(cause, InnerFitFailure)
     with pytest.warns(ConvergenceWarning, match=match) as record:
         assert math.isnan(_root(profile(), side, strict=False, **kwargs))
     assert len(record) == 1
@@ -276,7 +277,7 @@ def test_lost_side_of_the_witness_is_recovered(
     def logged(index: int, v: float) -> float:
         try:
             values[v] = real(index, v)
-        except _ProfileInnerFailure:
+        except InnerFitFailure:
             failed.append(v)
             raise
         return values[v]
@@ -293,8 +294,14 @@ def test_lost_side_of_the_witness_is_recovered(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)  # SciPy's, in refits
         warnings.simplefilter("error", ConvergenceWarning)
-        end = model._profile_root(
-            f, anchor=anchor, step=float(se[j]), j=j, side="lower", strict=True
+        end = _profile._profile_root(
+            f,
+            anchor=anchor,
+            step=float(se[j]),
+            j=j,
+            side="lower",
+            warning=ConvergenceWarning,
+            strict=True,
         )
     assert end == pytest.approx(LOWER_ENDS[j], abs=2e-6)
     assert f(end) == pytest.approx(0.0, abs=1e-3)

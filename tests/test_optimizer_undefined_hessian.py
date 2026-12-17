@@ -27,9 +27,9 @@ from mltpy import (
     ConvergenceWarning,
     OptimizerConfig,
 )
+from mltpy._profile import InnerFitFailure
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.likelihood import InfeasibleParameterError
-from mltpy.model import _ProfileInnerFailure
 from mltpy.variables import CensoredData, CensoringType
 
 
@@ -147,7 +147,7 @@ def test_witness_refit_is_an_inner_fit_failure() -> None:
     model = _witness("trust-constr")
     se = model._profile_seed_se()
     assert model.theta_ is not None and se is not None
-    with pytest.raises(_ProfileInnerFailure, match=r"pinned refit at theta\[5\]"):
+    with pytest.raises(InnerFitFailure, match=r"pinned refit at theta\[5\]"):
         model._profile_loglik_at(5, float(model.theta_[5] - 3 * se[5]))
 
 

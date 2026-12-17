@@ -32,6 +32,7 @@ from mltpy import (
     Polr,
     optimizer,
 )
+from mltpy._profile import _PROFILE_BETTER_TOL
 from mltpy.tram import BoxCox
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
@@ -315,7 +316,7 @@ def test_profile_interval_on_unverified_fit_contains_verified_interval(j: int) -
     fitted = BoxCox(support=support, order=4).fit(y, X=x)
     verified_ci = fitted.confint(type="profile", parm=[j])
 
-    tol = fitted._PROFILE_BETTER_TOL * float(fitted.n_obs_)
+    tol = _PROFILE_BETTER_TOL * float(fitted.n_obs_)
     # The profile is ≈ quadratic: δ = se·sqrt(tol/2) puts ℓ* − ℓ̂ near tol/4.
     v = float(fitted.theta_[j] + fitted.standard_errors()[j] * np.sqrt(0.5 * tol))
     pinned = BoxCox(

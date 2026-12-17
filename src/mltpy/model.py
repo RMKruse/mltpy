@@ -21,11 +21,11 @@ import math
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.optimize import brentq
 from scipy.special import log_ndtr
 from scipy.stats import chi2, norm
 
@@ -38,6 +38,7 @@ from mltpy._covariance import (
     wald,
 )
 from mltpy._kink import positive_exact_rows
+from mltpy._profile import InnerFitFailure, profile_interval
 from mltpy._rows import _feasible_ranges, _range_rows, _RangeRows
 from mltpy._spline import approx_sorted, hyman_spline, regularize_values
 from mltpy._transformation import (
@@ -143,34 +144,6 @@ class _SupportAtomWarning(UserWarning):
     while every other warning from ``predict`` passes through.  Users filtering
     on :class:`UserWarning` still match it.
     """
-
-
-class _ProfileInnerFailure(Exception):
-    """Internal — signals that one inner refit inside profile-CI is unverified.
-
-    Raised by :meth:`ConditionalTransformationModel._profile_loglik_at`
-    when the pinned refit lacks a finite original likelihood or a
-    ``verified`` first-order certificate, with the pin as an equality row of
-    the checked problem (a pin the refit could not honour is a primal
-    violation there). Missing or inconclusive certificates count as failures.
-    So does a refit whose optimiser raises :class:`RuntimeError` because no
-    attempt is usable; the failure is then chained from that error.  The root
-    search raises it too, for a refit at ``θ̂_j`` that leaves the fitted basin,
-    for a root where the profile jumps, and for a retreat from a failed
-    bracket point that finds no sign change (ADR 0019).
-
-    Caught in :meth:`_profile_root`.  At a bracket point it makes the search
-    retreat toward ``θ̂_j`` (ADR 0019, Decision 5).  Where the side cannot be
-    completed it is translated to the user-facing
-    behaviour documented on :meth:`confint` (``ConvergenceWarning`` +
-    ``NaN`` endpoint under ``parm=None``, or ``RuntimeError`` under explicit
-    ``parm=[j]``).  Never reaches end users.
-    """
-
-    def __init__(self, *, j: int, diagnostic: str) -> None:
-        self.j = j
-        self.diagnostic = diagnostic
-        super().__init__(diagnostic)
 
 
 class _VcovRefusedError(RuntimeError):
@@ -3147,30 +3120,6 @@ class ConditionalTransformationModel:
                 out[free_rows] = np.column_stack((est - half, est + half))
             return out
 
-    # Adaptive-bracket parameters for the profile-CI root search.  See the
-    # docstring on :meth:`_confint_profile` for the algorithm; constants are
-    # exposed as class attributes so that downstream tests / advanced users
-    # can override them on a subclass without monkey-patching the method.
-    _PROFILE_BRACKET_INIT: float = 3.0
-    _PROFILE_BRACKET_MAX_DOUBLINGS: int = 24
-    _PROFILE_BRENTQ_XTOL: float = 1e-6
-    # "Better solution found" threshold, in nats per unit of total weight
-    # (the mean-weight F scale).  This is the agreed competing-minima gap
-    # (decision 7 of #184): same-basin differences at the 1e-6 stationarity
-    # gate stay below about 5e-5, while refits pinned near theta_ on the R
-    # parity fixtures exceed the MLE by at most ~2e-10 per observation.
-    _PROFILE_BETTER_TOL: float = 1e-4
-    # ADR 0010 Decision 11: θ̂_j past an end of its range by at most this,
-    # relative to max(1, |end|), starts the profile from the end (the gate's
-    # feasibility tolerance); a zero SE seeds the far side with this step,
-    # relative to max(1, |θ̂_j|).
-    _PROFILE_END_TOL: float = 1e-8
-    _PROFILE_ZERO_SE_STEP: float = 1e-4
-    # ADR 0019: f below minus this just inside a root, on the likelihood-ratio
-    # scale (3.84 at level 0.95), marks a jump between local maxima, not a
-    # crossing. |f| at the healthy roots of the suite stays below 4e-4.
-    _PROFILE_JUMP_TOL: float = 0.1
-
     def _profile_base_config(self) -> OptimizerConfig:
         """The configuration profile refits copy: the fit's, or the default."""
         if self.optimizer_config is not None:
@@ -3285,7 +3234,9 @@ class ConditionalTransformationModel:
         (ADR 0010, Decision 9; an exact presolve).  The refit is
         warm-started from :attr:`theta_` with entry ``j`` set to ``v``.  The
         inner ``ConvergenceWarning`` is suppressed; the refit's own gate
-        decides instead.
+        decides instead.  This is the refit
+        :func:`~mltpy._profile.profile_interval` searches; "better solution
+        found" is its check, not this one's.
 
         Parameters
         ----------
@@ -3305,7 +3256,7 @@ class ConditionalTransformationModel:
 
         Raises
         ------
-        _ProfileInnerFailure
+        InnerFitFailure
             If the refit has no finite log-likelihood or no ``verified``
             certificate (missing and inconclusive certificates included), if
             the optimiser raises :class:`RuntimeError` (no usable candidate,
@@ -3314,16 +3265,12 @@ class ConditionalTransformationModel:
             the exponential support floor; ADR 0010, Decision 7), chained
             from that error.  Any other ``ValueError``, ``TypeError`` and
             ``NotImplementedError`` propagate unchanged.
-        RuntimeError
-            "Better solution found": the verified refit exceeds the fitted
-            log-likelihood by more than ``_PROFILE_BETTER_TOL`` per unit of
-            total weight.
         """
         # ``_y_train_`` is populated by ``fit()``; callers reach this helper
         # only via ``confint(type="profile")``, which has already passed
         # ``_check_is_fitted()``.  The guard is here purely to satisfy
         # type-narrowing on the cached attributes.
-        if self._y_train_ is None or self.theta_ is None or self.result_ is None:
+        if self._y_train_ is None or self.theta_ is None:
             raise RuntimeError(
                 "Training data cache is unavailable; profile-CI requires "
                 "the model to have been fit on this instance."
@@ -3372,22 +3319,16 @@ class ConditionalTransformationModel:
                 # feasible point.  Before solver setup this is found at once;
                 # it stays an inner-fit failure, as when the solvers found no
                 # usable candidate there.
-                raise _ProfileInnerFailure(
-                    j=int(j),
-                    diagnostic=(
-                        f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
-                        f"infeasible: {exc}"
-                    ),
+                raise InnerFitFailure(
+                    f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
+                    f"infeasible: {exc}"
                 ) from exc
             except RuntimeError as exc:
                 # #230: a RuntimeError from the optimiser is a convergence
                 # failure, chiefly "no finite, feasible candidate" (#217).
-                raise _ProfileInnerFailure(
-                    j=int(j),
-                    diagnostic=(
-                        f"pinned refit at theta[{int(j)}]={float(v):.6g} "
-                        f"failed in the optimiser: {exc}"
-                    ),
+                raise InnerFitFailure(
+                    f"pinned refit at theta[{int(j)}]={float(v):.6g} "
+                    f"failed in the optimiser: {exc}"
                 ) from exc
 
         # §5 of #179: the refit counts only with a finite original likelihood
@@ -3398,30 +3339,10 @@ class ConditionalTransformationModel:
         verdict = None if evidence is None else evidence.get("verdict")
         if not (np.isfinite(ll) and result.converged and verdict == "verified"):
             reason = "missing" if evidence is None else evidence.get("reason")
-            raise _ProfileInnerFailure(
-                j=int(j),
-                diagnostic=(
-                    f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
-                    f"unverified (log-likelihood {ll:.6g}, verdict {verdict!r}: "
-                    f"{reason}); solver message: {result.solver_message!r}"
-                ),
-            )
-
-        # Decision 10 of #184: a verified refit beating the MLE beyond the
-        # competing-minima gap invalidates every interval's reference.
-        ll_hat = float(self.result_.log_likelihood)
-        total_weight = self._total_weight()
-        excess = ll - ll_hat
-        if excess > self._PROFILE_BETTER_TOL * total_weight:
-            raise RuntimeError(
-                f"Profile-CI better solution found for parameter {int(j)}: the "
-                f"verified refit with theta[{int(j)}]={float(v):.6g} has "
-                f"log-likelihood {ll:.10g}, exceeding the fitted "
-                f"{ll_hat:.10g} by {excess:.3g} nats (tolerance "
-                f"{self._PROFILE_BETTER_TOL:g} per unit weight = "
-                f"{self._PROFILE_BETTER_TOL * total_weight:.3g}). theta_ is "
-                "not the maximum likelihood estimate; refit from a different "
-                "start before computing profile intervals."
+            raise InnerFitFailure(
+                f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
+                f"unverified (log-likelihood {ll:.6g}, verdict {verdict!r}: "
+                f"{reason}); solver message: {result.solver_message!r}"
             )
         return ll
 
@@ -3433,32 +3354,14 @@ class ConditionalTransformationModel:
     ) -> NDArray[np.float64]:
         """Profile-likelihood confidence intervals for ``self.theta_[idx]``.
 
-        For each requested index ``j``, finds the two roots of
-
-        .. math::
-            f(v) = 2\\,(\\hat\\ell - \\ell_p(v)) - \\chi^2_{1, 1-\\alpha}
-
-        by :func:`scipy.optimize.brentq`.  The bracket is grown adaptively:
-        starting at ``θ̂_j ± 3·se_j``, the multiplier doubles up to 24
-        times until ``f`` changes sign.  Where a bracket refit fails, the
-        remaining steps bisect back toward ``θ̂_j`` (ADR 0019, Decisions
-        5–9).  ``se_j`` is
-        :meth:`_profile_seed_se`'s, or ``1e-4·max(1, |θ̂_j|)`` where
-        :meth:`vcov` is refused or ridged (ADR 0014, Decision 12).  Failure
-        to bracket within the widest multiplier raises :class:`RuntimeError` naming the
-        parameter and the largest ``|f|`` value observed.
-
-        The roots are sought inside the parameter space: an end ``c`` of
-        the coefficient's range (:meth:`_profile_bounds`: a fixed basis
-        neighbour, or on fits with exponential support rows an end of its
-        feasible range) bounds the bracket on its side, and ``c`` is that
-        side's endpoint when ``f(c) ≤ 0`` or ``θ̂_j`` already lies on it
-        (ADR 0010, Decisions 6, 11 and 12).  When ``θ̂_j`` lies past an end by at
-        most ``1e-8·max(1, |c|)`` the search starts from the end; on a
-        feasible range, further out the side facing it is an inner-fit
-        failure.  A zero SE is allowed only with ``θ̂_j`` on an end (within
-        that tolerance): the far side is then seeded with
-        ``1e-4·max(1, |θ̂_j|)``.
+        For each requested index ``j``, runs
+        :func:`~mltpy._profile.profile_interval` (ADR 0019; ADR 0010,
+        Decisions 6, 11 and 12; ADR 0014, Decision 12) with
+        :meth:`_profile_loglik_at` as its refit, ``θ̂_j``, ``ℓ̂``, the total
+        weight, the seed SE (:meth:`_profile_seed_se`; ``None`` where
+        :meth:`vcov` is refused or ridged), the coefficient's range
+        (:meth:`_profile_bounds`) and whether that range is a feasible range
+        from the LPs (:meth:`_profile_rows`).
 
         Parameters
         ----------
@@ -3466,6 +3369,9 @@ class ConditionalTransformationModel:
             Confidence level, already validated by :meth:`confint`.
         idx:
             Indices into :attr:`theta_` to compute intervals for.
+        strict:
+            ``True`` (explicit ``parm``) raises where a side has no endpoint;
+            ``False`` warns with :class:`ConvergenceWarning` instead.
 
         Returns
         -------
@@ -3480,82 +3386,26 @@ class ConditionalTransformationModel:
         se = self._profile_seed_se()
         theta_hat = self.theta_
         ll_hat = float(self.result_.log_likelihood)
-        crit = float(chi2.ppf(level, df=1))
-
-        # #280: a refit at θ̂_j this far below ℓ̂ has left θ̂'s basin.
-        shortfall_tol = self._PROFILE_BETTER_TOL * self._total_weight()
-
+        total_weight = self._total_weight()
         feasible_range = self._profile_rows() is not None
         out = np.empty((idx.size, 2), dtype=np.float64)
         for row, raw_j in enumerate(idx):
             j = int(raw_j)
-            th = float(theta_hat[j])
-            # None: vcov() is refused or ridged, so the small seed below.
-            s = None if se is None else float(se[j])
-            lower_bound, upper_bound = self._profile_bounds(j)
-            # ADR 0010 Decision 11: θ̂_j past an end by rounding starts from
-            # the end; with a zero SE, θ̂_j within the same tolerance inside
-            # it counts as on it.
-            anchor = th
-            outside: dict[str, float] = {}
-            for side, bound in (("lower", lower_bound), ("upper", upper_bound)):
-                if bound is None:
-                    continue
-                past = bound - th if side == "lower" else th - bound
-                tol = self._PROFILE_END_TOL * max(1.0, abs(bound))
-                if 0.0 < past <= tol or (s == 0.0 and abs(past) <= tol):
-                    anchor = bound
-                elif past > tol and feasible_range:
-                    outside[side] = past
-            on_end = anchor in (lower_bound, upper_bound)
-            if s is not None and (
-                not np.isfinite(s) or s < 0.0 or (s == 0.0 and not on_end)
-            ):
-                raise RuntimeError(
-                    f"Profile-CI requires a finite, positive Wald SE to "
-                    f"seed the bracket search; se[{j}] = {s!r}. The "
-                    f"Hessian may be singular at this parameter — try "
-                    f"confint(type='wald') with regularize='active' "
-                    f"first to diagnose."
-                )
-            # ADR 0010 Decision 11's zero-SE seed is also ADR 0014 Decision
-            # 12's seed where vcov() is refused or ridged.
-            if s is not None and s > 0.0:
-                step = s
-            else:
-                step = self._PROFILE_ZERO_SE_STEP * max(1.0, abs(th))
-
-            def f(v: float, _j: int = j) -> float:
-                return 2.0 * (ll_hat - self._profile_loglik_at(_j, v)) - crit
-
-            for col, side, bound in (
-                (0, "lower", lower_bound),
-                (1, "upper", upper_bound),
-            ):
-                if side in outside:
-                    out[row, col] = self._handle_inner_failure(
-                        _ProfileInnerFailure(
-                            j=j,
-                            diagnostic=(
-                                f"theta_hat[{j}]={th:.6g} lies "
-                                f"{outside[side]:.3g} past the {side} end "
-                                f"{bound!r} of its feasible range"
-                            ),
-                        ),
-                        side=cast("Literal['lower', 'upper']", side),
-                        strict=strict,
-                    )
-                    continue
-                out[row, col] = self._profile_root(
-                    f,
-                    anchor=anchor,
-                    step=step,
-                    j=j,
-                    side=cast("Literal['lower', 'upper']", side),
-                    strict=strict,
-                    bound=bound,
-                    anchor_max=min(0.0, 2.0 * shortfall_tol - crit),
-                )
+            lower, upper = self._profile_bounds(j)
+            out[row] = profile_interval(
+                partial(self._profile_loglik_at, j),
+                j=j,
+                theta_hat=float(theta_hat[j]),
+                ll_hat=ll_hat,
+                total_weight=total_weight,
+                se=None if se is None else float(se[j]),
+                lower=lower,
+                upper=upper,
+                feasible_range=feasible_range,
+                level=level,
+                strict=strict,
+                warning=ConvergenceWarning,
+            )
         return out
 
     def _profile_seed_se(self) -> NDArray[np.float64] | None:
@@ -3576,244 +3426,6 @@ class ConditionalTransformationModel:
         except (_VcovRefusedError, _VcovRidgedError):
             return None
         return cast(NDArray[np.float64], np.sqrt(np.diag(V)))
-
-    def _profile_root(
-        self,
-        f: Callable[[float], float],
-        *,
-        anchor: float,
-        step: float,
-        j: int,
-        side: Literal["lower", "upper"],
-        strict: bool = True,
-        bound: float | None = None,
-        anchor_max: float = 0.0,
-    ) -> float:
-        """Adaptive bracket then ``brentq`` for one side of one parameter.
-
-        Returns the root ``v`` such that ``f(v) ≈ 0``.  ``bound`` is the
-        end of the parameter space on this side (:meth:`_profile_bounds`),
-        or ``None``.  A bracket endpoint past it is moved onto it; if
-        ``f(bound) ≤ 0`` there, ``bound`` is returned, since the
-        likelihood-ratio set ends at the parameter space.  When ``anchor``
-        already lies on ``bound`` (or past it by rounding), ``bound`` is
-        returned without evaluating ``f``.
-
-        If the refit at a bracket point fails, at ``bound`` or short of it,
-        the remaining steps bisect between the failed point and the last one
-        with ``f ≤ 0``, at first ``anchor``: a further failure moves the
-        outer point in, ``f ≤ 0`` moves the inner point out, and ``f > 0``
-        ends the search (ADR 0019, Decisions 5–9).  ``brentq`` then runs
-        between ``anchor`` and that point, so every failed point lies beyond
-        the root.  The retreat needs a valid refit at ``anchor``; without one
-        the side fails with the bracket point's failure.  A retreat that uses
-        up the bracket budget is an inner-fit failure naming its last failed
-        refit, for either ``strict``.  None of the successful cases warns.
-
-        ``f(anchor) > anchor_max`` means the refit at ``θ̂_j`` left its
-        basin; that, a refit that fails during ``brentq``, and a root where
-        ``f`` jumps (:meth:`_check_profile_crossing`) are inner-fit failures
-        (ADR 0019).  If no refit fails and no sign change is observed within
-        the bracket budget, the behaviour splits on ``strict``:
-
-        * ``strict=True`` (caller passed ``parm=[j]``) — raise
-          :class:`RuntimeError` with the largest ``|f|`` observed and the
-          widest bracket multiplier tried, so the caller can decide
-          whether to widen further.
-        * ``strict=False`` (caller passed ``parm=None``) — emit a
-          :class:`ConvergenceWarning` naming the parameter and return
-          ``-np.inf`` (lower side) or ``np.inf`` (upper side), so a
-          single un-bracketable parameter does not abort the whole call.
-        """
-        # brentq evaluates both ends of its bracket again.
-        known: dict[float, float] = {}
-
-        def f_known(v: float) -> float:
-            if v not in known:
-                known[v] = f(v)
-            return known[v]
-
-        def check_anchor() -> None:
-            f_anchor = f_known(anchor)
-            if f_anchor > anchor_max:
-                raise _ProfileInnerFailure(
-                    j=j,
-                    diagnostic=(
-                        f"the verified refit at the fitted value "
-                        f"theta[{j}]={anchor:.6g} does not reach the fitted "
-                        f"log-likelihood (likelihood-ratio excess {f_anchor:.6g} "
-                        f"over the critical value, expected at most "
-                        f"{anchor_max:.6g}): it left the fitted basin"
-                    ),
-                )
-
-        sign = -1.0 if side == "lower" else 1.0
-        if bound is not None and sign * (bound - anchor) <= 0.0:
-            # ADR 0010 Decision 6: θ̂_j sits on its fixed neighbour, so the
-            # parameter space ends at θ̂_j on this side.
-            return float(bound)
-        best_abs_f = -np.inf
-        endpoint = anchor
-        widest_mult = 0.0
-        # ADR 0019 Decision 5: the last bracket point with f ≤ 0, and the last
-        # one whose refit failed, with its failure. Once a refit has failed,
-        # the search bisects between the two.
-        inner = anchor
-        failed: tuple[float, _ProfileInnerFailure] | None = None
-        for k in range(1, self._PROFILE_BRACKET_MAX_DOUBLINGS + 1):
-            at_bound = False
-            if failed is not None:
-                endpoint = 0.5 * (inner + failed[0])
-            else:
-                mult = self._PROFILE_BRACKET_INIT * (2.0 ** (k - 1))
-                widest_mult = mult
-                endpoint = anchor + sign * mult * step
-                if bound is not None and sign * (endpoint - bound) >= 0.0:
-                    endpoint, at_bound = float(bound), True
-            try:
-                f_end = f_known(endpoint)
-            except _ProfileInnerFailure as exc:
-                if failed is None:
-                    # Decision 6: without a valid refit at θ̂_j there is
-                    # nothing to retreat to, and the side fails with this
-                    # point's failure.
-                    try:
-                        check_anchor()
-                    except _ProfileInnerFailure:
-                        return self._handle_inner_failure(exc, side=side, strict=strict)
-                failed = endpoint, exc
-                continue
-            if abs(f_end) > best_abs_f:
-                best_abs_f = abs(f_end)
-            if f_end > 0.0:
-                break
-            if at_bound:
-                # The likelihood ratio at the end of the range is still below
-                # the critical value: the interval ends at the bound.
-                return endpoint
-            inner = endpoint
-        else:
-            if failed is not None:
-                # Decision 8: ±inf would hide the failed refits.
-                last = failed[1]
-                exhausted = _ProfileInnerFailure(
-                    j=j,
-                    diagnostic=(
-                        f"a bracket refit failed, and no point closer to "
-                        f"theta[{j}]={anchor:.6g} reached the likelihood-ratio "
-                        f"critical value within "
-                        f"{self._PROFILE_BRACKET_MAX_DOUBLINGS} bracket steps; "
-                        f"the closest failure: {last.diagnostic}"
-                    ),
-                )
-                exhausted.__cause__ = last.__cause__
-                return self._handle_inner_failure(exhausted, side=side, strict=strict)
-            msg = (
-                f"Profile-CI bracket search for parameter {j} on the "
-                f"{side} side did not change sign after "
-                f"{self._PROFILE_BRACKET_MAX_DOUBLINGS} doublings (widest "
-                f"bracket multiplier {widest_mult:.6g}·se); the largest "
-                f"|f| observed was {best_abs_f:.6g}. The Wald SE may be "
-                f"too small to span the LR critical value, or theta_[{j}] "
-                f"may lie on a constraint boundary — try checking "
-                f"model.standard_errors()[{j}] and "
-                f"model.confint(type='wald')."
-            )
-            if strict:
-                raise RuntimeError(msg)
-            warnings.warn(msg, ConvergenceWarning, stacklevel=2)
-            return -np.inf if side == "lower" else np.inf
-        lo, hi = (endpoint, anchor) if side == "lower" else (anchor, endpoint)
-        try:
-            check_anchor()
-            root = float(brentq(f_known, lo, hi, xtol=self._PROFILE_BRENTQ_XTOL))
-            self._check_profile_crossing(f_known, known, root, anchor=anchor, j=j)
-            return root
-        except _ProfileInnerFailure as exc:
-            return self._handle_inner_failure(exc, side=side, strict=strict)
-
-    def _check_profile_crossing(
-        self,
-        f: Callable[[float], float],
-        known: dict[float, float],
-        root: float,
-        *,
-        anchor: float,
-        j: int,
-    ) -> None:
-        """Refuse a root where ``f`` jumps over zero (ADR 0019).
-
-        Where the pinned likelihood has several local maxima, refits on the
-        two sides of some ``v`` can settle in different ones.  ``f`` then
-        jumps there, and ``brentq`` converges onto the jump, which lies closer
-        to ``θ̂_j`` than the crossing of the better maximum.
-
-        ``known`` holds every evaluated ``f``.  The test is the inner side's
-        ``f ≤ 0`` next to the root, the distance the better maximum still has
-        to its own crossing: brentq returns the end of its last bracket with
-        the smaller ``|f|``, so a jump from −3 to 0.05 looks like a crossing
-        at the root itself.  ``f ≥ −_PROFILE_JUMP_TOL`` there passes with no
-        further refit.  A lower value is also what a continuous but steep
-        ``f`` leaves at brentq's absolute tolerance, so the bracket is shrunk
-        about a thousandfold first; only what survives is a jump.
-
-        Raises
-        ------
-        _ProfileInnerFailure
-            If ``f`` jumps at ``root``, or a refit of the finer search fails.
-        """
-
-        def nearest(v: float) -> tuple[float, float]:
-            inner = min((u for u in known if known[u] <= 0.0), key=lambda u: abs(u - v))
-            outer = min((u for u in known if known[u] > 0.0), key=lambda u: abs(u - v))
-            return inner, outer
-
-        inner, outer = nearest(root)
-        if known[inner] >= -self._PROFILE_JUMP_TOL:
-            return
-        xtol = max(
-            1e-3 * min(self._PROFILE_BRENTQ_XTOL, abs(outer - anchor)),
-            4.0 * float(np.finfo(np.float64).eps) * max(1.0, abs(root)),
-        )
-        inner, outer = nearest(float(brentq(f, inner, outer, xtol=xtol)))
-        if known[inner] >= -self._PROFILE_JUMP_TOL:
-            return
-        raise _ProfileInnerFailure(
-            j=j,
-            diagnostic=(
-                f"the profile jumps at theta[{j}]={inner:.6g}: the likelihood "
-                f"ratio minus its critical value goes from {known[inner]:.3g} to "
-                f"{known[outer]:.3g} there, so pinned refits on the two sides "
-                f"reach different local maxima and this is not an endpoint "
-                f"(expected at least -{self._PROFILE_JUMP_TOL:g} before the "
-                f"crossing)"
-            ),
-        )
-
-    def _handle_inner_failure(
-        self,
-        exc: _ProfileInnerFailure,
-        *,
-        side: Literal["lower", "upper"],
-        strict: bool,
-    ) -> float:
-        """Translate a :class:`_ProfileInnerFailure` into the user-facing
-        return value (or ``RuntimeError``) for the current side.
-
-        ``strict=True`` (explicit ``parm``) raises ``RuntimeError``, chained
-        from the optimiser's own error when the refit raised one and from
-        ``exc`` otherwise; ``strict=False`` (``parm=None``) warns and returns
-        ``NaN``.  No endpoint is built from an unverified refit on any solver.
-        """
-        msg = (
-            f"Profile-CI inner-fit failure for parameter {exc.j} on the "
-            f"{side} side: {exc.diagnostic}"
-        )
-        if strict:
-            cause = exc if exc.__cause__ is None else exc.__cause__
-            raise RuntimeError(msg) from cause
-        warnings.warn(msg, ConvergenceWarning, stacklevel=3)
-        return float("nan")
 
     def confband(
         self,
