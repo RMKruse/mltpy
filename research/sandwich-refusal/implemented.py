@@ -10,6 +10,7 @@ import warnings
 import numpy as np
 
 from mltpy import MLT, OptimizerConfig
+from mltpy._covariance import ACTIVE_MULTIPLIER_TOL
 
 warnings.simplefilter("ignore")
 
@@ -42,7 +43,7 @@ for seed in range(40):
             m.fit(y)
             fits += 1
             W = float(m.n_obs_)
-            A = m._A_ineq_[m.result_.mu_ineq / W > m._ACTIVE_CONSTRAINT_TOL]
+            A = m._A_ineq_[m.result_.mu_ineq / W > ACTIVE_MULTIPLIER_TOL]
             A = A[np.any(A != 0.0, axis=1)]
             old = bordered_inverse(m.hessian_, A)
             for mode in ("active", "auglag"):

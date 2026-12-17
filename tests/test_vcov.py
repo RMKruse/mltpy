@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import pytest
 from scipy.optimize import approx_fprime
+from test_covariance import _bordered_inverse
 
 from mltpy import (
     MLT,
@@ -39,9 +40,9 @@ from mltpy import (
     negative_log_likelihood,
     score_matrix,
 )
+from mltpy._covariance import Covariance, binding_rows, bordered_covariance
 from mltpy.basis import BernsteinBasis
-from mltpy.model import _VcovRefusedError
-from mltpy.optimizer import OptimizationResult
+from mltpy.model import _VcovRefusedError, _VcovRidgedError
 from mltpy.tram import BoxCox, Colr, Coxph
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
@@ -456,6 +457,44 @@ class TestSummaryCoefTable:
 
 
 # ---------------------------------------------------------------------------
+# A fit whose Hessian is singular and held by a binding row
+# ---------------------------------------------------------------------------
+
+
+@functools.cache
+def _floor_fit() -> MLT:
+    """Unconditional exponential auglag fit on the support floor: its
+    Hessian is flat along θ₀, which the binding support row θ₀ ≥ 0 holds, so
+    ``"active"`` and ``"auglag"`` give the active-set form and ``None``
+    raises. Shared, never mutated."""
+    y = np.random.default_rng(0).exponential(size=40)
+    return MLT(
+        order=3,
+        support=(0.0, float(y.max() + 0.1)),
+        base_distribution="exponential",
+        optimizer_config=OptimizerConfig(solver="auglag", random_state=0),
+    ).fit(y)
+
+
+def _model_covariance(
+    model: MLT, regularize: str | None, H: np.ndarray | None = None
+) -> Covariance:
+    """``covariance()`` on ``model``'s own inputs (or Hessian ``H``), as
+    ``_vcov`` passes them."""
+    from mltpy._covariance import covariance
+
+    assert model.result_ is not None
+    return covariance(
+        model.hessian_ if H is None else H,
+        A_ineq=model._A_ineq_,
+        mu_ineq=model.result_.mu_ineq,
+        fixed=model._fixed_idx_,
+        total_weight=model._total_weight(),
+        regularize=regularize,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Sandwich variance–covariance matrix
 # ---------------------------------------------------------------------------
 
@@ -528,39 +567,6 @@ class TestSandwichVcovRegularize:
             support=(float(self.y.min() - 0.1), float(self.y.max() + 0.1)),
         ).fit(self.y, X=self.X)
 
-    def _make_singular_constrained_model(self):
-        """Copy of self.m with an injected singular Hessian and active-constraint
-        metadata (same helper pattern as TestVcovRegularize)."""
-        m = copy.copy(self.m)
-        p = m.theta_.size
-
-        H = self.m.hessian_.copy()
-        H[0, :] = 0.0
-        H[:, 0] = 0.0
-        m.hessian_ = H
-
-        order = p - 2
-        A = np.zeros((order, p))
-        for i in range(order):
-            A[i, i + 1] = 1.0
-            A[i, i] = -1.0
-        m._A_ineq_ = A
-
-        mu = np.zeros(order)
-        mu[0] = 5.0
-        rho = 100.0
-        m.result_ = OptimizationResult(
-            theta=m.theta_,
-            log_likelihood=float(m.result_.log_likelihood),
-            converged=True,
-            n_iter=m.result_.n_iter,
-            n_restarts=m.result_.n_restarts,
-            solver_message=m.result_.solver_message,
-            rho_final=rho,
-            mu_ineq=mu,
-        )
-        return m
-
     def test_sandwich_vcov_none_equals_active_on_well_conditioned_fit(self):
         """regularize=None gives the 'active' matrix, finite and symmetric.
 
@@ -596,14 +602,14 @@ class TestSandwichVcovRegularize:
 
     def test_sandwich_vcov_active_finite_on_singular_constrained(self):
         """regularize='active' recovers finite sandwich on singular Hessian."""
-        m = self._make_singular_constrained_model()
+        m = _floor_fit()
         V = m.sandwich_vcov(regularize="active")
         assert np.all(np.isfinite(V))
         assert V.shape == (m.theta_.size, m.theta_.size)
 
     def test_sandwich_vcov_none_raises_on_singular(self):
         """regularize=None propagates RuntimeError from vcov on singular Hessian."""
-        m = self._make_singular_constrained_model()
+        m = _floor_fit()
         with pytest.raises(RuntimeError, match="singular"):
             m.sandwich_vcov(regularize=None)
 
@@ -755,67 +761,27 @@ class TestVcovRegularize:
 
     def test_vcov_none_raises_on_singular_hessian(self):
         """regularize=None preserves old RuntimeError on singular Hessian."""
-        m = copy.copy(self.m)
-        # Inject a rank-deficient Hessian (last row/col zeroed out).
-        H = self.m.hessian_.copy()
-        H[-1, :] = 0.0
-        H[:, -1] = 0.0
-        m.hessian_ = H
         with pytest.raises(RuntimeError, match="singular"):
-            m.vcov(regularize=None)
-
-    def _make_singular_constrained_model(self):
-        """Return a copy of self.m whose Hessian is singular and which has
-        active-constraint metadata injected (simulating an auglag fit where
-        the last Bernstein increment is exactly zero)."""
-        m = copy.copy(self.m)
-        p = m.theta_.size
-
-        # Make Hessian singular: zero out the first row/col (corresponds to
-        # the first Bernstein coefficient being on its monotonicity boundary).
-        H = self.m.hessian_.copy()
-        H[0, :] = 0.0
-        H[:, 0] = 0.0
-        m.hessian_ = H
-
-        # Constraint matrix: forward-difference operator on the first p-2
-        # Bernstein params (the shape of a fit's monotonicity rows).
-        order = p - 2  # 2 covariate params in self.m
-        A = np.zeros((order, p))
-        for i in range(order):
-            A[i, i + 1] = 1.0
-            A[i, i] = -1.0
-        m._A_ineq_ = A
-
-        # Inject a realistic OptimizationResult with active multipliers.
-        # First constraint (i=0) is active → mu_ineq[0] > 0.
-        mu = np.zeros(order)
-        mu[0] = 5.0  # active
-        rho = 100.0
-        m.result_ = OptimizationResult(
-            theta=m.theta_,
-            log_likelihood=float(m.result_.log_likelihood),
-            converged=True,
-            n_iter=m.result_.n_iter,
-            n_restarts=m.result_.n_restarts,
-            solver_message=m.result_.solver_message,
-            rho_final=rho,
-            mu_ineq=mu,
-        )
-        return m
+            _floor_fit().vcov(regularize=None)
 
     def test_vcov_active_returns_finite_on_singular_with_constraint_data(self):
-        """regularize='active' recovers from singular H via penalty augmentation."""
-        m = self._make_singular_constrained_model()
-        v = m.vcov(regularize="active")
+        """regularize='active' recovers from a singular H through the
+        active-set form on the binding support row, without R's ridge."""
+        m = _floor_fit()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            v = m.vcov(regularize="active")
         assert np.all(np.isfinite(v))
         assert v.shape == (m.theta_.size, m.theta_.size)
         # Diagonal must be non-negative for a valid covariance matrix.
         assert np.all(np.diag(v) >= 0)
+        A = binding_rows(m._A_ineq_, m.result_.mu_ineq, m._total_weight())
+        np.testing.assert_array_equal(v, bordered_covariance(m.hessian_, A))
+        assert v[0, 0] == 0.0  # θ₀ is held by its row
 
     def test_standard_errors_active_finite_on_constrained_model(self):
         """standard_errors() (default) does not raise on singular-H model."""
-        m = self._make_singular_constrained_model()
+        m = _floor_fit()
         se = m.standard_errors()
         assert np.all(np.isfinite(se))
         assert se.shape == (m.theta_.size,)
@@ -891,10 +857,11 @@ class TestVcovAuglag:
         V = self.m.vcov(regularize="auglag")
         assert self.m._A_ineq_ is not None and self.m.result_ is not None
         assert self.m.result_.mu_ineq is not None
-        active = self.m.result_.mu_ineq > self.m._ACTIVE_CONSTRAINT_TOL
+        A_act = binding_rows(
+            self.m._A_ineq_, self.m.result_.mu_ineq, self.m._total_weight()
+        )
         H = self.m.hessian_
-        if active.any():
-            A_act = self.m._A_ineq_[active, :]
+        if A_act.shape[0]:
             H_inv = np.linalg.inv(H)
             M = A_act @ H_inv @ A_act.T
             V_expected = H_inv - H_inv @ A_act.T @ np.linalg.solve(M, A_act @ H_inv)
@@ -915,7 +882,10 @@ class TestVcovAuglag:
         v_auglag = self.m.vcov(regularize="auglag")
         v_active = self.m.vcov(regularize="active")
         mu = self.m.result_.mu_ineq if self.m.result_ is not None else None
-        any_active = mu is not None and bool((mu > self.m._ACTIVE_CONSTRAINT_TOL).any())
+        any_active = (
+            mu is not None
+            and binding_rows(self.m._A_ineq_, mu, self.m._total_weight()).shape[0] > 0
+        )
         if any_active:
             assert not np.allclose(v_auglag, v_active, rtol=1e-8, atol=1e-10)
         else:
@@ -935,7 +905,7 @@ class TestVcovAuglag:
         m = self.m_interior
         assert m.result_ is not None and m.result_.mu_ineq is not None
         # Guard the premise: this fixture must genuinely have no active row.
-        assert not (m.result_.mu_ineq > m._ACTIVE_CONSTRAINT_TOL).any()
+        assert binding_rows(m._A_ineq_, m.result_.mu_ineq, m._total_weight()).size == 0
         v_auglag = m.vcov(regularize="auglag")
         v_none = m.vcov(regularize=None)
         np.testing.assert_allclose(v_auglag, v_none, rtol=1e-12, atol=0)
@@ -987,37 +957,6 @@ class TestWaldTestRegularize:
         # Test last covariate parameter = 0.
         self.R = np.eye(1, p, p - 1)
 
-    def _make_singular_constrained_model(self):
-        m = copy.copy(self.m)
-        p = m.theta_.size
-
-        H = self.m.hessian_.copy()
-        H[0, :] = 0.0
-        H[:, 0] = 0.0
-        m.hessian_ = H
-
-        order = p - 2
-        A = np.zeros((order, p))
-        for i in range(order):
-            A[i, i + 1] = 1.0
-            A[i, i] = -1.0
-        m._A_ineq_ = A
-
-        mu = np.zeros(order)
-        mu[0] = 5.0
-        rho = 100.0
-        m.result_ = OptimizationResult(
-            theta=m.theta_,
-            log_likelihood=float(m.result_.log_likelihood),
-            converged=True,
-            n_iter=m.result_.n_iter,
-            n_restarts=m.result_.n_restarts,
-            solver_message=m.result_.solver_message,
-            rho_final=rho,
-            mu_ineq=mu,
-        )
-        return m
-
     def test_wald_test_none_equals_active_on_well_conditioned_fit(self):
         """regularize=None gives the 'active' result, with a finite statistic.
 
@@ -1062,16 +1001,16 @@ class TestWaldTestRegularize:
 
     def test_wald_test_active_finite_on_singular_constrained(self):
         """regularize='active' gives a finite Wald statistic on a singular Hessian fit."""
-        m = self._make_singular_constrained_model()
-        res = m.wald_test(self.R, regularize="active")
+        m = _floor_fit()
+        res = m.wald_test(_unit_row(m, 3), regularize="active")
         assert np.isfinite(res.statistic)
         assert 0.0 <= res.p_value <= 1.0
 
     def test_wald_test_none_raises_on_singular(self):
         """regularize=None propagates RuntimeError from vcov on singular Hessian."""
-        m = self._make_singular_constrained_model()
+        m = _floor_fit()
         with pytest.raises(RuntimeError, match="singular"):
-            m.wald_test(self.R, regularize=None)
+            m.wald_test(_unit_row(m, 3), regularize=None)
 
 
 # ---------------------------------------------------------------------------
@@ -1117,13 +1056,6 @@ def _laplace_fit(y: np.ndarray, solver: str) -> MLT:
     ).fit(y)
 
 
-def _with_hessian(model: MLT, H: np.ndarray) -> MLT:
-    """A shallow copy of ``model`` whose Hessian is ``H``."""
-    m = copy.copy(model)
-    m.hessian_ = np.asarray(H, dtype=np.float64)
-    return m
-
-
 class TestSingularHessianFollowsR:
     def test_laplace_hessian_matches_R(self, laplace_ref):
         """The premise: mltpy's Laplace Hessian at R's θ equals R's."""
@@ -1134,32 +1066,6 @@ class TestSingularHessianFollowsR:
             base_distribution="laplace",
         )
         np.testing.assert_allclose(H, laplace_ref["hessian"], rtol=1e-6, atol=1e-10)
-
-    def test_singularity_test_agrees_with_R(self, laplace_ref):
-        """R's solve() refuses the Laplace Hessian; so does mltpy's test,
-        although np.linalg.inv returns without error."""
-        from mltpy.model import _MACHINE_EPS, _solve_rcond
-
-        H = laplace_ref["hessian"]
-        assert float(laplace_ref["rcond"]) < _MACHINE_EPS
-        assert _solve_rcond(H) < _MACHINE_EPS
-        np.linalg.inv(H)  # does not raise: the old trigger missed this
-
-    def test_singularity_test_accepts_regular_hessian(self):
-        from mltpy.model import _MACHINE_EPS, _solve_rcond
-
-        H = np.array([[2.0, 0.5], [0.5, 1.0]])
-        assert _solve_rcond(H) > _MACHINE_EPS
-        assert _solve_rcond(np.zeros((2, 2))) == 0.0
-
-    @pytest.mark.parametrize("regularize", ["active", "auglag"])
-    def test_ridge_on_R_hessian_matches_R(self, laplace_ref, regularize):
-        model = _with_hessian(
-            _laplace_fit(laplace_ref["y"], "slsqp"), laplace_ref["hessian"]
-        )
-        with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
-            V = model.vcov(regularize=regularize)
-        np.testing.assert_allclose(V, laplace_ref["vcov"], rtol=1e-6, atol=1e-10)
 
     @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
     def test_fitted_laplace_vcov_matches_R(self, laplace_ref, solver):
@@ -1177,24 +1083,6 @@ class TestSingularHessianFollowsR:
         np.testing.assert_allclose(
             se, np.sqrt(np.diag(laplace_ref["vcov"])), rtol=1e-6, atol=1e-10
         )
-
-    def test_ridge_step_three_matches_R(self, laplace_ref):
-        """H + 1e-6·I is still singular, H + 2e-6·I is not: R's third step."""
-        model = _with_hessian(
-            _laplace_fit(laplace_ref["y"], "slsqp"), np.diag([1.0, -1e-6, 0.0])
-        )
-        with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
-            V = model.vcov()
-        np.testing.assert_allclose(V, laplace_ref["step3_vcov"], rtol=1e-6, atol=1e-10)
-
-    @pytest.mark.parametrize("regularize", ["active", "auglag"])
-    def test_ridge_failure_raises(self, laplace_ref, regularize):
-        """Singular at every step, as R's ``stop("Hessian is not invertible")``."""
-        model = _with_hessian(
-            _laplace_fit(laplace_ref["y"], "slsqp"), np.diag([1e20, 0.0])
-        )
-        with pytest.raises(RuntimeError, match="not invertible"):
-            model.vcov(regularize=regularize)
 
     def test_none_raises_on_computationally_singular_hessian(self, laplace_ref):
         """regularize=None applies R's test too, instead of returning the
@@ -1329,8 +1217,7 @@ def _non_pd_error(call: Any) -> tuple[str, list[warnings.WarningMessage]]:
 
 def _min_diag(model: MLT, regularize: str | None) -> float:
     """The minimum diagonal entry of the matrix ``vcov()`` refuses."""
-    V, _ridge_message = model._vcov_matrix(regularize)
-    return float(np.min(np.diag(V)))
+    return float(np.min(np.diag(_model_covariance(model, regularize).matrix)))
 
 
 def _assert_verified_message(
@@ -1816,12 +1703,12 @@ class TestProfileWhereVcovIsRefusedOrRidged:
     ) -> None:
         """Only the refusal and the ridge are caught: any other error of the
         covariance path propagates, for any ``parm``."""
-        model = copy.copy(_exp_vertex_fit("slsqp", scaled=True))
+        model = _exp_vertex_fit("slsqp", scaled=True)
 
-        def broken(regularize: str | None) -> Any:
+        def broken(*args: Any, **kwargs: Any) -> Any:
             raise RuntimeError("Hessian is not invertible: injected")
 
-        monkeypatch.setattr(model, "_vcov_matrix", broken)
+        monkeypatch.setattr("mltpy.model.covariance", broken)
         with pytest.raises(RuntimeError, match="injected"):
             model.confint(type="profile", parm=parm)
 
@@ -1834,24 +1721,14 @@ class TestProfileWhereVcovIsRefusedOrRidged:
 # block is V = Z (ZᵀHZ)⁻¹ Zᵀ (Z an orthonormal null-space basis of A_a).  With
 # ZᵀHZ positive definite it is evaluated as F Fᵀ, so a variance that is
 # exactly zero cannot round negative; an indefinite ZᵀHZ keeps inv(K)[:n, :n].
-
-
-def _bordered_inverse(H: np.ndarray, A: np.ndarray) -> np.ndarray:
-    """The earlier evaluation: the top-left block of ``inv(K)``."""
-    n, m = H.shape[0], A.shape[0]
-    K = np.zeros((n + m, n + m))
-    K[:n, :n] = H
-    K[:n, n:] = A.T
-    K[n:, :n] = A
-    return np.linalg.inv(K)[:n, :n]
+# The rule itself is tested on plain matrices in tests/test_covariance.py;
+# here, the #251 rounding witnesses on real fits.
 
 
 def _active_rows(model: MLT) -> np.ndarray:
     assert model._A_ineq_ is not None and model.result_ is not None
-    assert model.result_.mu_ineq is not None and model.n_obs_ is not None
-    W = float(model.n_obs_)
-    A = model._A_ineq_[model.result_.mu_ineq / W > model._ACTIVE_CONSTRAINT_TOL]
-    return A[np.any(A != 0.0, axis=1)]
+    assert model.result_.mu_ineq is not None
+    return binding_rows(model._A_ineq_, model.result_.mu_ineq, model._total_weight())
 
 
 # The draw order of research/sandwich-refusal/exp_rounding.py: one generator
@@ -1881,89 +1758,6 @@ def _exp_rounding_fit(seed: int, n: int, order: int, pin_top: bool = False) -> M
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         return model.fit(y)
-
-
-class TestFactoredBorderedForm:
-    """``_bordered_vcov`` against the bordered inverse it evaluates."""
-
-    @staticmethod
-    def _problem(
-        n: int, m: int, scale: float, seed: int
-    ) -> tuple[np.ndarray, np.ndarray]:
-        rng = np.random.default_rng(seed)
-        Q, _ = np.linalg.qr(rng.normal(size=(n, n)))
-        H = scale * (Q * rng.uniform(0.5, 5.0, n)) @ Q.T
-        return H, rng.normal(size=(m, n))
-
-    @pytest.mark.parametrize("scale", [1e-6, 1.0, 1e6])
-    @pytest.mark.parametrize(("n", "m"), [(2, 1), (4, 1), (6, 3), (8, 5), (9, 8)])
-    def test_identity_on_positive_definite_reduced_hessian(
-        self, n: int, m: int, scale: float
-    ) -> None:
-        from mltpy.model import _bordered_vcov
-
-        H, A = self._problem(n, m, scale, seed=10 * n + m)
-        V = _bordered_vcov(H, A)
-        assert V is not None
-        expected = _bordered_inverse(H, A)
-        np.testing.assert_allclose(
-            V, expected, rtol=1e-12, atol=1e-13 * np.abs(expected).max()
-        )
-        assert np.all(np.diag(V) >= 0.0)
-        np.testing.assert_array_equal(V, V.T)
-
-    @pytest.mark.parametrize("scale", [1e-3, 1.0, 1e3])
-    def test_singular_hessian_held_by_its_row(self, scale: float) -> None:
-        """``H`` flat along θ₀, which a single row holds (the exponential
-        support row): ``K`` passes, θ₀'s variance is exactly zero."""
-        rng = np.random.default_rng(3)
-        B = rng.normal(size=(4, 4))
-        H = np.zeros((5, 5))
-        H[1:, 1:] = scale * (B @ B.T + 4.0 * np.eye(4))
-        A = np.eye(5)[[0]]
-        V = _bordered_vcov_or_fail(H, A)
-        expected = _bordered_inverse(H, A)
-        np.testing.assert_allclose(
-            V, expected, rtol=1e-12, atol=1e-13 * np.abs(expected).max()
-        )
-        assert np.all(V[0] == 0.0) and np.all(V[:, 0] == 0.0)
-        np.testing.assert_allclose(V[1:, 1:], np.linalg.inv(H[1:, 1:]), rtol=1e-12)
-
-    def test_rows_holding_every_coordinate_give_zero(self) -> None:
-        """``m = n`` independent rows leave no free direction: ``V = 0``."""
-        H, A = self._problem(4, 4, 1.0, seed=7)
-        V = _bordered_vcov_or_fail(H, A)
-        np.testing.assert_array_equal(V, np.zeros((4, 4)))
-        np.testing.assert_allclose(_bordered_inverse(H, A), V, atol=1e-14)
-
-    def test_indefinite_reduced_hessian_is_bitwise_inverse(self) -> None:
-        """``K`` non-singular, ``ZᵀHZ`` indefinite: ``inv(K)[:n, :n]``, bitwise,
-        with the negative variance that ADR 0014's Decision 8 refuses."""
-        from mltpy.model import _bordered_vcov
-
-        H = np.diag([1.0, -1.0, 2.0])
-        H[0, 2] = H[2, 0] = 0.3
-        A = np.array([[1.0, 0.5, 0.0]])
-        V = _bordered_vcov(H, A)
-        assert V is not None
-        np.testing.assert_array_equal(V, _bordered_inverse(H, A))
-        assert np.min(np.diag(V)) < 0.0
-
-    def test_dependent_rows_are_refused(self) -> None:
-        """A ``K`` that R's ``solve()`` refuses gives ``None`` (R's ridge)."""
-        from mltpy.model import _bordered_vcov
-
-        H, _ = self._problem(4, 1, 1.0, seed=2)
-        A = np.array([[1.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0]])
-        assert _bordered_vcov(H, A) is None
-
-
-def _bordered_vcov_or_fail(H: np.ndarray, A: np.ndarray) -> np.ndarray:
-    from mltpy.model import _bordered_vcov
-
-    V = _bordered_vcov(H, A)
-    assert V is not None
-    return V
 
 
 class TestExponentialZeroVariance:
@@ -2025,3 +1819,258 @@ class TestExponentialZeroVariance:
             rtol=1e-10,
             atol=1e-13 * np.abs(expected).max(),
         )
+
+
+# ---------------------------------------------------------------------------
+# _vcov is the single caller of the covariance module (#322)
+# ---------------------------------------------------------------------------
+#
+# The rules (the forms, R's ridge, the refusal flag, fixed coefficients) are
+# tested on plain matrices in tests/test_covariance.py. Here: that the model
+# passes its fitted inputs, one real fit per form, and the policy _vcov
+# applies to the module's result, on a scripted Covariance.
+
+
+def _spy_covariance(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Record every call of the model's ``covariance`` and run the real one."""
+    from mltpy import _covariance
+
+    calls: list[dict[str, Any]] = []
+
+    def spy(H: np.ndarray, **kwargs: Any) -> Covariance:
+        out = _covariance.covariance(H, **kwargs)
+        calls.append({"H": H, **kwargs, "out": out})
+        return out
+
+    monkeypatch.setattr("mltpy.model.covariance", spy)
+    return calls
+
+
+def _scripted(monkeypatch: pytest.MonkeyPatch, result: Covariance) -> None:
+    """Make the model's ``covariance`` return ``result``."""
+    monkeypatch.setattr("mltpy.model.covariance", lambda *a, **k: result)
+
+
+@functools.cache
+def _regular_fit() -> MLT:
+    """The well-conditioned fit of ``TestVcovAuglag``, with one binding row
+    that ``"active"`` does not border on. Shared, never mutated."""
+    fixture = TestVcovAuglag()
+    fixture.setup_method()
+    return fixture.m
+
+
+@functools.cache
+def _all_fixed_fit() -> MLT:
+    y = np.random.default_rng(1).normal(size=50)
+    pins = {0: -2.0, 1: 0.0, 2: 2.0}
+    return MLT(
+        order=2,
+        support=(float(y.min() - 0.1), float(y.max() + 0.1)),
+        optimizer_config=OptimizerConfig(fixed_params=pins),
+    ).fit(y)
+
+
+class TestCovarianceWiring:
+    @pytest.mark.parametrize("regularize", ["active", "auglag", None])
+    def test_passes_the_fitted_inputs(
+        self, monkeypatch: pytest.MonkeyPatch, regularize: str | None
+    ) -> None:
+        m = _regular_fit()
+        calls = _spy_covariance(monkeypatch)
+        V = m.vcov(regularize=regularize)
+        assert len(calls) == 1
+        call = calls[0]
+        assert call["H"] is m.hessian_
+        assert call["A_ineq"] is m._A_ineq_
+        assert call["mu_ineq"] is m.result_.mu_ineq
+        assert call["fixed"] is m._fixed_idx_
+        assert call["total_weight"] == 150.0
+        assert call["regularize"] == regularize
+        assert V is call["out"].matrix
+
+    def test_total_weight_is_the_training_weight(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        y = np.random.default_rng(0).exponential(size=40)
+        m = MLT(
+            order=3,
+            support=(0.0, float(y.max() + 0.1)),
+            base_distribution="exponential",
+            optimizer_config=OptimizerConfig(solver="auglag", random_state=0),
+        ).fit(y, weights=np.full(40, 2.5))
+        calls = _spy_covariance(monkeypatch)
+        m.vcov()
+        assert calls[0]["total_weight"] == 100.0
+
+    def test_fixed_coefficients_are_passed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        m = _all_fixed_fit()
+        calls = _spy_covariance(monkeypatch)
+        V = m.vcov()
+        np.testing.assert_array_equal(calls[0]["fixed"], [0, 1, 2])
+        assert calls[0]["out"].form == "fixed"
+        np.testing.assert_array_equal(V, np.zeros((3, 3)))
+        np.testing.assert_array_equal(m.standard_errors(), np.zeros(3))
+
+    @pytest.mark.parametrize(
+        ("fit", "form"),
+        [
+            pytest.param(_regular_fit, "inverse", id="inv"),
+            pytest.param(_floor_fit, "active_set", id="active-set"),
+            pytest.param(_all_fixed_fit, "fixed", id="fixed"),
+        ],
+    )
+    def test_one_real_fit_per_form(
+        self, monkeypatch: pytest.MonkeyPatch, fit: Any, form: str
+    ) -> None:
+        """The ridge's real fit is ``test_fitted_laplace_vcov_matches_R``."""
+        m = fit()
+        calls = _spy_covariance(monkeypatch)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            V = m.vcov()
+        assert calls[0]["out"].form == form
+        np.testing.assert_array_equal(V, calls[0]["out"].matrix)
+
+    def test_real_fit_with_the_ridge(
+        self, monkeypatch: pytest.MonkeyPatch, laplace_ref: dict[str, np.ndarray]
+    ) -> None:
+        """Laplace exact data: ``vcov()`` warns R's text and returns R's
+        ridge, as ``test_fitted_laplace_vcov_matches_R`` checks against R."""
+        m = _laplace_fit(laplace_ref["y"], "auglag")
+        calls = _spy_covariance(monkeypatch)
+        with pytest.warns(UserWarning, match=R_RIDGE_WARNING):
+            V = m.vcov()
+        out = calls[0]["out"]
+        assert out.form == "ridge" and out.ridge_message is not None
+        np.testing.assert_array_equal(V, out.matrix)
+
+    @pytest.mark.parametrize("regularize", ["active", "auglag"])
+    @pytest.mark.parametrize(
+        "fit",
+        [_regular_fit, _floor_fit],
+        ids=["inverse", "active-set"],
+    )
+    def test_standard_errors_are_the_root_diagonal(
+        self, fit: Any, regularize: str
+    ) -> None:
+        m = fit()
+        np.testing.assert_array_equal(
+            m.standard_errors(regularize=regularize),
+            np.sqrt(np.diag(m.vcov(regularize=regularize))),
+        )
+
+    def test_missing_hessian_raises(self) -> None:
+        m = copy.copy(_floor_fit())
+        m.hessian_ = None
+        with pytest.raises(RuntimeError, match="hessian_ is unexpectedly missing"):
+            m.vcov()
+
+
+_SCRIPTED_RIDGE = Covariance(
+    matrix=np.diag([1.0, 2.0, 3.0, 4.0]),
+    form="ridge",
+    ridge_message="Hessian is not invertible, an approximation is used: scripted",
+    refused=False,
+)
+_SCRIPTED_REFUSED = Covariance(
+    matrix=np.diag([1.0, -2.0, 3.0, 4.0]),
+    form="inverse",
+    ridge_message=None,
+    refused=True,
+)
+
+
+class TestVcovPolicy:
+    """What ``_vcov`` makes of the module's result: R's ridge warning (or
+    ``_VcovRidgedError``), and ``_VcovRefusedError`` with the fit's verdict."""
+
+    @pytest.mark.parametrize(
+        "call",
+        [lambda m: m.vcov(), lambda m: m.standard_errors()],
+        ids=["vcov", "standard_errors"],
+    )
+    def test_ridge_warns_once_at_the_caller(
+        self, monkeypatch: pytest.MonkeyPatch, call: Any
+    ) -> None:
+        _scripted(monkeypatch, _SCRIPTED_RIDGE)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            value = call(_floor_fit())
+        assert [str(w.message) for w in caught] == [_SCRIPTED_RIDGE.ridge_message]
+        assert caught[0].category is UserWarning
+        if value.ndim == 2:
+            # stacklevel points at the caller of vcov(), not at mltpy
+            # internals. standard_errors() reaches _vcov one frame deeper,
+            # so its warning is attributed inside mltpy, unchanged by #322.
+            assert caught[0].filename == __file__
+        V = value if value.ndim == 2 else np.diag(value**2)
+        np.testing.assert_allclose(V, _SCRIPTED_RIDGE.matrix, rtol=1e-15)
+
+    def test_refuse_ridge_raises_instead_of_warning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scripted(monkeypatch, _SCRIPTED_RIDGE)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(_VcovRidgedError) as excinfo:
+                _floor_fit()._vcov("active", refuse_ridge=True)
+        assert str(excinfo.value) == _SCRIPTED_RIDGE.ridge_message
+
+    @pytest.mark.parametrize("regularize", ["active", "auglag", None])
+    def test_refused_on_a_verified_fit(
+        self, monkeypatch: pytest.MonkeyPatch, regularize: str | None
+    ) -> None:
+        _scripted(monkeypatch, _SCRIPTED_REFUSED)
+        model = _floor_fit()
+        assert model.result_.converged
+        text, caught = _non_pd_error(lambda: model.vcov(regularize=regularize))
+        assert text.startswith(
+            f"vcov(regularize={regularize!r}) has negative diagonal entries "
+            "(minimum -2)"
+        )
+        assert f'it stops with "{R_REFUSAL}"' in text
+        assert caught == []
+        with pytest.raises(_VcovRefusedError):
+            model._vcov(regularize)
+
+    def test_refused_on_an_unverified_fit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scripted(monkeypatch, _SCRIPTED_REFUSED)
+        model = _unverified_copy(_floor_fit())
+        text, caught = _non_pd_error(model.standard_errors)
+        assert text == (
+            OLD_NON_PD + "  theta_ is an unverified fit (verdict 'inconclusive': "
+            "rank), so it need not be a maximum."
+        )
+        assert len(caught) == 1
+
+    def test_refused_after_the_ridge_warning(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _scripted(
+            monkeypatch,
+            dataclasses.replace(
+                _SCRIPTED_RIDGE, matrix=_SCRIPTED_REFUSED.matrix, refused=True
+            ),
+        )
+        with pytest.warns(UserWarning, match="scripted"):
+            with pytest.raises(_VcovRefusedError, match=r"minimum -2"):
+                _floor_fit().vcov()
+
+    def test_refused_ridge_is_reported_as_the_ridge(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With ``refuse_ridge=True`` the profile seed hears of the ridge
+        first, as before (ADR 0014, Decision 12)."""
+        _scripted(
+            monkeypatch,
+            dataclasses.replace(
+                _SCRIPTED_RIDGE, matrix=_SCRIPTED_REFUSED.matrix, refused=True
+            ),
+        )
+        with pytest.raises(_VcovRidgedError):
+            _floor_fit()._vcov("active", refuse_ridge=True)

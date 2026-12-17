@@ -581,9 +581,23 @@ widths can be 3–5× the truth, and the HC0 `sandwich_se()` inherits the same b
 bread. The worked comparison, covering the Coxph fixture, all three CI flavours
 and a profile log-likelihood sweep, is `docs/examples/06_profile_likelihood.ipynb`.
 
+**One covariance module (#322).** The rules below (R's `solve()` test, the
+active-set form on the binding rows, R's ridge, the refusal flag and the
+fixed-coefficient embedding) live in `_covariance.covariance(H, *, A_ineq,
+mu_ineq, fixed, total_weight, regularize)`, on plain matrices; it returns a
+frozen `Covariance` (`matrix`, `form`, `ridge_message`, `refused`), never warns,
+and raises only the errors whose text does not depend on the fit.
+`ConditionalTransformationModel._vcov` is its only caller: it passes the fitted
+Hessian, `_A_ineq_`, `result_.mu_ineq`, `_fixed_idx_` and `_total_weight()`,
+emits R's ridge warning (or raises `_VcovRidgedError` under `refuse_ridge=True`)
+and turns `refused` into `_VcovRefusedError` with the message for the fit's
+verdict. A row is *binding* when `mu / W > 1e-8` (`_covariance.binding_rows`,
+`ACTIVE_MULTIPLIER_TOL`). The rule tests are in `tests/test_covariance.py`; the
+model's tests keep the wiring and the policy.
+
 **Singular Hessians (ADR 0014, #241).** `vcov()` calls a matrix singular when
 R's `solve()` would refuse it: its LAPACK reciprocal condition number (1-norm,
-`dgetrf` + `dgecon`, `_solve_rcond`) is below machine epsilon. `np.linalg.inv`
+`dgetrf` + `dgecon`, `_covariance.solve_rcond`) is below machine epsilon. `np.linalg.inv`
 alone misses this. On Laplace or unconditional exponential exact data the
 log-density has no curvature, so `H` is singular along the shift `1` of every
 Bernstein coefficient; the monotonicity rows are differences, so active rows
@@ -615,8 +629,9 @@ ridge warning and the refusal. The numbers stay R's. It points to profile
 profile intervals are not supported.
 
 **The bordered form in factored evaluation (ADR 0014, #252 / #254).** Where
-`K = [[H, A_aᵀ], [A_a, 0]]` passes R's test, `_bordered_vcov` returns its
-top-left block as `Z (ZᵀHZ)⁻¹ Zᵀ`, with `Z` the last `n − m` columns of the
+`K = [[H, A_aᵀ], [A_a, 0]]` passes R's test,
+`_covariance.bordered_covariance` returns its top-left block as
+`Z (ZᵀHZ)⁻¹ Zᵀ`, with `Z` the last `n − m` columns of the
 full QR factorization of `A_aᵀ`. If `ZᵀHZ = C Cᵀ` (Cholesky) it returns
 `F Fᵀ`, `F = Z C⁻ᵀ` by a triangular solve; otherwise `inv(K)[:n, :n]`. The
 matrix is the same; only the rounding changes. A coordinate the active rows
@@ -638,8 +653,8 @@ the free coordinates, `vcov()` returns `V = P (Pᵀ H P)⁻¹ Pᵀ` in every
 `regularize` mode. This is the top-left block of the bordered KKT inverse with
 the pins `e_jᵀθ = c_j` as equality rows: substituting `x_F = 0` leaves the same
 system on the free block, with each active row restricted to the free columns.
-So `_vcov` runs the unchanged mode logic (`_vcov_of`) on `H_ff` and `A_ineq[:,
-free]` and embeds the result with exactly zero fixed rows and columns: R's
+So `_covariance.covariance` runs the unchanged mode logic on `H_ff` and
+`A_ineq[:, free]` and embeds the result with exactly zero fixed rows and columns: R's
 `solve()` test and R's ridge act on `H_ff` (R's `Hessian()` is free-only), and
 an active row restricted to zero, one on fixed coefficients only, is dropped
 because it constrains nothing once the pins hold (since #232 the optimiser

@@ -100,6 +100,7 @@ _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
 _attempt.py     finish_attempt: each SciPy attempt's candidate (#298)
 optimizer.py    OptimizerConfig, optimize(); per-fit problem and runs (#297)
+_covariance.py  covariance(): ADR 0014 / 0010 rules on plain matrices (#322)
 model.py        ConditionalTransformationModel, MLT
 tram.py         BoxCox, Coxph, Lehmann, Colr, Lm, Survreg, Polr
 __init__.py     sole public surface
@@ -303,18 +304,22 @@ __init__.py     sole public surface
   at the linear start.
 - **Covariance:** a matrix is singular when R's `solve()` refuses it (LAPACK
   1-norm reciprocal condition number below machine epsilon), not only when
-  `np.linalg.inv` raises. A singular Hessian gets the active-set form if that
-  is not singular, else R `vcov.mlt`'s ridge `H + 1e-6·I`, then `2e-6·I`,
+  `np.linalg.inv` raises. A singular Hessian gets the active-set form on the
+  binding rows (`mu / W > 1e-8`, `_covariance.binding_rows`) if that is not
+  singular, else R `vcov.mlt`'s ridge `H + 1e-6·I`, then `2e-6·I`,
   with R's warning; never a pseudoinverse (ADR 0014). An accepted bordered
   matrix `K` is evaluated as `F Fᵀ`, `F = Z C⁻ᵀ` (`Z` the null space of the
-  active rows from a full QR, `ZᵀHZ = C Cᵀ`), so a zero variance never rounds
+  binding rows from a full QR, `ZᵀHZ = C Cᵀ`), so a zero variance never rounds
   negative; an indefinite `ZᵀHZ` keeps `inv(K)[:n, :n]`. `vcov()` then
   refuses (`RuntimeError`), in every `regularize` mode, any strictly
   negative diagonal entry of the returned matrix, as R `vcov.mlt` does: no
-  tolerance, no eigenvalue test, fixed rows (exactly 0) pass. The check
-  lives in `_vcov`, which every consumer (SEs, Wald `confint`, sandwich,
-  `wald_test`, `confband`, the profile seed) goes through; no library code
-  reads `_vcov_matrix` directly. Profile `confint()` alone does not inherit
+  tolerance, no eigenvalue test, fixed rows (exactly 0) pass. These rules
+  live in `_covariance.covariance` (#322), which returns a `Covariance`
+  (`matrix`, `form`, `ridge_message`, `refused`) and never warns. `_vcov`
+  alone calls it, emits R's ridge warning and raises the refusal with the
+  fit's verdict; every consumer (SEs, Wald `confint`, sandwich, `wald_test`,
+  `confband`, the profile seed) goes through `_vcov`, and no other library
+  code calls `covariance()`. Profile `confint()` alone does not inherit
   the refusal: where `_vcov` raises `_VcovRefusedError`, or with
   `refuse_ridge=True` `_VcovRidgedError` for R's ridge, the bracket is
   seeded with `1e-4·max(1, |θ̂_j|)` and nothing warns (Decisions 11–12).

@@ -25,11 +25,11 @@ from typing import Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.linalg import lapack, qr, solve_triangular
 from scipy.optimize import brentq
 from scipy.special import log_ndtr
 from scipy.stats import chi2, norm
 
+from mltpy._covariance import covariance
 from mltpy._kink import positive_exact_rows
 from mltpy._rows import _feasible_ranges, _range_rows, _RangeRows
 from mltpy._spline import approx_sorted, hyman_spline, regularize_values
@@ -79,164 +79,6 @@ from mltpy.optimizer import (
     optimize,
 )
 from mltpy.variables import CensoredData, CensoringType
-
-# ---------------------------------------------------------------------------
-# Singular Hessians (ADR 0014): R's solve() test and vcov.mlt's ridge
-# ---------------------------------------------------------------------------
-
-# R's solve() refuses a matrix whose reciprocal condition number is below
-# ``tol = .Machine$double.eps``.
-_MACHINE_EPS: float = float(np.finfo(np.float64).eps)
-# R mlt::vcov.mlt inverts H + (step − 1)·lam·I for step = 1, 2, 3.
-_VCOV_RIDGE_LAMBDA: float = 1e-6
-_VCOV_RIDGE_STEPS: int = 3
-
-
-def _solve_rcond(A: NDArray[np.float64]) -> float:
-    """Reciprocal condition number that R's ``solve()`` tests.
-
-    R's ``La_solve`` factors ``A`` with LAPACK ``dgesv`` and estimates the
-    1-norm reciprocal condition number with ``dgecon`` from the LU factors
-    and ``‖A‖₁``; it refuses ``A`` ("computationally singular") when that
-    is below ``.Machine$double.eps``.  This applies the same LAPACK
-    routines (``dgetrf``, ``dgecon``).
-
-    Parameters
-    ----------
-    A:
-        Square matrix.
-
-    Returns
-    -------
-    float
-        The estimate in ``[0, 1]``; ``0.0`` for an exactly singular or
-        nonfinite matrix, and ``1.0`` for an empty one.
-    """
-    A = np.asarray(A, dtype=np.float64)
-    if A.size == 0:
-        return 1.0
-    if not np.all(np.isfinite(A)):
-        return 0.0
-    lu, _piv, info = lapack.dgetrf(A)
-    if info > 0:  # an exactly zero pivot: R's "exactly singular"
-        return 0.0
-    rcond, _info = lapack.dgecon(lu, float(np.linalg.norm(A, 1)), norm="1")
-    return float(rcond)
-
-
-def _vcov_mlt_ridge(H: NDArray[np.float64]) -> tuple[NDArray[np.float64], str]:
-    """Steps 2 and 3 of R ``mlt::vcov.mlt`` for a Hessian ``solve()`` refuses.
-
-    R inverts ``H + (step − 1)·1e-6·I`` for ``step = 2, 3`` and warns
-    "Hessian is not invertible, an approximation is used"; when both are
-    refused it stops with "Hessian is not invertible".
-
-    Returns
-    -------
-    tuple[NDArray[np.float64], str]
-        The inverse of the first ridged matrix ``solve()`` accepts, and R's
-        warning for it, which :meth:`ConditionalTransformationModel._vcov`
-        emits.
-
-    Raises
-    ------
-    RuntimeError
-        If ``solve()`` would refuse both ridged matrices.
-    """
-    n = H.shape[0]
-    rcond = _solve_rcond(H)
-    for step in range(2, _VCOV_RIDGE_STEPS + 1):
-        lam = (step - 1) * _VCOV_RIDGE_LAMBDA
-        H_ridge = H + lam * np.eye(n)
-        if _solve_rcond(H_ridge) >= _MACHINE_EPS:
-            message = (
-                "Hessian is not invertible, an approximation is used: its "
-                f"reciprocal condition number {rcond:.3g} is below machine "
-                f"epsilon {_MACHINE_EPS:.3g}, so vcov() returns "
-                f"inv(H + {lam:g}·I) as R mlt::vcov.mlt does. Variances "
-                "along the singular direction are set by this ridge, not by "
-                "the data."
-            )
-            return cast(NDArray[np.float64], np.linalg.inv(H_ridge)), message
-    raise RuntimeError(
-        "Hessian is not invertible: R's solve() test refuses H (reciprocal "
-        f"condition number {rcond:.3g}) and H + λ·I for "
-        f"λ = {_VCOV_RIDGE_LAMBDA:g} and {2 * _VCOV_RIDGE_LAMBDA:g}, the "
-        "fallback of R mlt::vcov.mlt. Expected a Hessian that is invertible "
-        "after a small ridge."
-    )
-
-
-def _bordered_vcov(
-    H: NDArray[np.float64], A_active: NDArray[np.float64]
-) -> NDArray[np.float64] | None:
-    """Top-left ``n × n`` block of the inverse of the bordered KKT matrix.
-
-    With ``K = [[H, A_aᵀ], [A_a, 0]]`` (``H`` of size ``n``, ``m`` active rows
-    ``A_a``), returns the block ``V`` of ``K⁻¹``, or ``None`` when R's
-    ``solve()`` test refuses ``K`` (ADR 0014, Decision 1).  The block is
-    evaluated in factored form (ADR 0014, Decisions 9 and 10).
-
-    Parameters
-    ----------
-    H:
-        Symmetric ``(n, n)`` Hessian, or its free block (ADR 0010).
-    A_active:
-        ``(m, n)`` active constraint rows, each with a non-zero entry.
-
-    Returns
-    -------
-    NDArray[np.float64] or None
-        ``V`` of shape ``(n, n)``, or ``None`` when ``K`` is singular.
-
-    Notes
-    -----
-    The test runs on the congruent ``D·K·D = [[H/s, A_aᵀ], [A_a, 0]]`` with
-    ``D = diag(s^(-1/2)·I_n, s^(1/2)·I_m)`` and ``s = ‖H‖₁``: it is singular
-    exactly when ``K`` is, and the weight scale of ``H`` cancels (#201).
-
-    Where ``K`` passes, ``A_a`` has full row rank and ``ZᵀHZ`` is
-    non-singular, ``Z`` an orthonormal basis of the null space of ``A_a``.
-    With ``U`` the off-diagonal block of ``K⁻¹``, ``A_a V = 0`` gives
-    ``V = Z S Zᵀ`` for a symmetric ``S``, and ``Zᵀ(H V + A_aᵀ Uᵀ)Z = ZᵀZ``
-    gives ``ZᵀHZ · S = I``, so
-
-    .. math::
-        V = Z\\,(Z^\\top H Z)^{-1} Z^\\top .
-
-    ``Z`` is the last ``n − m`` columns of the full QR factorization of
-    ``A_aᵀ``; no rank tolerance is needed because ``K`` has passed.  If
-    ``ZᵀHZ = C Cᵀ`` is positive definite (its Cholesky factorization
-    succeeds), ``V = F Fᵀ`` with ``F = Z C⁻ᵀ`` from a triangular solve.  Every
-    diagonal entry is then a sum of squares, so a variance that is exactly
-    zero (a coordinate the active rows determine, such as θ₀ under the
-    exponential support row) cannot round negative.  If ``ZᵀHZ`` is not
-    positive definite, ``V`` is ``inv(K)[:n, :n]``: a negative diagonal entry
-    there is negative curvature along the active set, not rounding.
-    """
-    n = H.shape[0]
-    m = A_active.shape[0]
-    K = np.zeros((n + m, n + m), dtype=np.float64)
-    K[:n, :n] = H
-    K[:n, n:] = A_active.T
-    K[n:, :n] = A_active
-    s = float(np.linalg.norm(H, 1))
-    K_test = K.copy()
-    if s > 0.0:
-        K_test[:n, :n] = H / s
-    if _solve_rcond(K_test) < _MACHINE_EPS:
-        return None
-    Q, _R = qr(A_active.T, mode="full")
-    Z = Q[:, m:]
-    try:
-        C = np.linalg.cholesky(Z.T @ H @ Z)
-    except np.linalg.LinAlgError:
-        # ADR 0014, Decision 10: an indefinite reduced Hessian keeps inv(K).
-        V: NDArray[np.float64] = np.linalg.inv(K)[:n, :n]
-        return V
-    F = solve_triangular(C, Z.T, lower=True).T
-    return cast(NDArray[np.float64], F @ F.T)
-
 
 # ---------------------------------------------------------------------------
 # Exceptions and warnings
@@ -2214,8 +2056,6 @@ class ConditionalTransformationModel:
             scaling=X_scale_clean,
         )
 
-    _ACTIVE_CONSTRAINT_TOL: float = 1e-8
-
     def vcov(self, regularize: str | None = "active") -> NDArray[np.float64]:
         """Asymptotic variance–covariance matrix of :attr:`theta_`.
 
@@ -2241,10 +2081,10 @@ class ConditionalTransformationModel:
             * ``'active'`` — if ``H`` is singular (see Notes), recover a
               finite covariance via the *active-set-constrained* form: the
               top-left block of the inverse of the bordered KKT matrix
-              ``[[H, A_aᵀ], [A_a, 0]]``, where ``A_a`` is the sub-matrix of
-              rows of ``_A_ineq_`` whose KKT multiplier exceeds
-              :attr:`_ACTIVE_CONSTRAINT_TOL` (see
-              :meth:`_constrained_vcov_active`).  When auglag data are not
+              ``[[H, A_aᵀ], [A_a, 0]]``, where ``A_a`` holds the *binding*
+              rows of ``_A_ineq_``: those whose KKT multiplier per unit of
+              total training weight exceeds ``1e-8`` (``result_.mu_ineq / W
+              > 1e-8``).  When auglag data are not
               available (SLSQP / trust-constr fits), no row binds, or the
               bordered matrix is singular too, R ``mlt::vcov.mlt``'s ridge
               fallback is used (see Notes).  This is the default because the
@@ -2392,36 +2232,17 @@ class ConditionalTransformationModel:
     ) -> NDArray[np.float64]:
         """:meth:`vcov` without the per-call fit warnings, for internal callers.
 
-        The single path every covariance consumer takes, so each inherits R's
-        refusal (ADR 0014, Decision 8): a strictly negative diagonal entry
-        anywhere in the returned matrix raises :class:`_VcovRefusedError`, a
-        ``RuntimeError``.  Where the matrix is R's ridge ``inv(H + λ·I)``
-        (Decision 2) this emits R's warning, or, with ``refuse_ridge=True``,
-        raises :class:`_VcovRidgedError` instead of warning; that is for the
-        profile bracket seed, which does not use a ridged covariance
-        (Decision 12).
-        """
-        V, ridge_message = self._vcov_matrix(regularize)
-        if ridge_message is not None:
-            if refuse_ridge:
-                raise _VcovRidgedError(ridge_message)
-            # _vcov ← vcov ← caller
-            warnings.warn(ridge_message, UserWarning, stacklevel=3)
-        diag = np.diag(V)
-        if np.any(diag < 0.0):
-            raise _VcovRefusedError(
-                self._non_pd_message(regularize, float(np.min(diag)))
-            )
-        return V
-
-    def _vcov_matrix(
-        self, regularize: str | None
-    ) -> tuple[NDArray[np.float64], str | None]:
-        """The ADR 0014 sequence and ADR 0010 embedding, before R's refusal.
-
-        Returns the matrix and, where it is R's ridge, R's warning for it
-        (``None`` otherwise).  Only :meth:`_vcov` calls this; every consumer
-        goes through :meth:`_vcov` so that none can skip the refusal.
+        The single path every covariance consumer takes, and the only caller
+        of :func:`mltpy._covariance.covariance`, which applies the ADR 0014
+        and ADR 0010 rules to the fitted Hessian, rows, multipliers, fixed
+        coefficients and total weight.  Each consumer so inherits R's refusal
+        (ADR 0014, Decision 8): a strictly negative diagonal entry anywhere
+        in the returned matrix raises :class:`_VcovRefusedError`, a
+        ``RuntimeError``, with a message that names the fit's verdict.  Where
+        the matrix is R's ridge ``inv(H + λ·I)`` (Decision 2) this emits R's
+        warning, or, with ``refuse_ridge=True``, raises
+        :class:`_VcovRidgedError` instead of warning; that is for the profile
+        bracket seed, which does not use a ridged covariance (Decision 12).
         """
         self._check_is_fitted()
         if self.hessian_ is None:
@@ -2429,152 +2250,24 @@ class ConditionalTransformationModel:
                 "hessian_ is unexpectedly missing after fitting. "
                 "Please call fit(y) again."
             )
-        if regularize not in ("active", "auglag", None):
-            raise ValueError(
-                f"regularize must be 'active', 'auglag', or None, got {regularize!r}"
-            )
-
-        H = self.hessian_
-        fixed = self._fixed_idx_
-        if fixed is None or fixed.size == 0:
-            return self._vcov_of(H, self._A_ineq_, regularize)
-        # ADR 0010: condition on the fixed coefficients, V = P (Pᵀ H P)⁻¹ Pᵀ
-        # with P selecting the free coordinates.  Substituting the pins
-        # x_F = 0 into the bordered KKT system with pin rows e_jᵀ leaves the
-        # same system on the free block, with each active row restricted to
-        # the free columns, so every mode runs on that block and is embedded
-        # with exactly zero fixed rows and columns.
-        n = H.shape[0]
-        free = np.setdiff1d(np.arange(n), fixed)
-        V = np.zeros((n, n), dtype=np.float64)
-        ridge_message: str | None = None
-        if free.size:
-            A_free = None if self._A_ineq_ is None else self._A_ineq_[:, free]
-            V[np.ix_(free, free)], ridge_message = self._vcov_of(
-                H[np.ix_(free, free)], A_free, regularize
-            )
-        return V, ridge_message
-
-    def _vcov_of(
-        self,
-        H: NDArray[np.float64],
-        A_ineq: NDArray[np.float64] | None,
-        regularize: str | None,
-    ) -> tuple[NDArray[np.float64], str | None]:
-        """Covariance from a Hessian and its inequality rows, per mode.
-
-        ``H`` and ``A_ineq`` are the full problem's, or their free block and
-        free columns on a fit with fixed coefficients (ADR 0010).  Returns the
-        matrix and R's ridge warning where it is R's ridge, else ``None``.
-        """
-        # 'auglag': pre-augment unconditionally when active constraints exist.
-        # The other two modes go through bare inv first.
-        if regularize == "auglag":
-            V_constrained = self._constrained_vcov_active(H, A_ineq)
-            if V_constrained is not None:
-                return V_constrained, None
-            # No binding constraint, no auglag artefacts, or a singular
-            # bordered matrix: R mlt::vcov.mlt (ADR 0014).
-            if _solve_rcond(H) >= _MACHINE_EPS:
-                return cast(NDArray[np.float64], np.linalg.inv(H)), None
-            return _vcov_mlt_ridge(H)
-
-        # ADR 0014: "singular" is R's solve() test, not an exactly zero pivot;
-        # np.linalg.inv returns a meaningless inverse for, e.g., the Laplace
-        # exact-data Hessian (reciprocal condition number ~1e-17).
-        rcond = _solve_rcond(H)
-        if rcond >= _MACHINE_EPS:
-            return cast(NDArray[np.float64], np.linalg.inv(H)), None
-        if regularize is None:
-            raise RuntimeError(
-                "vcov() could not be computed: the Hessian matrix is singular "
-                f"(reciprocal condition number {rcond:.3g} below machine "
-                f"epsilon {_MACHINE_EPS:.3g}, the test of R's solve()).  "
-                "Possible causes: active monotonicity constraint at the MLE, "
-                "basis order too high relative to sample size, collinear "
-                "covariates, or a base distribution without curvature on exact "
-                "data (Laplace).  Pass regularize='active' (active-set, then "
-                "R's ridge fallback) or 'auglag' (unconditional augmentation) "
-                "to recover a finite vcov."
-            )
-
-        # regularize='active' fallback: recover a finite covariance via the
-        # active-set-constrained (bordered KKT) form, else R's ridge.
-        V_constrained = self._constrained_vcov_active(H, A_ineq)
-        if V_constrained is not None:
-            return V_constrained, None
-        return _vcov_mlt_ridge(H)
-
-    def _constrained_vcov_active(
-        self, H: NDArray[np.float64], A_ineq: NDArray[np.float64] | None
-    ) -> NDArray[np.float64] | None:
-        """Constrained covariance under the active monotonicity constraints.
-
-        Returns the covariance of the constrained MLE, shaped like ``H`` —
-        the top-left block of the inverse of the bordered KKT matrix
-
-        .. math::
-            K = \\begin{bmatrix} H & A_a^\\top \\\\ A_a & 0 \\end{bmatrix},
-
-        where ``A_a`` collects the rows of ``A_ineq`` (``_A_ineq_``, or its
-        free columns on a fit with fixed coefficients) whose KKT multiplier
-        (``result_.mu_ineq / W``) exceeds :attr:`_ACTIVE_CONSTRAINT_TOL`.  An
-        active row with no non-zero left, one that touches only fixed
-        coefficients, constrains nothing once the pins hold and is dropped
-        (ADR 0010).  For a
-        non-singular ``H`` this equals the standard projection
-        ``H⁻¹ − H⁻¹A_aᵀ(A_a H⁻¹A_aᵀ)⁻¹A_a H⁻¹``; it is the ρ→∞ limit of the
-        penalty form ``(H + ρ·A_aᵀA_a)⁻¹`` and matches R ``mlt::vcov.mlt`` on
-        binding rows (where pinned coefficients share identical covariance
-        rows).  Crucially it is *independent* of the optimiser's final penalty
-        ``ρ`` — the earlier penalty form silently depended on ``rho_final``
-        being driven very large, which is no longer the case now that the
-        augmented-Lagrangian freezes ρ once feasible.
-
-        Where ``K`` passes R's ``solve()`` test, its block is
-
-        .. math::
-            [K^{-1}]_{1:n,\\,1:n} = Z\\,(Z^\\top H Z)^{-1} Z^\\top,
-
-        with ``Z`` an orthonormal basis of the null space of ``A_a`` (proof in
-        :func:`_bordered_vcov` and ADR 0014, #252 amendment).  It is evaluated
-        in that factored form: ``F Fᵀ`` with ``F = Z C⁻ᵀ`` when
-        ``ZᵀHZ = C Cᵀ`` is positive definite, so a variance that is exactly
-        zero (θ₀ held by the exponential support row) cannot round negative;
-        ``inv(K)[:n, :n]`` when ``ZᵀHZ`` is not positive definite.
-
-        Returns ``None`` when the auglag active-set metadata is unavailable
-        (SLSQP / trust-constr fits), no constraint binds, or R's ``solve()``
-        test refuses the bordered matrix (a singular direction of ``H`` that
-        the active rows do not remove, as on Laplace exact data), so the
-        caller can fall back to bare ``H⁻¹`` or R's ridge (ADR 0014).
-        """
-        if (
-            A_ineq is None
-            or self.result_ is None
-            or self.result_.mu_ineq is None
-            or self.n_obs_ is None
-        ):
-            return None
-        W = (
-            float(self.n_obs_)
-            if self._weights_train_ is None
-            else float(np.sum(self._weights_train_))
+        result = covariance(
+            self.hessian_,
+            A_ineq=self._A_ineq_,
+            mu_ineq=None if self.result_ is None else self.result_.mu_ineq,
+            fixed=self._fixed_idx_,
+            total_weight=self._total_weight(),
+            regularize=regularize,
         )
-        active_mask = self.result_.mu_ineq / W > self._ACTIVE_CONSTRAINT_TOL
-        if not np.any(active_mask):
-            return None
-        A_active = A_ineq[active_mask, :]
-        # A row restricted away by fixed coefficients (ADR 0010) is zero; on a
-        # fit without them every row has a non-zero and none is dropped.
-        A_active = A_active[np.any(A_active != 0.0, axis=1)]
-        if A_active.shape[0] == 0:
-            return None
-        # ADR 0014: a K that R's solve() test refuses leaves a singular
-        # direction the active rows do not remove; the caller then uses R's
-        # ridge.  Where K passes, its block is evaluated in factored form
-        # (Decisions 9 and 10).
-        return _bordered_vcov(H, A_active)
+        if result.ridge_message is not None:
+            if refuse_ridge:
+                raise _VcovRidgedError(result.ridge_message)
+            # _vcov ← vcov ← caller
+            warnings.warn(result.ridge_message, UserWarning, stacklevel=3)
+        if result.refused:
+            raise _VcovRefusedError(
+                self._non_pd_message(regularize, float(np.min(np.diag(result.matrix))))
+            )
+        return result.matrix
 
     def estfun(self) -> NDArray[np.float64]:
         """Per-observation score contributions, ``(n, p+q)``.

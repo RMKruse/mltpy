@@ -14,10 +14,11 @@ does not warn.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import numpy as np
@@ -33,6 +34,7 @@ from mltpy import (
     NotFittedError,
     OptimizerConfig,
 )
+from mltpy._covariance import Covariance
 
 LAPLACE = "Laplace fit with exact rows"
 RIDGE = "Hessian is not invertible, an approximation is used"
@@ -157,10 +159,18 @@ def _with_verdict(model: Any, converged: bool) -> Any:
     return out
 
 
-def _with_hessian(model: Any, H: np.ndarray) -> Any:
-    out = copy.copy(model)
-    out.hessian_ = H
-    return out
+@contextlib.contextmanager
+def _scripted(V: np.ndarray) -> Iterator[None]:
+    """The model's covariance is ``V``, refused if its diagonal is negative."""
+    result = Covariance(
+        matrix=V,
+        form="inverse",
+        ridge_message=None,
+        refused=bool(np.any(np.diag(V) < 0.0)),
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("mltpy.model.covariance", lambda *args, **kwargs: result)
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -184,13 +194,14 @@ def test_entry_point_warns_once(
 ) -> None:
     """Whatever the verdict; the unverified-fit warning keeps its own rule.
 
-    A positive definite Hessian replaces the fit's, so that every entry point
-    returns a value on every design.
+    A positive definite covariance replaces the fit's, so that every entry
+    point returns a value on every design.
     """
     method, call = ENTRY_POINTS[entry]
     n_par = fits[design].theta_.size
-    model = _with_verdict(_with_hessian(fits[design], 50.0 * np.eye(n_par)), converged)
-    _, caught = _record(lambda: call(model))
+    model = _with_verdict(fits[design], converged)
+    with _scripted(np.eye(n_par) / 50.0):
+        _, caught = _record(lambda: call(model))
 
     laplace = _matching(caught, LAPLACE)
     assert len(laplace) == 1
@@ -244,11 +255,11 @@ def test_comes_in_addition_to_the_ridge_warning(fits: dict[str, Any]) -> None:
 @pytest.mark.parametrize("entry", list(ENTRY_POINTS))
 def test_comes_in_addition_to_the_refusal(fits: dict[str, Any], entry: str) -> None:
     n_par = fits["shift"].theta_.size
-    model = _with_hessian(fits["shift"], np.diag([-1.0] + [50.0] * (n_par - 1)))
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        with pytest.raises(RuntimeError, match="not positive definite"):
-            ENTRY_POINTS[entry][1](model)
+    with _scripted(np.diag([-1.0] + [1.0 / 50.0] * (n_par - 1))):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(RuntimeError, match="not positive definite"):
+                ENTRY_POINTS[entry][1](fits["shift"])
     assert len(_matching(caught, LAPLACE)) == 1
 
 
@@ -259,10 +270,10 @@ def test_comes_in_addition_to_the_refusal(fits: dict[str, Any], entry: str) -> N
 
 def _assert_silent(model: Any) -> None:
     n_par = model.theta_.size
-    model = _with_hessian(model, 50.0 * np.eye(n_par))
-    for _, call in ENTRY_POINTS.values():
-        _, caught = _record(lambda call=call: call(model))  # type: ignore[misc]
-        assert _matching(caught, LAPLACE) == []
+    with _scripted(np.eye(n_par) / 50.0):
+        for _, call in ENTRY_POINTS.values():
+            _, caught = _record(lambda call=call: call(model))  # type: ignore[misc]
+            assert _matching(caught, LAPLACE) == []
 
 
 def test_profile_confint_does_not_warn(fits: dict[str, Any]) -> None:

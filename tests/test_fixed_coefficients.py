@@ -49,6 +49,7 @@ import mltpy._rows as rows_module
 import mltpy.model as model_module
 import mltpy.optimizer as optimizer_module
 from mltpy import MLT, OptimizerConfig, anova, hessian, negative_log_likelihood
+from mltpy._covariance import binding_rows
 from mltpy.basis import BernsteinBasis
 from mltpy.optimizer import optimize
 from mltpy.tram import BoxCox
@@ -296,10 +297,8 @@ class TestConditionalCovariance:
         _, fixed = DESIGNS[design]
         m = _fit(design, "auglag")
         free = _free(design)
-        W = float(m.n_obs_)
-        active = m.result_.mu_ineq / W > m._ACTIVE_CONSTRAINT_TOL
-        assert np.any(active), "the design should have an active row"
-        A = m._A_ineq_[active]
+        A = binding_rows(m._A_ineq_, m.result_.mu_ineq, m._total_weight())
+        assert A.shape[0] > 0, "the design should have a binding row"
         A_f = A[:, free]
         A_f = A_f[np.any(A_f != 0.0, axis=1)]
         nf, k = free.size, A_f.shape[0]
@@ -325,55 +324,6 @@ class TestConditionalCovariance:
             np.testing.assert_allclose(
                 V, np.linalg.inv(K)[:n, :n], rtol=1e-9, atol=1e-12
             )
-
-    def test_auglag_mode_ignores_active_row_on_fixed_coefficients_only(self):
-        """An active row with no free entry constrains nothing once the pins
-        hold, so it leaves the covariance unchanged."""
-        m = _fit("lower", "auglag")
-        expected = m.vcov(regularize="auglag")
-        patched = _copy(m)
-        patched._A_ineq_ = np.vstack([m._A_ineq_, np.eye(N_COEF)[:1]])
-        patched.result_ = dataclasses.replace(
-            m.result_, mu_ineq=np.r_[m.result_.mu_ineq, 10.0]
-        )
-        np.testing.assert_array_equal(patched.vcov(regularize="auglag"), expected)
-
-    def test_none_judges_singularity_on_the_free_block(self):
-        """A Hessian singular only along a fixed coordinate is not refused."""
-        m = _copy(_fit("lower", "slsqp"))
-        H = m.hessian_.copy()
-        H[0, :] = 0.0
-        H[:, 0] = 0.0
-        m.hessian_ = H
-        free = _free("lower")
-        V = m.vcov(regularize=None)
-        expected = _embed(np.linalg.inv(H[np.ix_(free, free)]), free, N_COEF)
-        np.testing.assert_allclose(V, expected, rtol=1e-12, atol=0.0)
-
-    def test_none_raises_when_the_free_block_is_singular(self):
-        m = _copy(_fit("lower", "slsqp"))
-        H = np.diag([5.0, 1.0, 1.0, 0.0, 1.0])
-        m.hessian_ = H
-        with pytest.raises(RuntimeError, match="singular"):
-            m.vcov(regularize=None)
-
-    @pytest.mark.parametrize("regularize", ["active", "auglag"])
-    def test_ridge_applies_to_the_free_block(self, regularize):
-        """R's ridge acts on R's (free-only) Hessian: H_ff + 2e-6·I here, as
-        on the Laplace step-3 matrix, with fixed rows left at zero."""
-        m = _copy(_fit("lower", "slsqp"))
-        H_ff = np.diag([1.0, -1e-6, 0.0, 1.0])
-        H = np.zeros((N_COEF, N_COEF))
-        H[0, 0] = 7.0
-        free = _free("lower")
-        H[np.ix_(free, free)] = H_ff
-        m.hessian_ = H
-        with pytest.warns(UserWarning, match="Hessian is not invertible") as hits:
-            V = m.vcov(regularize=regularize)
-        # stacklevel points at the caller of vcov(), not at mltpy internals.
-        assert hits[0].filename == __file__
-        expected = _embed(np.linalg.inv(H_ff + 2e-6 * np.eye(4)), free, N_COEF)
-        np.testing.assert_allclose(V, expected, rtol=1e-12, atol=0.0)
 
     @pytest.mark.parametrize("solver", SOLVERS)
     def test_sandwich_uses_the_conditional_bread(self, solver):
@@ -442,10 +392,8 @@ class TestUnpinnedFitsUnchanged:
         """The same matrix as the full bordered inverse.  Since ADR 0014's
         #252 amendment (Decision 9) it is evaluated in factored form, so the
         match is to rounding, not bitwise."""
-        W = float(tied.n_obs_)
-        active = tied.result_.mu_ineq / W > tied._ACTIVE_CONSTRAINT_TOL
-        assert np.any(active)
-        A = tied._A_ineq_[active, :]
+        A = binding_rows(tied._A_ineq_, tied.result_.mu_ineq, tied._total_weight())
+        assert A.shape[0] > 0
         n, k = N_COEF, A.shape[0]
         K = np.zeros((n + k, n + k))
         K[:n, :n] = tied.hessian_

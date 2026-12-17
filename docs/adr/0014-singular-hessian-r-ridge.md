@@ -212,7 +212,8 @@ Evidence: `research/sandwich-refusal/`.
 
 **Implementation record (2026-12-06, [#253](https://github.com/RMKruse/mltpy/issues/253)).**
 Decisions 7 and 8 are implemented in `model._vcov`, which builds the matrix
-through `_vcov_matrix` (the Decision 1–4 sequence, the #252 factored form and
+through `_vcov_matrix` (`_covariance.covariance` since #322, which reports the
+refusal as `Covariance.refused` for `_vcov` to raise; the Decision 1–4 sequence, the #252 factored form and
 ADR 0010's embedding, unchanged) and raises if any diagonal entry is strictly
 negative. Every consumer goes through `_vcov`: `standard_errors()`, Wald
 `confint()`, the profile bracket seed, the tram and `Polr` `summary()`
@@ -233,7 +234,8 @@ is the one it returned before, and on the 160 fits of
 `research/sandwich-refusal/refusal_corpus.py` neither `"active"` nor
 `"auglag"` refuses. No existing test asserted a returned negative diagonal
 through `vcov()`; the test helper that reads the refused minimum now reads
-`_vcov_matrix`.
+`_vcov_matrix` (since #322 it calls `_covariance.covariance` on the model's
+inputs).
 
 ## Amendment (2026-12-06, [#252](https://github.com/RMKruse/mltpy/issues/252)) — the bordered form in factored evaluation
 
@@ -305,8 +307,11 @@ which unblocks
 [vcov() refuses where R's vcov.mlt refuses, and every consumer inherits it](https://github.com/RMKruse/mltpy/issues/253).
 
 **Implementation record (2026-12-06, [#254](https://github.com/RMKruse/mltpy/issues/254)).**
-Decisions 9 and 10 are implemented in `model._bordered_vcov`, which both
-modes and ADR 0010's free block reach through `_constrained_vcov_active`;
+Decisions 9 and 10 are implemented in `model._bordered_vcov`
+(`_covariance.bordered_covariance` since #322), which both modes and ADR
+0010's free block reach through `_constrained_vcov_active` (since #322,
+`_covariance.covariance`, with the binding rows from
+`_covariance.binding_rows`);
 the selection, the active rows, the zero-row drop and the test on the
 congruent `K` are unchanged. `Z` comes from `scipy.linalg.qr(A_aᵀ,
 mode="full")`, `C` from `np.linalg.cholesky(ZᵀHZ)`, and `Fᵀ` from a lower
@@ -357,7 +362,7 @@ it. R gives no reference here. Its own fits of these designs end at logLik
     small and only grows, so it never puts a first bracket point far
     outside the likelihood's scale. Every fit whose `vcov()` is `inv(H)` or
     the active-set form keeps its SE seed bit for bit. The seed never reads
-    `_vcov_matrix`. It learns that the matrix was refused or ridged from
+    `_vcov_matrix` (since #322 only `_vcov` calls `_covariance.covariance`). It learns that the matrix was refused or ridged from
     `_vcov` through a specific signal, not a broad `except RuntimeError`.
     Because the profile does not use the ridge, it no longer emits the ridge
     warning.
@@ -399,7 +404,8 @@ Decisions 11–12 are implemented in `model._profile_seed_se`. It calls
 Decision 8's refusal, and `_VcovRidgedError`, which `_vcov` raises in place
 of R's ridge warning only under `refuse_ridge=True`. Either one gives the
 small seed. Every other error propagates. To report the ridge, `_vcov_mlt_ridge`
-returns R's warning text and `_vcov` emits it, at the same stack level as
+returns R's warning text (since #322 `_covariance.covariance` carries it in
+`Covariance.ridge_message`) and `_vcov` emits it, at the same stack level as
 before, so `vcov()` and every other consumer still warn. Where the seed is
 the covariance's, it is `sqrt(diag(V))` from the same `_vcov`, bit for bit
 `standard_errors()`. Since the seed is positive, ADR 0010 Decision 11's

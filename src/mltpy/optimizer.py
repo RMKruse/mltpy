@@ -4021,8 +4021,7 @@ def _optimize_auglag(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
     # Reported inequality rows line up with ``mu_ineq`` (linear rows, then the
     # nonlinear block).  The nonlinear rows enter as their linearisation
     # J(θ̂) at the returned θ — the constraint normals that the KKT
-    # conditions and the active-set covariance (model._constrained_vcov_active)
-    # use.
+    # conditions and the active-set covariance (_covariance.binding_rows) use.
     a_ineq_report = cm.A_ineq
     if support_nl is not None:
         a_ineq_report = np.vstack([cm.A_ineq, support_nl(final_theta)[1]])
