@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from numpy.testing import assert_array_equal
+from numpy.testing import assert_allclose, assert_array_equal
 from numpy.typing import NDArray
 from scipy.optimize import check_grad
 
@@ -19,6 +19,7 @@ from mltpy import likelihood
 from mltpy.basis import BernsteinBasis
 from mltpy.likelihood import (
     _VALID_BASE_DISTRIBUTIONS,
+    InfeasibleParameterError,
     _CensoredDesign,
     _get_dist,
     _Groups,
@@ -2005,7 +2006,71 @@ def test_design_chooses_its_censoring_kernels_at_build(kind: str) -> None:
     assert kernels.ll_kernel is getattr(likelihood, f"_ll_{family}")
     assert kernels.grad_kernel is getattr(likelihood, f"_ll_and_grad_{family}")
     assert kernels.hess_kernel is getattr(likelihood, f"_hess_{family}")
+    assert kernels.score_kernel is getattr(likelihood, f"_scores_{family}")
+    assert kernels.intercept_kernel is getattr(likelihood, f"_intercept_{family}")
     assert isinstance(kernels.rows, _Point if family == "none" else _Groups)
+
+
+@pytest.mark.parametrize("dist", DESIGN_DISTS)
+@pytest.mark.parametrize(
+    ("kind", "zero_weights", "offset", "scaling"), _design_variants()
+)
+def test_gradient_is_the_weighted_sum_of_the_score_rows(
+    kind: str, zero_weights: bool, offset: bool, scaling: bool, dist: str
+) -> None:
+    """Each score row is ``w_i · ∂ℓ_i/∂θ``, so ``∂(−ℓ)/∂θ = −Σ_i`` of them (#326)."""
+    case = _design_case(kind, zero_weights=zero_weights, offset=offset, scaling=scaling)
+    design = _build_design(case)
+    ops = _get_dist(dist)
+    try:
+        _, grad = design.nll_and_grad(case["theta"], ops)
+    except InfeasibleParameterError:
+        # θ is outside the exponential support on some row: both refuse.
+        with pytest.raises(InfeasibleParameterError):
+            design.score_rows(case["theta"], ops)
+        return
+    rows = design.score_rows(case["theta"], ops)
+    assert rows.shape == (DESIGN_N, len(case["theta"]))
+    if case["weights"] is not None:
+        assert not rows[case["weights"] == 0].any()
+    assert_allclose(-rows.sum(axis=0), grad, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("kind", "zero_weights", "offset", "scaling"), _design_variants()
+)
+@pytest.mark.parametrize("public", ["score_matrix", "intercept_score"])
+def test_the_public_scores_build_one_design(
+    monkeypatch: pytest.MonkeyPatch,
+    public: str,
+    kind: str,
+    zero_weights: bool,
+    offset: bool,
+    scaling: bool,
+) -> None:
+    """``score_matrix`` and ``intercept_score`` build one design and call it."""
+    case = _design_case(kind, zero_weights=zero_weights, offset=offset, scaling=scaling)
+    builds = _counting_calls(monkeypatch, _CensoredDesign, "build")
+    trunc_builds = _counting_calls(monkeypatch, likelihood._TruncRows, "build")
+    result = getattr(likelihood, public)(
+        case["theta"],
+        case["basis"],
+        case["y"],
+        case["X"],
+        case["censoring"],
+        "logistic",
+        **{k: case[k] for k in ("weights", "offset", "scaling")},
+    )
+    assert builds() == 1
+    assert trunc_builds() == int("truncated" in kind)
+    design = _build_design(case)
+    ops = _get_dist("logistic")
+    expected = (
+        design.score_rows(case["theta"], ops)
+        if public == "score_matrix"
+        else design.intercept_scores(case["theta"], ops)
+    )
+    assert_array_equal(result, expected)
 
 
 @pytest.mark.parametrize("kind", DESIGN_KINDS)

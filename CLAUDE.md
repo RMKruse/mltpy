@@ -199,11 +199,15 @@ __init__.py     sole public surface
   `hessian` take `(θ, dist)`, the fit's base or `_LAPLACE_SMOOTH_OPS` for
   the kink polish. Every evaluation of a fit (objective, true NLL, polish,
   Hessian, gate, kink) reaches it only through the problem, never a cache,
-  model or result. The solver-weight evaluations use the problem's one
+  model or result. Its `score_rows` and `intercept_scores` take the same
+  `(θ, dist)` (#326): `_likelihood_kernels` is the shift path's one
+  censoring dispatch, and each censoring's per-row ∂ℓ/∂h exists once
+  (`_exact_neg_score`, `_tail_score`, `_interval_derivatives`), so the
+  gradient is minus the sum of the weighted score rows. The solver-weight evaluations use the problem's one
   `design.reweighted(obj_weights)`: it shares the slices and re-slices only
   the weights, or rebuilds (and revalidates) where rescaling zeroed a
-  subnormal weight. The private `_*_from_dist` dispatchers build a design
-  per call; `score_matrix` and `intercept_score` keep their own dispatch. A
+  subnormal weight. The private `_*_from_dist` dispatchers and the public
+  `score_matrix` and `intercept_score` build a design per call. A
   new fit-like path that evaluates the likelihood repeatedly builds one
   design and calls it.
 - **Library gate** (`_convergence.verify`): `verified` needs the residual

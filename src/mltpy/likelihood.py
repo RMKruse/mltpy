@@ -865,9 +865,7 @@ def _slice_optional(
 
     Returns ``(X[mask], weights[mask], offset[mask], fourth[mask])``, leaving
     any entry as ``None`` when its input is ``None``.  ``fourth`` is the
-    scaling design (``scaling``) for the likelihood / score / Hessian families
-    or the pre-computed ``scale_factor`` for the intercept-score family — both
-    are row-sliced identically.
+    scaling design (``scaling``).
     """
     return (
         X[mask] if X is not None else None,
@@ -881,12 +879,14 @@ def _slice_optional(
 # θ-independent row groups (#220).
 #
 # Which rows a censoring group holds, and their slices of X, offset, scaling
-# and one weight vector, do not depend on θ. The likelihood, gradient and
-# Hessian kernels below read them from a ``_Point`` (exact path) or a
-# ``_Groups`` (censored paths), which only a :class:`_CensoredDesign`
-# prepares, once, at build (#300). The private dispatchers build a design per
-# call; a fit's problem (``optimizer._ShiftProblem``, #297) holds one, as
-# ``optimizer._InteractionProblem`` holds ``_InteractionDesign``.
+# and one weight vector, do not depend on θ. The likelihood, gradient,
+# Hessian, score-row and intercept-score kernels below read them from a
+# ``_Point`` (exact path) or a ``_Groups`` (censored paths), which only a
+# :class:`_CensoredDesign` prepares, once, at build (#300). The private
+# dispatchers and the public ``score_matrix`` and ``intercept_score`` (#326)
+# build a design per call; a fit's problem (``optimizer._ShiftProblem``,
+# #297) holds one, as ``optimizer._InteractionProblem`` holds
+# ``_InteractionDesign``.
 # ---------------------------------------------------------------------------
 
 
@@ -1135,6 +1135,21 @@ _HessKernel = Callable[
     [_Evaluated, NDArray[np.float64], BernsteinBasis, DistOps, int, int],
     NDArray[np.float64],
 ]
+# The per-row kernels also take ``out``, the ``(n, p + q_d + q_s)`` score
+# matrix or length-``n`` intercept-score vector over every row of the data,
+# zero-filled, and write their rows' values into it.
+_RowKernel = Callable[
+    [
+        _Evaluated,
+        NDArray[np.float64],
+        BernsteinBasis,
+        DistOps,
+        int,
+        int,
+        NDArray[np.float64],
+    ],
+    None,
+]
 
 
 @dataclass(frozen=True)
@@ -1152,6 +1167,8 @@ class _Kernels(Generic[_Evaluated]):
     ll_kernel: _ValueKernel[_Evaluated]
     grad_kernel: _GradKernel[_Evaluated]
     hess_kernel: _HessKernel[_Evaluated]
+    score_kernel: _RowKernel[_Evaluated]
+    intercept_kernel: _RowKernel[_Evaluated]
 
     def ll(
         self,
@@ -1186,6 +1203,30 @@ class _Kernels(Generic[_Evaluated]):
         """∂²(−ℓ)/∂θ² over ``rows`` (no truncation term or check)."""
         return self.hess_kernel(self.rows, theta, basis, dist, q_d, q_s)
 
+    def scores(
+        self,
+        theta: NDArray[np.float64],
+        basis: BernsteinBasis,
+        dist: DistOps,
+        q_d: int,
+        q_s: int,
+        out: NDArray[np.float64],
+    ) -> None:
+        """Write ``w_i · ∂ℓ_i/∂θ`` of ``rows`` into ``out`` (no truncation term)."""
+        self.score_kernel(self.rows, theta, basis, dist, q_d, q_s, out)
+
+    def intercept(
+        self,
+        theta: NDArray[np.float64],
+        basis: BernsteinBasis,
+        dist: DistOps,
+        q_d: int,
+        q_s: int,
+        out: NDArray[np.float64],
+    ) -> None:
+        """Write ``w_i · ∂ℓ_i/∂h_i`` of ``rows`` into ``out`` (no truncation term)."""
+        self.intercept_kernel(self.rows, theta, basis, dist, q_d, q_s, out)
+
     def reweighted(self, weights: NDArray[np.float64] | None) -> _Kernels[_Evaluated]:
         """The same kernels on ``rows`` with their slice of ``weights``."""
         return replace(self, rows=self.rows.reweighted(weights))
@@ -1204,6 +1245,8 @@ def _likelihood_kernels(
     An array ``y``, or ``CensoringType.NONE``, is the exact path: one
     :class:`_Point` over every positive-weight row. A censored ``censoring``
     gives its :class:`_Groups` and its right, left or interval kernels.
+    This is the shift path's one censoring dispatch: value, gradient,
+    Hessian, score rows and intercept scores all take their kernel from it.
     """
     if isinstance(y, np.ndarray) or censoring is CensoringType.NONE:
         values = (
@@ -1214,14 +1257,37 @@ def _likelihood_kernels(
             _ll_none,
             _ll_and_grad_none,
             _hess_none,
+            _scores_none,
+            _intercept_none,
         )
     groups = _censored_groups(y, censoring, X, weights, offset, scaling)
     if censoring is CensoringType.RIGHT:
-        return _Kernels(groups, _ll_right, _ll_and_grad_right, _hess_right)
+        return _Kernels(
+            groups,
+            _ll_right,
+            _ll_and_grad_right,
+            _hess_right,
+            _scores_right,
+            _intercept_right,
+        )
     if censoring is CensoringType.LEFT:
-        return _Kernels(groups, _ll_left, _ll_and_grad_left, _hess_left)
+        return _Kernels(
+            groups,
+            _ll_left,
+            _ll_and_grad_left,
+            _hess_left,
+            _scores_left,
+            _intercept_left,
+        )
     # INTERVAL: _censored_groups refuses every other censoring.
-    return _Kernels(groups, _ll_interval, _ll_and_grad_interval, _hess_interval)
+    return _Kernels(
+        groups,
+        _ll_interval,
+        _ll_and_grad_interval,
+        _hess_interval,
+        _scores_interval,
+        _intercept_interval,
+    )
 
 
 def _eval_h_censored(
@@ -1371,6 +1437,176 @@ def _finish_censored_grad(
     if grad is not None and not np.isfinite(ll):
         grad.fill(np.nan)
     return grad
+
+
+def _weighted(
+    values: NDArray[np.float64], weights: NDArray[np.float64] | None
+) -> NDArray[np.float64]:
+    """``weights · values`` row by row; ``values`` itself under unit weights."""
+    return values if weights is None else weights * values
+
+
+def _put(out: NDArray[np.float64], rows: _Rows, values: NDArray[np.float64]) -> None:
+    """Write one group's per-row ``values`` into its rows of ``out``."""
+    if rows.index is None:
+        out[...] = values
+    else:
+        out[rows.index] = values
+
+
+def _tail_score(
+    h: NDArray[np.float64], dist: DistOps, *, survival: bool
+) -> NDArray[np.float64]:
+    """∂ℓ_i/∂h of a single-endpoint censored row: ``−λ(h)`` or ``µ(h)``.
+
+    A row censored at one finite value contributes ``ℓ_i = log S(h_i)``
+    (``survival``: right-censored, or right-open interval) or
+    ``ℓ_i = log F(h_i)`` (left-censored, or left-open interval)::
+
+        ∂ log S(h)/∂h = −f(h)/S(h) = −λ(h)       (hazard)
+        ∂ log F(h)/∂h = +f(h)/F(h) = +µ(h)       (inverse Mills ratio)
+
+    It is the one place the derivative is formed: the gradient, the score
+    rows and the intercept scores all take it from here.
+    """
+    weight = _tail_weight(h, dist, survival=survival)
+    return -weight if survival else weight
+
+
+def _censored_score_rows(
+    B_c: NDArray[np.float64],
+    X_c: NDArray[np.float64] | None,
+    scaling_c: NDArray[np.float64] | None,
+    f_c: NDArray[np.float64] | None,
+    h0_c: NDArray[np.float64],
+    coef: NDArray[np.float64],
+    p: int,
+    q_d: int,
+    q_s: int,
+) -> NDArray[np.float64]:
+    """``coef_i · ∂h_i/∂θ`` for one single-endpoint group, one row each.
+
+    The per-row terms whose column sum :func:`_add_grad_censored`
+    accumulates, with the same ``∂h/∂θ``::
+
+        ∂h_i/∂θ_b = B_c,i · f_i           (or B_c,i when f_c is None)
+        ∂h_i/∂β   = x_d,i
+        ∂h_i/∂γ   = 0.5 · h_0(y_i) · f_i · x_s,i
+    """
+    rows = np.zeros((len(coef), p + q_d + q_s), dtype=np.float64)
+    B_eff = B_c if f_c is None else B_c * f_c[:, None]
+    rows[:, :p] = B_eff * coef[:, None]
+    if X_c is not None:
+        rows[:, p : p + q_d] = X_c * coef[:, None]
+    if scaling_c is not None and f_c is not None:
+        rows[:, p + q_d :] = scaling_c * (0.5 * h0_c * f_c * coef)[:, None]
+    return rows
+
+
+_ThetaParts = tuple[
+    NDArray[np.float64], NDArray[np.float64] | None, NDArray[np.float64] | None
+]
+
+
+def _eval_point(
+    point: _Point, basis: BernsteinBasis, parts: _ThetaParts
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64] | None,
+]:
+    """:func:`_eval_h_censored` at a group's values: ``(h, B, h0, f)``."""
+    theta_b, beta, gamma = parts
+    X, _, offset, scaling = point.rows.arrays()
+    return _eval_h_censored(point.y, basis, theta_b, X, beta, scaling, gamma, offset)
+
+
+def _eval_bounds(
+    pair: _Bounds, basis: BernsteinBasis, parts: _ThetaParts
+) -> tuple[
+    tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]],
+    tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]],
+    NDArray[np.float64] | None,
+]:
+    """Both ends of an interval group: ``((h, B, h0) lower, (h, B, h0) upper, f)``.
+
+    ``f_i`` does not depend on ``y``, so one factor scales both ends.
+    """
+    theta_b, beta, gamma = parts
+    X, _, offset, scaling = pair.rows.arrays()
+    h_lo, B_lo, h0_lo, f = _eval_h_censored(
+        pair.lower, basis, theta_b, X, beta, scaling, gamma, offset
+    )
+    h_hi, B_hi, h0_hi, _ = _eval_h_censored(
+        pair.upper, basis, theta_b, X, beta, scaling, gamma, offset
+    )
+    return (h_lo, B_lo, h0_lo), (h_hi, B_hi, h0_hi), f
+
+
+def _tail_ll_and_grad(
+    point: _Point,
+    basis: BernsteinBasis,
+    parts: _ThetaParts,
+    dist: DistOps,
+    ll: np.float64,
+    grad: NDArray[np.float64] | None,
+    p: int,
+    q_d: int,
+    *,
+    survival: bool,
+) -> np.float64:
+    """Add one single-endpoint group's ℓ to ``ll`` and ``∂(−ℓ)/∂θ`` to ``grad``.
+
+    ``ℓ_i = log S(h_i)`` (``survival``) or ``log F(h_i)``; the gradient
+    block is skipped once ``ll`` is non-finite (see
+    :func:`_finish_censored_grad`). Returns the new ``ll``.
+    """
+    h, B, h0, f = _eval_point(point, basis, parts)
+    X, w, _, scaling = point.rows.arrays()
+    log_tail = dist.logsf(h) if survival else dist.logcdf(h)
+    if w is not None:
+        ll += np.dot(w, log_tail)
+    else:
+        ll += np.sum(log_tail)
+    if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
+        coef = _weighted(_tail_score(h, dist, survival=survival), w)
+        _add_grad_censored(grad, B, X, scaling, f, h0, -coef, p, q_d)
+    return ll
+
+
+def _put_tail_scores(
+    out: NDArray[np.float64],
+    point: _Point,
+    basis: BernsteinBasis,
+    parts: _ThetaParts,
+    dist: DistOps,
+    p: int,
+    q_d: int,
+    q_s: int,
+    *,
+    survival: bool,
+) -> None:
+    """Write a single-endpoint group's ``w_i · ∂ℓ_i/∂θ`` into ``out``."""
+    h, B, h0, f = _eval_point(point, basis, parts)
+    X, w, _, scaling = point.rows.arrays()
+    coef = _weighted(_tail_score(h, dist, survival=survival), w)
+    _put(out, point.rows, _censored_score_rows(B, X, scaling, f, h0, coef, p, q_d, q_s))
+
+
+def _put_tail_intercept(
+    out: NDArray[np.float64],
+    point: _Point,
+    basis: BernsteinBasis,
+    parts: _ThetaParts,
+    dist: DistOps,
+    *,
+    survival: bool,
+) -> None:
+    """Write a single-endpoint group's ``w_i · ∂ℓ_i/∂h_i`` into ``out``."""
+    h, _, _, _ = _eval_point(point, basis, parts)
+    coef = _tail_score(h, dist, survival=survival)
+    _put(out, point.rows, _weighted(coef, point.rows.weights))
 
 
 def _shift(
@@ -2017,24 +2253,6 @@ class _TruncContext:
         return self.rows.lower_only.rows.weights
 
 
-def _build_truncation_context(
-    cd: CensoredData,
-    theta: NDArray[np.float64],
-    basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    offset: NDArray[np.float64] | None,
-    weights: NDArray[np.float64] | None = None,
-) -> _TruncContext:
-    """:func:`_truncation_context` on the truncation rows of these inputs.
-
-    The score paths (:func:`score_matrix`, :func:`intercept_score`) prepare
-    the rows here per call; a :class:`_CensoredDesign` holds its own.
-    """
-    return _truncation_context(
-        _TruncRows.build(cd, X, weights, offset), theta, basis, X
-    )
-
-
 def _truncation_context(
     rows: _TruncRows,
     theta: NDArray[np.float64],
@@ -2348,8 +2566,10 @@ class _CensoredDesign:
     the response bounds, ``X``, ``offset``, ``scaling`` and ``weights``, the
     truncation rows (:class:`_TruncRows`), and its censoring's kernels,
     chosen at build (:class:`_Kernels`). It is the shift path's likelihood
-    evaluator: :meth:`log_likelihood`, :meth:`nll`, :meth:`nll_and_grad` and
-    :meth:`hessian` take ``(θ, dist)``. It binds the basis but not the
+    evaluator: :meth:`log_likelihood`, :meth:`nll`, :meth:`nll_and_grad`,
+    :meth:`hessian`, :meth:`score_rows` and :meth:`intercept_scores` take
+    ``(θ, dist)`` (the last two serve the public ``score_matrix`` and
+    ``intercept_score``, #326). It binds the basis but not the
     distribution, so one fit evaluates the same design under its base and,
     for the Laplace kink polish, under ``_LAPLACE_SMOOTH_OPS``.
 
@@ -2519,6 +2739,56 @@ class _CensoredDesign:
                 ctx, dist, self.basis.order + 1, self.q_d
             )
         _check_finite_result(result, "hessian()")
+        return result
+
+    @property
+    def n(self) -> int:
+        """The number of observations, zero-weight rows included."""
+        return self.y.n if isinstance(self.y, CensoredData) else int(self.y.size)
+
+    def score_rows(
+        self, theta: NDArray[np.float64], dist: DistOps
+    ) -> NDArray[np.float64]:
+        """``w_i · ∂ℓ_i/∂θ`` per observation under ``dist``, shape ``(n, P)``.
+
+        The truncation term is included and zero-weight rows are zero. The
+        rows are the gradient's terms: ``−Σ_i`` of them is the gradient of
+        :meth:`nll_and_grad` (#326).
+
+        Raises
+        ------
+        InfeasibleParameterError
+            If ``h`` or any entry is non-finite.
+        """
+        n_params = self.basis.order + 1 + self.q_d + self.q_s
+        result = np.zeros((self.n, n_params), dtype=np.float64)
+        self.kernels.scores(theta, self.basis, dist, self.q_d, self.q_s, result)
+        ctx = self._truncation_at(theta)
+        if ctx is not None:
+            result = result - _truncation_scores(
+                ctx, dist, self.n, self.basis.order + 1, self.q_d
+            )
+        _check_finite_result(result, "score_matrix()")
+        return result
+
+    def intercept_scores(
+        self, theta: NDArray[np.float64], dist: DistOps
+    ) -> NDArray[np.float64]:
+        """``w_i · ∂ℓ_i/∂α`` at ``α = 0`` for ``h + α``, per observation.
+
+        The truncation term is included and zero-weight rows are zero.
+
+        Raises
+        ------
+        InfeasibleParameterError
+            If ``h`` or any entry is non-finite.
+        """
+        result = np.zeros(self.n, dtype=np.float64)
+        self.kernels.intercept(theta, self.basis, dist, self.q_d, self.q_s, result)
+        ctx = self._truncation_at(theta)
+        if ctx is not None:
+            result = result - _truncation_intercept_score(ctx, dist, self.n)
+        _check_finite_result(result, "intercept_score()")
         return result
 
 
@@ -2754,6 +3024,60 @@ def _ll_and_grad_none(
     return ll, grad
 
 
+def _ll_and_grad_exact_part(
+    groups: _Groups,
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    want_grad: bool,
+) -> tuple[np.float64, NDArray[np.float64] | None]:
+    """A censored kernel's start: ℓ and ∂(−ℓ)/∂θ of its exact rows, if any."""
+    ll = np.float64(0.0)
+    grad = (
+        np.zeros(basis.order + 1 + q_d + q_s, dtype=np.float64) if want_grad else None
+    )
+    if groups.exact is not None:
+        ll_e, grad_e = _ll_and_grad_none(
+            groups.exact, theta, basis, dist, q_d, q_s, want_grad
+        )
+        ll += ll_e
+        if grad is not None and grad_e is not None:
+            grad += grad_e
+    return ll, grad
+
+
+def _ll_and_grad_tail(
+    groups: _Groups,
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    want_grad: bool,
+    *,
+    survival: bool,
+) -> tuple[np.float64, NDArray[np.float64] | None]:
+    """ℓ and ∂(−ℓ)/∂θ of exact rows plus rows censored at one value."""
+    p = basis.order + 1
+    ll, grad = _ll_and_grad_exact_part(groups, theta, basis, dist, q_d, q_s, want_grad)
+    if groups.censored is not None:
+        parts = _split_theta_scaled(theta, p, q_d, q_s)
+        ll = _tail_ll_and_grad(
+            groups.censored,
+            basis,
+            parts,
+            dist,
+            ll,
+            grad,
+            p,
+            q_d,
+            survival=survival,
+        )
+    return ll, _finish_censored_grad(ll, grad)
+
+
 def _ll_and_grad_right(
     groups: _Groups,
     theta: NDArray[np.float64],
@@ -2765,38 +3089,12 @@ def _ll_and_grad_right(
 ) -> tuple[np.float64, NDArray[np.float64] | None]:
     """Combined ℓ and ∂(-ℓ)/∂θ for right-censored data.
 
-    With ``want_grad=False`` only ℓ is returned (gradient element ``None``);
-    this is the value-only path used by :func:`_ll_right`."""
-    p = basis.order + 1
-    theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
-    ll = np.float64(0.0)
-    grad = np.zeros(p + q_d + q_s, dtype=np.float64) if want_grad else None
-
-    if groups.exact is not None:
-        ll_e, grad_e = _ll_and_grad_none(
-            groups.exact, theta, basis, dist, q_d, q_s, want_grad
-        )
-        ll += ll_e
-        if grad is not None and grad_e is not None:
-            grad += grad_e
-
-    if groups.censored is not None:
-        y_c = groups.censored.y
-        X_c, w_c, o_c, S_c = groups.censored.rows.arrays()
-        h_c, B_c, h0_c, f_c = _eval_h_censored(
-            y_c, basis, theta_b, X_c, beta, S_c, gamma, o_c
-        )
-        logsf_c = dist.logsf(h_c)
-        if w_c is not None:
-            ll += np.dot(w_c, logsf_c)
-        else:
-            ll += np.sum(logsf_c)
-        if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
-            hazard = _tail_weight(h_c, dist, survival=True)
-            whazard = hazard if w_c is None else w_c * hazard
-            _add_grad_censored(grad, B_c, X_c, S_c, f_c, h0_c, whazard, p, q_d)
-
-    return ll, _finish_censored_grad(ll, grad)
+    Censored rows contribute ``log S(h)``. With ``want_grad=False`` only ℓ is
+    returned (gradient element ``None``); this is the value-only path used
+    by :func:`_ll_right`."""
+    return _ll_and_grad_tail(
+        groups, theta, basis, dist, q_d, q_s, want_grad, survival=True
+    )
 
 
 def _ll_and_grad_left(
@@ -2810,39 +3108,12 @@ def _ll_and_grad_left(
 ) -> tuple[np.float64, NDArray[np.float64] | None]:
     """Combined ℓ and ∂(-ℓ)/∂θ for left-censored data.
 
-    With ``want_grad=False`` only ℓ is returned (gradient element ``None``);
-    this is the value-only path used by :func:`_ll_left`."""
-    p = basis.order + 1
-    theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
-    ll = np.float64(0.0)
-    grad = np.zeros(p + q_d + q_s, dtype=np.float64) if want_grad else None
-
-    if groups.exact is not None:
-        ll_e, grad_e = _ll_and_grad_none(
-            groups.exact, theta, basis, dist, q_d, q_s, want_grad
-        )
-        ll += ll_e
-        if grad is not None and grad_e is not None:
-            grad += grad_e
-
-    if groups.censored is not None:
-        y_c = groups.censored.y
-        X_c, w_c, o_c, S_c = groups.censored.rows.arrays()
-        h_c, B_c, h0_c, f_c = _eval_h_censored(
-            y_c, basis, theta_b, X_c, beta, S_c, gamma, o_c
-        )
-        _logcdf = dist.logcdf
-        log_Fc = _logcdf(h_c)
-        if w_c is not None:
-            ll += np.dot(w_c, log_Fc)
-        else:
-            ll += np.sum(log_Fc)
-        if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
-            inv_mills = _tail_weight(h_c, dist, survival=False)
-            winv = inv_mills if w_c is None else w_c * inv_mills
-            _add_grad_censored(grad, B_c, X_c, S_c, f_c, h0_c, -winv, p, q_d)
-
-    return ll, _finish_censored_grad(ll, grad)
+    Censored rows contribute ``log F(h)``. With ``want_grad=False`` only ℓ is
+    returned (gradient element ``None``); this is the value-only path used
+    by :func:`_ll_left`."""
+    return _ll_and_grad_tail(
+        groups, theta, basis, dist, q_d, q_s, want_grad, survival=False
+    )
 
 
 def _ll_and_grad_interval(
@@ -2859,28 +3130,15 @@ def _ll_and_grad_interval(
     With ``want_grad=False`` only ℓ is returned (gradient element ``None``);
     this is the value-only path used by :func:`_ll_interval`."""
     p = basis.order + 1
-    theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
-    ll = np.float64(0.0)
-    grad = np.zeros(p + q_d + q_s, dtype=np.float64) if want_grad else None
-
-    if groups.exact is not None:
-        ll_e, grad_e = _ll_and_grad_none(
-            groups.exact, theta, basis, dist, q_d, q_s, want_grad
-        )
-        ll += ll_e
-        if grad is not None and grad_e is not None:
-            grad += grad_e
-
+    ll, grad = _ll_and_grad_exact_part(groups, theta, basis, dist, q_d, q_s, want_grad)
     intervals = groups.interval
     if intervals is not None:
+        parts = _split_theta_scaled(theta, p, q_d, q_s)
         if intervals.both is not None:
             pair = intervals.both
-            X_b, ww_b, o_b, S_b = pair.rows.arrays()
-            h_lo_b, B_lo_b, h0_lo_b, f_b = _eval_h_censored(
-                pair.lower, basis, theta_b, X_b, beta, S_b, gamma, o_b
-            )
-            h_hi_b, B_hi_b, h0_hi_b, _ = _eval_h_censored(
-                pair.upper, basis, theta_b, X_b, beta, S_b, gamma, o_b
+            X_b, ww_b, _, S_b = pair.rows.arrays()
+            (h_lo_b, B_lo_b, h0_lo_b), (h_hi_b, B_hi_b, h0_hi_b), f_b = _eval_bounds(
+                pair, basis, parts
             )
             log_p_b = _log_diff_ndtr(h_lo_b, h_hi_b, dist=dist)
             if ww_b is not None:
@@ -2903,64 +3161,57 @@ def _ll_and_grad_interval(
                     log_p=log_p_b,
                 )
                 grad -= rows.sum(axis=0)
-
+        # Left-open rows are left-censored at hi, right-open rows
+        # right-censored at lo.
         if intervals.only_hi is not None:
-            X_o, ww_o, o_o, S_o = intervals.only_hi.rows.arrays()
-            h_hi_o, B_hi_o, h0_hi_o, f_o = _eval_h_censored(
-                intervals.only_hi.y, basis, theta_b, X_o, beta, S_o, gamma, o_o
+            ll = _tail_ll_and_grad(
+                intervals.only_hi,
+                basis,
+                parts,
+                dist,
+                ll,
+                grad,
+                p,
+                q_d,
+                survival=False,
             )
-            _logcdf = dist.logcdf
-            log_Fc = _logcdf(h_hi_o)
-            if ww_o is not None:
-                ll += np.dot(ww_o, log_Fc)
-            else:
-                ll += np.sum(log_Fc)
-            if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
-                inv_mills = _tail_weight(h_hi_o, dist, survival=False)
-                if ww_o is not None:
-                    inv_mills = ww_o * inv_mills
-                _add_grad_censored(
-                    grad, B_hi_o, X_o, S_o, f_o, h0_hi_o, -inv_mills, p, q_d
-                )
-
         if intervals.only_lo is not None:
-            X_o, ww_o, o_o, S_o = intervals.only_lo.rows.arrays()
-            h_lo_o, B_lo_o, h0_lo_o, f_o = _eval_h_censored(
-                intervals.only_lo.y, basis, theta_b, X_o, beta, S_o, gamma, o_o
+            ll = _tail_ll_and_grad(
+                intervals.only_lo,
+                basis,
+                parts,
+                dist,
+                ll,
+                grad,
+                p,
+                q_d,
+                survival=True,
             )
-            logsf_o = dist.logsf(h_lo_o)
-            if ww_o is not None:
-                ll += np.dot(ww_o, logsf_o)
-            else:
-                ll += np.sum(logsf_o)
-            if grad is not None and np.isfinite(ll):  # see _finish_censored_grad
-                hazard = _tail_weight(h_lo_o, dist, survival=True)
-                if ww_o is not None:
-                    hazard = ww_o * hazard
-                _add_grad_censored(grad, B_lo_o, X_o, S_o, f_o, h0_lo_o, hazard, p, q_d)
 
     return ll, _finish_censored_grad(ll, grad)
 
 
 # ---------------------------------------------------------------------------
-# Private per-observation score functions — one per censoring type.
-# Each returns an (n, p+q) matrix of gradients of the POSITIVE log-likelihood
-# ℓ_i w.r.t. theta, with rows aligned to the input ordering.
-# Row i is multiplied by weights[i] when weights is provided (estfun convention).
+# Private per-observation score kernels — one per censoring type (#326).
+# Each writes into ``out``, an (n, p+q_d+q_s) matrix over every row of the
+# data, the gradients of the POSITIVE log-likelihood ℓ_i w.r.t. theta of its
+# rows, multiplied by their weights (the ``sandwich`` estfun convention), so
+# that −Σ_i of the rows is the gradient kernel's ∂(−ℓ)/∂θ. Zero-weight rows
+# stay zero. The per-row ∂ℓ_i/∂h is the gradient kernel's: ``_exact_neg_score``
+# and ``_tail_score``, and ``_interval_derivatives`` on two-sided rows.
 # ---------------------------------------------------------------------------
 
 
 def _scores_none(
-    y: NDArray[np.float64],
+    point: _Point,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    """Per-observation ∂ℓ/∂θ for exact observations, shape ``(n, p+q_d+q_s)``.
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+) -> None:
+    """Per-observation ``w_i · ∂ℓ_i/∂θ`` of exact rows, written into ``out``.
 
     With ``theta = [theta_b | beta | gamma]`` and
     ``f_i = exp(0.5 · X_s,i · γ)`` (ADR 0002, Decision 4)::
@@ -2969,19 +3220,12 @@ def _scores_none(
         ∂ℓ_i/∂β   = ψ(h_i) · x_d,i
         ∂ℓ_i/∂γ   = 0.5 · X_s,i · (ψ(h_i) · h_0(y_i) · f_i + 1)
     """
+    rows = point.rows
+    X, weights, offset, scaling = rows.arrays()
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
     theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
 
-    n = len(y)
-    active = np.ones(n, dtype=bool) if weights is None else weights > 0
-    if weights is not None:
-        y = y[active]
-        X, weights, offset, scaling = _slice_optional(
-            active, X, weights, offset, scaling
-        )
-    B, D = basis.evaluate_with_derivative(y)
+    B, D = basis.evaluate_with_derivative(point.y)
     h0 = B @ theta_b
     hp0 = D @ theta_b
     if scaling is not None and gamma is not None:
@@ -2998,7 +3242,7 @@ def _scores_none(
     h = h_raw
     _check_finite_result(h, "transformation h")
 
-    psi = -_neg_score(h, dist)  # ψ(h) = d log f / dh, shape (n,)
+    psi = -_exact_neg_score(h, dist)  # ψ(h) = d log f / dh, shape (n,)
     # ∂ℓ_i/∂θ_b = ψ(h_i) · B_i · f_i + D_i / h_0'(y_i)
     if f is not None:
         scores_b = (B * f[:, None]) * psi[:, None] + D / hp0[:, None]
@@ -3016,131 +3260,86 @@ def _scores_none(
         scores[:, p + q_d :] = scaling * gamma_factor[:, None]
     if weights is not None:
         scores *= weights[:, None]
-    else:
-        return scores
-    out = np.zeros((n, p + q_d + q_s), dtype=np.float64)
-    out[active] = scores
-    return out
+    _put(out, rows, scores)
+
+
+def _scores_tail(
+    groups: _Groups,
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+    *,
+    survival: bool,
+) -> None:
+    """Score rows of exact rows plus rows censored at one value."""
+    if groups.exact is not None:
+        _scores_none(groups.exact, theta, basis, dist, q_d, q_s, out)
+    if groups.censored is not None:
+        p = basis.order + 1
+        _put_tail_scores(
+            out,
+            groups.censored,
+            basis,
+            _split_theta_scaled(theta, p, q_d, q_s),
+            dist,
+            p,
+            q_d,
+            q_s,
+            survival=survival,
+        )
 
 
 def _scores_right(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    """Per-observation ∂ℓ/∂θ for right-censored data, shape ``(n, p+q_d+q_s)``.
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+) -> None:
+    """Per-observation ``w_i · ∂ℓ_i/∂θ`` for right-censored data, into ``out``.
 
-    Scaled-baseline form (``scaling is not None``): for censored rows at
-    ``h_c = h_0(y_i)·f_i + X_d,i·β`` with ``f_i = exp(0.5 X_s,i γ)``::
+    Censored rows at ``h_c = h_0(y_i)·f_i + X_d,i·β`` with
+    ``f_i = exp(0.5 X_s,i γ)`` chain ``∂ℓ_i/∂h = −λ`` through ``∂h/∂θ``::
 
         ∂ℓ_i/∂θ_b = -λ · f · B_i
         ∂ℓ_i/∂β   = -λ · X_d,i
         ∂ℓ_i/∂γ   = -λ · 0.5 · h_0(y_i) · f · X_s,i
     """
-    p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
-    n = cd.n
-    theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
-    scores = np.zeros((n, p + q_d + q_s), dtype=np.float64)
-
-    mask_e = _weighted_mask(cd.is_exact_mask, weights)
-    if mask_e.any():
-        y_e = cd.exact[mask_e]
-        X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
-        scores[mask_e] = _scores_none(
-            y_e, theta, basis, X_e, dist=dist, weights=w_e, offset=o_e, scaling=S_e
-        )
-
-    mask_c = _weighted_mask(cd.is_right_censored_mask, weights)
-    if mask_c.any():
-        y_c = cd.lower[mask_c]
-        X_c, w_c, o_c, S_c = _slice_optional(mask_c, X, weights, offset, scaling)
-        h_c, B_c, h0_c, f_c = _eval_h_censored(
-            y_c, basis, theta_b, X_c, beta, S_c, gamma, o_c
-        )
-        # ∂ℓ_i/∂h = -λ(h) = -f(h)/S(h)
-        hazard = _tail_weight(h_c, dist, survival=True)
-        if w_c is not None:
-            hazard = w_c * hazard
-        B_eff = B_c if f_c is None else B_c * f_c[:, None]
-        scores[mask_c, :p] = -B_eff * hazard[:, None]
-        if X_c is not None:
-            scores[mask_c, p : p + q_d] = -X_c * hazard[:, None]
-        if S_c is not None and f_c is not None:
-            scores[mask_c, p + q_d :] = -S_c * (0.5 * h0_c * f_c * hazard)[:, None]
-
-    return scores
+    _scores_tail(groups, theta, basis, dist, q_d, q_s, out, survival=True)
 
 
 def _scores_left(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    """Per-observation ∂ℓ/∂θ for left-censored data, shape ``(n, p+q_d+q_s)``.
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+) -> None:
+    """Per-observation ``w_i · ∂ℓ_i/∂θ`` for left-censored data, into ``out``.
 
-    Scaled-baseline form: censored rows use ``∂ℓ_i/∂h = +µ`` (inverse Mills)
-    chained through ``∂h/∂θ`` with the γ Jacobian ``0.5·h_0·f·X_s``.
+    Censored rows chain ``∂ℓ_i/∂h = +µ`` (inverse Mills) through ``∂h/∂θ``,
+    with the γ Jacobian ``0.5·h_0·f·X_s``.
     """
-    p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
-    n = cd.n
-    theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
-    scores = np.zeros((n, p + q_d + q_s), dtype=np.float64)
-
-    mask_e = _weighted_mask(cd.is_exact_mask, weights)
-    if mask_e.any():
-        y_e = cd.exact[mask_e]
-        X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
-        scores[mask_e] = _scores_none(
-            y_e, theta, basis, X_e, dist=dist, weights=w_e, offset=o_e, scaling=S_e
-        )
-
-    mask_c = _weighted_mask(cd.is_left_censored_mask, weights)
-    if mask_c.any():
-        y_c = cd.upper[mask_c]
-        X_c, w_c, o_c, S_c = _slice_optional(mask_c, X, weights, offset, scaling)
-        h_c, B_c, h0_c, f_c = _eval_h_censored(
-            y_c, basis, theta_b, X_c, beta, S_c, gamma, o_c
-        )
-        # ∂ℓ_i/∂h = µ(h) = f(h)/F(h)
-
-        inv_mills = _tail_weight(h_c, dist, survival=False)
-        if w_c is not None:
-            inv_mills = w_c * inv_mills
-        B_eff = B_c if f_c is None else B_c * f_c[:, None]
-        scores[mask_c, :p] = B_eff * inv_mills[:, None]
-        if X_c is not None:
-            scores[mask_c, p : p + q_d] = X_c * inv_mills[:, None]
-        if S_c is not None and f_c is not None:
-            scores[mask_c, p + q_d :] = S_c * (0.5 * h0_c * f_c * inv_mills)[:, None]
-
-    return scores
+    _scores_tail(groups, theta, basis, dist, q_d, q_s, out, survival=False)
 
 
 def _scores_interval(
-    cd: CensoredData,
+    groups: _Groups,
     theta: NDArray[np.float64],
     basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    """Per-observation ∂ℓ/∂θ for interval-censored data, shape ``(n, p+q_d+q_s)``.
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+) -> None:
+    """Per-observation ``w_i · ∂ℓ_i/∂θ`` for interval-censored data, into ``out``.
 
     Scaled-baseline form: for two-sided rows at ``[lo, hi]``::
 
@@ -3151,101 +3350,141 @@ def _scores_interval(
     Right-open (``only_lo``) rows reduce to right-censored at ``lo``;
     left-open (``only_hi``) rows reduce to left-censored at ``hi``.
     """
+    if groups.exact is not None:
+        _scores_none(groups.exact, theta, basis, dist, q_d, q_s, out)
+    intervals = groups.interval
+    if intervals is None:
+        return
     p = basis.order + 1
-    q_d = X.shape[1] if X is not None else 0
-    q_s = scaling.shape[1] if scaling is not None else 0
-    n = cd.n
-    theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
-    scores = np.zeros((n, p + q_d + q_s), dtype=np.float64)
-
-    mask_e = _weighted_mask(cd.is_exact_mask, weights)
-    if mask_e.any():
-        y_e = cd.exact[mask_e]
-        X_e, w_e, o_e, S_e = _slice_optional(mask_e, X, weights, offset, scaling)
-        scores[mask_e] = _scores_none(
-            y_e, theta, basis, X_e, dist=dist, weights=w_e, offset=o_e, scaling=S_e
+    parts = _split_theta_scaled(theta, p, q_d, q_s)
+    if intervals.both is not None:
+        pair = intervals.both
+        X_b, w_b, _, S_b = pair.rows.arrays()
+        (h_lo_b, B_lo_b, h0_lo_b), (h_hi_b, B_hi_b, h0_hi_b), f_b = _eval_bounds(
+            pair, basis, parts
+        )
+        rows, _ = _interval_derivatives(
+            h_lo_b,
+            h_hi_b,
+            B_lo_b,
+            B_hi_b,
+            X_b,
+            dist,
+            w_b,
+            S_b,
+            f_b,
+            h0_lo_b,
+            h0_hi_b,
+        )
+        _put(out, pair.rows, rows)
+    if intervals.only_hi is not None:
+        _put_tail_scores(
+            out, intervals.only_hi, basis, parts, dist, p, q_d, q_s, survival=False
+        )
+    if intervals.only_lo is not None:
+        _put_tail_scores(
+            out, intervals.only_lo, basis, parts, dist, p, q_d, q_s, survival=True
         )
 
-    mask_c = _weighted_mask(~cd.is_exact_mask, weights)
-    if mask_c.any():
-        idx_c = np.flatnonzero(mask_c)
-        lo = cd.lower[mask_c]
-        hi = cd.upper[mask_c]
-        X_c, w_c, o_c, S_c = _slice_optional(mask_c, X, weights, offset, scaling)
-        fin_lo = np.isfinite(lo)
-        fin_hi = np.isfinite(hi)
-        both = fin_lo & fin_hi
-        only_hi = ~fin_lo & fin_hi
-        only_lo = fin_lo & ~fin_hi
 
-        if both.any():
-            rows = idx_c[both]
-            X_b = X_c[both] if X_c is not None else None
-            w_b = w_c[both] if w_c is not None else None
-            o_b = o_c[both] if o_c is not None else None
-            S_b = S_c[both] if S_c is not None else None
-            h_lo_b, B_lo_b, h0_lo_b, f_b = _eval_h_censored(
-                lo[both], basis, theta_b, X_b, beta, S_b, gamma, o_b
-            )
-            h_hi_b, B_hi_b, h0_hi_b, _ = _eval_h_censored(
-                hi[both], basis, theta_b, X_b, beta, S_b, gamma, o_b
-            )
-            scores[rows], _ = _interval_derivatives(
-                h_lo_b,
-                h_hi_b,
-                B_lo_b,
-                B_hi_b,
-                X_b,
-                dist,
-                w_b,
-                S_b,
-                f_b,
-                h0_lo_b,
-                h0_hi_b,
-            )
+# ---------------------------------------------------------------------------
+# Private per-observation intercept-score kernels — one per censoring type.
+# Each writes ``w_i · ∂ℓ_i/∂α`` at ``α = 0`` for ``h̃ = h + α`` into ``out``
+# (length n): ``∂h̃/∂α = 1``, so it is the score kernels' per-row ∂ℓ_i/∂h.
+# ---------------------------------------------------------------------------
 
-        if only_hi.any():
-            rows = idx_c[only_hi]
-            X_o = X_c[only_hi] if X_c is not None else None
-            w_o = w_c[only_hi] if w_c is not None else None
-            o_o = o_c[only_hi] if o_c is not None else None
-            S_o = S_c[only_hi] if S_c is not None else None
-            h_hi_o, B_hi_o, h0_hi_o, f_o = _eval_h_censored(
-                hi[only_hi], basis, theta_b, X_o, beta, S_o, gamma, o_o
-            )
 
-            inv_mills = _tail_weight(h_hi_o, dist, survival=False)
-            if w_o is not None:
-                inv_mills = w_o * inv_mills
-            B_eff = B_hi_o if f_o is None else B_hi_o * f_o[:, None]
-            scores[rows, :p] = B_eff * inv_mills[:, None]
-            if X_o is not None:
-                scores[rows, p : p + q_d] = X_o * inv_mills[:, None]
-            if S_o is not None and f_o is not None:
-                scores[rows, p + q_d :] = (
-                    S_o * (0.5 * h0_hi_o * f_o * inv_mills)[:, None]
-                )
+def _intercept_none(
+    point: _Point,
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+) -> None:
+    """``w_i · ψ(h_i)`` of exact rows, written into ``out``."""
+    parts = _split_theta_scaled(theta, basis.order + 1, q_d, q_s)
+    h, _, _, _ = _eval_point(point, basis, parts)
+    _put(out, point.rows, _weighted(-_exact_neg_score(h, dist), point.rows.weights))
 
-        if only_lo.any():
-            rows = idx_c[only_lo]
-            X_o = X_c[only_lo] if X_c is not None else None
-            w_o = w_c[only_lo] if w_c is not None else None
-            o_o = o_c[only_lo] if o_c is not None else None
-            S_o = S_c[only_lo] if S_c is not None else None
-            h_lo_o, B_lo_o, h0_lo_o, f_o = _eval_h_censored(
-                lo[only_lo], basis, theta_b, X_o, beta, S_o, gamma, o_o
-            )
-            hazard = _tail_weight(h_lo_o, dist, survival=True)
-            if w_o is not None:
-                hazard = w_o * hazard
-            B_eff = B_lo_o if f_o is None else B_lo_o * f_o[:, None]
-            scores[rows, :p] = -B_eff * hazard[:, None]
-            if X_o is not None:
-                scores[rows, p : p + q_d] = -X_o * hazard[:, None]
-            if S_o is not None and f_o is not None:
-                scores[rows, p + q_d :] = -S_o * (0.5 * h0_lo_o * f_o * hazard)[:, None]
 
-    return scores
+def _intercept_tail(
+    groups: _Groups,
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+    *,
+    survival: bool,
+) -> None:
+    """Intercept scores of exact rows plus rows censored at one value."""
+    if groups.exact is not None:
+        _intercept_none(groups.exact, theta, basis, dist, q_d, q_s, out)
+    if groups.censored is not None:
+        parts = _split_theta_scaled(theta, basis.order + 1, q_d, q_s)
+        _put_tail_intercept(out, groups.censored, basis, parts, dist, survival=survival)
+
+
+def _intercept_right(
+    groups: _Groups,
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+) -> None:
+    """Intercept scores for right-censored data: ``−λ`` on censored rows."""
+    _intercept_tail(groups, theta, basis, dist, q_d, q_s, out, survival=True)
+
+
+def _intercept_left(
+    groups: _Groups,
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+) -> None:
+    """Intercept scores for left-censored data: ``+µ`` on censored rows."""
+    _intercept_tail(groups, theta, basis, dist, q_d, q_s, out, survival=False)
+
+
+def _intercept_interval(
+    groups: _Groups,
+    theta: NDArray[np.float64],
+    basis: BernsteinBasis,
+    dist: DistOps,
+    q_d: int,
+    q_s: int,
+    out: NDArray[np.float64],
+) -> None:
+    """Intercept scores for interval-censored data.
+
+    Two-sided rows take the common-shift derivative of ``log P`` from
+    :func:`_interval_location` (``(f(h_b) − f(h_a)) / P`` away from its
+    narrow and tail routes); open rows reduce to left- or right-censoring.
+    """
+    if groups.exact is not None:
+        _intercept_none(groups.exact, theta, basis, dist, q_d, q_s, out)
+    intervals = groups.interval
+    if intervals is None:
+        return
+    parts = _split_theta_scaled(theta, basis.order + 1, q_d, q_s)
+    if intervals.both is not None:
+        pair = intervals.both
+        (h_lo, _, _), (h_hi, _, _), _ = _eval_bounds(pair, basis, parts)
+        log_p = _log_diff_ndtr(h_lo, h_hi, dist=dist)
+        location = _interval_location(h_lo, h_hi, log_p, dist)[0]
+        _put(out, pair.rows, _weighted(location, pair.rows.weights))
+    if intervals.only_hi is not None:
+        _put_tail_intercept(out, intervals.only_hi, basis, parts, dist, survival=False)
+    if intervals.only_lo is not None:
+        _put_tail_intercept(out, intervals.only_lo, basis, parts, dist, survival=True)
 
 
 # ---------------------------------------------------------------------------
@@ -4363,9 +4602,9 @@ def score_matrix(
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
-    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
 
     if isinstance(basis, InteractionBasis):
+        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
         if X is None:
             raise ValueError(
                 "InteractionBasis requires X for score_matrix computation."
@@ -4384,71 +4623,8 @@ def score_matrix(
             )
         return result
 
-    if isinstance(y, np.ndarray):
-        y_arr = np.asarray(y, dtype=float).ravel()
-        result = _scores_none(
-            y_arr,
-            theta,
-            basis,
-            X,
-            dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-        )
-    elif censoring is CensoringType.NONE:
-        result = _scores_none(
-            y.exact,
-            theta,
-            basis,
-            X,
-            dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-        )
-    elif censoring is CensoringType.RIGHT:
-        result = _scores_right(
-            y,
-            theta,
-            basis,
-            X,
-            dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-        )
-    elif censoring is CensoringType.LEFT:
-        result = _scores_left(
-            y,
-            theta,
-            basis,
-            X,
-            dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-        )
-    else:
-        result = _scores_interval(
-            y,
-            theta,
-            basis,
-            X,
-            dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-        )
-
-    if isinstance(y, CensoredData) and _has_truncation(y):
-        p = basis.order + 1
-        q = X.shape[1] if X is not None else 0
-        ctx = _build_truncation_context(y, theta, basis, X, offset, weights)
-        result = result - _truncation_scores(ctx, dist, n, p, q)
-
-    _check_finite_result(result, "score_matrix()")
-    return result
+    design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
+    return design.score_rows(theta, dist)
 
 
 def intercept_score(
@@ -4512,329 +4688,5 @@ def intercept_score(
     dist = _get_dist(base_distribution)
     n = y.n if isinstance(y, CensoredData) else len(np.asarray(y).ravel())
     weights, offset = _validate_weights_offset(weights, offset, n)
-    _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
-    p = basis.order + 1
-    if scaling is None:
-        theta_b, beta = _split_theta(theta, p, X)
-        scale_factor = None
-    else:
-        q_d = 0 if X is None else X.shape[1]
-        q_s = scaling.shape[1]
-        theta_b, beta, gamma = _split_theta_scaled(theta, p, q_d, q_s)
-        # ``gamma`` is non-None whenever ``scaling is not None`` (q_s > 0).
-        gamma_arr = cast(NDArray[np.float64], gamma)
-        # Scaling factor f_i = exp(0.5 · x_s_i · γ).  ``intercept_score``
-        # evaluates the per-row score at the scaled h, so the only effect
-        # of γ on the score is via this multiplicative factor on ``h_0``.
-        active = np.ones(n, dtype=bool) if weights is None else weights > 0
-        scale_factor = np.ones(n, dtype=np.float64)
-        scale_factor[active] = np.exp(0.5 * scaling[active] @ gamma_arr)
-
-    if isinstance(y, np.ndarray):
-        y_arr = np.asarray(y, dtype=float).ravel()
-        result = _intercept_score_exact(
-            y_arr,
-            theta_b,
-            basis,
-            X,
-            beta,
-            dist,
-            weights=weights,
-            offset=offset,
-            scale_factor=scale_factor,
-        )
-    elif censoring is CensoringType.NONE:
-        result = _intercept_score_exact(
-            y.exact,
-            theta_b,
-            basis,
-            X,
-            beta,
-            dist,
-            weights=weights,
-            offset=offset,
-            scale_factor=scale_factor,
-        )
-    elif censoring is CensoringType.RIGHT:
-        result = _intercept_score_right(
-            y,
-            theta_b,
-            basis,
-            X,
-            beta,
-            dist,
-            weights=weights,
-            offset=offset,
-            scale_factor=scale_factor,
-        )
-    elif censoring is CensoringType.LEFT:
-        result = _intercept_score_left(
-            y,
-            theta_b,
-            basis,
-            X,
-            beta,
-            dist,
-            weights=weights,
-            offset=offset,
-            scale_factor=scale_factor,
-        )
-    else:
-        result = _intercept_score_interval(
-            y,
-            theta_b,
-            basis,
-            X,
-            beta,
-            dist,
-            weights=weights,
-            offset=offset,
-            scale_factor=scale_factor,
-        )
-
-    if isinstance(y, CensoredData) and _has_truncation(y):
-        ctx = _build_truncation_context(y, theta, basis, X, offset, weights)
-        result = result - _truncation_intercept_score(ctx, dist, n)
-
-    _check_finite_result(result, "intercept_score()")
-    return result
-
-
-def _intercept_score_exact(
-    y: NDArray[np.float64],
-    theta_b: NDArray[np.float64],
-    basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    beta: NDArray[np.float64] | None,
-    dist: DistOps,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scale_factor: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    n = len(y)
-    active = np.ones(n, dtype=bool) if weights is None else weights > 0
-    if weights is not None:
-        y = y[active]
-        X, weights, offset, scale_factor = _slice_optional(
-            active, X, weights, offset, scale_factor
-        )
-    B = basis.evaluate(y)
-    h0 = B @ theta_b
-    if scale_factor is not None:
-        h0 = h0 * scale_factor
-    h_raw = _shift(h0, X, beta)
-    if offset is not None:
-        h_raw = h_raw + offset
-    h = h_raw
-    _check_finite_result(h, "transformation h")
-    result = -_neg_score(h, dist)
-    if weights is not None:
-        result = weights * result
-    else:
-        return result
-    out = np.zeros(n, dtype=np.float64)
-    out[active] = result
-    return out
-
-
-def _intercept_score_right(
-    cd: CensoredData,
-    theta_b: NDArray[np.float64],
-    basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    beta: NDArray[np.float64] | None,
-    dist: DistOps,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scale_factor: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    out = np.zeros(cd.n, dtype=np.float64)
-
-    mask_e = _weighted_mask(cd.is_exact_mask, weights)
-    if mask_e.any():
-        X_e, w_e, o_e, f_e = _slice_optional(mask_e, X, weights, offset, scale_factor)
-        out[mask_e] = _intercept_score_exact(
-            cd.exact[mask_e],
-            theta_b,
-            basis,
-            X_e,
-            beta,
-            dist,
-            weights=w_e,
-            offset=o_e,
-            scale_factor=f_e,
-        )
-
-    mask_c = _weighted_mask(cd.is_right_censored_mask, weights)
-    if mask_c.any():
-        y_c = cd.lower[mask_c]
-        X_c, w_c, o_c, f_c = _slice_optional(mask_c, X, weights, offset, scale_factor)
-        B_c = basis.evaluate(y_c)
-        h0_c = B_c @ theta_b
-        if f_c is not None:
-            h0_c = h0_c * f_c
-        h_raw_c = _shift(h0_c, X_c, beta)
-        if o_c is not None:
-            h_raw_c = h_raw_c + o_c
-        h_c = h_raw_c
-        _check_finite_result(h_c, "transformation h")
-        vals = -_tail_weight(h_c, dist, survival=True)
-        if w_c is not None:
-            vals = w_c * vals
-        out[mask_c] = vals
-
-    return out
-
-
-def _intercept_score_left(
-    cd: CensoredData,
-    theta_b: NDArray[np.float64],
-    basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    beta: NDArray[np.float64] | None,
-    dist: DistOps,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scale_factor: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    out = np.zeros(cd.n, dtype=np.float64)
-
-    mask_e = _weighted_mask(cd.is_exact_mask, weights)
-    if mask_e.any():
-        X_e, w_e, o_e, f_e = _slice_optional(mask_e, X, weights, offset, scale_factor)
-        out[mask_e] = _intercept_score_exact(
-            cd.exact[mask_e],
-            theta_b,
-            basis,
-            X_e,
-            beta,
-            dist,
-            weights=w_e,
-            offset=o_e,
-            scale_factor=f_e,
-        )
-
-    mask_c = _weighted_mask(cd.is_left_censored_mask, weights)
-    if mask_c.any():
-        y_c = cd.upper[mask_c]
-        X_c, w_c, o_c, f_c = _slice_optional(mask_c, X, weights, offset, scale_factor)
-        B_c = basis.evaluate(y_c)
-        h0_c = B_c @ theta_b
-        if f_c is not None:
-            h0_c = h0_c * f_c
-        h_raw_c = _shift(h0_c, X_c, beta)
-        if o_c is not None:
-            h_raw_c = h_raw_c + o_c
-        h_c = h_raw_c
-        _check_finite_result(h_c, "transformation h")
-
-        vals = _tail_weight(h_c, dist, survival=False)
-        if w_c is not None:
-            vals = w_c * vals
-        out[mask_c] = vals
-
-    return out
-
-
-def _intercept_score_interval(
-    cd: CensoredData,
-    theta_b: NDArray[np.float64],
-    basis: BernsteinBasis,
-    X: NDArray[np.float64] | None,
-    beta: NDArray[np.float64] | None,
-    dist: DistOps,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scale_factor: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    out = np.zeros(cd.n, dtype=np.float64)
-
-    mask_e = _weighted_mask(cd.is_exact_mask, weights)
-    if mask_e.any():
-        X_e, w_e, o_e, f_e = _slice_optional(mask_e, X, weights, offset, scale_factor)
-        out[mask_e] = _intercept_score_exact(
-            cd.exact[mask_e],
-            theta_b,
-            basis,
-            X_e,
-            beta,
-            dist,
-            weights=w_e,
-            offset=o_e,
-            scale_factor=f_e,
-        )
-
-    mask_c = _weighted_mask(~cd.is_exact_mask, weights)
-    if mask_c.any():
-        idx_c = np.flatnonzero(mask_c)
-        lo = cd.lower[mask_c]
-        hi = cd.upper[mask_c]
-        X_c, w_c, o_c, f_c = _slice_optional(mask_c, X, weights, offset, scale_factor)
-        fin_lo = np.isfinite(lo)
-        fin_hi = np.isfinite(hi)
-        both = fin_lo & fin_hi
-        only_hi = ~fin_lo & fin_hi
-        only_lo = fin_lo & ~fin_hi
-
-        if both.any():
-            rows = idx_c[both]
-            B_lo_b = basis.evaluate(lo[both])
-            B_hi_b = basis.evaluate(hi[both])
-            X_b = X_c[both] if X_c is not None else None
-            f_b = f_c[both] if f_c is not None else None
-            shift_b = (X_b @ beta) if (X_b is not None and beta is not None) else 0.0
-            if o_c is not None:
-                shift_b = shift_b + o_c[both]
-            h0_lo = B_lo_b @ theta_b
-            h0_hi = B_hi_b @ theta_b
-            if f_b is not None:
-                h0_lo = h0_lo * f_b
-                h0_hi = h0_hi * f_b
-            h_lo_b = h0_lo + shift_b
-            _check_finite_result(h_lo_b, "transformation h")
-            h_hi_b = h0_hi + shift_b
-            _check_finite_result(h_hi_b, "transformation h")
-            log_p_b = _log_diff_ndtr(h_lo_b, h_hi_b, dist=dist)
-            vals = _interval_location(h_lo_b, h_hi_b, log_p_b, dist)[0]
-            if w_c is not None:
-                vals = w_c[both] * vals
-            out[rows] = vals
-
-        if only_hi.any():
-            rows = idx_c[only_hi]
-            B_hi_o = basis.evaluate(hi[only_hi])
-            X_o = X_c[only_hi] if X_c is not None else None
-            f_o = f_c[only_hi] if f_c is not None else None
-            shift_o = (X_o @ beta) if (X_o is not None and beta is not None) else 0.0
-            if o_c is not None:
-                shift_o = shift_o + o_c[only_hi]
-            h0_hi_o = B_hi_o @ theta_b
-            if f_o is not None:
-                h0_hi_o = h0_hi_o * f_o
-            h_hi_o = h0_hi_o + shift_o
-            _check_finite_result(h_hi_o, "transformation h")
-
-            vals = _tail_weight(h_hi_o, dist, survival=False)
-            if w_c is not None:
-                vals = w_c[only_hi] * vals
-            out[rows] = vals
-
-        if only_lo.any():
-            rows = idx_c[only_lo]
-            B_lo_o = basis.evaluate(lo[only_lo])
-            X_o = X_c[only_lo] if X_c is not None else None
-            f_o = f_c[only_lo] if f_c is not None else None
-            shift_o = (X_o @ beta) if (X_o is not None and beta is not None) else 0.0
-            if o_c is not None:
-                shift_o = shift_o + o_c[only_lo]
-            h0_lo_o = B_lo_o @ theta_b
-            if f_o is not None:
-                h0_lo_o = h0_lo_o * f_o
-            h_lo_o = h0_lo_o + shift_o
-            _check_finite_result(h_lo_o, "transformation h")
-            vals = -_tail_weight(h_lo_o, dist, survival=True)
-            if w_c is not None:
-                vals = w_c[only_lo] * vals
-            out[rows] = vals
-
-    return out
+    design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
+    return design.intercept_scores(theta, dist)
