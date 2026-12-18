@@ -162,3 +162,123 @@ def test_nothing_holds_the_problem_after_the_call(
     finally:
         gc.enable()
     assert result is not None
+
+
+# ---------------------------------------------------------------------------
+# One polish builder; the interaction problem's two designs (#327)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("base", ["normal", "laplace"])
+@pytest.mark.parametrize("name", sorted(DESIGNS))
+def test_every_polish_problem_comes_from_one_builder(
+    name: str, base: str, problems: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both problems' polish problems are ``_polish_problem``'s, closures and
+    all; the interaction problem defines no evaluation of its own."""
+    built: list[Any] = []
+    real = opt._polish_problem
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        out = real(*args, **kwargs)
+        built.append(out)
+        return out
+
+    monkeypatch.setattr(opt, "_polish_problem", spy)
+    optimize(
+        config=OptimizerConfig(random_state=0),
+        base_distribution=base,
+        **DESIGNS[name](),
+    )
+    (problem,) = problems
+    polishes = [problem.polish]
+    if base == "laplace":
+        # Every row is a positive-weight exact row: a Laplace kink fit.
+        assert problem.kink_polish is not None
+        polishes.append(problem.kink_polish)
+    else:
+        assert problem.kink_polish is None
+    assert [id(p) for p in built] == [id(p) for p in polishes]
+    for polish in polishes:
+        assert polish.fun.__qualname__.startswith("_polish_problem.")
+        assert polish.hess.__qualname__.startswith("_polish_problem.")
+
+
+def _interaction_weights(weighting: str) -> np.ndarray | None:
+    if weighting == "none":
+        return None
+    weights = np.random.default_rng(327).uniform(0.5, 2.0, _N)
+    if weighting == "zero":
+        weights[::5] = 0.0
+    return weights
+
+
+@pytest.mark.parametrize("weighting", ["none", "positive", "zero"])
+def test_the_interaction_problem_evaluates_two_designs(
+    weighting: str, problems: list[Any]
+) -> None:
+    """The caller's weights for ``original`` and ``true_nll``; the solver
+    weights for ``solver_true_nll``, the Hessian and the polish problems."""
+    weights = _interaction_weights(weighting)
+    optimize(config=OptimizerConfig(random_state=0), weights=weights, **_interaction())
+    (problem,) = problems
+    design, obj_design, dist = problem.design, problem.obj_design, problem.dist
+    obj_weights, weight_sum = opt._solver_weights(weights, _N)
+    assert design.weights is weights
+    np.testing.assert_array_equal(obj_design.weights, obj_weights)
+    assert problem.weight_sum == weight_sum
+    # The solver weights share the caller's positive-weight rows.
+    assert obj_design.design is design.design
+    assert obj_design.d_design is design.d_design
+    theta = problem.start
+    assert problem.true_nll(theta) == design.nll(theta, dist)
+    assert problem.original(theta)[0] == design.nll_and_grad(theta, dist)[0]
+    assert problem.solver_true_nll(theta) == obj_design.nll(theta, dist)
+    assert problem.polish.fun(theta)[0] == obj_design.nll_and_grad(theta, dist)[0]
+    np.testing.assert_array_equal(
+        problem.hessian(theta), obj_design.hessian(theta, dist)
+    )
+
+
+def test_interaction_trust_constr_probes_the_solver_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The undefined-start probe evaluates the solver weights, as the shift
+    path's does, and not the caller's: the first evaluation of the fit, just
+    before ``minimize``, is ``solver_true_nll`` at the start."""
+    events: list[tuple[str, np.ndarray | None]] = []
+
+    def spying(name: str, real: Callable[..., Any]) -> Callable[..., Any]:
+        def spy(self: Any, theta: np.ndarray) -> Any:
+            events.append((name, theta.copy()))
+            return real(self, theta)
+
+        return spy
+
+    for name in ("solver_true_nll", "true_nll"):
+        real = getattr(opt._InteractionProblem, name)
+        monkeypatch.setattr(opt._InteractionProblem, name, spying(name, real))
+    real_minimize = opt._minimize
+
+    def minimize(*args: Any, **kwargs: Any) -> Any:
+        events.append(("minimize", None))
+        return real_minimize(*args, **kwargs)
+
+    monkeypatch.setattr(opt, "_minimize", minimize)
+    problems: list[Any] = []
+    real_dispatch = opt._optimize_interaction
+
+    def dispatch(problem: Any, config: OptimizerConfig) -> Any:
+        problems.append(problem)
+        return real_dispatch(problem, config)
+
+    monkeypatch.setattr(opt, "_optimize_interaction", dispatch)
+    optimize(
+        config=OptimizerConfig(solver="trust-constr", random_state=0),
+        weights=_interaction_weights("zero"),
+        **_interaction(),
+    )
+    (problem,) = problems
+    (name, theta), (after, _) = events[:2]
+    assert (name, after) == ("solver_true_nll", "minimize")
+    np.testing.assert_array_equal(theta, problem.start)

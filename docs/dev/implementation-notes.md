@@ -221,10 +221,11 @@ polished, because `F` cannot be evaluated there. It solves on full θ: the
 gate's `ConstraintMatrices` (the problem's `rows.matrices`) with every `fixed_params` pin
 as an equality row, although the SciPy route eliminates the pins, and the
 scaled support rows as the nonlinear block. The polished θ maps back to the
-free vector, so the pins hold exactly. `_shift_polish_problem` builds this
-problem once per fit, in `_ShiftProblem.build`, for auglag and trust-constr
-alike; `_InteractionProblem.build` builds it with the closed-form
-`_hessian_interaction` (#118).
+free vector, so the pins hold exactly. `_polish_problem` builds this
+problem once per fit from the fit's solver-weight design, in
+`_ShiftProblem.build` and `_InteractionProblem.build` alike, for auglag and
+trust-constr; on the interaction path the design's `hessian` is the closed
+form (#118, #327).
 Only a converged polish proposes a candidate, and `_polish_competes` (the rule
 `_accept_auglag_polish` also uses) ranks it against the raw point with ADR
 0008's allowance `W·(price + 1e-12)`. An accepted polish keeps the raw status
@@ -412,8 +413,9 @@ profile refits. It works on the θ-coordinate problem: every row of the fit's
 `ConstraintMatrices`, including the nonlinear scaled support block and the rows
 the increment solve carries as bounds. Its objective is `F` itself, which
 raises `InfeasibleParameterError` outside the domain; it never sees the
-solver's recovery penalty. The Hessian is `_hessian_from_dist` (shift) or the
-closed-form `_hessian_interaction`, both on `F`. Only a converged polish is
+solver's recovery penalty. The Hessian is the solver-weight design's
+`hessian`, the closed form on both paths (`_CensoredDesign`,
+`_InteractionDesign`), on `F`. Only a converged polish is
 offered. `_accept_auglag_polish` compares it with the attempt's raw point using
 the restart ranking, allowing its NLL to exceed auglag's by `W·(price + 1e-12)`
 within a class. A raw point that cannot be scored ranks as unusable, so a usable
@@ -478,7 +480,7 @@ support kink can stall at the initial θ. The decision and before/after sweep
 are in `research/trust-constr-hessian/README.md`.
 
 Interaction trust-constr on a design without exponential support rows receives
-the closed-form `_hessian_interaction` (#118) as its objective Hessian, the
+the closed-form `_InteractionDesign.hessian` (#118) as its objective Hessian, the
 same callable the active-set polish uses (`polish_problem.hess`, on `F`'s
 mean-weight scale), with the same fixed barrier (ADR 0012, Decision 5). On
 160 smooth-base configurations it matched BFGS on every verdict but one, which
@@ -1041,8 +1043,9 @@ at fit.
 - **Parameter layout:** `theta_ = [vec_C(Θ) | γ]` with no β block. `Theta_`
   reshapes the leading `p·q` block and `gamma_` returns the trailing γ block.
 - **γ standard errors** come from the closed-form observed information
-  `_hessian_interaction` over `[vec_C(Θ) | γ]` (#118; ADR 0003, #127
-  amendment). `_hessian_interaction_fd` is a test reference only.
+  `_InteractionDesign.hessian` over `[vec_C(Θ) | γ]` (#118; ADR 0003, #127
+  amendment). `_hessian_interaction_fd(design, θ, dist)` is a test reference
+  only.
 - **Lifted guards:** the guards in `MLT.__init__`, `optimize()`, the two
   likelihood dispatchers, `hessian` and `score_matrix` no longer block this path.
 - **R parity:** the `stram_bs_bs_normal_*` fixture is wired into

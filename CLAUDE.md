@@ -210,6 +210,23 @@ __init__.py     sole public surface
   `score_matrix` and `intercept_score` build a design per call. A
   new fit-like path that evaluates the likelihood repeatedly builds one
   design and calls it.
+- **Interaction design** (#327): every interaction fit builds one
+  `likelihood._InteractionDesign` in `_optimize_held` (with `X`; without it
+  the inputs are validated there and the fit refuses the missing `X` after
+  the option checks); `_InteractionProblem.build` takes its basis and data
+  from it. It is validated once, at build, whatever the weights, and holds
+  the inputs and the positive-weight rows of `a(y)⊗b(x)`, `a'(y)⊗b(x)`,
+  `weights`, `offset` and `scaling`. `log_likelihood`, `nll`,
+  `nll_and_grad`, `hessian` and `score_rows` take `(θ, dist)`; each keeps
+  its own summation, and `score_rows` uses `_exact_neg_score`, so minus
+  their sum is the gradient. The problem holds `design` (caller's weights:
+  `original`, `true_nll`) and `obj_design = design.reweighted(obj_weights)`
+  (solver objective, polish problems, `hessian`, `solver_true_nll`, which
+  the trust-constr undefined-start probe calls, as on the shift path).
+  Both designs satisfy the private `_LikelihoodDesign` Protocol, and one
+  builder, `_polish_problem`, makes both problems' polish problems. The
+  public `log_likelihood`, `negative_log_likelihood`, `hessian` and
+  `score_matrix` build a design per call.
 - **Library gate** (`_convergence.verify`): `verified` needs the residual
   gates and a constraint qualification at every activity threshold: LICQ
   (full-rank active Jacobian, checked first and unchanged) or, only where it
@@ -257,7 +274,7 @@ __init__.py     sole public surface
   `OptimizationResult.solver` names the winner (ADR 0016).
 - **trust-constr barrier:** every attempt with the exact objective Hessian
   starts at `initial_barrier_parameter = 1e-6` on `F`, whatever `tol`. That
-  includes interaction fits without support rows, on `_hessian_interaction`.
+  includes interaction fits without support rows, on the design's `hessian`.
   BFGS attempts (exponential interval censoring, interaction support-row
   designs, interaction Laplace, an undefined start NLL) keep SciPy's default
   (ADR 0012).
@@ -296,10 +313,10 @@ __init__.py     sole public surface
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is
   experimental. Its observed information is closed form over
-  `[vec_C(Θ) | γ]` (`_hessian_interaction`, #118): the eager `hessian_`, the
-  active-set polish, trust-constr (no support rows, not Laplace) and `vcov()`
-  use it; `_hessian_interaction_fd` is a test
-  reference only. On the Laplace kink `h = 0` it takes `ψ' = ψ = 0`, as the
+  `[vec_C(Θ) | γ]` (`_InteractionDesign.hessian`, #118): the eager
+  `hessian_`, the active-set polish, trust-constr (no support rows, not
+  Laplace) and `vcov()` use it; `_hessian_interaction_fd(design, θ, dist)`
+  is a test reference only. On the Laplace kink `h = 0` it takes `ψ' = ψ = 0`, as the
   shift path does (R's `.mlt_hessian_exact` puts `c = -1` there).
 - **Truncated fits** (a positive-weight row with a finite truncation bound)
   default to a K = 5 search with seed 0; all other fits default to K = 1

@@ -23,8 +23,6 @@ from mltpy.likelihood import (
     _LAPLACE_SMOOTH_OPS,
     DistOps,
     _hessian_from_dist,
-    _hessian_interaction,
-    _interaction_nll_and_grad,
     _InteractionDesign,
     _negative_log_likelihood_from_dist,
 )
@@ -98,12 +96,9 @@ def _evaluate(
     basis, y, X, w = case["basis"], case["y"], case["X"], case["weights"]
     off, S, theta = case["offset"], case["scaling"], case["theta"]
     if isinstance(basis, InteractionBasis):
-        kron = _InteractionDesign.build(basis, y, X, w)
-        f, g = _interaction_nll_and_grad(
-            kron, theta, dist, weights=w, offset=off, scaling=S
-        )
-        H = _hessian_interaction(kron, theta, dist, weights=w, offset=off, scaling=S)
-        return f, g, H
+        design = _InteractionDesign.build(basis, y, X, w, off, S)
+        f, g = design.nll_and_grad(theta, dist)
+        return f, g, design.hessian(theta, dist)
     out = _negative_log_likelihood_from_dist(
         theta,
         basis,

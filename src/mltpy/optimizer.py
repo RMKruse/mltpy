@@ -79,10 +79,8 @@ from mltpy.likelihood import (
     InfeasibleParameterError,
     _CensoredDesign,
     _get_dist,
-    _hessian_interaction,
-    _interaction_nll,
-    _interaction_nll_and_grad,
     _InteractionDesign,
+    _LikelihoodDesign,
     _validate_likelihood_input,
     _validate_nonempty,
     _validate_weights_offset,
@@ -1030,20 +1028,22 @@ def _scipy_options(
     return options
 
 
-def _shift_polish_problem(
-    design: _CensoredDesign,
+def _polish_problem(
+    design: _LikelihoodDesign,
     dist: DistOps,
     cm: ConstraintMatrices,
     kink: LaplaceKinkRows | None = None,
 ) -> PolishProblem:
-    """ADR 0008's polish problem for a shift fit, in full-θ coordinates.
+    """ADR 0008's polish problem for a shift or interaction fit, in full θ.
 
     The objective is ``F`` itself on the unit-sum solver weights, which
-    ``design`` evaluates (#220, #300): it raises outside the likelihood's
-    domain instead of returning the solver's penalty, and is not centred.
-    ``∇²F`` is the analytic Hessian. The rows are those of ``cm``: linear
-    inequalities, equality rows (``lower`` / ``upper`` and ``fixed_params``
-    pins) and the scaled support rows as the nonlinear block.
+    ``design`` evaluates (the fit's solver-weight design: #220, #300 on the
+    shift path, #327 on the interaction path): it raises outside the
+    likelihood's domain instead of returning the solver's penalty, and is not
+    centred. ``∇²F`` is the analytic Hessian (closed form on the interaction
+    path, #118). The rows are those of ``cm``: linear inequalities, equality
+    rows (``lower`` / ``upper`` and ``fixed_params`` pins) and the scaled
+    support rows as the nonlinear block, which interaction rows never have.
 
     With ``kink`` (a Laplace kink fit, ADR 0008 amendment of 2026-12-08) the
     problem is the kink-aware one: its objective and Hessian are the smooth
@@ -1921,7 +1921,7 @@ class _ShiftProblem:
         # where the smooth gate does not apply, whatever ``config.polish`` is.
         # ADR 0008, amendment of 2026-12-08: the fit's polish is then the
         # kink-aware one, on the same candidates and smooth part.
-        polish = _shift_polish_problem(obj_design, dist, cm)
+        polish = _polish_problem(obj_design, dist, cm)
         kink_polish: PolishProblem | None = None
         kink_gate: KinkGate | None = None
         if base_distribution == "laplace":
@@ -1929,7 +1929,7 @@ class _ShiftProblem:
                 basis, y, X, obj_weights, offset, scaling, pins
             )
             if kink_rows is not None:
-                kink_polish = _shift_polish_problem(obj_design, dist, cm, kink_rows)
+                kink_polish = _polish_problem(obj_design, dist, cm, kink_rows)
                 smooth_part = kink_polish.fun
                 kink_gate = KinkGate(kink_rows, lambda t: smooth_part(t)[1])
 
@@ -2048,13 +2048,24 @@ class _InteractionProblem:
 
     The sibling of :class:`_ShiftProblem`, with the same contract: built
     once per fit by :meth:`build`, never written during a run, and never
-    held once :func:`_optimize` returns. The dense Kronecker designs ``kron``
-    (#147) reach every evaluation only through this problem.
+    held once :func:`_optimize` returns. Its two designs, the fit's
+    likelihood evaluators (#327), reach every evaluation only through this
+    problem.
 
     Attributes
     ----------
-    basis, dist, weights, offset, scaling:
-        The validated inputs; ``weights`` are the caller's.
+    basis, dist:
+        The basis and the base distribution.
+    design:
+        The fit's :class:`~mltpy.likelihood._InteractionDesign` on the
+        caller's weights, built and validated once in
+        :func:`_optimize_held`: the dense ``a(y)⊗b(x)`` and ``a'(y)⊗b(x)``
+        of its positive-weight rows (#147). :meth:`original` and
+        :meth:`true_nll` evaluate it.
+    obj_design:
+        ``design.reweighted(obj_weights)``, on the unit-sum solver weights:
+        the solver objective, the polish problems, :meth:`hessian` and
+        :meth:`solver_true_nll` evaluate it.
     n, q_s, n_params, total_params:
         Observations, scaling columns, y-basis and full parameter counts.
     p, q:
@@ -2062,10 +2073,8 @@ class _InteractionProblem:
     rows:
         The Kronecker monotonicity rows and, for the exponential base, the
         support rows (:meth:`~mltpy._rows.FitRows.interaction`).
-    kron:
-        The fit's dense designs ``a(y)⊗b(x)`` and ``a'(y)⊗b(x)``.
-    obj_weights, weight_sum:
-        The unit-sum solver weights and the total weight ``W``.
+    weight_sum:
+        The total weight ``W`` of the caller's weights.
     nonneg_lower, support_floor, basis_at_lower:
         The exponential support rows, their floor ``c`` and ``a(a)``.
     support_rows:
@@ -2091,9 +2100,8 @@ class _InteractionProblem:
 
     basis: InteractionBasis
     dist: DistOps
-    weights: NDArray[np.float64] | None
-    offset: NDArray[np.float64] | None
-    scaling: NDArray[np.float64] | None
+    design: _InteractionDesign
+    obj_design: _InteractionDesign
     n: int
     q_s: int
     n_params: int
@@ -2101,8 +2109,6 @@ class _InteractionProblem:
     p: int
     q: int
     rows: FitRows
-    kron: _InteractionDesign
-    obj_weights: NDArray[np.float64]
     weight_sum: float
     nonneg_lower: bool
     support_floor: float
@@ -2118,18 +2124,16 @@ class _InteractionProblem:
     @classmethod
     def build(
         cls,
-        basis: InteractionBasis,
-        y: NDArray[np.float64] | CensoredData,
-        X: NDArray[np.float64] | None,
+        design: _InteractionDesign,
         dist: DistOps,
-        weights: NDArray[np.float64] | None,
-        offset: NDArray[np.float64] | None,
-        scaling: NDArray[np.float64] | None,
         *,
         n: int,
         nonneg_lower: bool,
     ) -> _InteractionProblem:
-        """Build the rows, designs, start and polish problems of the fit.
+        """Build the rows, solver-weight design, start and polish problems.
+
+        ``design`` is the fit's validated design on the caller's weights; its
+        basis and data are the fit's.
 
         The Kronecker monotonicity constraint ``(D ⊗ I_q) vec(Θ) ≥ 0`` is
         built once (:meth:`~mltpy._rows.FitRows.interaction`), padded with
@@ -2139,17 +2143,9 @@ class _InteractionProblem:
         1), and the start is lifted so that each column's ``h(a)`` reaches
         ``c = max(0, max_i(−offset_i))``; with a partition-of-unity x-basis
         that makes every support row feasible.
-
-        Raises
-        ------
-        ValueError
-            If ``X`` is ``None``.
         """
-        if X is None:
-            raise ValueError(
-                "InteractionBasis.fit() requires X (covariate matrix). "
-                "Pass the stratum labels as X."
-            )
+        basis, y, X = design.basis, design.y, design.X
+        weights, offset, scaling = design.weights, design.offset, design.scaling
         x_arr = basis._coerce_x(X)
 
         q_s = scaling.shape[1] if scaling is not None else 0
@@ -2178,32 +2174,17 @@ class _InteractionProblem:
             [Theta_init.ravel(), np.zeros(q_s, dtype=np.float64)]
         )
 
-        # The dense Kronecker designs a(y)⊗b(x) and a'(y)⊗b(x) do not depend
-        # on θ: built once and shared by every objective, gradient and
-        # polish-Hessian evaluation of this fit (issue #147).
-        kron = _InteractionDesign.build(basis, y, x_arr, weights)
+        # The fit's design (#327) holds the dense Kronecker designs, which do
+        # not depend on θ (#147); the solver weights share its rows.
         obj_weights, weight_sum = _solver_weights(weights, n)
-
-        def hess(theta: NDArray[np.float64]) -> NDArray[np.float64]:
-            return _hessian_interaction(
-                kron, theta, dist, weights=obj_weights, offset=offset, scaling=scaling
-            )
-
-        def polish_fun(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
-            # F itself, raising outside the domain (no penalty, no centering).
-            value, grad = _interaction_nll_and_grad(
-                kron, t, dist, weights=obj_weights, offset=offset, scaling=scaling
-            )
-            return float(value), np.asarray(grad, dtype=np.float64)
+        obj_design = design.reweighted(obj_weights)
 
         # ADR 0008's polish problem: auglag polishes every attempt,
         # trust-constr every attempt of a support-row design and, without
         # support rows, the attempts the SLSQP refinement does not refine
         # (ADR 0012, Decision 6). The Hessian is the closed-form observed
         # information (#118).
-        polish = PolishProblem(
-            fun=polish_fun, hess=hess, A=cm.A_ineq, b=cm.b_ineq, C=cm.C_eq, d=cm.d_eq
-        )
+        polish = _polish_problem(obj_design, dist, cm)
         # ADR 0008, amendment of 2026-12-08: on a Laplace kink fit every
         # solver polishes every usable attempt with the kink-aware polish,
         # whose objective is the smooth part F_s (ADR 0017, Decision 5). The
@@ -2217,47 +2198,15 @@ class _InteractionProblem:
         kink_polish: PolishProblem | None = None
         kink_gate: KinkGate | None = None
         if kink is not None:
-
-            def smooth_fun(
-                t: NDArray[np.float64],
-            ) -> tuple[float, NDArray[np.float64]]:
-                value, grad = _interaction_nll_and_grad(
-                    kron,
-                    t,
-                    _LAPLACE_SMOOTH_OPS,
-                    weights=obj_weights,
-                    offset=offset,
-                    scaling=scaling,
-                )
-                return float(value), np.asarray(grad, dtype=np.float64)
-
-            def smooth_hess(t: NDArray[np.float64]) -> NDArray[np.float64]:
-                return _hessian_interaction(
-                    kron,
-                    t,
-                    _LAPLACE_SMOOTH_OPS,
-                    weights=obj_weights,
-                    offset=offset,
-                    scaling=scaling,
-                )
-
-            kink_gate = KinkGate(kink, lambda t: smooth_fun(t)[1])
-            kink_polish = PolishProblem(
-                fun=smooth_fun,
-                hess=smooth_hess,
-                A=cm.A_ineq,
-                b=cm.b_ineq,
-                C=cm.C_eq,
-                d=cm.d_eq,
-                kink=kink,
-            )
+            kink_polish = _polish_problem(obj_design, dist, cm, kink)
+            smooth_part = kink_polish.fun
+            kink_gate = KinkGate(kink, lambda t: smooth_part(t)[1])
 
         return cls(
             basis=basis,
             dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
+            design=design,
+            obj_design=obj_design,
             n=n,
             q_s=q_s,
             n_params=rows.n_params,
@@ -2265,8 +2214,6 @@ class _InteractionProblem:
             p=p,
             q=q,
             rows=rows,
-            kron=kron,
-            obj_weights=obj_weights,
             weight_sum=weight_sum,
             nonneg_lower=nonneg_lower,
             support_floor=support_floor,
@@ -2282,25 +2229,15 @@ class _InteractionProblem:
 
     def original(self, theta: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         """The original NLL and its gradient, on the caller's weights."""
-        return _interaction_nll_and_grad(
-            self.kron,
-            theta,
-            self.dist,
-            weights=self.weights,
-            offset=self.offset,
-            scaling=self.scaling,
-        )
+        return self.design.nll_and_grad(theta, self.dist)
 
     def true_nll(self, theta: NDArray[np.float64]) -> float:
         """The unpenalised NLL on the caller's weights; an infeasible θ raises."""
-        return _interaction_nll(
-            self.kron,
-            theta,
-            self.dist,
-            weights=self.weights,
-            offset=self.offset,
-            scaling=self.scaling,
-        )
+        return self.design.nll(theta, self.dist)
+
+    def solver_true_nll(self, theta: NDArray[np.float64]) -> float:
+        """:meth:`true_nll` on the unit-sum solver weights."""
+        return self.obj_design.nll(theta, self.dist)
 
     def hessian(self, theta: NDArray[np.float64]) -> NDArray[np.float64]:
         """The closed-form Hessian on the solver weights (#118)."""
@@ -2373,20 +2310,13 @@ def _interaction_objective(
     problem: _InteractionProblem,
 ) -> Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]]:
     """An interaction run's solver objective, centred on its first value."""
-    kron, dist, cm = problem.kron, problem.dist, problem.rows.matrices
+    obj_design, dist, cm = problem.obj_design, problem.dist, problem.rows.matrices
     center = _objective_center()
 
     def obj(theta: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         try:
-            value, grad = _interaction_nll_and_grad(
-                kron,
-                theta,
-                dist,
-                weights=problem.obj_weights,
-                offset=problem.offset,
-                scaling=problem.scaling,
-            )
-            return center(float(value)), grad
+            value, grad = obj_design.nll_and_grad(theta, dist)
+            return center(value), grad
         except InfeasibleParameterError:
             # Same contract as the shift path's ``_make_objective``: a finite
             # penalty plus the subgradient of the column-wise monotonicity
@@ -2858,13 +2788,22 @@ def _optimize_held(
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
     _validate_nonempty(n)
     weights, offset = _validate_weights_offset(weights, offset, n)
-    # #300: a shift fit's design validates the inputs once, here, where the
-    # interaction path validates them directly.
-    design: _CensoredDesign | None = None
+    # #300, #327: the fit's design validates the inputs once, here. Without
+    # X an interaction fit has no design: its inputs are validated here and
+    # the missing X refused below, after the option checks, as before.
+    shift_design: _CensoredDesign | None = None
+    interaction_design: _InteractionDesign | None = None
     if isinstance(basis, InteractionBasis):
-        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
+        if X is None:
+            _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
+        else:
+            interaction_design = _InteractionDesign.build(
+                basis, y, X, weights, offset, scaling
+            )
     else:
-        design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
+        shift_design = _CensoredDesign.build(
+            basis, y, censoring, X, weights, offset, scaling
+        )
     if config is None:
         config = OptimizerConfig()
     _validate_search_budget(config.search_budget)
@@ -2876,25 +2815,25 @@ def _optimize_held(
     problem: _ShiftProblem | _InteractionProblem
     if isinstance(basis, InteractionBasis):
         _reject_interaction_options(config, scaling, base_distribution, theta_start)
+        if interaction_design is None:
+            raise ValueError(
+                "InteractionBasis.fit() requires X (covariate matrix). "
+                "Pass the stratum labels as X."
+            )
         problem = _InteractionProblem.build(
-            basis,
-            y,
-            X,
+            interaction_design,
             dist,
-            weights,
-            offset,
-            scaling,
             n=n,
             nonneg_lower=base_distribution == "exponential",
         )
     else:
-        if design is None:  # internal invariant: built above for a shift basis
+        if shift_design is None:  # internal invariant: built above for a shift basis
             raise RuntimeError(
                 "internal error: expected the _CensoredDesign built for a "
                 "BernsteinBasis fit; got None."
             )
         problem = _ShiftProblem.build(
-            design,
+            shift_design,
             base_distribution,
             dist,
             n=n,
@@ -3484,7 +3423,7 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
         hess_try, options_try = hess, options
         if hess_try is not None:
             try:
-                true_nll(theta)
+                problem.solver_true_nll(theta)
             except InfeasibleParameterError:
                 # The finite penalty lets BFGS recover from an undefined NLL;
                 # the closed-form Hessian is undefined at this start too.

@@ -88,7 +88,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from decimal import Decimal, localcontext
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, Protocol, TypeVar, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -2555,6 +2555,42 @@ def _truncation_intercept_score(
     return out
 
 
+class _LikelihoodDesign(Protocol):
+    """What a fit's likelihood evaluator offers its polish problems (#327).
+
+    :class:`_CensoredDesign` (the shift path) and :class:`_InteractionDesign`
+    (the interaction path) satisfy it without a shared base: each binds one
+    fit's basis and data, but not the distribution, so a Laplace kink fit
+    evaluates the same design under ``_LAPLACE_SMOOTH_OPS``. ``−Σ_i`` of the
+    score rows is the gradient of :meth:`nll_and_grad`.
+    """
+
+    @property
+    def n(self) -> int:
+        """The number of observations, zero-weight rows included."""
+        ...
+
+    def nll(self, theta: NDArray[np.float64], dist: DistOps) -> float:
+        """−ℓ(θ) under ``dist``."""
+        ...
+
+    def nll_and_grad(
+        self, theta: NDArray[np.float64], dist: DistOps
+    ) -> tuple[float, NDArray[np.float64]]:
+        """``(−ℓ(θ), ∂(−ℓ)/∂θ)`` under ``dist``."""
+        ...
+
+    def hessian(self, theta: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
+        """∂²(−ℓ)/∂θ² under ``dist``."""
+        ...
+
+    def score_rows(
+        self, theta: NDArray[np.float64], dist: DistOps
+    ) -> NDArray[np.float64]:
+        """``w_i · ∂ℓ_i/∂θ`` per observation under ``dist``, shape ``(n, P)``."""
+        ...
+
+
 @dataclass(frozen=True)
 class _CensoredDesign:
     """A shift fit's likelihood evaluator, validated and prepared once (#220, #300).
@@ -3812,32 +3848,65 @@ def _hess_interval(
 
 
 @dataclass(frozen=True)
-class _InteractionDesign:
-    """θ-independent dense Kronecker designs of one interaction-model fit.
+class _InteractionAt:
+    """One interaction design's rows evaluated at θ (positive-weight rows).
 
-    For ``y`` of length ``n`` and an :class:`~mltpy.basis.InteractionBasis`
-    with ``p`` y-basis and ``q`` x-basis functions:
-
-    * ``design[i]   = a(y_i)  ⊗ b(x_i)``  — shape ``(n, p·q)``, so that
-      ``design @ vec_C(Θ)`` is the baseline transformation ``g(y_i | x_i)``;
-    * ``d_design[i] = a'(y_i) ⊗ b(x_i)`` — shape ``(n, p·q)``, so that
-      ``d_design @ vec_C(Θ)`` is ``∂g/∂y`` at ``(y_i, x_i)``.
-
-    Neither depends on θ.  The interaction likelihood kernels take this object
-    instead of ``(y, basis, X)`` so that an optimiser can build both matrices
-    once per fit (:meth:`build`) and reuse them for every objective, gradient
-    and Hessian evaluation (issue #147), rather than
-    rebuilding ``2·n·p·q`` floats per evaluation.  The one-shot public entry
-    points (:func:`log_likelihood`, :func:`hessian`, :func:`score_matrix`)
-    build one per call.  Holders should drop it when the fit ends; it is never
-    stored on a fitted model.
-
-    With weights, zero-weight rows retain zero-filled buffers without
-    evaluating their basis derivatives.
+    ``f = exp(0.5·x_s·γ)`` (``None`` unscaled), ``g = A·vec_C(Θ)``,
+    ``gp = D·vec_C(Θ)`` and ``h = g·f + offset``.
     """
 
+    f: NDArray[np.float64] | None
+    g: NDArray[np.float64]
+    gp: NDArray[np.float64]
+    h: NDArray[np.float64]
+
+
+@dataclass(frozen=True)
+class _InteractionDesign:
+    """An interaction fit's likelihood evaluator, validated and prepared once (#327).
+
+    For ``y`` of length ``n`` and an :class:`~mltpy.basis.InteractionBasis`
+    with ``p`` y-basis and ``q`` x-basis functions, the evaluated rows are
+
+    * ``design[i]   = a(y_i)  ⊗ b(x_i)``, so that ``design @ vec_C(Θ)`` is the
+      baseline transformation ``g(y_i | x_i)``;
+    * ``d_design[i] = a'(y_i) ⊗ b(x_i)``, so that ``d_design @ vec_C(Θ)`` is
+      ``∂g/∂y`` at ``(y_i, x_i)``.
+
+    As :class:`_CensoredDesign` is the shift path's evaluator (#300), this is
+    the interaction path's: built from a basis and one ``(y, X, weights,
+    offset, scaling)``, it is validated once, at :meth:`build`, whatever the
+    weights, and holds the inputs and the positive-weight rows of ``design``,
+    ``d_design``, ``weights``, ``offset`` and ``scaling``, cut once at build
+    (``active`` is the row mask, ``None`` when every row counts). Its methods
+    :meth:`log_likelihood`, :meth:`nll`, :meth:`nll_and_grad`,
+    :meth:`hessian` and :meth:`score_rows` take ``(θ, dist)``. It binds the
+    basis but not the distribution, so a Laplace kink fit evaluates the same
+    design under ``_LAPLACE_SMOOTH_OPS``.
+
+    A fit builds it once (``optimizer._optimize_held``) and its problem
+    (``optimizer._InteractionProblem``, #297) holds it and, for the unit-sum
+    solver weights, :meth:`reweighted`'s design; every evaluation of the fit
+    reaches them only through that problem, which nothing holds once the fit
+    returns. It is never cached, stored on a model or put in a result. The
+    public ``log_likelihood``, ``negative_log_likelihood``, ``hessian`` and
+    ``score_matrix`` build one per call. The interaction path is exact-data
+    only.
+    """
+
+    basis: InteractionBasis
+    y: NDArray[np.float64] | CensoredData
+    X: NDArray[np.float64]
+    weights: NDArray[np.float64] | None
+    offset: NDArray[np.float64] | None
+    scaling: NDArray[np.float64] | None
+    n: int
+    active: NDArray[np.bool_] | None
     design: NDArray[np.float64]
     d_design: NDArray[np.float64]
+    row_weights: NDArray[np.float64] | None
+    row_offset: NDArray[np.float64] | None
+    row_scaling: NDArray[np.float64] | None
 
     @classmethod
     def build(
@@ -3845,69 +3914,291 @@ class _InteractionDesign:
         basis: InteractionBasis,
         y: NDArray[np.float64] | CensoredData,
         X: NDArray[np.float64],
-        weights: NDArray[np.float64] | None = None,
+        weights: NDArray[np.float64] | None,
+        offset: NDArray[np.float64] | None,
+        scaling: NDArray[np.float64] | None,
     ) -> _InteractionDesign:
-        """Evaluate ``a(y) ⊗ b(x)`` and ``a'(y) ⊗ b(x)`` for exact data.
+        """Validate the inputs, then evaluate the positive-weight rows' designs.
 
         ``y`` is a plain response array or a :class:`CensoredData` whose
-        ``exact`` column is used (the interaction path is exact-data only).
+        ``exact`` column is used. ``weights`` and ``offset`` are already
+        coerced (:func:`_validate_weights_offset`). Zero-weight rows are
+        validated but never evaluated.
+
+        Raises
+        ------
+        ValueError, NotImplementedError
+            From :func:`_validate_likelihood_input`: censored rows,
+            truncation, or a zero-weight row outside the bases' domain.
         """
+        # Exact data only: with no censored row every censoring is valid.
+        _validate_likelihood_input(basis, y, X, weights, scaling, CensoringType.NONE)
         y_arr = (
             np.asarray(y, dtype=float).ravel() if isinstance(y, np.ndarray) else y.exact
         )
-        if weights is not None and np.any(weights == 0):
-            _validate_likelihood_input(basis, y, X, weights, None, CensoringType.NONE)
+        active: NDArray[np.bool_] | None = None
+        row_weights, row_offset, row_scaling = weights, offset, scaling
+        if weights is None or not np.any(weights == 0):
+            design, d_design = basis.evaluate_with_derivative(y_arr, X)  # (n, p*q)
+        else:
             active = weights > 0
             design, d_design = basis.evaluate_with_derivative(y_arr[active], X[active])
-            full_design = np.zeros((len(y_arr), design.shape[1]), dtype=np.float64)
-            full_derivative = np.zeros_like(full_design)
-            full_design[active], full_derivative[active] = design, d_design
-            return cls(design=full_design, d_design=full_derivative)
-        design, d_design = basis.evaluate_with_derivative(y_arr, X)  # (n, p*q)
-        return cls(design=design, d_design=d_design)
-
-
-def _ll_interaction_none(
-    kron: _InteractionDesign,
-    theta: NDArray[np.float64],
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> np.float64:
-    """Log-likelihood for exact data with an InteractionBasis.
-
-    On the scaled-interaction path (``scaling is not None``) the parameter
-    vector is ``theta = [vec_C(Θ) | γ]`` and the transformation is
-    ``h(y|x,x_s) = ([a(y)⊗b(x)]ᵀ vec(Θ)) · exp(0.5·x_s·γ)`` (ADR 0003).
-    """
-    design, d_design = kron.design, kron.d_design  # (n, p*q)
-    if weights is not None and np.any(weights == 0):
-        active = weights > 0
-        design, d_design = design[active], d_design[active]
-        _, weights, offset, scaling = _slice_optional(
-            active, None, weights, offset, scaling
+            _, row_weights, row_offset, row_scaling = _slice_optional(
+                active, None, weights, offset, scaling
+            )
+        return cls(
+            basis=basis,
+            y=y,
+            X=X,
+            weights=weights,
+            offset=offset,
+            scaling=scaling,
+            n=len(y_arr),
+            active=active,
+            design=design,
+            d_design=d_design,
+            row_weights=row_weights,
+            row_offset=row_offset,
+            row_scaling=row_scaling,
         )
-    theta_T, f = _interaction_baseline_factor(theta, design.shape[1], scaling)
-    g = design @ theta_T
-    gp = d_design @ theta_T
-    if f is not None:
-        h_raw = g * f
-        hp = gp * f
-    else:
-        h_raw = g
-        hp = gp
-    if offset is not None:
-        h_raw = h_raw + offset
-    h = h_raw
-    _check_finite_result(h, "transformation h")
 
-    with np.errstate(invalid="ignore", divide="ignore"):
-        log_pdf_h = _exact_logpdf(h, dist)
-        per_obs = log_pdf_h + np.log(hp)
+    def reweighted(self, weights: NDArray[np.float64] | None) -> _InteractionDesign:
+        """The design of the same inputs with ``weights`` in place of its own.
+
+        With the same positive rows the designs and slices are shared, only
+        ``weights`` is sliced, and nothing is revalidated. Otherwise the
+        design is built afresh, and so revalidated: a subnormal weight
+        divided by the weight sum (:func:`~mltpy.optimizer._solver_weights`)
+        can round to zero.
+        """
+        if not _same_positive_rows(self.weights, weights):
+            return _InteractionDesign.build(
+                self.basis, self.y, self.X, weights, self.offset, self.scaling
+            )
+        row_weights = (
+            weights if weights is None or self.active is None else weights[self.active]
+        )
+        return replace(self, weights=weights, row_weights=row_weights)
+
+    def _at(self, theta: NDArray[np.float64]) -> _InteractionAt:
+        """The positive-weight rows' ``g``, ``g'``, ``f`` and ``h`` at θ.
+
+        On the scaled path ``theta = [vec_C(Θ) | γ]`` and
+        ``h = ([a(y)⊗b(x)]ᵀ vec(Θ)) · exp(0.5·x_s·γ) + offset`` (ADR 0003).
+
+        Raises
+        ------
+        InfeasibleParameterError
+            If ``h`` is non-finite.
+        """
+        theta_T, f = _interaction_baseline_factor(
+            theta, self.design.shape[1], self.row_scaling
+        )
+        g = self.design @ theta_T
+        gp = self.d_design @ theta_T
+        h = g if f is None else g * f
+        if self.row_offset is not None:
+            h = h + self.row_offset
+        _check_finite_result(h, "transformation h")
+        return _InteractionAt(f, g, gp, h)
+
+    def log_likelihood(self, theta: NDArray[np.float64], dist: DistOps) -> float:
+        """ℓ(θ) under ``dist``: ``Σ_i w_i (log f_Z(h_i) + log h'_i)``.
+
+        Unweighted, each row's two terms are added before the rows are
+        summed (:meth:`nll_and_grad` sums each term over the rows instead).
+
+        Raises
+        ------
+        InfeasibleParameterError
+            If ℓ(θ) or ``h`` is non-finite.
+        """
+        at = self._at(theta)
+        hp = at.gp if at.f is None else at.gp * at.f
+        with np.errstate(invalid="ignore", divide="ignore"):
+            log_pdf_h = _exact_logpdf(at.h, dist)
+            per_obs = log_pdf_h + np.log(hp)
+            if self.row_weights is not None:
+                result = np.float64(np.dot(self.row_weights, per_obs))
+            else:
+                result = np.float64(np.sum(per_obs))
+        _check_finite_ll(result)
+        return float(result)
+
+    def nll(self, theta: NDArray[np.float64], dist: DistOps) -> float:
+        """−ℓ(θ) under ``dist`` (:meth:`log_likelihood`, negated)."""
+        return -self.log_likelihood(theta, dist)
+
+    def nll_and_grad(
+        self, theta: NDArray[np.float64], dist: DistOps
+    ) -> tuple[float, NDArray[np.float64]]:
+        """``(−ℓ(θ), ∂(−ℓ)/∂θ)`` under ``dist``.
+
+        On the scaled path ``theta = [vec_C(Θ) | γ]``; the ``vec(Θ)`` gradient
+        is the unscaled-interaction gradient with each ``design`` row scaled
+        by ``f = exp(0.5·x_s·γ)``, computed as ``designᵀ(f ∘ w ∘ ns)``
+        without a scaled copy (the ``d_design`` term is unaffected because
+        ``f`` cancels in ``∂log(hp)/∂Θ``), and the ``γ`` block is
+        ``0.5·X_sᵀ(w·(ns·g·f − 1))``, the same form as the shift-scaling path
+        (see :func:`_ll_and_grad_none`).
+
+        Raises
+        ------
+        InfeasibleParameterError
+            If ℓ(θ), ``h`` or the gradient is non-finite.
+        """
+        at = self._at(theta)
+        weights = self.row_weights
+        hp = at.gp if at.f is None else at.gp * at.f
+        ns = _exact_neg_score(at.h, dist)
+        wns = ns if weights is None else weights * ns
+        # The d_design (log-Jacobian) term uses the *unscaled* gp because the
+        # scale factor f cancels in ∂log(hp)/∂Θ = d_design / gp.
+        ihp0 = _inverse_hp(at.gp, weights)
+
+        with np.errstate(invalid="ignore", divide="ignore"):
+            log_pdf_h = _exact_logpdf(at.h, dist)
+            if weights is not None:
+                ll = np.float64(np.dot(weights, log_pdf_h + np.log(hp)))
+            else:
+                ll = np.float64(np.sum(log_pdf_h) + np.sum(np.log(hp)))
+            grad = (
+                self.design.T @ (wns if at.f is None else at.f * wns)
+                - self.d_design.T @ ihp0
+            )
+
+        if at.f is not None and self.row_scaling is not None:
+            term = ns * at.g * at.f - 1.0
+            if weights is not None:
+                term = weights * term
+            grad_g = 0.5 * (self.row_scaling.T @ term)
+            grad = np.concatenate([grad, grad_g])
+        _check_finite_ll(ll)
+        _check_finite_result(grad, "negative_log_likelihood(gradient=True)")
+        return float(-ll), grad
+
+    def hessian(self, theta: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
+        """Closed-form ∂²(−ℓ)/∂θ² under ``dist`` (#118).
+
+        Notes
+        -----
+        For row ``i`` let ``A_i = a(y_i) ⊗ b(x_i)`` and ``D_i = a'(y_i) ⊗
+        b(x_i)`` (``design`` and ``d_design``), ``t = vec_C(Θ)``,
+        ``g = A·t``, ``g' = D·t``, ``f = exp(0.5·x_s·γ)`` (``f = 1``
+        unscaled) and ``h = g·f + offset``. The row's NLL is
+        ``-log f_Z(h) - log g' - 0.5·x_s·γ``. ``h`` is linear in ``t``, so
+        with ``c = -ψ'(h)`` and ``r = -ψ(h)`` (``ψ = d log f_Z/dh``) each
+        positive-weight row adds ``w_i`` times::
+
+            [t t]:  c f² A Aᵀ + D Dᵀ / g'²
+            [t γ]:  0.5 · f · (c g f + r) · A x_sᵀ
+            [γ γ]:  0.25 · g · f · (c g f + r) · x_s x_sᵀ
+
+        ``f`` cancels in ``log h' = log g' + 0.5·x_s·γ``, whose γ part is
+        linear and adds no curvature. These are the shift path's ``h_0·f``
+        blocks (:func:`_hess_none`, ADR 0002 Decision 4) with the design in
+        place of ``B`` and no ``β`` block (ADR 0003, #127 amendment). The
+        offset enters ``c`` and ``r`` through ``h`` but not the chain
+        factors, which use ``g``.
+
+        Laplace has no classical Hessian on the kink ``h = 0``. As on the
+        shift path, ``c = 0`` there (the almost-everywhere value) and
+        ``r = sign(0) = 0`` (the gradient's subgradient), so value, gradient
+        and Hessian describe the same parameters. R's ``.mlt_hessian_exact``
+        puts ``c = -1`` on the kink; the two agree off a null set.
+
+        Raises
+        ------
+        InfeasibleParameterError
+            If ``h`` is non-finite, ``g' ≤ 0`` at a positive-weight row (where
+            ``log g'`` is undefined), or any entry of the Hessian is
+            non-finite.
+        """
+        at = self._at(theta)
+        weights = self.row_weights
+        if not np.all(at.gp > 0):
+            raise InfeasibleParameterError(
+                "hessian() expected theta with ∂h/∂y > 0 at every positive-weight "
+                f"observation; got min ∂h/∂y = {np.min(at.gp)}.  {_INFEASIBLE_CAUSES}"
+            )
+        pq = self.design.shape[1]
+
+        w_chain = -_d2_logpdf(at.h, dist)  # c = -ψ'(h)
         if weights is not None:
-            return np.float64(np.dot(weights, per_obs))
-        return np.float64(np.sum(per_obs))
+            w_chain = weights * w_chain
+        A_chain = self.design if at.f is None else self.design * at.f[:, None]
+        H_T = _assemble_hessian(A_chain, w_chain, None, pq, 0)
+        inv_gp2 = 1.0 / (at.gp * at.gp)
+        if weights is not None:
+            inv_gp2 = weights * inv_gp2
+        H_T += (self.d_design * inv_gp2[:, None]).T @ self.d_design
+
+        if at.f is None or self.row_scaling is None:
+            H = H_T
+        else:
+            q_s = self.row_scaling.shape[1]
+            H = np.zeros((pq + q_s, pq + q_s), dtype=np.float64)
+            H[:pq, :pq] = H_T
+            r = _exact_neg_score(at.h, dist)  # ∂NLL/∂h = -ψ(h)
+            if weights is not None:
+                r = weights * r
+            _add_scaled_gamma_blocks_h(
+                H,
+                self.design,
+                None,
+                self.row_scaling,
+                at.f,
+                at.g,
+                w_chain,
+                r,
+                pq,
+                0,
+                q_s,
+            )
+        _check_finite_result(H, "hessian()")
+        return H
+
+    def score_rows(
+        self, theta: NDArray[np.float64], dist: DistOps
+    ) -> NDArray[np.float64]:
+        """``w_i · ∂ℓ_i/∂θ`` per observation under ``dist``, shape ``(n, P)``.
+
+        Zero-weight rows are zero. The rows are the gradient's terms, with
+        its per-row ``∂ℓ_i/∂h`` (``_exact_neg_score``): ``−Σ_i`` of them is
+        the gradient of :meth:`nll_and_grad` under every ``dist``, the
+        Laplace smooth part included. On the scaled path the ``vec(Θ)``
+        columns scale each ``design`` row by ``f`` (the ``d_design`` term
+        divides by the unscaled ``g'``) and the ``γ`` columns are
+        ``0.5·x_s·(1 − ns·g·f)``.
+
+        Raises
+        ------
+        InfeasibleParameterError
+            If ``h`` or any entry is non-finite.
+        """
+        at = self._at(theta)
+        ns = _exact_neg_score(at.h, dist)  # (m,) negative score of log-density
+        with np.errstate(divide="ignore", invalid="ignore"):
+            inv_gp = 1.0 / at.gp  # f cancels in ∂log(hp)/∂Θ
+        design_T = self.design if at.f is None else self.design * at.f[:, None]
+        # ∂ℓ_i/∂Θ = -ns_i · f_i · design_i + inv_gp_i · d_design_i
+        score = -ns[:, None] * design_T + inv_gp[:, None] * self.d_design
+        if at.f is not None and self.row_scaling is not None:
+            # ∂ℓ_i/∂γ = 0.5 · x_s,i · (1 − ns_i · g_i · f_i)
+            score_g = 0.5 * self.row_scaling * (1.0 - ns * at.g * at.f)[:, None]
+            score = np.concatenate([score, score_g], axis=1)
+        if self.row_weights is not None:
+            score = self.row_weights[:, None] * score
+        if self.active is None:
+            result = score
+        else:
+            result = np.zeros((self.n, len(theta)), dtype=np.float64)
+            result[self.active] = score
+        if not np.all(np.isfinite(result)):
+            raise InfeasibleParameterError(
+                "score_matrix() produced non-finite entries for InteractionBasis."
+            )
+        return result
 
 
 def _interaction_baseline_factor(
@@ -3930,112 +4221,40 @@ def _interaction_baseline_factor(
     return theta_T, f
 
 
-def _ll_and_grad_interaction_none(
-    kron: _InteractionDesign,
-    theta: NDArray[np.float64],
-    dist: DistOps = _NORM_OPS,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> tuple[np.float64, NDArray[np.float64]]:
-    """Combined ℓ and ∂(-ℓ)/∂θ for exact data with InteractionBasis.
-
-    On the scaled path ``theta = [vec_C(Θ) | γ]``; the ``vec(Θ)`` gradient is
-    the unscaled-interaction gradient with each ``design`` row scaled by
-    ``f = exp(0.5·x_s·γ)``, computed as ``designᵀ(f ∘ w ∘ ns)`` without a
-    scaled copy (the ``d_design`` term is unaffected because ``f`` cancels in
-    ``∂log(hp)/∂Θ``), and the ``γ`` block is
-    ``0.5·X_sᵀ(w·(ns·g·f − 1))`` — the same form as the shift-scaling path
-    (see :func:`_ll_and_grad_none`).
-    """
-    design, d_design = kron.design, kron.d_design  # (n, p*q)
-    if weights is not None and np.any(weights == 0):
-        active = weights > 0
-        design, d_design = design[active], d_design[active]
-        _, weights, offset, scaling = _slice_optional(
-            active, None, weights, offset, scaling
-        )
-    theta_T, f = _interaction_baseline_factor(theta, design.shape[1], scaling)
-    g = design @ theta_T
-    gp = d_design @ theta_T
-    if f is not None:
-        h_raw = g * f
-        hp = gp * f
-    else:
-        h_raw = g
-        hp = gp
-    if offset is not None:
-        h_raw = h_raw + offset
-    h = h_raw
-    _check_finite_result(h, "transformation h")
-
-    ns = _exact_neg_score(h, dist)
-    wns = ns if weights is None else weights * ns
-    # The d_design (log-Jacobian) term uses the *unscaled* gp because the
-    # scale factor f cancels in ∂log(hp)/∂Θ = d_design / gp.
-    ihp0 = _inverse_hp(gp, weights)
-
-    with np.errstate(invalid="ignore", divide="ignore"):
-        log_pdf_h = _exact_logpdf(h, dist)
-        if weights is not None:
-            ll = np.float64(np.dot(weights, log_pdf_h + np.log(hp)))
-        else:
-            ll = np.float64(np.sum(log_pdf_h) + np.sum(np.log(hp)))
-        grad_T = design.T @ (wns if f is None else f * wns) - d_design.T @ ihp0
-
-    if f is None or scaling is None:
-        return ll, grad_T
-    term = ns * g * f - 1.0
-    if weights is not None:
-        term = weights * term
-    grad_g = 0.5 * (scaling.T @ term)
-    grad = np.concatenate([grad_T, grad_g])
-    return ll, grad
+_MISSING_X_LIKELIHOOD = (
+    "InteractionBasis requires X to be provided for likelihood evaluation."
+)
+_MISSING_X_HESSIAN = "InteractionBasis requires X for hessian computation."
+_MISSING_X_SCORES = "InteractionBasis requires X for score_matrix computation."
 
 
-def _interaction_nll(
-    kron: _InteractionDesign,
-    theta: NDArray[np.float64],
-    dist: DistOps,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> float:
-    """Interaction-model NLL ``-ℓ(θ)`` on prebuilt designs.
+def _interaction_design(
+    basis: InteractionBasis,
+    y: NDArray[np.float64] | CensoredData,
+    X: NDArray[np.float64] | None,
+    censoring: CensoringType,
+    weights: NDArray[np.float64] | None,
+    offset: NDArray[np.float64] | None,
+    scaling: NDArray[np.float64] | None,
+    *,
+    missing_x: str,
+) -> _InteractionDesign:
+    """A public interaction evaluation's per-call design (#327).
+
+    Without ``X`` there is no design: the inputs are validated first, so an
+    input the design would refuse keeps its error, and then ``missing_x`` is
+    raised, as before the design validated.
 
     Raises
     ------
-    InfeasibleParameterError
-        If ``ℓ(θ)`` is non-finite (e.g. ``∂h/∂y ≤ 0`` at a data point).
+    ValueError, NotImplementedError
+        From :func:`_validate_likelihood_input`, or ``missing_x`` as a
+        ``ValueError`` when ``X`` is ``None``.
     """
-    result = _ll_interaction_none(
-        kron, theta, dist=dist, weights=weights, offset=offset, scaling=scaling
-    )
-    _check_finite_ll(result)
-    return float(-result)
-
-
-def _interaction_nll_and_grad(
-    kron: _InteractionDesign,
-    theta: NDArray[np.float64],
-    dist: DistOps,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> tuple[float, NDArray[np.float64]]:
-    """Interaction-model ``(-ℓ(θ), ∂(-ℓ)/∂θ)`` on prebuilt designs.
-
-    Raises
-    ------
-    InfeasibleParameterError
-        If ``ℓ(θ)`` is non-finite.
-    """
-    ll_i, grad_i = _ll_and_grad_interaction_none(
-        kron, theta, dist=dist, weights=weights, offset=offset, scaling=scaling
-    )
-    _check_finite_ll(ll_i)
-    _check_finite_result(grad_i, "negative_log_likelihood(gradient=True)")
-    return float(-ll_i), grad_i
+    if X is None:
+        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
+        raise ValueError(missing_x)
+    return _InteractionDesign.build(basis, y, X, weights, offset, scaling)
 
 
 def _log_likelihood_from_dist(
@@ -4055,26 +4274,21 @@ def _log_likelihood_from_dist(
     both the shift path (issue #70 tracer slice) and the interaction-basis
     path (``theta = [vec_C(Θ) | γ]``, ADR 0003 / issue #103).
 
-    A per-call adapter: on the shift path it builds a :class:`_CensoredDesign`
-    (which validates the inputs) and evaluates it (#300). A fit builds one
-    design and calls it instead.
+    A per-call adapter: it builds a :class:`_CensoredDesign` (shift path,
+    #300) or an :class:`_InteractionDesign` (#327), which validates the
+    inputs, and evaluates it. A fit builds one design and calls it instead.
     """
     if isinstance(basis, InteractionBasis):
-        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
-        if X is None:
-            raise ValueError(
-                "InteractionBasis requires X to be provided for likelihood evaluation."
-            )
-        result = _ll_interaction_none(
-            _InteractionDesign.build(basis, y, X, weights),
-            theta,
-            dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-        )
-        _check_finite_ll(result)
-        return float(result)
+        return _interaction_design(
+            basis,
+            y,
+            X,
+            censoring,
+            weights,
+            offset,
+            scaling,
+            missing_x=_MISSING_X_LIKELIHOOD,
+        ).log_likelihood(theta, dist)
     design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
     return design.log_likelihood(theta, dist)
 
@@ -4097,28 +4311,29 @@ def _negative_log_likelihood_from_dist(
     both the shift path (issue #70 tracer slice) and the interaction-basis
     path (``theta = [vec_C(Θ) | γ]``, ADR 0003 / issue #103).
 
-    A per-call adapter: on the shift path it builds a :class:`_CensoredDesign`
-    (which validates the inputs) and evaluates it (#300). A fit builds one
-    design and calls it instead.
+    A per-call adapter: it builds a :class:`_CensoredDesign` (shift path,
+    #300) or an :class:`_InteractionDesign` (#327), which validates the
+    inputs, and evaluates it. A fit builds one design and calls it instead.
     """
+    likelihood_design: _LikelihoodDesign
     if isinstance(basis, InteractionBasis):
-        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
-        if X is None:
-            raise ValueError(
-                "InteractionBasis requires X to be provided for likelihood evaluation."
-            )
-        kron = _InteractionDesign.build(basis, y, X, weights)
-        if not gradient:
-            return _interaction_nll(
-                kron, theta, dist, weights=weights, offset=offset, scaling=scaling
-            )
-        return _interaction_nll_and_grad(
-            kron, theta, dist, weights=weights, offset=offset, scaling=scaling
+        likelihood_design = _interaction_design(
+            basis,
+            y,
+            X,
+            censoring,
+            weights,
+            offset,
+            scaling,
+            missing_x=_MISSING_X_LIKELIHOOD,
         )
-    design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
+    else:
+        likelihood_design = _CensoredDesign.build(
+            basis, y, censoring, X, weights, offset, scaling
+        )
     if not gradient:
-        return design.nll(theta, dist)
-    return design.nll_and_grad(theta, dist)
+        return likelihood_design.nll(theta, dist)
+    return likelihood_design.nll_and_grad(theta, dist)
 
 
 def log_likelihood(
@@ -4245,129 +4460,29 @@ def negative_log_likelihood(
     )
 
 
-def _hessian_interaction(
-    kron: _InteractionDesign,
-    theta: NDArray[np.float64],
-    dist: DistOps,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    """Closed-form Hessian of -ℓ for InteractionBasis models on exact data.
-
-    Notes
-    -----
-    For row ``i`` let ``A_i = a(y_i) ⊗ b(x_i)`` and ``D_i = a'(y_i) ⊗ b(x_i)``
-    (``kron.design`` and ``kron.d_design``), ``t = vec_C(Θ)``, ``g = A·t``,
-    ``g' = D·t``, ``f = exp(0.5·x_s·γ)`` (``f = 1`` unscaled) and
-    ``h = g·f + offset``.  The row's NLL is
-    ``-log f_Z(h) - log g' - 0.5·x_s·γ``.  ``h`` is linear in ``t``, so with
-    ``c = -ψ'(h)`` and ``r = -ψ(h)`` (``ψ = d log f_Z/dh``) each
-    positive-weight row adds ``w_i`` times::
-
-        [t t]:  c f² A Aᵀ + D Dᵀ / g'²
-        [t γ]:  0.5 · f · (c g f + r) · A x_sᵀ
-        [γ γ]:  0.25 · g · f · (c g f + r) · x_s x_sᵀ
-
-    ``f`` cancels in ``log h' = log g' + 0.5·x_s·γ``, whose γ part is linear
-    and adds no curvature.  These are the shift path's ``h_0·f`` blocks
-    (:func:`_hess_none`, ADR 0002 Decision 4) with the design in place of
-    ``B`` and no ``β`` block (ADR 0003, #127 amendment).  The offset enters
-    ``c`` and ``r`` through ``h`` but not the chain factors, which use ``g``.
-
-    Laplace has no classical Hessian on the kink ``h = 0``.  As on the shift
-    path, ``c = 0`` there (the almost-everywhere value) and ``r = sign(0) = 0``
-    (the gradient's subgradient), so value, gradient and Hessian describe
-    the same parameters.  R's ``.mlt_hessian_exact`` puts ``c = -1`` on the
-    kink; the two agree off a null set.
-
-    Raises
-    ------
-    InfeasibleParameterError
-        If ``h`` is non-finite, ``g' ≤ 0`` at a positive-weight row (where
-        ``log g'`` is undefined), or any entry of the Hessian is non-finite.
-    """
-    design, d_design = kron.design, kron.d_design  # (n, p*q)
-    if weights is not None and np.any(weights == 0):
-        active = weights > 0
-        design, d_design = design[active], d_design[active]
-        _, weights, offset, scaling = _slice_optional(
-            active, None, weights, offset, scaling
-        )
-    pq = design.shape[1]
-    theta_T, f = _interaction_baseline_factor(theta, pq, scaling)
-    g = design @ theta_T
-    gp = d_design @ theta_T
-    h = g if f is None else g * f
-    if offset is not None:
-        h = h + offset
-    _check_finite_result(h, "transformation h")
-    if not np.all(gp > 0):
-        raise InfeasibleParameterError(
-            "hessian() expected theta with ∂h/∂y > 0 at every positive-weight "
-            f"observation; got min ∂h/∂y = {np.min(gp)}.  {_INFEASIBLE_CAUSES}"
-        )
-
-    w_chain = -_d2_logpdf(h, dist)  # c = -ψ'(h)
-    if weights is not None:
-        w_chain = weights * w_chain
-    A_chain = design if f is None else design * f[:, None]
-    H_T = _assemble_hessian(A_chain, w_chain, None, pq, 0)
-    inv_gp2 = 1.0 / (gp * gp)
-    if weights is not None:
-        inv_gp2 = weights * inv_gp2
-    H_T += (d_design * inv_gp2[:, None]).T @ d_design
-
-    if f is None or scaling is None:
-        H = H_T
-    else:
-        q_s = scaling.shape[1]
-        H = np.zeros((pq + q_s, pq + q_s), dtype=np.float64)
-        H[:pq, :pq] = H_T
-        r = _exact_neg_score(h, dist)  # ∂NLL/∂h = -ψ(h)
-        if weights is not None:
-            r = weights * r
-        _add_scaled_gamma_blocks_h(
-            H, design, None, scaling, f, g, w_chain, r, pq, 0, q_s
-        )
-    _check_finite_result(H, "hessian()")
-    return H
-
-
 def _hessian_interaction_fd(
-    kron: _InteractionDesign,
+    design: _InteractionDesign,
     theta: NDArray[np.float64],
     dist: DistOps,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
     h_fd: float = 1e-5,
 ) -> NDArray[np.float64]:
     """Finite-difference Hessian of NLL for InteractionBasis models.
 
     Test reference only (#118): production uses the closed form
-    :func:`_hessian_interaction`.  Central differences of the scalar NLL over
-    ``theta = [vec_C(Θ) | γ]``; all ``2·m·(m+1)`` likelihood evaluations share
-    the prebuilt designs ``kron``.
+    :meth:`_InteractionDesign.hessian`. Central differences of
+    :meth:`_InteractionDesign.nll` over ``theta = [vec_C(Θ) | γ]``; all
+    ``2·m·(m+1)`` likelihood evaluations share the one ``design``.
 
     Raises
     ------
     InfeasibleParameterError
-        If any entry of the Hessian is non-finite.
+        If a likelihood evaluation is non-finite, or any entry of the Hessian
+        is non-finite.
     """
     m = theta.size
 
     def nll(t: NDArray[np.float64]) -> float:
-        return float(
-            -_ll_interaction_none(
-                kron,
-                t,
-                dist=dist,
-                weights=weights,
-                offset=offset,
-                scaling=scaling,
-            )
-        )
+        return design.nll(t, dist)
 
     H = np.zeros((m, m), dtype=np.float64)
     for i in range(m):
@@ -4490,73 +4605,23 @@ def _hessian_from_dist(
     """:func:`hessian` with a resolved ``dist`` and coerced weights and offset.
 
     A per-call adapter, as :func:`_negative_log_likelihood_from_dist` is: it
-    validates the inputs and, on the shift path, builds a
-    :class:`_CensoredDesign` and evaluates it (#300). A fit builds one design
-    and calls :meth:`_CensoredDesign.hessian` instead.
+    builds a :class:`_CensoredDesign` (#300) or an :class:`_InteractionDesign`
+    (#327), which validates the inputs, and evaluates it. A fit builds one
+    design and calls its ``hessian`` instead.
     """
     if isinstance(basis, InteractionBasis):
-        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
-        if X is None:
-            raise ValueError("InteractionBasis requires X for hessian computation.")
-        return _hessian_interaction(
-            _InteractionDesign.build(basis, y, X, weights),
-            theta,
-            dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-        )
+        return _interaction_design(
+            basis,
+            y,
+            X,
+            censoring,
+            weights,
+            offset,
+            scaling,
+            missing_x=_MISSING_X_HESSIAN,
+        ).hessian(theta, dist)
     design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
     return design.hessian(theta, dist)
-
-
-def _score_matrix_interaction(
-    kron: _InteractionDesign,
-    theta: NDArray[np.float64],
-    dist: DistOps,
-    weights: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    scaling: NDArray[np.float64] | None = None,
-) -> NDArray[np.float64]:
-    """Per-observation score matrix for exact data with InteractionBasis.
-
-    On the scaled path ``theta = [vec_C(Θ) | γ]``; the ``vec(Θ)`` columns
-    scale each ``design`` row by ``f`` (the ``d_design`` term divides by the
-    unscaled ``gp``) and the appended ``γ`` columns are
-    ``0.5·x_s·(1 − ns·g·f)`` — the per-observation form of the ``γ`` score
-    in :func:`_ll_and_grad_interaction_none`.
-    """
-    design, d_design = kron.design, kron.d_design  # (n, p*q)
-    if weights is not None:
-        active = weights > 0
-        design, d_design = design[active], d_design[active]
-        _, weights, offset, scaling = _slice_optional(
-            active, None, weights, offset, scaling
-        )
-    theta_T, f = _interaction_baseline_factor(theta, design.shape[1], scaling)
-    g = design @ theta_T
-    gp = d_design @ theta_T
-    h_raw = (g * f) if f is not None else g
-    if offset is not None:
-        h_raw = h_raw + offset
-    h = h_raw
-    _check_finite_result(h, "transformation h")
-
-    ns = _neg_score(h, dist)  # (n,) — negative score of log-density
-    with np.errstate(divide="ignore", invalid="ignore"):
-        inv_gp = 1.0 / gp  # (n,) — f cancels in ∂log(hp)/∂Θ
-    design_T = (design * f[:, None]) if f is not None else design
-    # ∂ℓ_i/∂Θ = -ns_i · f_i · design_i + inv_gp_i · d_design_i
-    score = -ns[:, None] * design_T + inv_gp[:, None] * d_design  # (n, p*q)
-    if f is not None and scaling is not None:
-        # ∂ℓ_i/∂γ = 0.5 · x_s,i · (1 − ns_i · g_i · f_i)
-        score_g = 0.5 * scaling * (1.0 - ns * g * f)[:, None]  # (n, q_s)
-        score = np.concatenate([score, score_g], axis=1)
-    if weights is None:
-        return score
-    out = np.zeros((len(kron.design), len(theta)), dtype=np.float64)
-    out[active] = weights[:, None] * score
-    return out
 
 
 def score_matrix(
@@ -4604,24 +4669,16 @@ def score_matrix(
     weights, offset = _validate_weights_offset(weights, offset, n)
 
     if isinstance(basis, InteractionBasis):
-        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
-        if X is None:
-            raise ValueError(
-                "InteractionBasis requires X for score_matrix computation."
-            )
-        result = _score_matrix_interaction(
-            _InteractionDesign.build(basis, y, X, weights),
-            theta,
-            dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
-        )
-        if not np.all(np.isfinite(result)):
-            raise InfeasibleParameterError(
-                "score_matrix() produced non-finite entries for InteractionBasis."
-            )
-        return result
+        return _interaction_design(
+            basis,
+            y,
+            X,
+            censoring,
+            weights,
+            offset,
+            scaling,
+            missing_x=_MISSING_X_SCORES,
+        ).score_rows(theta, dist)
 
     design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
     return design.score_rows(theta, dist)

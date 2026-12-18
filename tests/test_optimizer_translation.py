@@ -9,7 +9,12 @@ import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy._auglag import _objective_center, auglag_minimize
 from mltpy.basis import BernsteinBasis, InteractionBasis
-from mltpy.likelihood import InfeasibleParameterError, _CensoredDesign, _get_dist
+from mltpy.likelihood import (
+    InfeasibleParameterError,
+    _CensoredDesign,
+    _get_dist,
+    _InteractionDesign,
+)
 from mltpy.variables import CensoringType
 
 
@@ -146,15 +151,12 @@ def test_fit_callbacks_and_invalid_trials_are_translation_invariant(
         polish=False,
         fixed_params={2: 0.2} if path == "pinned" else None,
     )
-    # Every fit-time evaluation: the interaction kernel, or the shift
-    # design's methods (#300).
-    if "interaction" in path:
-        raws = {(opt, "_interaction_nll_and_grad"): opt._interaction_nll_and_grad}
-    else:
-        raws = {
-            (_CensoredDesign, "nll"): _CensoredDesign.nll,
-            (_CensoredDesign, "nll_and_grad"): _CensoredDesign.nll_and_grad,
-        }
+    # Every fit-time evaluation: the design's methods (#300, #327).
+    design_type = _InteractionDesign if "interaction" in path else _CensoredDesign
+    raws = {
+        (design_type, "nll"): design_type.nll,
+        (design_type, "nll_and_grad"): design_type.nll_and_grad,
+    }
     actual_solver = opt.auglag_minimize if solver == "auglag" else attempt.minimize
     seen = []
 
