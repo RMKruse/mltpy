@@ -98,7 +98,8 @@ _convergence.py library gate verify and kink certificate verify_kink
                 (ADRs 0015, 0018)
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
-_attempt.py     finish_attempt: each SciPy attempt's candidate (#298)
+_attempt.py     Candidate and its ranking; finish_attempt: each attempt's
+                candidate on every solver (#298, #328)
 optimizer.py    OptimizerConfig, optimize(); per-fit problem and runs (#297)
 _covariance.py  covariance(): ADR 0014 / 0010 rules on plain matrices (#322);
                 sandwich, Wald, delta-method variance (#323)
@@ -257,9 +258,17 @@ __init__.py     sole public surface
   a candidate, which competes with the attempt's raw point under the restart
   ranking. That candidate is what the failure-retry stop test, the ranking and
   the search records judge; nothing is polished after selection.
+- **Attempt's candidate** (#328): `_attempt.finish_attempt(raw, start, ctx)`
+  turns each raw result, auglag's (`_AuglagContext`) or SciPy's
+  (`_ScipyContext`), into a frozen `Candidate`: full θ, the raw message and
+  status, the stages that moved θ, and auglag's diagnostics at it.
+  `_restart_loop` takes candidates and ranks them by `score_candidate` on the
+  fit's `true_nll` and gate. `active_set_polish` and `_candidate_rank` are
+  called in `_attempt` only, so a test patches each there. `_build_result`
+  alone builds the `OptimizationResult`, the all-fixed one included.
 - **Kink-aware polish** (ADR 0008, amendment of 2026-12-08): on a Laplace
   fit with a positive-weight exact row, every usable attempt of every solver
-  (SciPy after `_scipy_polish`) is polished with kink rows (movable,
+  (SciPy after the SLSQP refinement) is polished with kink rows (movable,
   positive-weight exact rows, `_kink.laplace_kink_rows`) held at `h = 0`.
   It runs on the smooth part `_LAPLACE_SMOOTH_OPS`, and each kink multiplier
   is boxed, `|λᵢ| ≤ wᵢ/W`. Where the plain polish would not run, a candidate
@@ -270,7 +279,7 @@ __init__.py     sole public surface
   left-censored row) whose search yields no verified candidate, or no
   usable one, falls back to trust-constr, unless `solver_fallback=False`.
   The fallback is the direct trust-constr fit on the resolved config; its
-  point competes under `_candidate_rank`, a tie keeps auglag's, and
+  point competes under the restart ranking, a tie keeps auglag's, and
   `OptimizationResult.solver` names the winner (ADR 0016).
 - **trust-constr barrier:** every attempt with the exact objective Hessian
   starts at `initial_barrier_parameter = 1e-6` on `F`, whatever `tol`. That
@@ -286,10 +295,10 @@ __init__.py     sole public surface
   refinement. trust-constr fits without support rows (Laplace kink fits
   aside) also get the polish, but only on attempts the refinement skips: a raw
   failure, no `max_iter` budget left, or more than 1000 rows
-  (`_refinement_skips`, shared with `_scipy_polish`). Interaction
+  (`_refinement_skips`, shared with `_refine`). Interaction
   support-row designs stay on BFGS (ADR 0012). This routing, the kink-aware
   polish's and the warm start's live only in `_attempt.finish_attempt`,
-  which both SciPy paths call on every attempt with their `_AttemptContext`
+  which both SciPy paths call on every attempt with their `_ScipyContext`
   (#298).
 - **Warm starts and profile jumps** (ADR 0012, Decision 10; ADR 0019): on
   trust-constr a caller's `theta_start` (profile refits only), polished on its

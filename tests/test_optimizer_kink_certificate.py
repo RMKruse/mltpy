@@ -23,7 +23,6 @@ from test_optimizer_kink_polish import (
 )
 
 import mltpy._attempt as attempt
-import mltpy.optimizer as opt
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.optimizer import OptimizerConfig, optimize
 from mltpy.variables import CensoredData, CensoringType
@@ -201,13 +200,12 @@ def test_truncated_fit_returns_the_lower_kink_point(
     y, x, t = _delayed_entry(seed, n)
     support = (0.95 * float(min(y.min(), t.min())), 1.05 * float(y.max()))
     ranked = []
-    real = opt._candidate_rank
+    real = attempt._candidate_rank
 
     def rank(nll: float, evidence: Any) -> tuple[int, float]:
         ranked.append((nll, evidence))
         return real(nll, evidence)
 
-    monkeypatch.setattr(opt, "_candidate_rank", rank)
     monkeypatch.setattr(attempt, "_candidate_rank", rank)
     result = _fit(
         solver,

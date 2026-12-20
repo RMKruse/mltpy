@@ -19,6 +19,7 @@ from test_solver_checker import quadratic
 
 import mltpy._convergence as gate
 import mltpy.optimizer as opt
+from mltpy._attempt import _candidate_rank
 from mltpy._auglag import AugLagResult
 from mltpy._kink import laplace_kink_rows
 from mltpy._polish import PolishResult
@@ -354,7 +355,7 @@ def test_nonfinite_evaluation_cannot_verify(value, gradient):
     if np.isfinite(value):
         # A bad gradient cannot verify, but must not erase known feasibility.
         assert checked["primal_violation"] == 0.0
-        assert opt._candidate_rank(value, checked) == (1, value)
+        assert _candidate_rank(value, checked) == (1, value)
 
 
 @pytest.mark.parametrize(
@@ -474,8 +475,7 @@ def test_polish_cannot_replace_verified_point(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        opt,
-        "active_set_polish",
+        "mltpy._attempt.active_set_polish",
         lambda *a, **kw: PolishResult(
             theta=np.array([0.0, 1.0]),
             converged=True,
@@ -1120,7 +1120,7 @@ def test_constant_offset_vertex_fit_is_verified_under_mfcq(recwarn):
     assert min(v["t_star"].values()) == pytest.approx(0.16, abs=0.01)
     # It ranks as verified among candidates.
     nll = -result.log_likelihood
-    assert opt._candidate_rank(nll, v) == (0, nll)
+    assert _candidate_rank(nll, v) == (0, nll)
 
 
 def test_inference_on_an_mfcq_verified_fit_is_not_unverified():

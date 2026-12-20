@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- With `OptimizerConfig(verbose=True)`, a fit on an `InteractionBasis` warns
+  of each attempt that is not verified, as shift fits do and the option
+  documents; it used to stay silent. On SLSQP and trust-constr the warning's
+  `raw success=` is now the solver's own status, where it was the SLSQP
+  refinement's after a refined attempt. Fits are unchanged. (#328)
 - `predict()` on a shift-basis model, for every `what` but `"quantile"`,
   raises a `ValueError` naming `X_new` where it used to pass silently or fail
   with a raw numpy error: `X_new` omitted on a fit with covariates (`x·β` was

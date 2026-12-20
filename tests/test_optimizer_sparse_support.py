@@ -18,6 +18,7 @@ from scipy.optimize import (
 from scipy.sparse import isspmatrix_csr
 
 import mltpy.optimizer as opt
+from mltpy._attempt import Candidate
 from mltpy.basis import BernsteinBasis, InteractionBasis, InterceptBasis
 from mltpy.likelihood import negative_log_likelihood
 from mltpy.variables import CensoredData, CensoringType
@@ -236,9 +237,15 @@ def test_routes_hand_finish_attempt_their_context(
             x=x0.copy(), success=True, status=1, nit=0, message="routing test"
         )
 
-    def capture(raw: OptimizeResult, start: S.Arr, ctx: Any) -> OptimizeResult:
+    def capture(raw: OptimizeResult, start: S.Arr, ctx: Any) -> Candidate:
         contexts.append((start.copy(), ctx))
-        return raw
+        return Candidate(
+            theta=ctx.to_full(raw.x),
+            solver=ctx.solver,
+            raw_message=raw.message,
+            raw_success=True,
+            raw_status=raw.status,
+        )
 
     monkeypatch.setattr("mltpy._attempt.minimize", inspect)
     monkeypatch.setattr(opt, "finish_attempt", capture)
@@ -264,6 +271,38 @@ def test_routes_hand_finish_attempt_their_context(
             link == "exponential" and path.startswith("scaled")
         )
         assert {int(np.flatnonzero(row)[0]) for row in problem.C} == pinned
+
+
+@pytest.mark.parametrize("link", ["normal", "laplace", "exponential"])
+@pytest.mark.parametrize("path", ROUTES)
+def test_auglag_routes_hand_finish_attempt_their_context(
+    link: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auglag's half of the test above (#328).
+
+    It hands over the plain polish problem and, on a Laplace kink fit, the
+    kink-aware one, works on full θ, and its re-evaluation at the raw point
+    is in the raw result's own coordinates: the status and θ stay.
+    """
+    finished: list[Any] = []
+    real = opt.finish_attempt
+
+    def capture(raw: Any, start: S.Arr, ctx: Any) -> Candidate:
+        finished.append((raw, start, ctx))
+        return real(raw, start, ctx)
+
+    monkeypatch.setattr(opt, "finish_attempt", capture)
+    _routing_fit(path, link, "auglag", polish=True)
+    assert finished
+    for raw, start, ctx in finished:
+        assert ctx.solver == "auglag"
+        assert ctx.polish_problem is not None and ctx.polish_problem.kink is None
+        assert (ctx.kink_problem is not None) == (link == "laplace")
+        assert ctx.to_full(ctx.to_free(start)) is start
+        again = ctx.reevaluate(raw.theta, raw)
+        assert_allclose(again.theta, raw.theta, rtol=0, atol=0)
+        assert again.message == raw.message and again.converged == raw.converged
+        assert again.mu_ineq.shape == raw.mu_ineq.shape
 
 
 def test_sparse_options_survive_undefined_start(

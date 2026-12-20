@@ -20,6 +20,7 @@ from mltpy import (
     ConditionalTransformationModel,
     OptimizerConfig,
 )
+from mltpy._attempt import Candidate
 from mltpy.basis import BernsteinBasis
 from mltpy.variables import CensoredData
 
@@ -90,7 +91,7 @@ def test_warm_start_runs_only_on_a_callers_start(
     seen: list[tuple[bool, bool]] = []
     real = opt.finish_attempt
 
-    def spy(raw: OptimizeResult, start: object, ctx: Any) -> OptimizeResult:
+    def spy(raw: OptimizeResult, start: object, ctx: Any) -> Candidate:
         out = real(raw, start, ctx)  # type: ignore[arg-type]
         replaced = "replaced by the polished warm start" in str(out.message)
         seen.append((ctx.warm_start is not None, replaced))

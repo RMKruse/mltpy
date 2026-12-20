@@ -88,7 +88,7 @@ of the inner L-BFGS-B lands there and its line search stalls at the start
 (`nit=0`, `ABNORMAL`). `_optimize` then calls itself with
 `solver="trust-constr", solver_fallback=False` on the resolved config: the
 fallback is the direct trust-constr fit, bit for bit under an integer seed.
-`_solver_fallback` ranks the two points with `_candidate_rank` (a tie keeps
+`_solver_fallback` ranks the two points with `_attempt.outranks` (a tie keeps
 auglag's) and sets `OptimizationResult.solver`, `search` (auglag's records),
 `fallback_search` (trust-constr's) and a `solver_message` that names both.
 Every other fit sets `solver = config.solver` (`None` when every coefficient
@@ -152,9 +152,10 @@ integer seeds are also recorded; supplied NumPy generators are used directly
 and report `random_seed=None` because their state is not captured.
 
 The auglag paths also report `n_outer_iter` and `kkt_residual` on
-`OptimizationResult`; both are `None` for the scipy solvers. The shift-basis
-auglag path passes `message_fn`, so its per-attempt "did not converge" warning
-fires; the interaction paths omit it.
+`OptimizationResult`; both are `None` for the scipy solvers. With `verbose`,
+`_restart_loop` warns of each attempt that is not verified, with the
+candidate's message and raw success, on every path (#328; the interaction paths
+used to omit it).
 
 `OptimizerConfig.max_iter` and `.tol` apply only to SLSQP / trust-constr; auglag
 has its own outer and inner budgets in `AugLagOptions`.
@@ -180,18 +181,27 @@ defaults and explicitly supplied `auglag_options` are unchanged. Saved outer
 iterates prefer feasibility before KKT residual, so a pin-violating iterate
 cannot displace a feasible one solely because its mixed residual is smaller.
 
-**Finishing a SciPy attempt** (#298). What happens to an SLSQP or
-trust-constr attempt after `minimize` returns is decided in one place,
-`_attempt.finish_attempt(raw, start, ctx)`: the SLSQP refinement, the
-active-set polish, the kink-aware polish, or nothing, and on trust-constr the
-warm start's competition. It returns the *attempt's candidate*, which the
-restart ranking judges. Each SciPy path builds one frozen `_AttemptContext`
-per run, after its own coordinate handling: the solver name, `polish`,
-`max_iter` and `tol`; the objective, `jac` and constraints in solver
-coordinates (pins eliminated and support rows sparse on the shift path);
-`to_full` / `to_free` (the identity on the interaction path); `true_nll` and
-`verify` on full θ; `W`; the polish and kink polish problems; `support_rows`;
-and the caller's start on a trust-constr fit with `theta_start`. Per-attempt
+**Finishing an attempt** (#298, #328). What happens to an attempt after its
+solver returns is decided in one place, `_attempt.finish_attempt(raw, start,
+ctx)`: on auglag the active-set polish (below); on SLSQP and trust-constr the
+SLSQP refinement, the active-set polish, the kink-aware polish, or nothing, and
+on trust-constr the warm start's competition. It returns the *attempt's
+candidate*, a frozen `Candidate`: full θ, the solver's raw message, success and
+status, `n_iter`, the text of each stage that moved θ (`message` joins them)
+and, on auglag, its diagnostics at θ. `_restart_loop` takes candidates and
+scores each with `score_candidate` on the fit's `true_nll` and gate, so no path
+adapts its solver's result type. `_build_result` is the one place that builds
+the `OptimizationResult` from the selected candidate, the pinned point of an
+all-fixed fit included; it restores auglag's multipliers to NLL units.
+
+Each path builds one frozen context per run, with `true_nll` and `verify` on
+full θ, `W` and the polish and kink polish problems. auglag's `_AuglagContext`
+adds `reevaluate`. A SciPy path's `_ScipyContext`, built after the path's own
+coordinate handling, adds `polish`, `max_iter` and `tol`; the objective, `jac`
+and constraints in solver coordinates (pins eliminated and support rows sparse
+on the shift path); `to_full` / `to_free` (the identity on the interaction
+path); `support_rows`; and the caller's start on a trust-constr fit with
+`theta_start`. Per-attempt
 setup (the exact Hessian or BFGS, the barrier, the sparse options, BFGS on an
 undefined start NLL) stays with each path. `_InteractionProblem.support_rows`
 is `nonneg_lower`: an interaction fit always has `X`, the exponential base
@@ -215,7 +225,7 @@ exposed a >90-second dense refinement.
 
 trust-constr fits with observation-wise exponential support rows (the routes
 that select CSR Jacobians, below) run the active-set polish first (ADR 0012),
-in `_polish_scipy_attempt`, inside each attempt (`finish_attempt`). It runs whenever the attempt's point is a
+inside each attempt (`finish_attempt`). It runs whenever the attempt's point is a
 usable candidate, whatever the raw status; an infeasible point is not
 polished, because `F` cannot be evaluated there. It solves on full θ: the
 gate's `ConstraintMatrices` (the problem's `rows.matrices`) with every `fixed_params` pin
@@ -226,8 +236,8 @@ problem once per fit from the fit's solver-weight design, in
 `_ShiftProblem.build` and `_InteractionProblem.build` alike, for auglag and
 trust-constr; on the interaction path the design's `hessian` is the closed
 form (#118, #327).
-Only a converged polish proposes a candidate, and `_polish_competes` (the rule
-`_accept_auglag_polish` also uses) ranks it against the raw point with ADR
+Only a converged polish proposes a candidate, and `_polish_competes` (auglag's
+rule too) ranks it against the raw point with ADR
 0008's allowance `W·(price + 1e-12)`. An accepted polish keeps the raw status
 and success, and its message names both stages. When the polish proposes no
 accepted candidate, the attempt falls back to the SLSQP refinement above (ADR
@@ -243,13 +253,13 @@ polish on exactly the attempts the SLSQP refinement does not refine (ADR
 kink-aware polish on every attempt (below). The attempts the refinement skips
 are: a raw failure such as `maxiter`, no
 `max_iter` budget left, or more than 1000 constraint rows.
-`_refinement_skips` is that predicate, shared with `_scipy_polish` so the two
+`_refinement_skips` is that predicate, shared with `_refine` so the two
 cannot drift apart. Every trust-constr run therefore carries the polish
 problem. An attempt the refinement does refine is not
 polished, because the refinement already finishes the point there and the
 polish would only add its Hessian and Newton steps (×1.8–2.1 median cost on
 shift fits at n = 10⁴, #258). When the polish proposes no accepted candidate,
-`_scipy_polish` still runs but returns the raw point. On #255's witness every
+`_refine` still runs but returns the raw point. On #255's witness every
 attempt stops on `maxiter`, so the polish is what verifies the fit.
 
 For every attempt and polish, `_convergence.py` verifies the
@@ -406,8 +416,8 @@ support rows barrier-biased instead, which the active-set polish removes
 (ADR 0012).
 
 The active-set polish (`mltpy._polish`, ADR 0008) runs inside every auglag
-attempt (#228), in the run function that `_restart_loop` calls (`run_attempt`
-on the shift path, `run` in `_interaction_auglag`), on every route: shift,
+attempt (#228), in `finish_attempt` (#328), which `_auglag_search` calls on
+each raw result, on every route: shift,
 interaction, the increment-coordinate scaled-support path, pinned fits and
 profile refits. It works on the θ-coordinate problem: every row of the fit's
 `ConstraintMatrices`, including the nonlinear scaled support block and the rows
@@ -416,13 +426,14 @@ raises `InfeasibleParameterError` outside the domain; it never sees the
 solver's recovery penalty. The Hessian is the solver-weight design's
 `hessian`, the closed form on both paths (`_CensoredDesign`,
 `_InteractionDesign`), on `F`. Only a converged polish is
-offered. `_accept_auglag_polish` compares it with the attempt's raw point using
+offered. `_polish_competes` compares it with the attempt's raw point using
 the restart ranking, allowing its NLL to exceed auglag's by `W·(price + 1e-12)`
 within a class. A raw point that cannot be scored ranks as unusable, so a usable
 polish replaces it; a nonfinite raw θ is not polished. The accepted point's raw
 diagnostics are then re-evaluated as the next outer iteration would, with the
 polish's multipliers in force. On the scaled exponential route, this happens in
-increment coordinates through the closure that `_increment_auglag` returns. The
+increment coordinates through the closure that `_increment_auglag` returns
+(`_linear_auglag` returns every other route's). The
 attempt's candidate, raw or polished, is what the failure-retry stop test, the
 ranking, `_Search.records` and so `CompetingSolutionsWarning` judge; nothing is
 polished after selection. `raw_success` and the message keep the selected
@@ -445,7 +456,7 @@ reaches its box is released, to the side the release direction points to.
 `PolishResult.kink_working` and `multipliers_kink` report the held rows;
 `working` stays the inequality rows. auglag passes this problem in place of
 the plain one. On SLSQP and trust-constr, `finish_attempt` runs it on every
-usable attempt after `_scipy_polish`. On an attempt where the plain polish
+usable attempt after the SLSQP refinement (`_refine`). On an attempt where the plain polish
 would not run, a candidate that holds no kink row is not offered
 (`require_kink_rows`), so a point the refinement finished stays put. The
 stage text names the kink rows held. Censored-only Laplace fits and all

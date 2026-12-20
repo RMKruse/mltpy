@@ -7,6 +7,7 @@ from scipy.optimize import OptimizeResult
 
 import mltpy._attempt as attempt
 import mltpy.optimizer as opt
+from mltpy._attempt import Candidate
 from mltpy._auglag import _objective_center, auglag_minimize
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.likelihood import (
@@ -198,24 +199,22 @@ def test_fit_callbacks_and_invalid_trials_are_translation_invariant(
 @pytest.mark.parametrize("constant", [0.0, 1e3, -1e3, 1e12, -1e12])
 def test_candidate_ordering_retains_original_objective_units(constant):
     candidates = iter(
-        [
-            OptimizeResult(x=np.array([3.0]), success=False),
-            OptimizeResult(x=np.array([1.0]), success=False),
-            OptimizeResult(x=np.array([2.0]), success=False),
-        ]
+        Candidate(
+            theta=np.array([x]), solver="slsqp", raw_message="", raw_success=False
+        )
+        for x in (3.0, 1.0, 2.0)
     )
     best, value, _ = opt._restart_loop(
         np.zeros(1),
         opt.OptimizerConfig(max_restarts=2),
-        lambda x: x,
-        lambda x: next(candidates),
-        lambda r: r.success,
-        lambda r: float(r.x[0] ** 2) + constant,
-        verification_fn=lambda r: {
+        lambda t: t,
+        lambda t: next(candidates),
+        lambda t: float(t[0] ** 2) + constant,
+        lambda t: {
             "verdict": "rejected",
             "primal_violation": 0.0,
             "reason": "nonstationary",
         },
     )
-    assert best.x[0] == 1.0
+    assert best.theta[0] == 1.0
     assert value - constant == 1.0

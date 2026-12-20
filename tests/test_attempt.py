@@ -1,4 +1,4 @@
-"""Finishing one SciPy attempt: :mod:`mltpy._attempt` (#298).
+"""Finishing one attempt on every solver: :mod:`mltpy._attempt` (#298, #328).
 
 The routing table runs :func:`~mltpy._attempt.finish_attempt` on constructed
 raw results of two small problems and judges the candidate it returns: its
@@ -13,13 +13,25 @@ from typing import Any
 
 import numpy as np
 import pytest
+from _scripted_attempts import (
+    auglag_context,
+    auglag_raw,
+    dummy_problem,
+    evidence,
+    polish_stub,
+    scipy_context,
+)
 from numpy.testing import assert_allclose, assert_array_equal
 from scipy.optimize import LinearConstraint, OptimizeResult
-from test_optimizer_selection import _dummy_problem, _polish_stub, evidence
 
 import mltpy._attempt as attempt
 import mltpy.optimizer as opt
-from mltpy._attempt import _AttemptContext, _identity, finish_attempt
+from mltpy._attempt import (
+    Candidate,
+    _AuglagContext,
+    _ScipyContext,
+    finish_attempt,
+)
 from mltpy._polish import PolishProblem
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.likelihood import InfeasibleParameterError
@@ -74,7 +86,7 @@ def _context(
     rows: int = 1,
     polish: bool = True,
     warm_start: np.ndarray | None = None,
-) -> _AttemptContext:
+) -> _ScipyContext:
     """The toy fit's context; the gate verifies only the optimum (to 1e-9)."""
     optimum = SMOOTH_OPTIMUM if kink is None else kink[1]
 
@@ -105,7 +117,7 @@ def _context(
             kink=k,
         )
 
-    return _AttemptContext(
+    return _ScipyContext(
         solver=solver,
         polish=polish,
         max_iter=MAX_ITER,
@@ -114,8 +126,6 @@ def _context(
         jac=True,
         # The same row ``rows`` times: only the count reaches the routing.
         constraints=[LinearConstraint(np.tile([1.0, 0.0], (rows, 1)), lb=0.0)],
-        to_full=_identity,
-        to_free=_identity,
         true_nll=lambda t: objective(t)[0],
         verify=verify,
         weight_sum=1.0,
@@ -221,7 +231,7 @@ NEAR_FAR = [1e-3, 2.101]
     ],
 )  # fmt: skip
 def test_finish_attempt_routing(
-    ctx: _AttemptContext,
+    ctx: _ScipyContext,
     raw: OptimizeResult,
     optimum: np.ndarray | None,
     stages: list[str],
@@ -229,16 +239,16 @@ def test_finish_attempt_routing(
     """Which stages finish an attempt, and the candidate they leave."""
     x = raw.x.copy()
     candidate = finish_attempt(raw, np.zeros(2), ctx)
-    if not stages:
-        assert candidate is raw
-        assert_array_equal(candidate.x, x)
-        assert candidate.message == "raw"
-        return
-    assert_allclose(candidate.x, optimum, rtol=0, atol=1e-12)
-    assert [s for s in STAGES if s in candidate.message] == stages
-    assert candidate.message.startswith(f"{ctx.solver}: raw; ")
     assert candidate.raw_status == raw.status
     assert candidate.raw_success is raw.success
+    if not stages:
+        assert candidate.stages == ()
+        assert_array_equal(candidate.theta, x)
+        assert candidate.message == "raw"
+        return
+    assert_allclose(candidate.theta, optimum, rtol=0, atol=1e-12)
+    assert [s for s in STAGES if s in candidate.message] == stages
+    assert candidate.message.startswith(f"{ctx.solver}: raw; ")
 
 
 @pytest.mark.parametrize(
@@ -253,7 +263,7 @@ def test_finish_attempt_warm_start(raw: Any, start: Any, replaced: bool) -> None
     start = np.asarray(start, dtype=np.float64)
     ctx = _context(polish=False, warm_start=start)
     out = finish_attempt(_raw(raw, success=False), start, ctx)
-    assert_array_equal(out.x, start if replaced else raw)
+    assert_array_equal(out.theta, start if replaced else raw)
     assert ("warm start" in out.message) is replaced
     if replaced:
         assert out.message == "trust-constr: raw; replaced by the polished warm start."
@@ -264,15 +274,99 @@ def test_finish_attempt_warm_start_only_from_the_callers_start() -> None:
     """A failure retry's start is not the caller's: nothing competes."""
     ctx = _context(polish=False, warm_start=SMOOTH_OPTIMUM)
     raw = _raw([3.0, 3.0], success=False)
-    assert finish_attempt(raw, np.array([1.0, 1.0]), ctx) is raw
+    out = finish_attempt(raw, np.array([1.0, 1.0]), ctx)
+    assert_array_equal(out.theta, raw.x)
+    assert out.message == "raw"
 
 
 # ---------------------------------------------------------------------------
-# Both SciPy paths finish their attempts here
+# auglag attempts (ADR 0008)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
+def _auglag_toy(
+    *, kink: tuple[_Kink, np.ndarray] | None = None, polish: bool = True
+) -> _AuglagContext:
+    """The toy fit on auglag; its re-evaluation records the multipliers it got."""
+    toy = _context(kink=kink, polish=polish)
+    return auglag_context(
+        true_nll=toy.true_nll,
+        verify=toy.verify,
+        polish_problem=toy.polish_problem,
+        kink_problem=toy.kink_problem,
+        reevaluate=lambda t, res: replace(res, theta=t.copy(), kkt_residual=0.25),
+    )
+
+
+@pytest.mark.parametrize(
+    ("ctx", "x", "optimum", "stages"),
+    [
+        pytest.param(
+            _auglag_toy(), NEAR, SMOOTH_OPTIMUM, ["active-set polish"], id="polished"
+        ),
+        pytest.param(_auglag_toy(polish=False), NEAR, None, [], id="polish-off"),
+        pytest.param(_auglag_toy(), SMOOTH_OPTIMUM, None, [], id="polish-declined"),
+        pytest.param(
+            _auglag_toy(kink=HELD_KINK), NEAR_HELD, HELD_KINK[1],
+            ["active-set polish", "kink rows"], id="kink-held",
+        ),
+        # auglag polishes every attempt, so a candidate without kink rows
+        # competes too.
+        pytest.param(
+            _auglag_toy(kink=FAR_KINK), NEAR_FAR, FAR_KINK[1],
+            ["active-set polish"], id="far-kink",
+        ),
+        # An infeasible raw point is unusable; unlike on SciPy it is polished.
+        pytest.param(
+            _auglag_toy(), [-1e-3, 2.0], SMOOTH_OPTIMUM, ["active-set polish"],
+            id="unusable-raw-point",
+        ),
+        pytest.param(_auglag_toy(), [np.nan, 2.0], None, [], id="nonfinite"),
+    ],
+)  # fmt: skip
+@pytest.mark.parametrize("success", [True, False])
+def test_finish_attempt_auglag_routing(
+    ctx: _AuglagContext, x: Any, optimum: Any, stages: list[str], success: bool
+) -> None:
+    """Every auglag attempt is polished where the run has a polish (#228)."""
+    raw = auglag_raw(
+        x, converged=success, mu_ineq=np.array([0.5]), kkt_residual=7.0, n_inner_iter=4
+    )
+    candidate = finish_attempt(raw, np.zeros(2), ctx)
+    assert candidate.raw_success is success and candidate.raw_status is None
+    assert candidate.n_iter == 4
+    assert candidate.auglag is not None
+    if not stages:
+        assert candidate.auglag is raw
+        assert_array_equal(candidate.theta, raw.theta)
+        assert candidate.message == "raw"
+        return
+    assert_allclose(candidate.theta, optimum, rtol=0, atol=1e-12)
+    assert [s for s in STAGES if s in candidate.message] == stages
+    assert candidate.message.startswith("auglag: raw; ")
+    assert candidate.message.endswith("KKT residual at the polished θ 2.50e-01.")
+    # The diagnostics are the polished point's, with the polish's multipliers
+    # in force: the row θ₀ ≥ 0 carries ∂F/∂θ₀ = 1 at θ₀ = 0.
+    assert candidate.auglag.kkt_residual == 0.25
+    assert_array_equal(candidate.auglag.theta, candidate.theta)
+    assert_allclose(candidate.auglag.mu_ineq, [1.0], rtol=1e-12)
+
+
+def test_auglag_polish_keeps_multipliers_of_another_shape() -> None:
+    """Where the rows do not match, auglag's own multipliers stay in force."""
+    raw = auglag_raw(NEAR, mu_ineq=np.array([0.5]), lambda_eq=np.array([0.1]))
+    candidate = finish_attempt(raw, np.zeros(2), _auglag_toy())
+    assert candidate.stages and candidate.auglag is not None
+    assert_array_equal(candidate.auglag.mu_ineq, [0.5])
+    assert_array_equal(candidate.auglag.lambda_eq, [0.1])
+
+
+# ---------------------------------------------------------------------------
+# Every path finishes its attempts here
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
 @pytest.mark.parametrize("interaction", [False, True])
 def test_stage_text_reaches_the_solver_message(solver: str, interaction: bool) -> None:
     """The returned candidate's stages are the fit's ``solver_message``."""
@@ -290,7 +384,7 @@ def test_stage_text_reaches_the_solver_message(solver: str, interaction: bool) -
         base_distribution="exponential",
         config=opt.OptimizerConfig(solver=solver, random_state=0),  # type: ignore[arg-type]
     )
-    stage = "active-set polish" if solver == "trust-constr" else "SLSQP polish"
+    stage = "SLSQP polish" if solver == "slsqp" else "active-set polish"
     assert result.solver_message.startswith(f"{solver}: ")
     assert stage in result.solver_message
 
@@ -301,13 +395,20 @@ def test_stage_text_reaches_the_solver_message(solver: str, interaction: bool) -
 
 
 def _trust_constr_raw(theta):
+    """A raw failure: trust-constr polishes it and the refinement skips it."""
     return OptimizeResult(
         x=np.asarray(theta, dtype=np.float64),
         nit=3,
-        success=True,
-        status=2,
-        message="xtol",
+        success=False,
+        status=0,
+        message="max",
     )
+
+
+def _finish_trust_constr(theta, n, **fields):
+    """Finish a raw trust-constr failure whose polish is stubbed."""
+    ctx = scipy_context(polish_problem=dummy_problem(n), **fields)
+    return finish_attempt(_trust_constr_raw(theta), np.zeros(n), ctx)
 
 
 @pytest.mark.parametrize(
@@ -325,16 +426,11 @@ def test_trust_constr_polish_skips_an_unusable_raw_point(nll, primal, monkeypatc
         return nll
 
     monkeypatch.setattr("mltpy._attempt.active_set_polish", never)
-    raw = _trust_constr_raw([0.0])
-    result = attempt._polish_scipy_attempt(
-        raw,
-        _dummy_problem(1),
-        solver="trust-constr",
-        true_nll=score,
-        verification_fn=lambda t: evidence("rejected", primal),
-        weight_sum=1.0,
+    result = _finish_trust_constr(
+        [0.0], 1, true_nll=score, verify=lambda t: evidence("rejected", primal)
     )
-    assert result is raw
+    assert_array_equal(result.theta, [0.0])
+    assert result.message == "max"
 
 
 @pytest.mark.parametrize(
@@ -351,20 +447,18 @@ def test_trust_constr_polish_without_a_candidate_keeps_the_raw_point(
         if outcome == "LinAlgError":
             raise np.linalg.LinAlgError("singular")
         if outcome == "unchanged":
-            return _polish_stub([0.0])
-        return replace(_polish_stub([1.0]), converged=False, reason="iteration limit")
+            return polish_stub([0.0])
+        return replace(polish_stub([1.0]), converged=False, reason="iteration limit")
 
     monkeypatch.setattr("mltpy._attempt.active_set_polish", polish)
-    raw = _trust_constr_raw([0.0])
-    result = attempt._polish_scipy_attempt(
-        raw,
-        _dummy_problem(1),
-        solver="trust-constr",
+    result = _finish_trust_constr(
+        [0.0],
+        1,
         true_nll=lambda t: float(t[0] ** 2) - 1.0 if t[0] == 0 else -5.0,
-        verification_fn=lambda t: evidence("verified" if t[0] else "rejected"),
-        weight_sum=1.0,
+        verify=lambda t: evidence("verified" if t[0] else "rejected"),
     )
-    assert result is raw
+    assert_array_equal(result.theta, [0.0])
+    assert result.message == "max" and result.raw_status == 0
 
 
 def test_trust_constr_polish_allowance_is_the_feasibility_price(monkeypatch):
@@ -374,16 +468,15 @@ def test_trust_constr_polish_allowance_is_the_feasibility_price(monkeypatch):
     def run(excess):
         monkeypatch.setattr(
             "mltpy._attempt.active_set_polish",
-            lambda *a: replace(_polish_stub([1.0]), price=price),
+            lambda *a: replace(polish_stub([1.0]), price=price),
         )
-        return attempt._polish_scipy_attempt(
-            _trust_constr_raw([0.0]),
-            _dummy_problem(1),
-            solver="trust-constr",
+        return _finish_trust_constr(
+            [0.0],
+            1,
             true_nll=lambda t: excess if t[0] else 0.0,
-            verification_fn=lambda t: evidence("inconclusive"),
+            verify=lambda t: evidence("inconclusive"),
             weight_sum=weight_sum,
-        ).x
+        ).theta
 
     allowance = weight_sum * (price + 1e-12)
     assert_array_equal(run(0.99 * allowance), [1.0])
@@ -402,22 +495,19 @@ def test_trust_constr_polish_restores_eliminated_pins_exactly(monkeypatch):
 
     def polish(problem, theta0):
         seen.append(theta0.copy())
-        return _polish_stub(polished)
+        return polish_stub(polished)
 
     monkeypatch.setattr("mltpy._attempt.active_set_polish", polish)
-    result = attempt._polish_scipy_attempt(
-        _trust_constr_raw([0.4, 1.4]),
-        _dummy_problem(3),
-        solver="trust-constr",
+    result = _finish_trust_constr(
+        [0.4, 1.4],
+        3,
         true_nll=lambda t: -float(t[2]),
-        verification_fn=lambda t: evidence("inconclusive"),
-        weight_sum=1.0,
+        verify=lambda t: evidence("inconclusive"),
         to_full=to_full,
         to_free=lambda t: t[[0, 2]],
     )
     assert_array_equal(seen[0], [0.4, pinned, 1.4])
-    assert_array_equal(result.x, polished[[0, 2]])
-    assert to_full(result.x)[1] == pinned
+    assert_array_equal(result.theta, [polished[0], pinned, polished[2]])
 
 
 @pytest.mark.parametrize(
@@ -425,7 +515,7 @@ def test_trust_constr_polish_restores_eliminated_pins_exactly(monkeypatch):
     ["better", "worse", "infeasible", "undefined", "nonfinite", "failed", "linalg"],
 )
 def test_polish_keeps_only_valid_improvements(case, monkeypatch):
-    initial = OptimizeResult(x=np.array([1.0]), nit=4, success=True, message="initial")
+    raw = OptimizeResult(x=np.array([1.0]), nit=4, success=True, message="initial")
     endpoint = {"worse": 2.0, "infeasible": -0.5}.get(case, 0.5)
     constraints = [{"type": "ineq", "fun": lambda t: t, "jac": lambda t: np.eye(1)}]
 
@@ -443,29 +533,37 @@ def test_polish_keeps_only_valid_improvements(case, monkeypatch):
         )
 
     monkeypatch.setattr("mltpy._attempt.minimize", solve)
-    result = attempt._scipy_polish(
-        initial,
-        score,
-        score,
-        constraints,
-        True,
-        lambda t: {
-            "verdict": "rejected",
-            "primal_violation": max(0.0, -t[0]),
-            "reason": "synthetic certificate",
-        },
+    ctx = scipy_context(
         solver="slsqp",
-        polish=True,
-        max_iter=10,
-        tol=1e-12,
+        true_nll=score,
+        verify=lambda t: evidence("rejected", max(0.0, -t[0])),
+        objective=score,
+        constraints=constraints,
     )
-    assert_allclose(result.x, [0.5 if case in ("better", "failed") else 1.0])
-    assert result.nit == (4 if case == "linalg" else 6)
+    result = finish_attempt(raw, np.zeros(1), ctx)
+    assert_allclose(result.theta, [0.5 if case in ("better", "failed") else 1.0])
+    assert result.n_iter == (4 if case == "linalg" else 6)
     assert (
         "polish" in result.message
         if case in ("better", "failed")
         else result.message == "initial"
     )
+
+
+@pytest.mark.parametrize("nll", [np.nan, np.inf])
+def test_refinement_needs_a_finite_start(
+    nll: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raw success whose original NLL is not finite is not refined."""
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("refined from a point with no finite NLL")
+
+    monkeypatch.setattr("mltpy._attempt.minimize", unexpected)
+    ctx = scipy_context(solver="slsqp", true_nll=lambda t: nll)
+    result = finish_attempt(_raw([1.0]), np.zeros(1), ctx)
+    assert_array_equal(result.theta, [1.0])
+    assert result.message == "raw" and result.n_iter == 5
 
 
 @pytest.mark.parametrize("case", ["disabled", "budget", "failed", "large"])
@@ -474,63 +572,55 @@ def test_polish_preserves_disabled_failed_and_budget_exits(case, monkeypatch):
         pytest.fail("polish exceeded the requested scope or budget")
 
     monkeypatch.setattr("mltpy._attempt.minimize", unexpected)
-    initial = OptimizeResult(x=np.ones(1), nit=4, success=case != "failed")
+    raw = OptimizeResult(x=np.ones(1), nit=4, success=case != "failed", message="raw")
     constraints = (
         [{"type": "ineq", "fun": lambda t: np.ones(1001)}] if case == "large" else []
     )
-    assert (
-        attempt._scipy_polish(
-            initial,
-            unexpected,
-            unexpected,
-            constraints,
-            True,
-            unexpected,
-            solver="slsqp",
-            polish=case != "disabled",
-            max_iter=4 if case == "budget" else 10,
-            tol=1e-12,
-        )
-        is initial
+    ctx = scipy_context(
+        solver="slsqp",
+        true_nll=unexpected,
+        verify=unexpected,
+        objective=unexpected,
+        constraints=constraints,
+        polish=case != "disabled",
+        max_iter=4 if case == "budget" else 10,
     )
+    result = finish_attempt(raw, np.zeros(1), ctx)
+    assert_array_equal(result.theta, raw.x)
+    assert result.message == "raw" and result.n_iter == 4
 
 
 def test_refinement_skips_above_1000_rows() -> None:
     """The row cap of the SLSQP refinement, shared with the polish trigger."""
-    result = OptimizeResult(x=np.zeros(2), success=True, nit=0)
-    config = {"polish": True, "max_iter": 1000}
+    raw = Candidate(
+        theta=np.zeros(2), solver="trust-constr", raw_message="raw", raw_success=True
+    )
     rows = [
         LinearConstraint(np.ones((600, 2)), lb=0.0),
         {"type": "ineq", "fun": lambda t: np.zeros(400)},
     ]
-    assert not attempt._refinement_skips(result, rows, **config)
+    assert not attempt._refinement_skips(raw, scipy_context(constraints=rows))
     rows.append(LinearConstraint(np.ones((1, 2)), lb=0.0))
-    assert attempt._refinement_skips(result, rows, **config)
-    assert attempt._refinement_skips(result, [], polish=False, max_iter=1000)
+    assert attempt._refinement_skips(raw, scipy_context(constraints=rows))
+    assert attempt._refinement_skips(raw, scipy_context(polish=False))
 
 
 def _compete(
     nll: Callable[[float], float], verified: Callable[[float], bool]
-) -> tuple[OptimizeResult, OptimizeResult]:
+) -> Candidate:
     """trust-constr's point 1.0 against the warm start 0.0, weight 100."""
-    result = OptimizeResult(
+    raw = OptimizeResult(
         x=np.array([1.0]), success=True, status=1, nit=7, message="done"
     )
-    out = attempt._warm_start_competes(
-        result,
-        np.array([0.0]),
-        None,
+    start = np.array([0.0])
+    ctx = scipy_context(
+        polish=False,
         true_nll=lambda t: nll(float(t[0])),
-        verification_fn=lambda t: {
-            "verdict": "verified" if verified(float(t[0])) else "rejected",
-            "reason": "",
-            "primal_violation": 0.0,
-        },
+        verify=lambda t: evidence("verified" if verified(float(t[0])) else "rejected"),
         weight_sum=100.0,
-        to_full=lambda t: t,
-        to_free=lambda t: t,
+        warm_start=start,
     )
-    return result, out
+    return finish_attempt(raw, start, ctx)
 
 
 @pytest.mark.parametrize(
@@ -550,13 +640,13 @@ def test_warm_start_competition(
     gain: float, start_verified: bool, solver_verified: bool, replaced: bool
 ) -> None:
     """Certificate class first, then NLL by more than 1e-8 per unit weight."""
-    result, out = _compete(
+    out = _compete(
         lambda t: 50.0 - (gain if t == 0.0 else 0.0),
         lambda t: start_verified if t == 0.0 else solver_verified,
     )
+    assert out.raw_status == 1 and out.raw_success and out.n_iter == 7
     if not replaced:
-        assert out is result
+        assert out.theta[0] == 1.0 and out.message == "done"
         return
-    assert out.x[0] == 0.0
-    assert out.raw_status == 1 and out.raw_success and out.nit == 7
+    assert out.theta[0] == 0.0
     assert out.message == "trust-constr: done; replaced by the polished warm start."

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from _fit_rows import shift_rows
+from _scripted_attempts import Outcome, evidence, scripted_restart_loop
 from numpy.linalg import LinAlgError
 from numpy.testing import assert_array_equal
 
@@ -102,26 +103,12 @@ def fit(kwargs, **config):
         return optimize(config=OptimizerConfig(**config), **kwargs)
 
 
-def evidence(verdict, primal=0.0):
-    return {"verdict": verdict, "primal_violation": primal, "reason": verdict}
-
-
-def candidate(nll, verdict="verified", primal=0.0, name=None):
-    return SimpleNamespace(nll=nll, verification=evidence(verdict, primal), name=name)
+def candidate(nll, verdict="verified", primal=0.0, name="scripted"):
+    return Outcome(nll, evidence(verdict, primal), name=name)
 
 
 def loop(outcomes, perturbed, *, max_restarts=0, weight_sum=1.0, retries=None):
     """Run ``_restart_loop`` on scripted outcomes; return result, search, calls."""
-    script = iter(outcomes)
-    calls = []
-
-    def run(theta):
-        calls.append(theta.copy())
-        out = next(script)
-        if isinstance(out, Exception):
-            raise out
-        return out
-
     perturb_calls = []
 
     def perturb(theta):
@@ -129,14 +116,11 @@ def loop(outcomes, perturbed, *, max_restarts=0, weight_sum=1.0, retries=None):
         return theta + 100.0
 
     search = opt._Search(perturbed=perturbed, weight_sum=weight_sum)
-    best = opt._restart_loop(
-        np.zeros(2),
+    best, calls = scripted_restart_loop(
+        outcomes,
         OptimizerConfig(max_restarts=max_restarts),
-        perturb,
-        run,
-        lambda r: True,
-        lambda r: r.nll,
-        verification_fn=lambda r: r.verification,
+        start=np.zeros(2),
+        perturb=perturb,
         search=search,
     )
     return best, search.diagnostics(), calls, perturb_calls

@@ -999,11 +999,11 @@ NO_CANDIDATE = "no finite, feasible candidate"
 
 def _no_usable_candidate(monkeypatch, model, *, j, side):
     """Make the refits of ``theta_[j]`` on ``side`` find no usable candidate."""
+    import mltpy._attempt as pa
     import mltpy.model as pm
-    import mltpy.optimizer as po
 
     real_optimize = pm._optimize
-    real_rank = po._candidate_rank
+    real_rank = pa._candidate_rank
     theta_hat = float(model.theta_[j])
     forced = False
 
@@ -1024,8 +1024,7 @@ def _no_usable_candidate(monkeypatch, model, *, j, side):
                     forced = False
         return real_optimize(*args, **kwargs)
 
-    monkeypatch.setattr(po, "_candidate_rank", rank)
-    monkeypatch.setattr("mltpy._attempt._candidate_rank", rank)
+    monkeypatch.setattr(pa, "_candidate_rank", rank)
     monkeypatch.setattr(pm, "_optimize", wrapped)
 
 
