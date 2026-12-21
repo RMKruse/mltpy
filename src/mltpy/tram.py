@@ -210,8 +210,13 @@ class _TramModel(_TramBeta, MLT):
         """Return a formatted diagnostic string.
 
         When covariates are present the output includes a Wald coefficient
-        table for the shift terms (``beta``), matching R ``tram::summary``:
-        ``Estimate``, ``Std. Error``, ``z value``, ``Pr(>|z|)``.  Models
+        table for the shift terms ``β``, with the columns of R
+        ``tram::summary``: ``Estimate``, ``Std. Error``, ``z value``,
+        ``Pr(>|z|)``.  The estimates are mltpy's ``β`` (``h(y) + x·β``), not
+        R's: where ``tram`` fits ``h(y) − x·β`` (``BoxCox``, ``Lehmann``,
+        ``Lm``, ``Survreg``), ``Estimate`` and ``z value`` are the negatives
+        of R's, while ``Std. Error`` and ``Pr(>|z|)`` agree; :attr:`beta_`
+        has R's sign.  Models
         fitted with ``scaling=`` add a *Scaling coefficients* table for ``γ``
         (on :class:`~mltpy.basis.InteractionBasis` models too, where it is
         the only table).  Baseline coefficients ``theta_b`` (or ``Θ``) are
