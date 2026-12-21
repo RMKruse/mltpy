@@ -559,8 +559,18 @@ built on `_TramModel`; the survival models also mix in `_SurvivalMixin`. Each
 hard-codes its censoring and base distribution and adds domain methods such as
 `fitted_transformation`, `survival` and `hazard`.
 
-`plot()` needs `pip install 'mltpy[plots]'`. It accepts a 2-tuple
-`(ax_cdf, ax_pdf)`, a single `Axes` (CDF only), or `None`.
+`_TramModel.__init__` builds every wrapper's model (#331). It makes the response
+basis from `order` and `support`, the class attribute `_response_basis`
+(`BernsteinBasis`, or `LogBernsteinBasis` on `Survreg`), and fits the shift
+model on it, or with `interacting` the `InteractionBasis` of it and the
+interacting basis. It calls `ConditionalTransformationModel.__init__` directly,
+not `MLT.__init__`, whose own `BernsteinBasis` neither path can use, and stores
+`order` and `support` as given for `__repr__` and `summary`.
+
+The wrappers inherit the model's `plot()`, which needs
+`pip install 'mltpy[plots]'`. It accepts a 2-tuple `(ax_cdf, ax_pdf)`, a single
+`Axes` (CDF only), or `None`; on an interacting fit it needs `X`, one curve per
+row.
 
 ### Polr
 

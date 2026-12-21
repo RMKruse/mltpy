@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   each wrapper declares which. `Lm.coef_` (the `lm` coefficient) and
   `Polr.coef_` (mltpy's sign) are unchanged. (#330)
 
+### Changed
+
+- `plot()` on `BoxCox`, `Coxph`, `Lehmann`, `Colr`, `Lm` and `Survreg` is the
+  model's own `plot()`. On a fit with `interacting=`, `plot(y, X=rows)` draws
+  one conditional CDF and density curve per row of `X`, labelled `F(y|x)` and
+  `f(y|x)`, where it used to raise from `predict`. Shift fits draw the same
+  data, labels and titles as before; a scaled fit still raises. (#331)
+
 ### Fixed
 
 - `Lm`'s `sigma_`, `intercept_` and `coef_` under `scaling=` raise with a

@@ -3974,7 +3974,9 @@ class ConditionalTransformationModel:
             If matplotlib is not installed.
         ValueError
             If ``X`` is not provided for an interacting model, or if it
-            cannot be interpreted as a 2-D array.
+            cannot be interpreted as a 2-D array.  Also if the model was
+            fitted with ``scaling=``: every prediction then needs
+            ``X_scale_new``, so call :meth:`predict` instead.
         TypeError
             If ``ax`` is provided but cannot be unpacked into two axes nor
             used as a single axes.

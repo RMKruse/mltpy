@@ -185,9 +185,73 @@ class _TramBeta(ConditionalTransformationModel):
 class _TramModel(_TramBeta, MLT):
     """Base class for all tram convenience models.
 
-    Extends :class:`~mltpy.model.MLT` with a diagnostic summary and an
-    optional matplotlib plot.  Not part of the public API.
+    Extends :class:`~mltpy.model.MLT` with a diagnostic summary and builds
+    each wrapper's model: the shift model on the response basis, or, with
+    ``interacting``, the interacting one.  Not part of the public API.
     """
+
+    _response_basis: type[BernsteinBasis] | type[LogBernsteinBasis] = BernsteinBasis
+    """Basis of the response ``y``; :class:`Survreg` uses the log-time one."""
+
+    def __init__(
+        self,
+        support: tuple[float, float],
+        order: int,
+        censoring: CensoringType,
+        optimizer_config: OptimizerConfig | None,
+        base_distribution: BaseDistribution,
+        interacting: BernsteinBasis | OrdinalBasis | OneHotBasis | None = None,
+        scaling: NDArray[np.float64] | None = None,
+    ) -> None:
+        """Build the wrapper's shift or interacting model.
+
+        Parameters
+        ----------
+        support:
+            Closed interval ``(a, b)`` of the response basis.
+        order:
+            Polynomial degree of the response basis.
+        censoring:
+            The wrapper's censoring type.
+        optimizer_config:
+            Optimisation settings.  If ``None``, library defaults are used.
+        base_distribution:
+            The wrapper's base distribution.
+        interacting:
+            If given, the model is fit on ``InteractionBasis(a, interacting)``
+            with ``a`` the response basis: ``θ = vec_C(Θ)``, or
+            ``[vec_C(Θ) | γ]`` when scaled (ADR 0003).  The interaction
+            likelihood is exact-data only, so ``optimize()`` rejects genuinely
+            censored rows.  If ``None``, the shift model on ``a``.
+        scaling:
+            Optional scaling design (ADR 0002).
+
+        Notes
+        -----
+        ``MLT.__init__`` is not called: it builds a
+        :class:`~mltpy.basis.BernsteinBasis` of its own, which neither the
+        interacting model nor :class:`Survreg`'s log-time basis can use.
+        ``order`` and ``support`` are stored as given, for :meth:`__repr__`
+        and :meth:`summary`.
+        """
+        y_basis = self._response_basis(order=order, support=support)
+        basis = (
+            y_basis
+            if interacting is None
+            else InteractionBasis(y_basis=y_basis, x_basis=interacting)
+        )
+        ConditionalTransformationModel.__init__(
+            self,
+            # A LogBernsteinBasis evaluates as the BernsteinBasis the model's
+            # signature names (the response-basis interface).
+            basis=basis,  # type: ignore[arg-type]
+            censoring=censoring,
+            optimizer_config=optimizer_config,
+            base_distribution=base_distribution,
+            scaling=scaling,
+        )
+        self._order = order
+        self._support = support
 
     def __repr__(self) -> str:
         name = type(self).__name__
@@ -298,97 +362,6 @@ class _TramModel(_TramBeta, MLT):
             # γ is the trailing q_s block on both layouts.
             sections.append(_format_wald_table(s_names, gamma, se[-q_s:]))
         return "\n".join(sections)
-
-    def plot(
-        self,
-        y: NDArray[np.float64],
-        X: NDArray[np.float64] | None = None,
-        ax: Any = None,
-    ) -> Any | list[Any]:
-        """Plot the estimated CDF and density side by side.
-
-        Parameters
-        ----------
-        y:
-            Response values at which to evaluate the model.  Must lie within
-            ``basis.support``.
-        X:
-            Ignored — only the covariate-free baseline is plotted.  Accepted
-            for signature compatibility with the base class.  Models fitted
-            with ``interacting=`` or ``scaling=`` need covariates for every
-            prediction and so cannot be plotted here; call :meth:`predict`
-            with ``X_new`` / ``X_scale_new`` instead.
-        ax:
-            Optional 2-tuple ``(ax_cdf, ax_pdf)`` of ``matplotlib.axes.Axes``,
-            or a single ``matplotlib.axes.Axes`` instance. If a single axes is
-            provided, only the CDF is plotted. If ``None``, a new figure with
-            two subplots is created automatically.
-
-        Returns
-        -------
-        list of matplotlib.axes.Axes, or matplotlib.axes.Axes
-            Returns ``[ax_cdf, ax_pdf]`` if two panels are plotted, otherwise
-            returns the single ``ax_cdf``.
-
-        Raises
-        ------
-        NotFittedError
-            If called before :meth:`fit`.
-        ImportError
-            If matplotlib is not installed.
-        TypeError
-            If ``ax`` is provided but cannot be unpacked into two axes, nor used
-            as a single axes.
-        ValueError
-            If the model was fitted with ``interacting=`` or ``scaling=``
-            (predictions need ``X_new`` / ``X_scale_new``).
-        """
-        try:
-            import matplotlib.pyplot as plt
-        except ImportError:
-            raise ImportError(
-                "matplotlib is required for plot(). "
-                "Install with: pip install 'mltpy[plots]'"
-            )
-
-        self._check_is_fitted()
-        y_arr = np.asarray(y, dtype=float).ravel()
-        y_sorted = np.sort(y_arr)
-
-        cdf = self.predict(y_sorted, what="distribution")
-        pdf = self.predict(y_sorted, what="density")
-
-        if ax is not None:
-            if isinstance(ax, tuple) and len(ax) == 2:
-                ax_cdf, ax_pdf = ax
-            elif hasattr(ax, "plot"):
-                ax_cdf = ax
-                ax_pdf = None
-            else:
-                raise TypeError(
-                    "ax must be a 2-tuple (ax_cdf, ax_pdf) or a single Axes"
-                ) from None
-            fig = None
-        else:
-            fig, (ax_cdf, ax_pdf) = plt.subplots(1, 2, figsize=(10, 4))
-
-        ax_cdf.plot(y_sorted, cdf)
-        ax_cdf.set_xlabel("y")
-        ax_cdf.set_ylabel("F(y)")
-        ax_cdf.set_title(f"{type(self).__name__} — CDF")
-
-        if ax_pdf is not None:
-            ax_pdf.plot(y_sorted, pdf)
-            ax_pdf.set_xlabel("y")
-            ax_pdf.set_ylabel("f(y)")
-            ax_pdf.set_title(f"{type(self).__name__} — Density")
-
-        if fig is not None:
-            fig.tight_layout()
-
-        if ax_pdf is None:
-            return ax_cdf
-        return [ax_cdf, ax_pdf]
 
     def fitted_transformation(self, y: NDArray[np.float64]) -> NDArray[np.float64]:
         """Return the baseline transformation ``h₀(y) = B_k(y) @ theta_b``.
@@ -672,32 +645,15 @@ class BoxCox(_TramModel):
         interacting: BernsteinBasis | OrdinalBasis | OneHotBasis | None = None,
         scaling: NDArray[np.float64] | None = None,
     ) -> None:
-        if interacting is None:
-            super().__init__(
-                order=order,
-                support=support,
-                censoring=censoring,
-                optimizer_config=optimizer_config,
-                base_distribution="normal",
-                scaling=scaling,
-            )
-            return
-
-        # Stratified Box-Cox: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003).  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        y_basis = BernsteinBasis(order=order, support=support)
-        ib = InteractionBasis(y_basis=y_basis, x_basis=interacting)
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=ib,
+        super().__init__(
+            support=support,
+            order=order,
             censoring=censoring,
             optimizer_config=optimizer_config,
             base_distribution="normal",
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = order
-        self._support = support
 
 
 # ---------------------------------------------------------------------------
@@ -792,32 +748,15 @@ class Coxph(_SurvivalMixin):
         interacting: BernsteinBasis | OrdinalBasis | None = None,
         scaling: NDArray[np.float64] | None = None,
     ) -> None:
-        if interacting is None:
-            super().__init__(
-                order=order,
-                support=support,
-                censoring=CensoringType.RIGHT,
-                optimizer_config=optimizer_config,
-                base_distribution="min_extreme_value",
-                scaling=scaling,
-            )
-            return
-
-        # Non-proportional Cox: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003).  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        y_basis = BernsteinBasis(order=order, support=support)
-        ib = InteractionBasis(y_basis=y_basis, x_basis=interacting)
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=ib,
+        super().__init__(
+            support=support,
+            order=order,
             censoring=CensoringType.RIGHT,
             optimizer_config=optimizer_config,
             base_distribution="min_extreme_value",
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = order
-        self._support = support
 
 
 # ---------------------------------------------------------------------------
@@ -978,32 +917,15 @@ class Colr(_TramModel):
         interacting: BernsteinBasis | OrdinalBasis | None = None,
         scaling: NDArray[np.float64] | None = None,
     ) -> None:
-        if interacting is None:
-            super().__init__(
-                order=order,
-                support=support,
-                censoring=CensoringType.NONE,
-                optimizer_config=optimizer_config,
-                base_distribution="logistic",
-                scaling=scaling,
-            )
-            return
-
-        # Non-proportional odds: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003).  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        y_basis = BernsteinBasis(order=order, support=support)
-        ib = InteractionBasis(y_basis=y_basis, x_basis=interacting)
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=ib,
+        super().__init__(
+            support=support,
+            order=order,
             censoring=CensoringType.NONE,
             optimizer_config=optimizer_config,
             base_distribution="logistic",
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = order
-        self._support = support
 
 
 # ---------------------------------------------------------------------------
@@ -1147,32 +1069,15 @@ class Lm(_TramModel):
         interacting: BernsteinBasis | OrdinalBasis | OneHotBasis | None = None,
         scaling: NDArray[np.float64] | None = None,
     ) -> None:
-        if interacting is None:
-            super().__init__(
-                order=1,
-                support=support,
-                censoring=CensoringType.NONE,
-                optimizer_config=optimizer_config,
-                base_distribution="normal",
-                scaling=scaling,
-            )
-            return
-
-        # Stratified Lm: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003).  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        y_basis = BernsteinBasis(order=1, support=support)
-        ib = InteractionBasis(y_basis=y_basis, x_basis=interacting)
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=ib,
+        super().__init__(
+            support=support,
+            order=1,
             censoring=CensoringType.NONE,
             optimizer_config=optimizer_config,
             base_distribution="normal",
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = 1
-        self._support = support
 
     def _baseline(self) -> tuple[float, float]:
         """Return the two baseline Bernstein coefficients (theta_0, theta_1)."""
@@ -1418,6 +1323,7 @@ class Survreg(_SurvivalMixin):
     """
 
     _negative: ClassVar[bool] = True  # tram::Survreg(negative = TRUE)
+    _response_basis = LogBernsteinBasis
 
     def __init__(
         self,
@@ -1433,31 +1339,17 @@ class Survreg(_SurvivalMixin):
                 f"distribution={distribution!r} is not supported. "
                 f"Valid options: {sorted(_SURVREG_DIST_MAP)}."
             )
-        base_dist = cast(BaseDistribution, _SURVREG_DIST_MAP[distribution])
-        log_basis = LogBernsteinBasis(order=order, support=support)
-        # Non-proportional Survreg: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003), with the log-time basis as the y-axis of the tensor
-        # product.  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        basis: LogBernsteinBasis | InteractionBasis = (
-            log_basis
-            if interacting is None
-            else InteractionBasis(y_basis=log_basis, x_basis=interacting)
-        )
-
-        # Bypass MLT.__init__ and call ConditionalTransformationModel directly,
-        # because MLT builds a BernsteinBasis internally.  We store _order/_support
-        # for _TramModel.__repr__.
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=basis,  # type: ignore[arg-type]
+        # The log-time basis (_response_basis) is the shift model's basis,
+        # or the y-axis of the interacting model's tensor product.
+        super().__init__(
+            support=support,
+            order=order,
             censoring=CensoringType.RIGHT,
             optimizer_config=optimizer_config,
-            base_distribution=base_dist,
+            base_distribution=cast(BaseDistribution, _SURVREG_DIST_MAP[distribution]),
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = order
-        self._support = support
         self._distribution = distribution
 
 
