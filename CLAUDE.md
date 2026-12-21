@@ -145,7 +145,11 @@ __init__.py     sole public surface
 - **Scaling:** `h = h_0(y)·exp(0.5·x_s·γ) + x_d·β`. The 0.5 is mandatory for R
   parity. γ matches R's sign. β is negated relative to `tram` where it fits
   `h − x·β` (`BoxCox`, `Lm`, `Survreg`, `Lehmann`, `Polr` with its `coef_`) and
-  has R's sign for `Coxph`, `Colr` and plain `mlt::ctm`.
+  has R's sign for `Coxph`, `Colr` and plain `mlt::ctm`. Each wrapper declares
+  `tram`'s `negative` in `_negative`, and `beta_` (from `tram._TramBeta`, the
+  tram base and `Polr`'s) is β with R `tram`'s sign: compare it with R
+  directly, never a hand-flipped slice of `theta_`. `Lm.coef_` stays on the
+  `lm` scale and `Polr.coef_` keeps mltpy's sign.
 - **Base distributions:** `_get_dist()` is the single source of truth.
 - **Evaluation domain:** evaluate h without clipping using stable log-density,
   log-CDF, log-survival and interval formulas. Values, derivatives and scores

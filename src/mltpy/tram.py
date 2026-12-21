@@ -23,12 +23,25 @@ Survreg
     Parametric survival model on the log-time scale (R ``tram::Survreg``).
 Polr
     Proportional-odds ordinal regression for ordered responses (R ``tram::Polr``).
+
+Sign of β
+---------
+mltpy fits ``h(y) + x·β`` in every model, while R ``tram`` fits
+``h(y) − x·β`` for ``BoxCox``, ``Lehmann``, ``Lm``, ``Survreg`` and ``Polr``
+(its ``negative = TRUE``) and ``h(y) + x·β`` for ``Coxph`` and ``Colr``.
+Every class here has a ``beta_`` property: the fitted shift coefficients
+with R ``tram``'s sign, equal to ``coef()`` of the matching ``tram`` fit,
+of shape ``(q_d,)`` (``(0,)`` without ``X``) and read-only.  It raises
+``NotFittedError`` before :meth:`fit` and ``NotImplementedError`` on a model
+fitted with ``interacting=``, which has no β block.  ``theta_`` keeps
+mltpy's sign, as do :attr:`Polr.coef_` and the ``summary()`` tables;
+:attr:`Lm.coef_` is the ``lm`` coefficient.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -90,11 +103,86 @@ def _format_wald_table(
 
 
 # ---------------------------------------------------------------------------
+# β with R tram's sign
+# ---------------------------------------------------------------------------
+
+
+class _TramBeta(ConditionalTransformationModel):
+    """``beta_``: the shift coefficients with R ``tram``'s sign.
+
+    mltpy always fits ``h(y) + x·β``.  Each wrapper declares, in
+    :attr:`_negative`, the value of R ``tram``'s ``negative`` argument for
+    the matching ``tram`` function: ``True`` where ``tram`` fits
+    ``h(y) − x·β`` (``BoxCox``, ``Lehmann``, ``Lm``, ``Survreg``, ``Polr``),
+    ``False`` where it fits ``h(y) + x·β`` (``Coxph``, ``Colr``).  Not part
+    of the public API.
+    """
+
+    _negative: ClassVar[bool]
+    """R ``tram``'s ``negative`` argument for this wrapper (checked against
+    ``tram`` 1.4.7)."""
+
+    @property
+    def beta_(self) -> NDArray[np.float64]:
+        """Fitted shift coefficients ``β`` with R ``tram``'s sign.
+
+        Equal to ``coef()`` of the matching R ``tram`` fit, so it needs no
+        sign flip for comparison with R: mltpy's own ``β`` (the
+        ``theta_[p : p + q_d]`` block of ``h(y) + x·β``) negated where
+        ``tram`` fits ``h(y) − x·β`` (``BoxCox``, ``Lehmann``, ``Lm``,
+        ``Survreg``, ``Polr``) and unchanged where it fits ``h(y) + x·β``
+        (``Coxph``, ``Colr``).  Like :attr:`gamma_`, a read-only array.
+
+        Returns
+        -------
+        NDArray of shape ``(q_d,)``, the number of columns of ``X`` at
+        :meth:`fit`; shape ``(0,)`` when no ``X`` was supplied.
+
+        Raises
+        ------
+        NotFittedError
+            If accessed before :meth:`fit`.
+        NotImplementedError
+            If the model was fitted with ``interacting=``: the layout
+            ``[vec_C(Θ) | γ]`` has no ``β`` block.
+
+        Notes
+        -----
+        ``tram`` writes the shift as ``h(y) − x·β_R`` when ``negative =
+        TRUE`` and as ``h(y) + x·β_R`` otherwise.  Matching either with
+        mltpy's ``h(y) + x·β`` gives ``β_R = −β`` and ``β_R = β``;
+        ``beta_`` is ``β_R``.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from mltpy.tram import BoxCox
+        >>> rng = np.random.default_rng(0)
+        >>> x = rng.normal(size=(200, 1))
+        >>> y = 1.0 + 0.5 * x[:, 0] + rng.normal(size=200)
+        >>> model = BoxCox(support=(y.min() - 0.1, y.max() + 0.1), order=3)
+        >>> model.fit(y, X=x)
+        >>> model.beta_  # tram::BoxCox's sign: positive, as y rises with x
+        """
+        self._check_is_fitted()
+        if isinstance(self.basis, InteractionBasis):
+            raise NotImplementedError(
+                "beta_ is undefined under interacting=: the layout "
+                "[vec_C(Theta) | gamma] has no beta block. Expected a "
+                "shift-basis model; use Theta_ or gamma_ instead."
+            )
+        beta = self._shift_transformation().beta
+        out = -beta if self._negative else beta.copy()
+        out.flags.writeable = False
+        return out
+
+
+# ---------------------------------------------------------------------------
 # Internal base class
 # ---------------------------------------------------------------------------
 
 
-class _TramModel(MLT):
+class _TramModel(_TramBeta, MLT):
     """Base class for all tram convenience models.
 
     Extends :class:`~mltpy.model.MLT` with a diagnostic summary and an
@@ -568,6 +656,8 @@ class BoxCox(_TramModel):
     >>> cdf = strat.predict(y[:5], X_new=s[:5], X_scale_new=z[:5])
     """
 
+    _negative: ClassVar[bool] = True  # tram::BoxCox(negative = TRUE)
+
     def __init__(
         self,
         support: tuple[float, float],
@@ -687,6 +777,8 @@ class Coxph(_SurvivalMixin):
     >>> surv = model.survival(y_time)
     """
 
+    _negative: ClassVar[bool] = False  # tram::Coxph(negative = FALSE)
+
     def __init__(
         self,
         support: tuple[float, float],
@@ -761,6 +853,8 @@ class Lehmann(_SurvivalMixin):
     >>> model.fit(cd)
     >>> surv = model.survival(y_time)
     """
+
+    _negative: ClassVar[bool] = True  # tram::Lehmann(negative = TRUE)
 
     def __init__(
         self,
@@ -868,6 +962,8 @@ class Colr(_TramModel):
     ((3, 2), (1,))
     >>> cdf = model.predict(y, X_new=x, X_scale_new=x_s, what="distribution")
     """
+
+    _negative: ClassVar[bool] = False  # tram::Colr(negative = FALSE)
 
     def __init__(
         self,
@@ -1037,6 +1133,8 @@ class Lm(_TramModel):
     >>> cdf = strat.predict(y[:5], X_new=s[:5], X_scale_new=z[:5])
     """
 
+    _negative: ClassVar[bool] = True  # tram::Lm(negative = TRUE)
+
     def __init__(
         self,
         support: tuple[float, float],
@@ -1080,8 +1178,8 @@ class Lm(_TramModel):
     _SCALING_NOT_IMPLEMENTED_MSG = (
         "{prop} is undefined under scaling=: the constant-variance "
         "closed-form mapping from CTM to lm parameters no longer applies "
-        "when sigma depends on x_s via gamma. Use gamma_, predict(), or "
-        "the raw theta_ / beta_coef_ block instead "
+        "when sigma depends on x_s via gamma. Use gamma_, beta_ (the "
+        "shift coefficients with tram::Lm's sign) or predict() instead "
         "(see docs/adr/0002-scaling-terms.md)."
     )
 
@@ -1314,6 +1412,8 @@ class Survreg(_SurvivalMixin):
     >>> surv = model.survival(t, X=x, X_scale=x_s)
     """
 
+    _negative: ClassVar[bool] = True  # tram::Survreg(negative = TRUE)
+
     def __init__(
         self,
         support: tuple[float, float],
@@ -1364,7 +1464,7 @@ class Survreg(_SurvivalMixin):
 PolrDistribution = Literal["logistic", "normal", "min_extreme_value"]
 
 
-class Polr(ConditionalTransformationModel):
+class Polr(_TramBeta):
     """Proportional-odds ordinal regression (R ``tram::Polr``).
 
     For an ordered response ``Y ∈ {1, ..., K}`` and covariates ``x``, models
@@ -1382,8 +1482,9 @@ class Polr(ConditionalTransformationModel):
 
     .. note::
        **Sign convention.** mltpy parameterises ``h(y|x) = h(y) + x'β``, so
-       the fitted ``β`` has the *opposite* sign of R's ``tram::Polr`` (which
-       uses ``h(y) - x'β``).  Negate ``coef_`` to compare with R output.
+       the fitted ``β`` in :attr:`coef_` has the *opposite* sign of R's
+       ``tram::Polr`` (which uses ``h(y) - x'β``).  :attr:`beta_` has R's
+       sign: compare it with R output.
 
     Parameters
     ----------
@@ -1416,6 +1517,8 @@ class Polr(ConditionalTransformationModel):
     >>> m = Polr().fit(y, X)
     >>> probs = m.predict_proba(X[:5])
     """
+
+    _negative: ClassVar[bool] = True  # tram::Polr(negative = TRUE)
 
     def __init__(
         self,
@@ -1472,8 +1575,8 @@ class Polr(ConditionalTransformationModel):
 
         Length equals ``X.shape[1]`` from :meth:`fit`; empty array when
         no ``X`` was supplied.  mltpy's sign convention (``h + Xβ``) flips
-        the sign relative to R ``tram::Polr`` (``h − Xβ``) — negate to
-        compare.
+        the sign relative to R ``tram::Polr`` (``h − Xβ``); :attr:`beta_`
+        is ``-coef_``, with R's sign.
         """
         self._check_is_fitted()
         return self._shift_transformation().beta.copy()

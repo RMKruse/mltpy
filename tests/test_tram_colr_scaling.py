@@ -126,15 +126,14 @@ def test_colr_theta_beta_gamma_match_R(
     q_d = colr_scaling_ref["q_d"]
     assert fitted_colr.theta_ is not None
     theta_b = fitted_colr.theta_[:p]
-    beta = fitted_colr.theta_[p : p + q_d]
     gamma = fitted_colr.theta_[p + q_d :]
 
     np.testing.assert_allclose(
         theta_b, colr_scaling_ref["theta_b"], rtol=1e-4, atol=1e-5
     )
-    # tram::Colr uses negative=FALSE (h + Xβ); mltpy parametrises h + Xβ
-    # identically, so β is sign-aligned with R `tram::Colr`.
-    np.testing.assert_allclose(beta, colr_scaling_ref["beta_r"], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(
+        fitted_colr.beta_, colr_scaling_ref["beta_r"], rtol=1e-4, atol=1e-5
+    )
     # γ is sign-aligned across the two parameterisations (ADR 0002, Decision 5).
     np.testing.assert_allclose(gamma, colr_scaling_ref["gamma_r"], rtol=1e-4, atol=1e-5)
 

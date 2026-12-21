@@ -13,7 +13,8 @@ Reference data is reused from the #70 fit fixture
 Sign conventions:
 
 * ``tram::BoxCox`` uses ``negative = TRUE`` (so ``h − X·β``).  mltpy
-  parametrises ``h + X·β``; the β block compares against ``-β_R``.
+  parametrises ``h + X·β``; ``beta_`` has R's sign and compares against
+  ``β_R`` directly.
 * γ is sign-aligned across the two parameterisations
   (ADR 0002, Decision 5).
 """
@@ -117,20 +118,18 @@ def test_boxcox_accepts_scaling_kwarg(boxcox_scaling_ref: dict) -> None:
 def test_boxcox_theta_beta_gamma_match_R(
     fitted_boxcox: BoxCox, boxcox_scaling_ref: dict
 ) -> None:
-    """Fitted θ_b, β (sign-flipped), γ match R at rtol=1e-5/atol=1e-7."""
+    """Fitted θ_b, ``beta_`` (R's sign), γ match R at rtol=1e-5/atol=1e-7."""
     p = boxcox_scaling_ref["p"]
     q_d = boxcox_scaling_ref["q_d"]
     assert fitted_boxcox.theta_ is not None
     theta_b = fitted_boxcox.theta_[:p]
-    beta = fitted_boxcox.theta_[p : p + q_d]
     gamma = fitted_boxcox.theta_[p + q_d :]
 
     np.testing.assert_allclose(
         theta_b, boxcox_scaling_ref["theta_b"], rtol=1e-5, atol=1e-7
     )
-    # mltpy parametrises h + Xβ; tram::BoxCox uses h - Xβ_R.  Sign flip on β.
     np.testing.assert_allclose(
-        beta, -boxcox_scaling_ref["beta_r"], rtol=1e-5, atol=1e-7
+        fitted_boxcox.beta_, boxcox_scaling_ref["beta_r"], rtol=1e-5, atol=1e-7
     )
     # γ is sign-aligned across the two parameterisations (ADR 0002, Decision 5).
     np.testing.assert_allclose(

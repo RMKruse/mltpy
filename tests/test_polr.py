@@ -374,15 +374,16 @@ class TestPolrReference:
         np.testing.assert_allclose(m.cutpoints_, cutpoints_r, atol=1e-3)
 
     @pytest.mark.parametrize(("r_label", "py_dist"), _POLR_DISTRIBUTIONS)
-    def test_coef_matches_r_with_sign_flip(self, fixture_data, r_label, py_dist):
+    def test_beta_matches_r(self, fixture_data, r_label, py_dist):
         theta_r = np.loadtxt(REFERENCE_DIR / f"polr_{r_label}_theta.txt")
         K = fixture_data["K"]
-        # R parameterises h - X·β; mltpy uses h + X·β.  Negate to compare.
+        # R parameterises h - X·β; beta_ has R's sign (coef_ is its negative,
+        # tests/test_tram_shared_surface.py).
         beta_r = theta_r[K - 1 :]
         m = Polr(levels=fixture_data["levels"], distribution=py_dist).fit(
             fixture_data["y"], fixture_data["X"]
         )
-        np.testing.assert_allclose(m.coef_, -beta_r, atol=1e-3)
+        np.testing.assert_allclose(m.beta_, beta_r, atol=1e-3)
 
     @pytest.mark.parametrize(("r_label", "py_dist"), _POLR_DISTRIBUTIONS)
     def test_loglik_matches_r(self, fixture_data, r_label, py_dist):

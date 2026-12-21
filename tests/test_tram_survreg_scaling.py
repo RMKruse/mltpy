@@ -14,7 +14,8 @@ produced by ``reference/generate_reference.R``.
 Sign conventions:
 
 * ``tram::Survreg`` uses ``negative = TRUE`` (so ``h − X_d·β``).  mltpy
-  parametrises ``h + X_d·β``; the β block compares against ``-β_R``.
+  parametrises ``h + X_d·β``; ``beta_`` has R's sign and compares against
+  ``β_R`` directly.
 * γ is sign-aligned across the two parameterisations
   (ADR 0002, Decision 5).
 
@@ -142,16 +143,14 @@ def test_survreg_accepts_scaling_kwarg(survreg_scaling_ref: dict) -> None:
 def test_survreg_beta_gamma_match_R(
     fitted_survreg: Survreg, survreg_scaling_ref: dict
 ) -> None:
-    """Fitted β (sign-flipped) and γ match R at rtol=1e-5/atol=1e-7."""
+    """Fitted ``beta_`` (R's sign) and γ match R at rtol=1e-5/atol=1e-6."""
     p = survreg_scaling_ref["p"]
     q_d = survreg_scaling_ref["q_d"]
     assert fitted_survreg.theta_ is not None
-    beta = fitted_survreg.theta_[p : p + q_d]
     gamma = fitted_survreg.theta_[p + q_d :]
 
-    # mltpy parametrises h + Xβ; tram::Survreg uses h − Xβ_R.  Sign flip on β.
     np.testing.assert_allclose(
-        beta, -survreg_scaling_ref["beta_r"], rtol=1e-5, atol=1e-6
+        fitted_survreg.beta_, survreg_scaling_ref["beta_r"], rtol=1e-5, atol=1e-6
     )
     # γ is sign-aligned across the two parameterisations.
     np.testing.assert_allclose(

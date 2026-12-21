@@ -6,6 +6,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `beta_` on every tram wrapper (`BoxCox`, `Coxph`, `Lehmann`, `Colr`, `Lm`,
+  `Survreg`, `Polr`): the shift coefficients with R `tram`'s sign, equal to
+  `coef()` of the matching `tram` fit, so no sign flip is needed to compare
+  with R. It is mltpy's β negated where `tram` fits `h − x·β` (`BoxCox`,
+  `Lehmann`, `Lm`, `Survreg`, `Polr`) and unchanged for `Coxph` and `Colr`;
+  each wrapper declares which. `Lm.coef_` (the `lm` coefficient) and
+  `Polr.coef_` (mltpy's sign) are unchanged. (#330)
+
+### Fixed
+
+- `Lm`'s `sigma_`, `intercept_` and `coef_` under `scaling=` raise with a
+  message that points to `gamma_`, `beta_` and `predict()`; it named a
+  `beta_coef_` attribute that does not exist. (#330)
+
 ### Removed
 
 - From the documented `mltpy.constraints` module (none was in `__all__`):

@@ -4518,3 +4518,55 @@ rhs_sw <- c(0.5, 1)
 cat(sprintf("sandwich/Wald ref: W = %.6g (vcov), %.6g (sandwich)\n",
             .chisq_sw(vcov)[1], .chisq_sw(sandwich)[1]))
 .Random.seed <- .seed_sw
+
+# ---------------------------------------------------------------------------
+# Lehmann with one shift covariate, right-censored (#330).
+#
+# tram::Lehmann fits h(y) - x·β (negative = TRUE) on the maximum extreme
+# value base, so coef(fit) is minus mltpy's internal β; the wrappers' beta_
+# accessor must return coef(fit) itself. The times follow the model, with a
+# baseline linear in t (T = 4 + 0.6·x + Z, Z standard Gumbel), so the fit
+# is interior: no monotonicity row is active, where R's auglag would leave
+# tied coefficients slightly infeasible. The tolerances are tightened to
+# 1e-12 because R's defaults (1e-7, 1e-6) stop with β about 1e-5 short.
+#
+#   lehmann_beta_y.txt       — observed times
+#   lehmann_beta_event.txt   — 1 = event, 0 = right-censored
+#   lehmann_beta_x.txt       — shift covariate
+#   lehmann_beta_support.txt — "a b" (Bernstein support)
+#   lehmann_beta_theta.txt   — coef(as.mlt(fit)): basis coefficients, then β
+#   lehmann_beta_coef.txt    — coef(fit): β with tram's sign
+#   lehmann_beta_loglik.txt  — logLik(fit)
+# The RNG state is restored afterwards so later blocks are unaffected.
+# ---------------------------------------------------------------------------
+
+.seed_lb <- .Random.seed
+set.seed(330)
+n_lb <- 150
+x_lb <- rnorm(n_lb)
+t_lb <- 4 + 0.6 * x_lb - log(-log(runif(n_lb)))
+cens_lb <- 3 + rexp(n_lb, rate = 0.15)
+y_lb <- pmin(t_lb, cens_lb)
+event_lb <- as.integer(t_lb <= cens_lb)
+a_lb <- 0.9 * min(y_lb)
+b_lb <- 1.1 * max(y_lb)
+fit_lb <- tram::Lehmann(Surv(y, event) ~ x,
+                        data = data.frame(y = y_lb, event = event_lb,
+                                          x = x_lb),
+                        support = c(a_lb, b_lb), order = 3,
+                        optim = mltoptim(abstol = 1e-12, reltol = 1e-12))
+.write_lb <- function(values, name) {
+  writeLines(sprintf("%.17g", values),
+             con = file.path(out_dir, paste0("lehmann_beta_", name, ".txt")))
+}
+.write_lb(y_lb, "y")
+writeLines(as.character(event_lb),
+           con = file.path(out_dir, "lehmann_beta_event.txt"))
+.write_lb(x_lb, "x")
+.write_lb(c(a_lb, b_lb), "support")
+.write_lb(coef(as.mlt(fit_lb)), "theta")
+.write_lb(coef(fit_lb), "coef")
+.write_lb(as.numeric(logLik(fit_lb)), "loglik")
+cat(sprintf("Lehmann beta ref: n=%d, events=%d, coef=%.6f\n",
+            n_lb, sum(event_lb), coef(fit_lb)))
+.Random.seed <- .seed_lb

@@ -136,8 +136,8 @@ Each `tram` model fixes $F$ and the basis of a linear transformation model,
 $P(Y \le y \mid x) = F(h_Y(y) + x^\top \beta)$. In the table, $\beta$ is
 mltpy's coefficient: `theta_[p:]` with `p = order + 1`, except where an
 accessor is named. "R's coefficient" is what `coef()` of the corresponding
-`tram` fit estimates. Its sign is $-\beta$ where `tram` fits
-$h_Y(y) - x^\top\beta$.
+`tram` fit estimates, and what the model's `beta_` returns. Its sign is
+$-\beta$ where `tram` fits $h_Y(y) - x^\top\beta$.
 
 | Model | $F$ | Interpretation of $\beta$ | R's coefficient |
 |---|---|---|---|
@@ -216,9 +216,9 @@ $\bigl(a(y) \otimes b(x)\bigr)^\top \operatorname{vec}(\Theta)\,
 
 | Model | `theta_` | Accessors |
 |---|---|---|
-| shift (`MLT`, `tram` models) | $[\theta \mid \beta \mid \gamma]$, with $\theta$ of length $p = M + 1$ | `gamma_`; `Lm`: `sigma_`, `intercept_`, `coef_` |
+| shift (`MLT`, `tram` models) | $[\theta \mid \beta \mid \gamma]$, with $\theta$ of length $p = M + 1$ | `gamma_`; `tram` models: `beta_` (R's sign); `Lm`: `sigma_`, `intercept_`, `coef_` |
 | interacting terms | $[\operatorname{vec}_C(\Theta) \mid \gamma]$ | `Theta_` (shape $(p, q)$), `gamma_` |
-| `Polr` | $[\theta_1, \ldots, \theta_{K-1} \mid \beta]$ | `cutpoints_`, `coef_` |
+| `Polr` | $[\theta_1, \ldots, \theta_{K-1} \mid \beta]$ | `cutpoints_`, `coef_` ($\beta$), `beta_` ($-\beta$, R's sign) |
 
 $\beta$ is absent without covariates and $\gamma$ without `scaling=`.
 $\operatorname{vec}_C$ is row-major: `theta_[i * q + j] == Theta_[i, j]`.
@@ -227,8 +227,9 @@ Where this differs from R:
 
 - **Sign of $\beta$.** R's coefficient is $-\beta$ for `BoxCox`, `Lm`,
   `Survreg`, `Lehmann` and `Polr`, and $\beta$ for `Coxph`, `Colr` and
-  `mlt::ctm` ({ref}`Section 4 <theory-tram-models>`). $\gamma$ and the basis
-  coefficients have R's sign.
+  `mlt::ctm` ({ref}`Section 4 <theory-tram-models>`). Every `tram` model's
+  `beta_` is R's coefficient. $\gamma$ and the basis coefficients have R's
+  sign.
 - **Order of $\Theta$.** R stores $\Theta$ column-major, with the $y$ index
   running fastest: R's vector is `Theta_.ravel(order="F")`.
 - **Affine baselines.** `tram::Lm` and `tram::Survreg` parametrise the

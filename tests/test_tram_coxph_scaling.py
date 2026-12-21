@@ -289,14 +289,14 @@ def test_coxph_theta_beta_gamma_match_R(
     q_d = coxph_scaling_ref["q_d"]
     assert fitted_coxph.theta_ is not None
     theta_b = fitted_coxph.theta_[:p]
-    beta = fitted_coxph.theta_[p : p + q_d]
     gamma = fitted_coxph.theta_[p + q_d :]
 
     np.testing.assert_allclose(
         theta_b, coxph_scaling_ref["theta_b"], rtol=1e-4, atol=1e-5
     )
-    # tram::Coxph uses negative=FALSE; β sign-aligned with mltpy.
-    np.testing.assert_allclose(beta, coxph_scaling_ref["beta_r"], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(
+        fitted_coxph.beta_, coxph_scaling_ref["beta_r"], rtol=1e-4, atol=1e-5
+    )
     # γ is sign-aligned across the two parameterisations.
     np.testing.assert_allclose(
         gamma, coxph_scaling_ref["gamma_r"], rtol=1e-4, atol=1e-5

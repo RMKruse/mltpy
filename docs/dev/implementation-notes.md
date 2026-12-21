@@ -987,7 +987,8 @@ The differences below are decided, not open discrepancies.
 - **Sign of β.** mltpy always fits `h + x·β`. `tram` fits `h − x·β` for
   `BoxCox`, `Lm`, `Survreg`, `Lehmann` and `Polr`, so β is negated there, but
   `h + x·β` for `Coxph` and `Colr`, as does plain `mlt::ctm`, where the signs
-  agree. `Lm.coef_` is on the `lm` scale and sign.
+  agree. Each wrapper's `beta_` has R's sign (#330). `Lm.coef_` is on the
+  `lm` scale and sign; `Polr.coef_` has mltpy's.
 
 **Inference**
 
