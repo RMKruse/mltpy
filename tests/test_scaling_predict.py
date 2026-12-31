@@ -1,11 +1,13 @@
-"""R parity for predict() with scaling — issue #72.
+"""predict() with scaling — issue #72.
 
 End-to-end checks for ``ConditionalTransformationModel.predict`` when the model
 was fit with ``scaling=`` (and therefore carries a ``γ`` block).  The base
 fit re-used here is the BoxCox + ``scale = ~ x_s`` reference from #70
-(normal base, exact observations).  All R-parity values are produced by
-``reference/generate_reference.R``; see the ``Scaling-terms predict path
-(issue #72)`` block for the fixture layout.
+(normal base, exact observations), evaluated on the grids of the
+``Scaling-terms predict path (issue #72)`` block of
+``reference/generate_reference.R``.  R's values on those grids are compared
+with the ``BoxCox`` wrapper in ``test_tram_boxcox_scaling``; here ``MLT`` must
+predict exactly what the wrapper predicts (#312).
 
 The full 13-value ``what`` surface is exercised here.  ``"trafo"`` and the
 ``log*`` mirrors are checked for *self-consistency* against the
@@ -22,6 +24,7 @@ import pytest
 from scipy.stats import kstest
 
 from mltpy import MLT
+from mltpy.tram import BoxCox
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
 
@@ -38,11 +41,6 @@ _PREDICT_FILES = [
     "scaling_predict_x_s_new.txt",
     "scaling_predict_q_grid.txt",
     "scaling_predict_prob_grid.txt",
-    "scaling_predict_distribution.txt",
-    "scaling_predict_density.txt",
-    "scaling_predict_hazard.txt",
-    "scaling_predict_survivor.txt",
-    "scaling_predict_quantile.txt",
 ]
 
 
@@ -80,19 +78,26 @@ def fitted_scaling_model() -> tuple[MLT, dict]:
     x_s_new = _load("scaling_predict_x_s_new.txt").reshape(-1, 1)
     q_grid = _load("scaling_predict_q_grid.txt")
     prob_grid = _load("scaling_predict_prob_grid.txt")
-    m = x_d_new.shape[0]
-    k = q_grid.shape[0]
-    k_q = prob_grid.shape[0]
     return model, {
+        "y": y,
+        "x_d": x_d,
+        "x_s": x_s,
+        "support": (float(support[0]), float(support[1])),
         "x_d_new": x_d_new,
         "x_s_new": x_s_new,
         "q_grid": q_grid,
         "prob_grid": prob_grid,
-        "m": m,
-        "k": k,
-        "k_q": k_q,
         "p": p,
     }
+
+
+@pytest.fixture(scope="module")
+def fitted_boxcox(fitted_scaling_model: tuple[MLT, dict]) -> BoxCox:
+    """``BoxCox`` on the same data, with the same (default) settings."""
+    _, ref = fitted_scaling_model
+    model = BoxCox(order=ref["p"] - 1, support=ref["support"], scaling=ref["x_s"])
+    model.fit(ref["y"], X=ref["x_d"])
+    return model
 
 
 def _broadcast_grid(
@@ -107,39 +112,27 @@ def _broadcast_grid(
     return y_rep, X_d_rep, X_s_rep
 
 
-@pytest.mark.parametrize("what", ["distribution", "survivor", "density", "hazard"])
-def test_predict_what_matches_R(
-    fitted_scaling_model: tuple[MLT, dict], what: str
+@pytest.mark.parametrize(
+    "what", ["distribution", "survivor", "density", "hazard", "quantile"]
+)
+def test_predict_what_matches_wrapper(
+    fitted_scaling_model: tuple[MLT, dict], fitted_boxcox: BoxCox, what: str
 ) -> None:
-    """``predict(y_new, X_new, X_scale_new, what=...)`` matches R fixture."""
-    model, ref = fitted_scaling_model
-    expected = _load(f"scaling_predict_{what}.txt").reshape(ref["k"], ref["m"])
-    y_rep, X_d_rep, X_s_rep = _broadcast_grid(
-        ref["q_grid"], ref["x_d_new"], ref["x_s_new"]
-    )
-    got = model.predict(y_rep, X_new=X_d_rep, X_scale_new=X_s_rep, what=what).reshape(
-        ref["k"], ref["m"]
-    )
-    np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-7)
+    """``MLT`` predicts exactly what ``BoxCox`` does, which is compared with R.
 
-
-def test_predict_quantile_matches_R(fitted_scaling_model: tuple[MLT, dict]) -> None:
-    """``predict(..., what='quantile')`` matches R fixture.
-
-    Quantile inversion is the downstream of the fitted θ; per
-    ``test_scaling_basic``, ``model.theta_`` matches R only at ``rtol=1e-5``,
-    so quantile precision is bounded by that — use the same ``rtol=1e-3``
-    band that the interaction-basis quantile parity test (#67) settled on.
+    Both classes make the same ``optimize()`` call (no random restart is drawn:
+    the first attempt is verified) and share ``predict``, so the predictions
+    are identical.
     """
     model, ref = fitted_scaling_model
-    expected = _load("scaling_predict_quantile.txt").reshape(ref["k_q"], ref["m"])
-    p_rep, X_d_rep, X_s_rep = _broadcast_grid(
-        ref["prob_grid"], ref["x_d_new"], ref["x_s_new"]
+    grid = ref["prob_grid"] if what == "quantile" else ref["q_grid"]
+    grid_rep, X_d_rep, X_s_rep = _broadcast_grid(grid, ref["x_d_new"], ref["x_s_new"])
+    got, expected = (
+        m.predict(grid_rep, X_new=X_d_rep, X_scale_new=X_s_rep, what=what)
+        for m in (model, fitted_boxcox)
     )
-    got = model.predict(
-        p_rep, X_new=X_d_rep, X_scale_new=X_s_rep, what="quantile"
-    ).reshape(ref["k_q"], ref["m"])
-    np.testing.assert_allclose(got, expected, rtol=1e-3, atol=1e-3)
+    assert np.all(np.isfinite(got))
+    np.testing.assert_array_equal(got, expected)
 
 
 # ---------------------------------------------------------------------------

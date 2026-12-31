@@ -15,10 +15,9 @@ from mltpy._auglag import (
     auglag_minimize,
     auglag_reevaluate,
 )
-from mltpy.constraints import ConstraintMatrices, build_constraint_matrices
 
 
-def test_best_iterate_prefers_feasibility(monkeypatch):
+def test_best_iterate_prefers_feasibility():
     """A smaller mixed KKT residual must not replace a feasible saved point."""
     from scipy.optimize import OptimizeResult
 
@@ -27,7 +26,6 @@ def test_best_iterate_prefers_feasibility(monkeypatch):
     def inner(*args, **kwargs):
         return OptimizeResult(x=next(candidates), nit=1, success=True)
 
-    monkeypatch.setattr("mltpy._auglag.minimize", inner)
     result = auglag_minimize(
         quadratic_obj(np.array([0.1])),
         np.array([0.5]),
@@ -36,6 +34,7 @@ def test_best_iterate_prefers_feasibility(monkeypatch):
         C_eq=None,
         d_eq=None,
         options=AugLagOptions(max_outer_iter=2, outer_tol=1e-14, feas_tol=1e-10),
+        inner_minimize=inner,
     )
     np.testing.assert_array_equal(result.theta, [1.0])
 
@@ -665,61 +664,6 @@ class TestNoneVsZeroRowMatrix:
 
 
 # ---------------------------------------------------------------------------
-# build_constraint_matrices: monotonicity only (slice 1)
-# ---------------------------------------------------------------------------
-
-
-class TestBuildConstraintMatrices:
-    def test_returns_constraint_matrices(self) -> None:
-        cm = build_constraint_matrices(4)
-        assert isinstance(cm, ConstraintMatrices)
-
-    def test_a_ineq_shape(self) -> None:
-        """A_ineq should be the forward-difference matrix (n_params-1, n_params)."""
-        cm = build_constraint_matrices(4)
-        assert cm.A_ineq.shape == (3, 4)
-
-    def test_b_ineq_zeros(self) -> None:
-        cm = build_constraint_matrices(4)
-        np.testing.assert_array_equal(cm.b_ineq, np.zeros(3))
-
-    def test_c_eq_zero_row(self) -> None:
-        """No equality constraints this slice — C_eq has 0 rows."""
-        cm = build_constraint_matrices(4)
-        assert cm.C_eq.shape[0] == 0
-
-    def test_d_eq_empty(self) -> None:
-        cm = build_constraint_matrices(4)
-        assert cm.d_eq.shape == (0,)
-
-    def test_monotonicity_constraint_values(self) -> None:
-        """A_ineq @ theta >= 0 for a non-decreasing theta."""
-        cm = build_constraint_matrices(3)
-        theta_mono = np.array([0.0, 0.5, 1.0])
-        assert np.all(cm.A_ineq @ theta_mono >= 0)
-
-    def test_monotonicity_constraint_violation(self) -> None:
-        """A_ineq @ theta < 0 for a strictly decreasing theta."""
-        cm = build_constraint_matrices(3)
-        theta_bad = np.array([1.0, 0.5, 0.0])
-        assert np.all(cm.A_ineq @ theta_bad <= 0)
-
-    def test_beta_padding(self) -> None:
-        """total_params > n_params: A_ineq padded with zero columns for beta."""
-        n_params, n_beta = 3, 2
-        total = n_params + n_beta
-        cm = build_constraint_matrices(n_params, total_params=total)
-        assert cm.A_ineq.shape == (n_params - 1, total)
-        # Beta columns must be zero
-        np.testing.assert_array_equal(cm.A_ineq[:, n_params:], 0.0)
-
-    @pytest.mark.parametrize("n_params", [1, 2, 5, 10])
-    def test_shape_parametrized(self, n_params: int) -> None:
-        cm = build_constraint_matrices(n_params)
-        assert cm.A_ineq.shape == (max(n_params - 1, 0), n_params)
-
-
-# ---------------------------------------------------------------------------
 # auglag_minimize via optimizer.py: auglag solver integrates correctly
 # ---------------------------------------------------------------------------
 
@@ -1233,8 +1177,8 @@ _ROW: dict[str, NDArray[np.float64] | None] = {
 _Objective = Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]]
 
 
-def _scripted_inner(monkeypatch: pytest.MonkeyPatch, outcomes: list[object]) -> None:
-    """Replace the inner solver with scripted outcomes.
+def _scripted_inner(outcomes: list[object]) -> Callable[..., object]:
+    """An ``inner_minimize`` with scripted outcomes, one per inner solve.
 
     An outcome is an exception to raise or a tuple ``(x, success, message)``.
     """
@@ -1255,32 +1199,29 @@ def _scripted_inner(monkeypatch: pytest.MonkeyPatch, outcomes: list[object]) -> 
             message=message,
         )
 
-    monkeypatch.setattr("mltpy._auglag.minimize", inner)
+    return inner
 
 
 class TestInnerFailures:
     """Inner failures are recorded and named; ``LinAlgError`` ends the loop."""
 
-    def test_failed_inner_solves_are_named_on_nonconvergence(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _scripted_inner(monkeypatch, [(0.5, False, "injected failure")] * 3)
+    def test_failed_inner_solves_are_named_on_nonconvergence(self) -> None:
+        inner = _scripted_inner([(0.5, False, "injected failure")] * 3)
         result = auglag_minimize(
             quadratic_obj(np.array([0.1])),
             np.array([0.5]),
             **_ROW,
             options=AugLagOptions(max_outer_iter=3),
+            inner_minimize=inner,
         )
         assert not result.converged
         assert result.n_inner_failures == 3
         assert "failure in 3 of 3 outer iterations" in result.message
         assert "'injected failure'" in result.message
 
-    def test_failed_inner_solve_does_not_block_convergence(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_failed_inner_solve_does_not_block_convergence(self) -> None:
         """The KKT test judges θ itself, so an inexact inner exit is not fatal."""
-        _scripted_inner(monkeypatch, [(0.1, False, "ABNORMAL: ")])
+        inner = _scripted_inner([(0.1, False, "ABNORMAL: ")])
         result = auglag_minimize(
             quadratic_obj(np.array([0.1])),
             np.array([0.5]),
@@ -1288,20 +1229,21 @@ class TestInnerFailures:
             b_ineq=None,
             C_eq=None,
             d_eq=None,
+            inner_minimize=inner,
         )
         assert result.converged
         assert result.n_inner_failures == 1
         assert result.message == "KKT conditions satisfied."
 
-    def test_linalg_error_surfaces_with_its_own_reason(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _scripted_inner(
-            monkeypatch,
+    def test_linalg_error_surfaces_with_its_own_reason(self) -> None:
+        inner = _scripted_inner(
             [(0.8, True, "ok"), np.linalg.LinAlgError("injected singular matrix")],
         )
         result = auglag_minimize(
-            quadratic_obj(np.array([0.1])), np.array([0.5]), **_ROW
+            quadratic_obj(np.array([0.1])),
+            np.array([0.5]),
+            **_ROW,
+            inner_minimize=inner,
         )
         assert not result.converged
         assert result.n_outer_iter == 2
@@ -1311,13 +1253,14 @@ class TestInnerFailures:
         np.testing.assert_array_equal(result.theta, [0.8])
         assert np.isfinite(result.kkt_residual)
 
-    def test_linalg_error_before_any_iterate_reports_the_start(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_linalg_error_before_any_iterate_reports_the_start(self) -> None:
         """At x0 = 0.5 with μ = 0, ρ = 10: g = −0.5, μ⁺ = 5, ∇L_A = 0.4 − 5."""
-        _scripted_inner(monkeypatch, [np.linalg.LinAlgError("singular")])
+        inner = _scripted_inner([np.linalg.LinAlgError("singular")])
         result = auglag_minimize(
-            quadratic_obj(np.array([0.1])), np.array([0.5]), **_ROW
+            quadratic_obj(np.array([0.1])),
+            np.array([0.5]),
+            **_ROW,
+            inner_minimize=inner,
         )
         assert not result.converged
         np.testing.assert_array_equal(result.theta, [0.5])
@@ -1326,12 +1269,13 @@ class TestInnerFailures:
         assert result.rho_final == 10.0
         assert "the starting point" in result.message
 
-    def test_nonfinite_inner_point_stops_with_its_reason(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _scripted_inner(monkeypatch, [(np.nan, False, "NaN result")])
+    def test_nonfinite_inner_point_stops_with_its_reason(self) -> None:
+        inner = _scripted_inner([(np.nan, False, "NaN result")])
         result = auglag_minimize(
-            quadratic_obj(np.array([0.1])), np.array([0.5]), **_ROW
+            quadratic_obj(np.array([0.1])),
+            np.array([0.5]),
+            **_ROW,
+            inner_minimize=inner,
         )
         assert not result.converged
         assert "non-finite parameters at outer iteration 1" in result.message
@@ -1373,11 +1317,9 @@ class TestDiagnosticsBelongToReturnedTheta:
         stationarity = np.max(np.abs(result.theta - result.lambda_eq[0]))
         assert stationarity <= result.kkt_residual
 
-    def test_earlier_best_iterate_is_named(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_earlier_best_iterate_is_named(self) -> None:
         """min ½(x − 0.1)² s.t. x ≥ 0: iterates 1 (KKT 0.9) then 2 (KKT 1.9)."""
-        _scripted_inner(monkeypatch, [(1.0, True, "ok"), (2.0, True, "ok")])
+        inner = _scripted_inner([(1.0, True, "ok"), (2.0, True, "ok")])
         result = auglag_minimize(
             quadratic_obj(np.array([0.1])),
             np.array([0.5]),
@@ -1386,6 +1328,7 @@ class TestDiagnosticsBelongToReturnedTheta:
             C_eq=None,
             d_eq=None,
             options=AugLagOptions(max_outer_iter=2),
+            inner_minimize=inner,
         )
         np.testing.assert_array_equal(result.theta, [1.0])
         np.testing.assert_allclose(result.kkt_residual, 0.9, rtol=1e-15)

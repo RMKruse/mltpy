@@ -527,18 +527,6 @@ def _simple_fit(n: int = 60, seed: int = 0) -> tuple[MLT, np.ndarray]:
     return model, y
 
 
-def _simple_fit_with_X(
-    n: int = 80, seed: int = 1
-) -> tuple[MLT, np.ndarray, np.ndarray]:
-    rng = np.random.default_rng(seed)
-    x = rng.normal(0, 1, n)
-    y = 0.5 + 0.3 * x + rng.normal(0, 0.5, n)
-    a, b = y.min() - 0.1, y.max() + 0.1
-    X = x[:, None]
-    model = MLT(order=4, support=(a, b)).fit(y, X)
-    return model, y, X
-
-
 # ---------------------------------------------------------------------------
 # _validate_weights_offset
 # ---------------------------------------------------------------------------
@@ -814,13 +802,17 @@ class TestOffsetPredict:
         rng = np.random.default_rng(45)
         y = rng.uniform(0.05, 0.95, 20)
         m, _ = _simple_fit(n=60)
-        with pytest.raises(ValueError, match="offset must have shape"):
+        with pytest.raises(
+            ValueError, match=r"offset_new has 5 rows, expected 1 or 20"
+        ):
             m.predict(y, offset_new=np.zeros(5))
 
     def test_wrong_shape_offset_quantile_raises(self) -> None:
         m, _ = _simple_fit(n=60)
         probs = np.array([0.1, 0.5, 0.9])
-        with pytest.raises(ValueError, match="offset must have shape"):
+        with pytest.raises(
+            ValueError, match=r"^offset_new has 10 rows, expected 1 or 3"
+        ):
             m.predict(probs, what="quantile", offset_new=np.zeros(10))
 
     def test_nonfinite_offset_predict_raises(self) -> None:

@@ -253,6 +253,31 @@ is continuous. A jump over the critical value is not an endpoint, and that side
 of the interval is an inner-fit failure.
 _Avoid_: Kink (of the likelihood), discontinuity of the likelihood
 
+**Binding row**:
+A constraint row whose multiplier at the fitted θ exceeds 1e-8 per unit
+weight. The active-set covariance borders on the binding rows; a binding row
+that touches only fixed coefficients constrains nothing once the pins hold and
+is not one. It is distinct from an active row, which the gate counts by its
+distance from the boundary at an activity threshold, whatever its multiplier.
+_Avoid_: Active row (for this sense), tied row
+
+**Active-set covariance**:
+The covariance of the fitted θ conditioned on its binding rows: the top-left
+block of the inverse of the bordered matrix [[H, Aᵀ], [A, 0]], which equals
+Z(ZᵀHZ)⁻¹Zᵀ for Z a basis of the null space of the binding rows. A coordinate
+the binding rows determine gets a variance of zero. R `mlt` has no such form;
+it is used where R's `solve()` refuses H, or always under
+`regularize="auglag"`.
+_Avoid_: Constrained vcov, penalty vcov
+
+**Ridged covariance**:
+R `mlt`'s fallback for a Hessian its `solve()` refuses: the inverse of H + λI,
+λ = 1e-6, else 2e-6, the first that `solve()` accepts. Its variances along the
+singular direction measure λ, not the data. It comes with R's warning "Hessian
+is not invertible, an approximation is used", and a profile interval does not
+seed from it.
+_Avoid_: Regularised vcov, pseudoinverse
+
 **Refused covariance**:
 A covariance matrix with a strictly negative diagonal entry, the case in which
 R `mlt` stops with "Hessian is not invertible". No inference is computed from
@@ -261,3 +286,22 @@ It is a statement about the matrix, not about the fit, which may still be
 verified. A profile interval does not depend on the covariance, so it is still
 computed there.
 _Avoid_: Negative variance, indefinite vcov
+
+**Transformation**:
+The fitted h(y|x) itself: the baseline transformation times the scale factor
+exp(0.5·x_s·γ), plus the shift x_d·β and the offset. Its value, its
+y-derivative and its derivative in θ describe the same parameters.
+_Avoid_: Fitted transformation (tram's `fitted_transformation()` returns the
+baseline transformation)
+
+**Baseline transformation**:
+The part of the transformation that the scale factor multiplies: h₀(y) on the
+shift layout, a(y)ᵀΘb(x) on the interaction layout. On the shift layout it does
+not depend on x.
+_Avoid_: h₀ (on the interaction layout), fitted transformation
+
+**Parameter layout**:
+How a parameter vector splits into blocks: `[θ_b | β | γ]` on the shift layout,
+`[vec_C(Θ) | γ]` (Θ row-major) on the interaction layout. γ is the trailing
+block on both; the interaction layout has no β.
+_Avoid_: Shift block (for the whole vector), theta split

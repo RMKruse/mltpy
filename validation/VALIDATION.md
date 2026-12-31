@@ -141,6 +141,20 @@ These derived-metric differences are expected behavior under non-identifiability
 
 - **Quantiles** are compared only for probability levels between 0.05 and 0.95. Extreme tail quantiles (p = 0.01, p = 0.99) amplify small CDF differences through the inverse function, especially near support boundaries.
 
+### Cases whose R reference is not a maximum (`PASS@R`)
+
+R's fit is ground truth for the model's formulas, not for where R's optimizer stopped. A case whose R reference is shown not to be a maximum (same objective, R's point not stationary, mltpy's verified point higher) is listed in `R_NOT_A_MAXIMUM` in `run_validation.py` and compared at R's θ instead of at mltpy's fit:
+
+```
+1. mltpy at R's θ reproduces R's logLik:      |ℓ(θ_R) − logLik_R| ≤ 1e-6
+2. mltpy at R's θ reproduces every R prediction (CDF, PDF, quantiles,
+   hazard and the 10 extended types), on every grid point, without masks:
+   |py − r| ≤ 1e-8 + 1e-6·|r|; non-finite values must agree
+3. mltpy's own fit reaches at least R's:      ℓ(θ̂) ≥ logLik_R − 1e-6
+```
+
+All three are blocking. How far mltpy's fit lands above R is not checked. R's θ is first projected onto the monotone set by a running maximum, because R's auglag can leave neighbouring coefficients out of order by roundoff. That projection moves case_16 by 1.7e-9, and it sets the 1e-8 absolute tolerance. The projected θ is then pinned in full (`fixed_params`), so mltpy runs no solver. The table's deltas for such a case describe mltpy at R's θ, its status reads `PASS@R` or `FAIL@R`, and the log-likelihood gap of mltpy's own fit is printed under the table. Only plain `mlt` cases without covariates can be listed: the tram models negate β relative to R.
+
 ## Reference Data Structure
 
 Each case directory (`validation/references/case_*`) contains:
@@ -210,7 +224,7 @@ Reference values were generated with:
 
 1. **case_06 (Coxph)**: Resolved. The original failure (Δll = 10.2) was caused by mltpy using `base_distribution="normal"` for Coxph, while R's `tram::Coxph` uses the minimum extreme value (reversed Gumbel) distribution. The Cox PH model requires `log[-log S(t)] = h(t)`, which corresponds to `base_distribution="min_extreme_value"`. After the fix, Δll = 0.0001.
 
-2. **case_16 (order=12 + right censoring)**: The most-stressed case — extreme non-identifiability at high polynomial order with censoring. It now **passes** (Δll = 0.0411 < 0.1, Δcdf = 0.0155 < 0.02); it was formerly carried as an expected failure (Δcdf = 0.0219 barely over the 0.02 tolerance) and was removed from `EXPECTED_FAILURES` once the optimizer brought the CDF inside tolerance. The large residual Δθ = 835 confirms the two optimizers still land on different parameterizations of nearly the same distribution function — a fundamental consequence of over-parameterization under censoring — but the functional metrics now agree.
+2. **case_16 (order=12 + right censoring)**: Compared at R's θ (`PASS@R`) since the auglag active-set polish (#177, ADR 0008). mltpy now reaches a verified KKT point whose log-likelihood is 0.052 *higher* than R's, and R's reference point is not stationary, so mltpy's fitted values no longer match R's on the flat upper-tail ridge. At R's θ, mltpy reproduces R's logLik and every R prediction to about 1e-9. See the stress-case analysis below.
 
 3. **Hazard sensitivity**: Even within the CDF < 0.95 restriction, hazard rate comparisons can show large absolute differences under non-identifiable theta. The two-tier system handles this by downgrading to informational when primary metrics pass.
 
@@ -293,12 +307,22 @@ differ in a predictable way wherever pdf → 0. All such rows PASS.
 
 ### Stress-case Analysis
 
-All 29 cases now pass. The two historically hardest cases — both right-censored survival data where the upper tail is poorly identified — are worth recording, since each exercised a distinct failure mode that has since been closed.
+All 29 cases pass; case_16 is compared at R's θ. The two historically hardest cases — both right-censored survival data where the upper tail is poorly identified — are worth recording: case_06 exercised a failure mode that has since been closed, and case_16 is a reference R fit that stops short of the maximum.
 
 **case_06 (Coxph) — RESOLVED (was: wrong base distribution)**
 
 Root cause: mltpy's `Coxph` class was hardcoded to `base_distribution="normal"`, but R's `tram::Coxph` uses the minimum extreme value (reversed Gumbel) distribution. The Cox proportional hazards model requires `log[-log S(t)] = h(t) + x'β`, which corresponds to `h(T) ~ MinExtrVal`, not `h(T) ~ Normal`. After changing `Coxph` to use `base_distribution="min_extreme_value"`, case_06 passes with Δll = 0.0001. The Δθ = 1.95 reflects a different local optimum (the optimizers converge to slightly different points on the correct likelihood surface), but all functional metrics (CDF, PDF) match to machine precision.
 
-**case_16 (order=12 + right censoring) — RESOLVED (was: over-parameterization non-identifiability, Δcdf = 0.0219)**
+**case_16 (order=12 + right censoring) — COMPARED AT R'S θ (R's reference is not a maximum)**
 
-This case exhibits non-identifiability caused by over-parameterization. With order=12 there are 13 Bernstein coefficients, but with ~40% right censoring the upper tail of the distribution is poorly informed by data. The upper coefficients are essentially unconstrained — only the monotonicity constraint bounds them, so radically different θ vectors sit on the same near-flat ridge of the likelihood surface. It was formerly carried as an expected failure: Δcdf = 0.0219, just over the 0.02 threshold. It now passes (Δll = 0.0411, Δcdf = 0.0155) and has been removed from `EXPECTED_FAILURES`. The large residual Δθ = 835 with Δll/Δcdf inside tolerance is the non-identifiability signature, not a defect: both implementations describe nearly the same distribution function via different parameterizations. This remains the most sensitive case in the suite — fitting a high-degree polynomial to censored data is statistically near-degenerate by nature.
+With order=12 there are 13 Bernstein coefficients on support [0, 8], but the data end at y ≈ 2.97 (~40% right-censored), so the upper coefficients are informed only through the survival terms of the largest observations, and the likelihood is a near-flat ridge along them.
+
+History: the case was first an expected failure (Δcdf = 0.0219), then passed at v0.5.0 (Δll = 0.0411, Δcdf = 0.0155, Δθ = 835). At v0.5.0 mltpy's log-likelihood (−267.3808) was already *above* R's. The auglag active-set polish (#177, ADR 0008, commit `2cecbac`) carries mltpy further along the ridge to θ₁₂ ≈ 1.78e4 (R: 31.4). There the log-likelihood is −267.3698 against R's −267.4219 (Δll = 0.052), and Δcdf = 0.046, Δpdf = 0.157 and Δquantile = 0.131 exceed their tolerances.
+
+Evidence that this is R falling short, not mltpy erring (2026-12-13):
+
+- **Same objective.** R's θ scores −267.42187288383 under mltpy's likelihood, R's `logLik` to 1e-13.
+- **R's point is not stationary.** θ₁₀ and θ₁₁ lie strictly inside their monotonicity bounds, yet their NLL gradients are 3.7e-3 and 7.2e-4.
+- **mltpy's point is a maximum.** It is verified by the library gate (LICQ, stationarity 9e-18, complementarity 6e-19). With the other coefficients held at mltpy's values, the log-likelihood along θ₁₂ peaks near 1.78e4: it is −267.60 at 31.4, −267.57 at 1e3, −267.37 at 1.78e4 and −270.26 at 1e5.
+
+The case is therefore listed in `R_NOT_A_MAXIMUM` and checked as described under [Cases whose R reference is not a maximum](#cases-whose-r-reference-is-not-a-maximum-passr). At R's θ the largest differences from R are 3.5e-10 in the log-likelihood and 1.03e-9 in the predictions, absolute, except for the upper-tail odds (values up to 9.9e214), whose largest relative difference is 9.7e-10. It can move back to the ordinary comparison if the R reference is regenerated with an optimizer setting under which R reaches the same maximum.

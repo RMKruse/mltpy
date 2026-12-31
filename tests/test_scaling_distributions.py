@@ -5,9 +5,9 @@ module fits a small synthetic dataset under the scaled-baseline form
 ``h(y|x) = h_0(y)·exp(0.5·x_s·γ) + x_d·β`` and asserts that the analytical
 gradient of ``-ℓ`` agrees with a central-difference reference at the fitted
 ``θ``.  Together with the R-parity tests in
-:mod:`tests.test_scaling_censoring`, this closes the acceptance matrix in
-issue #71: "All seven base distributions tested under scaling for at least
-one censoring type each."
+:mod:`tests.test_scaling_censoring` and :mod:`tests.test_tram_coxph_scaling`,
+this closes the acceptance matrix in issue #71: "All seven base distributions
+tested under scaling for at least one censoring type each."
 
 ``"exponential"`` × scaling has its own R-parity tests: the scale-only case
 in :mod:`tests.test_exponential_scaling_no_shift` (issue #114) and the
@@ -139,7 +139,7 @@ def test_scaled_gradient_none_for_each_distribution(base_distribution: str) -> N
 def test_scaled_gradient_right_for_each_distribution(base_distribution: str) -> None:
     """Right-censored + scaling: gradient FD parity at a generic feasible θ.
 
-    The R-parity Coxph test in :mod:`tests.test_scaling_censoring` exercises
+    The Coxph gradient test in :mod:`tests.test_scaling_censoring` exercises
     the ``"min_extreme_value"`` link at the MLE; here we sweep the other
     five smooth links at a fixed feasible θ.  ``"min_extreme_value"`` is
     omitted because its tail growth ``exp(h)`` produces large per-row

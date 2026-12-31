@@ -1,6 +1,7 @@
 """Only observation-wise exponential support rows select sparse trust-constr."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from scipy.optimize import (
 from scipy.sparse import isspmatrix_csr
 
 import mltpy.optimizer as opt
+from mltpy._attempt import REAL_SOLVERS, Candidate, using_solvers
 from mltpy.basis import BernsteinBasis, InteractionBasis, InterceptBasis
 from mltpy.likelihood import negative_log_likelihood
 from mltpy.variables import CensoredData, CensoringType
@@ -111,7 +113,7 @@ def _assert_exact_hessian(
 @pytest.mark.parametrize("link", ["normal", "exponential"])
 @pytest.mark.parametrize("path", ROUTES)
 def test_constraint_routing(
-    tol: float, solver: str, link: str, path: str, monkeypatch: pytest.MonkeyPatch
+    tol: float, solver: str, link: str, path: str, script_solvers: Callable[..., None]
 ) -> None:
     """Options and constraint representation of every SciPy route.
 
@@ -163,7 +165,7 @@ def test_constraint_routing(
                 assert isinstance(c["jac"](x0), np.ndarray)
         return OptimizeResult(x=x0, success=True, nit=0, message="routing test")
 
-    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
+    script_solvers(minimize=inspect)
     _routing_fit(path, link, solver, tol=tol)
     assert len(calls) == 1
 
@@ -171,7 +173,7 @@ def test_constraint_routing(
 @pytest.mark.filterwarnings("ignore:overflow encountered in exp:RuntimeWarning")
 @pytest.mark.parametrize("case", ["laplace", "undefined start"])
 def test_interaction_trust_constr_keeps_bfgs(
-    case: str, monkeypatch: pytest.MonkeyPatch
+    case: str, script_solvers: Callable[..., None]
 ) -> None:
     """Interaction trust-constr routes that stay on BFGS (ADR 0012, Decision 5).
 
@@ -187,7 +189,7 @@ def test_interaction_trust_constr_keeps_bfgs(
         seen.append(kwargs)
         return OptimizeResult(x=x0, success=True, status=1, nit=0, message="test")
 
-    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
+    script_solvers(minimize=inspect)
     if case == "laplace":
         _routing_fit("interaction", "laplace", "trust-constr")
     else:
@@ -215,7 +217,11 @@ def test_interaction_trust_constr_keeps_bfgs(
 @pytest.mark.parametrize("link", ["normal", "laplace", "exponential"])
 @pytest.mark.parametrize("path", ROUTES)
 def test_routes_hand_finish_attempt_their_context(
-    solver: str, link: str, path: str, monkeypatch: pytest.MonkeyPatch
+    solver: str,
+    link: str,
+    path: str,
+    monkeypatch: pytest.MonkeyPatch,
+    script_solvers: Callable[..., None],
 ) -> None:
     """What each SciPy route hands :func:`~mltpy._attempt.finish_attempt`.
 
@@ -236,11 +242,17 @@ def test_routes_hand_finish_attempt_their_context(
             x=x0.copy(), success=True, status=1, nit=0, message="routing test"
         )
 
-    def capture(raw: OptimizeResult, start: S.Arr, ctx: Any) -> OptimizeResult:
+    def capture(raw: OptimizeResult, start: S.Arr, ctx: Any) -> Candidate:
         contexts.append((start.copy(), ctx))
-        return raw
+        return Candidate(
+            theta=ctx.to_full(raw.x),
+            solver=ctx.solver,
+            raw_message=raw.message,
+            raw_success=True,
+            raw_status=raw.status,
+        )
 
-    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
+    script_solvers(minimize=inspect)
     monkeypatch.setattr(opt, "finish_attempt", capture)
     _routing_fit(path, link, solver, polish=True)
     assert len(contexts) == 1
@@ -266,8 +278,40 @@ def test_routes_hand_finish_attempt_their_context(
         assert {int(np.flatnonzero(row)[0]) for row in problem.C} == pinned
 
 
+@pytest.mark.parametrize("link", ["normal", "laplace", "exponential"])
+@pytest.mark.parametrize("path", ROUTES)
+def test_auglag_routes_hand_finish_attempt_their_context(
+    link: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auglag's half of the test above (#328).
+
+    It hands over the plain polish problem and, on a Laplace kink fit, the
+    kink-aware one, works on full θ, and its re-evaluation at the raw point
+    is in the raw result's own coordinates: the status and θ stay.
+    """
+    finished: list[Any] = []
+    real = opt.finish_attempt
+
+    def capture(raw: Any, start: S.Arr, ctx: Any) -> Candidate:
+        finished.append((raw, start, ctx))
+        return real(raw, start, ctx)
+
+    monkeypatch.setattr(opt, "finish_attempt", capture)
+    _routing_fit(path, link, "auglag", polish=True)
+    assert finished
+    for raw, start, ctx in finished:
+        assert ctx.solver == "auglag"
+        assert ctx.polish_problem is not None and ctx.polish_problem.kink is None
+        assert (ctx.kink_problem is not None) == (link == "laplace")
+        assert ctx.to_full(ctx.to_free(start)) is start
+        again = ctx.reevaluate(raw.theta, raw)
+        assert_allclose(again.theta, raw.theta, rtol=0, atol=0)
+        assert again.message == raw.message and again.converged == raw.converged
+        assert again.mu_ineq.shape == raw.mu_ineq.shape
+
+
 def test_sparse_options_survive_undefined_start(
-    monkeypatch: pytest.MonkeyPatch,
+    script_solvers: Callable[..., None],
 ) -> None:
     def inspect(fun: S.Objective, x0: S.Arr, **kwargs: Any) -> OptimizeResult:
         assert kwargs["hess"] is None
@@ -283,7 +327,7 @@ def test_sparse_options_survive_undefined_start(
             x=np.array([-0.2, 0.0]), success=True, nit=0, message="test"
         )
 
-    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
+    script_solvers(minimize=inspect)
     # The injected endpoint violates support and is no longer returned as a fit.
     # Covariates of one sign leave θ0 and β free under the pin θ1 = 0; with
     # x of both signs (and a zero) the pin would force θ0 = β = 0 (ADR 0010
@@ -305,7 +349,7 @@ def test_sparse_options_survive_undefined_start(
 
 @pytest.mark.parametrize("tol", [1e-8, 1e-12])
 def test_exponential_interval_attempts_keep_bfgs_without_a_barrier(
-    tol: float, monkeypatch: pytest.MonkeyPatch
+    tol: float, script_solvers: Callable[..., None]
 ) -> None:
     """BFGS attempts keep SciPy's default barrier (ADR 0012, Decision 1)."""
     seen: list[dict[str, Any]] = []
@@ -314,7 +358,7 @@ def test_exponential_interval_attempts_keep_bfgs_without_a_barrier(
         seen.append(kwargs)
         return OptimizeResult(x=x0, success=True, status=1, nit=0, message="test")
 
-    monkeypatch.setattr("mltpy._attempt.minimize", inspect)
+    script_solvers(minimize=inspect)
     mid = np.linspace(0.2, 0.8, 8)
     opt.optimize(
         BernsteinBasis(2, (0.0, 1.0)),
@@ -333,9 +377,7 @@ def test_exponential_interval_attempts_keep_bfgs_without_a_barrier(
 
 
 @pytest.mark.parametrize("case", ["shift", "interaction", "reference"])
-def test_dense_sparse_equivalence_passes_independent_gates(
-    case: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_dense_sparse_equivalence_passes_independent_gates(case: str) -> None:
     rng = np.random.default_rng(210)
     y = rng.uniform(0.05, 0.95, 40)
     X = rng.uniform(-0.5, 0.5, (len(y), 1))
@@ -416,10 +458,10 @@ def test_dense_sparse_equivalence_passes_independent_gates(
         kwargs["options"].pop("factorization_method", None)
         return minimize(fun, x0, **kwargs)
 
-    monkeypatch.setattr("mltpy._attempt.minimize", dense_minimize)
-    dense = opt.optimize(
-        basis, y, X=X, offset=offset, base_distribution="exponential", config=config
-    )
+    with using_solvers(replace(REAL_SOLVERS, minimize=dense_minimize)):
+        dense = opt.optimize(
+            basis, y, X=X, offset=offset, base_distribution="exponential", config=config
+        )
     for result in (dense, sparse):
         out = S.accept(problem, result.theta)
         checked = out["strict"]
@@ -506,7 +548,7 @@ def _all_active_exponential(
 
 @pytest.mark.parametrize("variant", ["unscaled_0.2", "scaled_0.2", "scaled_0"])
 def test_fixed_barrier_keeps_a_feasible_start_feasible(
-    variant: str, monkeypatch: pytest.MonkeyPatch
+    variant: str, monkeypatch: pytest.MonkeyPatch, script_solvers: Callable[..., None]
 ) -> None:
     """ADR 0012, cause 1: the initial barrier no longer follows ``tol``.
 
@@ -531,7 +573,7 @@ def test_fixed_barrier_keeps_a_feasible_start_feasible(
         raw.append(out)
         return out
 
-    monkeypatch.setattr("mltpy._attempt.minimize", spy)
+    script_solvers(minimize=spy)
 
     def fit() -> opt.OptimizationResult:
         return opt.optimize(

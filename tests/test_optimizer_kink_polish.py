@@ -49,13 +49,12 @@ def gate_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
 def polish_problems(monkeypatch: pytest.MonkeyPatch) -> list[PolishProblem]:
     """Every problem handed to the active-set polish during a fit."""
     seen: list[PolishProblem] = []
-    original = opt.active_set_polish
+    original = attempt.active_set_polish
 
     def capture(problem: PolishProblem, theta0: Any, **k: Any) -> Any:
         seen.append(problem)
         return original(problem, theta0, **k)
 
-    monkeypatch.setattr(opt, "active_set_polish", capture)
     monkeypatch.setattr(attempt, "active_set_polish", capture)
     return seen
 
@@ -292,14 +291,13 @@ def test_candidate_without_kink_rows_is_offered_only_where_the_plain_polish_runs
     is not offered, so a refined point is not slid along a flat direction.
     auglag polishes every attempt, so there it competes as before.
     """
-    original = opt.active_set_polish
+    original = attempt.active_set_polish
 
     def without_kink_rows(problem: PolishProblem, theta0: Any, **k: Any) -> Any:
         res = original(problem, theta0, **k)
         empty = np.zeros(0, dtype=np.intp)
         return replace(res, kink_working=empty, multipliers_kink=np.zeros(0))
 
-    monkeypatch.setattr(opt, "active_set_polish", without_kink_rows)
     monkeypatch.setattr(attempt, "active_set_polish", without_kink_rows)
     r = _fit(
         solver,

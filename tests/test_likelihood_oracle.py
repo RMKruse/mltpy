@@ -401,7 +401,11 @@ def test_zero_weight_rows_are_excluded() -> None:
 
 
 def test_witness_reference_values() -> None:
-    """These calibrations must pass even while the production witnesses xfail."""
+    """The oracle's own calibrations, independent of the library.
+
+    An interval probability against quadrature, and the exact normal NLL at a
+    point with h ≈ 40 against its closed form.
+    """
     interval = -O.log_interval(np.array([5.0]), np.array([10.0]), "normal")[0]
     q = integrate.quad(
         lambda x: np.exp(-x * x / 2) / np.sqrt(2 * np.pi), 5, 10, epsabs=0, epsrel=1e-13
@@ -578,6 +582,10 @@ def test_exponential_kink_derivative(
 
 
 def test_library_exact_normal_clipping_witness() -> None:
+    """The library evaluates the exact normal NLL at h ≈ 40 as the oracle does.
+
+    h at y = 0.5 is 40.5, past the former ±30 clip removed in #194.
+    """
     from mltpy.basis import BernsteinBasis
     from mltpy.likelihood import negative_log_likelihood
 

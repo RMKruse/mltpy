@@ -102,6 +102,10 @@ def test_maxiter_attempts_are_polished_to_auglag_likelihood() -> None:
     ``rejected`` after four attempts. The active-set polish converges from
     the first attempt's point, the gate verifies it, the test checker
     accepts it, and its log-likelihood is auglag's.
+
+    trust-constr runs with ``max_iter=300``: at the default 1000 the macOS
+    runner's arithmetic ends the first attempt on ``xtol`` at iteration 702,
+    so it never reaches ``maxiter``. 300 stops every platform on ``maxiter``.
     """
     basis, y, X = _witness()
     fits = {
@@ -110,7 +114,11 @@ def test_maxiter_attempts_are_polished_to_auglag_likelihood() -> None:
             y,
             X=X,
             base_distribution="max_extreme_value",
-            config=opt.OptimizerConfig(solver=solver, random_state=0),  # type: ignore[arg-type]
+            config=opt.OptimizerConfig(
+                solver=solver,  # type: ignore[arg-type]
+                random_state=0,
+                max_iter=300 if solver == "trust-constr" else 1000,
+            ),
         )
         for solver in ("trust-constr", "auglag")
     }

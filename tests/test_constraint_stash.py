@@ -38,14 +38,6 @@ def _survival_data(n: int = 60) -> tuple[np.ndarray, np.ndarray]:
 
 
 class TestAineqStashedAuglag:
-    def test_a_ineq_not_none_after_auglag_fit(self):
-        model = MLT(order=3, support=(0.0, 1.0)).fit(_exact_y())
-        assert model._A_ineq_ is not None
-
-    def test_a_ineq_is_ndarray(self):
-        model = MLT(order=3, support=(0.0, 1.0)).fit(_exact_y())
-        assert isinstance(model._A_ineq_, np.ndarray)
-
     def test_a_ineq_shape_no_covariates(self):
         # order=3 → p=4; monotonicity rows = p-1 = 3; total_params=4
         model = MLT(order=3, support=(0.0, 1.0)).fit(_exact_y())
@@ -58,17 +50,6 @@ class TestAineqStashedAuglag:
         p = 4
         q_d = 1
         assert model._A_ineq_.shape == (3, p + q_d)
-
-    def test_a_ineq_shape_matches_issue_spec(self):
-        """Shape is (m_ineq, p + q_d + q_s) as specified in #80."""
-        y, X = _survival_data()
-        model = Coxph(order=3, support=(0, y.max() + 0.5)).fit(y, X)
-        p = model.basis.order + 1
-        q_d = X.shape[1]
-        q_s = 0
-        m_ineq, total = model._A_ineq_.shape
-        assert total == p + q_d + q_s
-        assert m_ineq == model.basis.order  # p-1 monotonicity rows
 
 
 # ---------------------------------------------------------------------------
@@ -104,13 +85,6 @@ class TestCeqStash:
     def test_c_eq_none_no_pinning(self):
         model = MLT(order=3, support=(0.0, 1.0)).fit(_exact_y())
         assert model._C_eq_ is None
-
-    def test_c_eq_not_none_lower_pinned(self):
-        config = OptimizerConfig(lower=0.0)
-        model = MLT(order=3, support=(0.0, 1.0), optimizer_config=config).fit(
-            _exact_y()
-        )
-        assert model._C_eq_ is not None
 
     def test_c_eq_shape_lower_pinned(self):
         # One equality row pinning theta[0] = 0.0; total_params = 4
@@ -191,17 +165,6 @@ class TestBeforeFitNone:
 
 
 class TestInteractionAuglagStash:
-    def test_interaction_a_ineq_not_none(self):
-        rng = np.random.default_rng(7)
-        n, p, q = 60, 4, 3
-        y = rng.uniform(0.05, 0.95, n)
-        X = rng.integers(0, q, size=n)
-        y_basis = BernsteinBasis(order=p - 1, support=(0.0, 1.0))
-        x_basis = OneHotBasis(K=q)
-        basis = InteractionBasis(y_basis, x_basis)
-        model = ConditionalTransformationModel(basis).fit(y, X)
-        assert model._A_ineq_ is not None
-
     def test_interaction_a_ineq_shape(self):
         rng = np.random.default_rng(7)
         n, p, q = 60, 4, 3

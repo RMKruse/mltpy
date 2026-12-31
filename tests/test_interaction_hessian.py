@@ -223,12 +223,11 @@ class TestFiniteDifferenceReference:
         case = _case(q_s)
         H = _library_hessian(case, link, case.theta)
         H_fd = _hessian_interaction_fd(
-            _InteractionDesign.build(_basis(), case.y, case.x, case.weights),
+            _InteractionDesign.build(
+                _basis(), case.y, case.x, case.weights, case.offset, case.x_s
+            ),
             case.theta,
             _get_dist(link),
-            weights=case.weights,
-            offset=case.offset,
-            scaling=case.x_s,
         )
         assert_allclose(H, H_fd, rtol=1e-4, atol=1e-4 * np.abs(H).max())
 

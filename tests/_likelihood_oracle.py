@@ -149,7 +149,8 @@ def _branch_abs(h: CArr) -> CArr:
 
 def logpdf(h: CArr, link: str) -> CArr:
     if link == "normal":
-        return cast(CArr, -0.5 * h * h - 0.5 * np.log(2 * np.pi))
+        normal: CArr = -0.5 * h * h - 0.5 * np.log(2 * np.pi)
+        return normal
     if link == "logistic":
         return _logistic_logcdf(h) + _logistic_logcdf(-h)
     if link == "min_extreme_value":
@@ -161,7 +162,8 @@ def logpdf(h: CArr, link: str) -> CArr:
     if link == "laplace":
         return cast(CArr, -np.abs(h) - np.log(2.0))
     if link == "cauchy":
-        return cast(CArr, -np.log(np.pi) - np.log1p(h * h))
+        cauchy: CArr = -np.log(np.pi) - np.log1p(h * h)
+        return cauchy
     raise ValueError(link)
 
 
@@ -301,7 +303,8 @@ def _h_at(d: Design, y: Arr, rows: NDArray[np.bool_], theta: CArr) -> CArr:
     tb, fac, shift = _parts(d, theta)
     yy = np.where(np.isfinite(y), y, d.support[0])
     B, _ = bernstein(np.clip(yy, *d.support), d.order, d.support)
-    return ((B @ tb) * fac + shift)[rows]
+    h: CArr = ((B @ tb) * fac + shift)[rows]
+    return h
 
 
 def _kink_mask(

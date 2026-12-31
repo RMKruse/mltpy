@@ -21,18 +21,33 @@ import math
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.linalg import lapack, qr, solve_triangular
-from scipy.optimize import brentq
 from scipy.special import log_ndtr
 from scipy.stats import chi2, norm
 
+from mltpy._covariance import (
+    covariance,
+    delta_method_variance,
+    restrictions,
+    sandwich,
+    standard_errors,
+    wald,
+)
 from mltpy._kink import positive_exact_rows
+from mltpy._profile import InnerFitFailure, profile_interval
 from mltpy._rows import _feasible_ranges, _range_rows, _RangeRows
 from mltpy._spline import approx_sorted, hyman_spline, regularize_values
+from mltpy._transformation import (
+    ArgNames,
+    FittedTransformation,
+    InteractionTransformation,
+    ShiftTransformation,
+    fitted_transformation,
+)
 from mltpy.basis import (
     BernsteinBasis,
     InteractionBasis,
@@ -48,7 +63,6 @@ from mltpy.likelihood import (
     _get_dist,
     _log_tail_weight,
     _neg_score,
-    _split_theta_scaled,
     _tail_curvature,
     _tail_weight,
     _validate_nonempty,
@@ -73,164 +87,6 @@ from mltpy.optimizer import (
     optimize,
 )
 from mltpy.variables import CensoredData, CensoringType
-
-# ---------------------------------------------------------------------------
-# Singular Hessians (ADR 0014): R's solve() test and vcov.mlt's ridge
-# ---------------------------------------------------------------------------
-
-# R's solve() refuses a matrix whose reciprocal condition number is below
-# ``tol = .Machine$double.eps``.
-_MACHINE_EPS: float = float(np.finfo(np.float64).eps)
-# R mlt::vcov.mlt inverts H + (step − 1)·lam·I for step = 1, 2, 3.
-_VCOV_RIDGE_LAMBDA: float = 1e-6
-_VCOV_RIDGE_STEPS: int = 3
-
-
-def _solve_rcond(A: NDArray[np.float64]) -> float:
-    """Reciprocal condition number that R's ``solve()`` tests.
-
-    R's ``La_solve`` factors ``A`` with LAPACK ``dgesv`` and estimates the
-    1-norm reciprocal condition number with ``dgecon`` from the LU factors
-    and ``‖A‖₁``; it refuses ``A`` ("computationally singular") when that
-    is below ``.Machine$double.eps``.  This applies the same LAPACK
-    routines (``dgetrf``, ``dgecon``).
-
-    Parameters
-    ----------
-    A:
-        Square matrix.
-
-    Returns
-    -------
-    float
-        The estimate in ``[0, 1]``; ``0.0`` for an exactly singular or
-        nonfinite matrix, and ``1.0`` for an empty one.
-    """
-    A = np.asarray(A, dtype=np.float64)
-    if A.size == 0:
-        return 1.0
-    if not np.all(np.isfinite(A)):
-        return 0.0
-    lu, _piv, info = lapack.dgetrf(A)
-    if info > 0:  # an exactly zero pivot: R's "exactly singular"
-        return 0.0
-    rcond, _info = lapack.dgecon(lu, float(np.linalg.norm(A, 1)), norm="1")
-    return float(rcond)
-
-
-def _vcov_mlt_ridge(H: NDArray[np.float64]) -> tuple[NDArray[np.float64], str]:
-    """Steps 2 and 3 of R ``mlt::vcov.mlt`` for a Hessian ``solve()`` refuses.
-
-    R inverts ``H + (step − 1)·1e-6·I`` for ``step = 2, 3`` and warns
-    "Hessian is not invertible, an approximation is used"; when both are
-    refused it stops with "Hessian is not invertible".
-
-    Returns
-    -------
-    tuple[NDArray[np.float64], str]
-        The inverse of the first ridged matrix ``solve()`` accepts, and R's
-        warning for it, which :meth:`ConditionalTransformationModel._vcov`
-        emits.
-
-    Raises
-    ------
-    RuntimeError
-        If ``solve()`` would refuse both ridged matrices.
-    """
-    n = H.shape[0]
-    rcond = _solve_rcond(H)
-    for step in range(2, _VCOV_RIDGE_STEPS + 1):
-        lam = (step - 1) * _VCOV_RIDGE_LAMBDA
-        H_ridge = H + lam * np.eye(n)
-        if _solve_rcond(H_ridge) >= _MACHINE_EPS:
-            message = (
-                "Hessian is not invertible, an approximation is used: its "
-                f"reciprocal condition number {rcond:.3g} is below machine "
-                f"epsilon {_MACHINE_EPS:.3g}, so vcov() returns "
-                f"inv(H + {lam:g}·I) as R mlt::vcov.mlt does. Variances "
-                "along the singular direction are set by this ridge, not by "
-                "the data."
-            )
-            return cast(NDArray[np.float64], np.linalg.inv(H_ridge)), message
-    raise RuntimeError(
-        "Hessian is not invertible: R's solve() test refuses H (reciprocal "
-        f"condition number {rcond:.3g}) and H + λ·I for "
-        f"λ = {_VCOV_RIDGE_LAMBDA:g} and {2 * _VCOV_RIDGE_LAMBDA:g}, the "
-        "fallback of R mlt::vcov.mlt. Expected a Hessian that is invertible "
-        "after a small ridge."
-    )
-
-
-def _bordered_vcov(
-    H: NDArray[np.float64], A_active: NDArray[np.float64]
-) -> NDArray[np.float64] | None:
-    """Top-left ``n × n`` block of the inverse of the bordered KKT matrix.
-
-    With ``K = [[H, A_aᵀ], [A_a, 0]]`` (``H`` of size ``n``, ``m`` active rows
-    ``A_a``), returns the block ``V`` of ``K⁻¹``, or ``None`` when R's
-    ``solve()`` test refuses ``K`` (ADR 0014, Decision 1).  The block is
-    evaluated in factored form (ADR 0014, Decisions 9 and 10).
-
-    Parameters
-    ----------
-    H:
-        Symmetric ``(n, n)`` Hessian, or its free block (ADR 0010).
-    A_active:
-        ``(m, n)`` active constraint rows, each with a non-zero entry.
-
-    Returns
-    -------
-    NDArray[np.float64] or None
-        ``V`` of shape ``(n, n)``, or ``None`` when ``K`` is singular.
-
-    Notes
-    -----
-    The test runs on the congruent ``D·K·D = [[H/s, A_aᵀ], [A_a, 0]]`` with
-    ``D = diag(s^(-1/2)·I_n, s^(1/2)·I_m)`` and ``s = ‖H‖₁``: it is singular
-    exactly when ``K`` is, and the weight scale of ``H`` cancels (#201).
-
-    Where ``K`` passes, ``A_a`` has full row rank and ``ZᵀHZ`` is
-    non-singular, ``Z`` an orthonormal basis of the null space of ``A_a``.
-    With ``U`` the off-diagonal block of ``K⁻¹``, ``A_a V = 0`` gives
-    ``V = Z S Zᵀ`` for a symmetric ``S``, and ``Zᵀ(H V + A_aᵀ Uᵀ)Z = ZᵀZ``
-    gives ``ZᵀHZ · S = I``, so
-
-    .. math::
-        V = Z\\,(Z^\\top H Z)^{-1} Z^\\top .
-
-    ``Z`` is the last ``n − m`` columns of the full QR factorization of
-    ``A_aᵀ``; no rank tolerance is needed because ``K`` has passed.  If
-    ``ZᵀHZ = C Cᵀ`` is positive definite (its Cholesky factorization
-    succeeds), ``V = F Fᵀ`` with ``F = Z C⁻ᵀ`` from a triangular solve.  Every
-    diagonal entry is then a sum of squares, so a variance that is exactly
-    zero (a coordinate the active rows determine, such as θ₀ under the
-    exponential support row) cannot round negative.  If ``ZᵀHZ`` is not
-    positive definite, ``V`` is ``inv(K)[:n, :n]``: a negative diagonal entry
-    there is negative curvature along the active set, not rounding.
-    """
-    n = H.shape[0]
-    m = A_active.shape[0]
-    K = np.zeros((n + m, n + m), dtype=np.float64)
-    K[:n, :n] = H
-    K[:n, n:] = A_active.T
-    K[n:, :n] = A_active
-    s = float(np.linalg.norm(H, 1))
-    K_test = K.copy()
-    if s > 0.0:
-        K_test[:n, :n] = H / s
-    if _solve_rcond(K_test) < _MACHINE_EPS:
-        return None
-    Q, _R = qr(A_active.T, mode="full")
-    Z = Q[:, m:]
-    try:
-        C = np.linalg.cholesky(Z.T @ H @ Z)
-    except np.linalg.LinAlgError:
-        # ADR 0014, Decision 10: an indefinite reduced Hessian keeps inv(K).
-        V: NDArray[np.float64] = np.linalg.inv(K)[:n, :n]
-        return V
-    F = solve_triangular(C, Z.T, lower=True).T
-    return cast(NDArray[np.float64], F @ F.T)
-
 
 # ---------------------------------------------------------------------------
 # Exceptions and warnings
@@ -290,34 +146,6 @@ class _SupportAtomWarning(UserWarning):
     """
 
 
-class _ProfileInnerFailure(Exception):
-    """Internal — signals that one inner refit inside profile-CI is unverified.
-
-    Raised by :meth:`ConditionalTransformationModel._profile_loglik_at`
-    when the pinned refit lacks a finite original likelihood or a
-    ``verified`` first-order certificate, with the pin as an equality row of
-    the checked problem (a pin the refit could not honour is a primal
-    violation there). Missing or inconclusive certificates count as failures.
-    So does a refit whose optimiser raises :class:`RuntimeError` because no
-    attempt is usable; the failure is then chained from that error.  The root
-    search raises it too, for a refit at ``θ̂_j`` that leaves the fitted basin,
-    for a root where the profile jumps, and for a retreat from a failed
-    bracket point that finds no sign change (ADR 0019).
-
-    Caught in :meth:`_profile_root`.  At a bracket point it makes the search
-    retreat toward ``θ̂_j`` (ADR 0019, Decision 5).  Where the side cannot be
-    completed it is translated to the user-facing
-    behaviour documented on :meth:`confint` (``ConvergenceWarning`` +
-    ``NaN`` endpoint under ``parm=None``, or ``RuntimeError`` under explicit
-    ``parm=[j]``).  Never reaches end users.
-    """
-
-    def __init__(self, *, j: int, diagnostic: str) -> None:
-        self.j = j
-        self.diagnostic = diagnostic
-        super().__init__(diagnostic)
-
-
 class _VcovRefusedError(RuntimeError):
     """Internal — :meth:`ConditionalTransformationModel.vcov` refuses its matrix.
 
@@ -368,6 +196,11 @@ _VALID_CONFBAND_WHAT = (
     "hazard",
 )
 
+# predict()'s own parameter names, for the errors of the fitted transformation.
+_PREDICT_NAMES = ArgNames(
+    y="y_new", X="X_new", X_scale="X_scale_new", offset="offset_new"
+)
+
 # Small epsilon used for bracket safety in the quantile bisection
 _BRENTQ_EPS = 1e-10
 
@@ -396,6 +229,20 @@ _HP_REQUIRING_WHAT = frozenset({"density", "logdensity", "hazard", "loghazard"})
 
 # Maximum number of row indices listed in the exponential-support warning.
 _MAX_WARN_ROWS = 10
+
+
+def _total_weight_of(n: int, weights: NDArray[np.float64] | None) -> float:
+    """Total training weight ``W``: the sum of the weights, else the row count.
+
+    The model computes it here only (#323): :meth:`ConditionalTransformationModel.fit`
+    reads it for the competing-solutions warning, and the fitted model's
+    ``_total_weight()`` for the covariance's binding rows and the profile
+    tolerances.  The optimiser's solver weights (``optimizer._solver_weights``)
+    scale the objective by the same ``W``, computed below the model.
+    """
+    if weights is None:
+        return float(n)
+    return float(np.sum(weights))
 
 
 def _warn_competing_solutions(result: OptimizationResult, weight_sum: float) -> None:
@@ -431,47 +278,7 @@ def _warn_competing_solutions(result: OptimizationResult, weight_sum: float) -> 
     )
 
 
-def _shift_h_at_lower_end(
-    theta_b0: float,
-    m: int,
-    *,
-    f_scale: NDArray[np.float64] | None,
-    xbeta: NDArray[np.float64] | None,
-    offset: NDArray[np.float64] | None,
-) -> NDArray[np.float64]:
-    """``h(a|x)`` at the lower support end ``a`` on the shift basis.
-
-    Parameters
-    ----------
-    theta_b0:
-        First Bernstein coefficient ``θ_b[0]``; ``h_0(a) = θ_b[0]`` because
-        ``B_k(a) = e_0`` at the lower support end ``a``.
-    m:
-        Number of prediction rows.
-    f_scale:
-        Per-row scaling factor ``exp(0.5·x_s·γ)``, shape ``(m,)``, or ``None``
-        for unscaled fits.
-    xbeta:
-        Per-row shift ``x_d·β``, shape ``(m,)``, or ``None``.
-    offset:
-        Per-row offset, shape ``(m,)``, or ``None``.
-
-    Returns
-    -------
-    NDArray of shape ``(m,)``
-        ``θ_b[0]·exp(0.5·x_s·γ) + x_d·β + offset``.
-    """
-    h_a = np.full(m, theta_b0, dtype=np.float64)
-    if f_scale is not None:
-        h_a = h_a * f_scale
-    if xbeta is not None:
-        h_a = h_a + xbeta
-    if offset is not None:
-        h_a = h_a + offset
-    return h_a
-
-
-def _warn_exponential_support(h_a: NDArray[np.float64]) -> None:
+def _warn_exponential_support(h_a: NDArray[np.float64], *, stacklevel: int = 3) -> None:
     """Warn when ``h(a|x) < 0`` at prediction rows under the exponential link.
 
     Parameters
@@ -479,8 +286,9 @@ def _warn_exponential_support(h_a: NDArray[np.float64]) -> None:
     h_a:
         ``h(a|x)`` at the lower support end ``a`` of the response basis, one
         entry per prediction row, offset included.  Shift basis:
-        :func:`_shift_h_at_lower_end`.  Interaction basis:
-        ``(a(a) ⊗ b(x))ᵀ vec(Θ) + offset`` from the design at ``y = a``.
+        ``θ_b[0]·s + m`` from the row terms of the fitted transformation
+        (``h_0(a) = θ_b[0]``).  Interaction basis: ``g(a|x)·s + offset``,
+        with ``g(a|x) = a(a)ᵀΘ b(x)`` from the transformation's row baseline.
 
     Notes
     -----
@@ -495,7 +303,8 @@ def _warn_exponential_support(h_a: NDArray[np.float64]) -> None:
     clamping at ``max(h, 0)`` would turn the model into the observed-point
     threshold model at predict time.  Emitted with ``stacklevel=3`` so that,
     when :meth:`ConditionalTransformationModel.predict` calls it directly,
-    the warning points at the caller of ``predict``.
+    the warning points at the caller of ``predict``; a helper one frame
+    deeper passes ``stacklevel=4``.
     """
     bad = np.flatnonzero(h_a < -_EXPON_SUPPORT_TOL)
     if bad.size == 0:
@@ -512,7 +321,7 @@ def _warn_exponential_support(h_a: NDArray[np.float64]) -> None:
         "is negative near the lower support end a.  Values are returned "
         "unclamped.",
         UserWarning,
-        stacklevel=3,
+        stacklevel=stacklevel,
     )
 
 
@@ -555,7 +364,8 @@ def _warn_quantile_saturation(
     rows get their own wording and the :class:`_SupportAtomWarning` category
     (which ``simulate()`` drops); every other clip (the upper end, or any clip
     under another link) keeps the basis-endpoint wording.  Emitted with
-    ``stacklevel=4`` (this helper → ``_predict_quantile*`` → ``predict``) so
+    ``stacklevel=4`` (this helper → ``_predict_quantile`` or
+    ``_predict_quantile_interaction`` → ``predict``) so
     that, for a direct call to :meth:`ConditionalTransformationModel.predict`,
     the warnings point at its caller.  The right-censored grid inversion in
     ``_predict_quantile`` does not route through this helper.
@@ -630,18 +440,18 @@ def _invert_shift_groups(
 
 
 def _qmlt_grid_baseline(
-    basis: BernsteinBasis | LogBernsteinBasis | InteractionBasis,
-    theta_b: NDArray[np.float64],
+    trafo: ShiftTransformation,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """R's ``qmlt`` grid for a right-censored shift fit, and ``h_0`` on it.
 
     Parameters
     ----------
-    basis:
-        The fit's response basis, a ``BernsteinBasis`` or a
-        ``LogBernsteinBasis`` with support ``[a, b]``, ``b > 0``.
-    theta_b:
-        Baseline coefficients of length ``order + 1``.
+    trafo:
+        The fitted transformation.  Its response basis is a
+        ``BernsteinBasis`` or a ``LogBernsteinBasis`` with support
+        ``[a, b]``, ``b > 0``; ``h_0`` and its slope are read through
+        :meth:`~mltpy._transformation.ShiftTransformation.baseline` and
+        :meth:`~mltpy._transformation.ShiftTransformation.baseline_derivative`.
 
     Returns
     -------
@@ -650,10 +460,9 @@ def _qmlt_grid_baseline(
         spaced points from its lower bound 0 to ``b``.
     h0_grid:
         ``h_0`` at ``q_grid``: ``−inf`` at ``y = 0`` (R's ``h(0) = −Inf``),
-        the basis's value evaluation ``a(y)ᵀ θ_b`` on ``[a, b]``, and on
-        ``(0, a)`` R's linear extrapolation from ``a`` in the basis's own
-        coordinate, from the value and slope ``evaluate_with_derivative``
-        returns at ``a``.
+        the baseline ``a(y)ᵀ θ_b`` on ``[a, b]``, and on ``(0, a)`` R's
+        linear extrapolation from ``a`` in the basis's own coordinate, from
+        the baseline's value and y-derivative at ``a``.
 
     Raises
     ------
@@ -672,6 +481,7 @@ def _qmlt_grid_baseline(
     ``a·h_0'(a)`` is the slope in ``log y``.  A support with ``a ≤ 0``
     has no point in ``(0, a)``; the grid then covers only ``[0, b]``.
     """
+    basis = trafo.basis
     if isinstance(basis, LogBernsteinBasis):
         log_scale = True
     elif isinstance(basis, BernsteinBasis):
@@ -691,12 +501,12 @@ def _qmlt_grid_baseline(
     inside = positive >= a
     h_pos = np.empty(positive.size, dtype=np.float64)
     if np.any(inside):
-        h_pos[inside] = basis._evaluate_uncached(positive[inside]) @ theta_b
+        h_pos[inside] = trafo.baseline(positive[inside])
     below = ~inside
     if np.any(below):
-        B_a, dB_a = basis.evaluate_with_derivative(np.array([a], dtype=np.float64))
-        h_a = float(B_a[0] @ theta_b)
-        dh_a = float(dB_a[0] @ theta_b)
+        y_a = np.array([a], dtype=np.float64)
+        h_a = float(trafo.baseline(y_a)[0])
+        dh_a = float(trafo.baseline_derivative(y_a)[0])
         y_below = positive[below]
         h_pos[below] = (
             h_a + a * dh_a * (np.log(y_below) - math.log(a))
@@ -810,8 +620,7 @@ def _qmlt_inverse_curve(
 def _invert_right_censored(
     probs: NDArray[np.float64],
     shift: NDArray[np.float64],
-    basis: BernsteinBasis | LogBernsteinBasis | InteractionBasis,
-    theta_b: NDArray[np.float64],
+    trafo: ShiftTransformation,
     dist: DistOps,
 ) -> tuple[NDArray[np.float64], bool]:
     """Quantiles of a right-censored shift fit by R's ``qmlt`` inversion.
@@ -826,7 +635,7 @@ def _invert_right_censored(
     The quantiles, in the order of ``probs``, and whether any was saturated
     at a grid end (``0`` or ``b``).
     """
-    q_grid, h0_grid = _qmlt_grid_baseline(basis, theta_b)
+    q_grid, h0_grid = _qmlt_grid_baseline(trafo)
 
     def curve(s: float) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
         return _qmlt_inverse_curve(q_grid, _qmlt_grid_cdf(h0_grid + s, dist), s)
@@ -879,37 +688,6 @@ def _bisect_quantile(
         hi = np.where(below, hi, mid)
         mid = 0.5 * (lo + hi)
     return cast(NDArray[np.float64], mid)
-
-
-def _shift_baseline_evaluator(
-    basis: BernsteinBasis | InteractionBasis,
-    theta_b: NDArray[np.float64],
-) -> Callable[[NDArray[np.float64]], NDArray[np.float64]]:
-    """``h_0(y) = a(y)ᵀ θ_b`` through the response basis, value-only.
-
-    Uses the basis's uncached value-only evaluation where it has one (one-use
-    bisection midpoints neither need derivatives nor belong in the shared
-    caches), else ``evaluate``, as the interaction path does for its y-basis.
-    ``basis`` is the fit's response basis (annotated ``BernsteinBasis``, but
-    any shift-path basis such as ``LogBernsteinBasis``).
-
-    Raises
-    ------
-    RuntimeError
-        If ``basis`` is an ``InteractionBasis``: the shift path never holds
-        one, so this is an internal invariant violation.
-    """
-    if isinstance(basis, InteractionBasis):
-        raise RuntimeError(
-            "_shift_baseline_evaluator requires a shift-path response basis, "
-            "got an InteractionBasis; this is an internal invariant violation."
-        )
-    evaluate = getattr(basis, "_evaluate_uncached", basis.evaluate)
-
-    def h_at(y: NDArray[np.float64]) -> NDArray[np.float64]:
-        return cast(NDArray[np.float64], evaluate(y) @ theta_b)
-
-    return h_at
 
 
 def _apply_what(
@@ -1029,6 +807,88 @@ def _extract_feature_names(X: object) -> list[str] | None:
             f"{int(shape[1])} columns."
         )
     return feature_names
+
+
+# How many offending indices a non-finite response error lists (#308).
+_MAX_REPORTED_INDICES = 5
+
+_NA_OMIT_ADVICE = (
+    "mltpy does not drop missing responses as R's na.omit does; remove those "
+    "rows (with their X, weights, offset and scaling) before fitting."
+)
+
+
+def _describe_entries(mask: NDArray[np.bool_], kind: str) -> str:
+    """Count the ``True`` entries of ``mask`` and list their first indices.
+
+    For example ``"2 NaN entries at indices 1, 3"``; past
+    ``_MAX_REPORTED_INDICES`` the list ends in ``", ..."``.
+    """
+    idx = np.flatnonzero(mask)
+    shown = ", ".join(str(int(i)) for i in idx[:_MAX_REPORTED_INDICES])
+    if idx.size > _MAX_REPORTED_INDICES:
+        shown += ", ..."
+    if idx.size == 1:
+        return f"1 {kind} entry at index {shown}"
+    return f"{idx.size} {kind} entries at indices {shown}"
+
+
+def _validate_finite_response(y: NDArray[np.float64] | CensoredData) -> None:
+    """Reject a missing or infinite response before any optimisation (#308).
+
+    A plain response holds exact observations, so every entry must be
+    finite. In :class:`~mltpy.variables.CensoredData` NaN in ``exact``
+    marks a censored row and ``±inf`` bounds encode left and right
+    censoring, so only NaN bounds and an infinite ``exact`` are rejected.
+    R ``mlt`` would drop NA rows through ``na.omit``; raising instead keeps
+    ``n`` and the weights what the caller passed.
+
+    Parameters
+    ----------
+    y:
+        Response: a 1-D float array or ``CensoredData``.
+
+    Raises
+    ------
+    ValueError
+        If a plain ``y`` has a NaN or ``±inf`` entry, ``CensoredData.lower``
+        or ``.upper`` has a NaN entry, or ``CensoredData.exact`` has an
+        infinite entry. The message counts the entries and gives their first
+        indices.
+    """
+    if not isinstance(y, CensoredData):
+        nan = np.isnan(y)
+        inf = np.isinf(y)
+        if nan.any() or inf.any():
+            found = " and ".join(
+                _describe_entries(mask, kind)
+                for mask, kind in ((nan, "NaN"), (inf, "infinite"))
+                if mask.any()
+            )
+            advice = f" {_NA_OMIT_ADVICE}" if nan.any() else ""
+            raise ValueError(
+                "y must be finite (expected finite exact observations); "
+                f"got {found}.{advice}"
+            )
+        return
+    for name, values, legal_inf in (
+        ("lower", y.lower, "-inf on a left-censored row"),
+        ("upper", y.upper, "+inf on a right-censored row"),
+    ):
+        nan = np.isnan(values)
+        if nan.any():
+            raise ValueError(
+                f"CensoredData.{name} must not contain NaN (expected finite "
+                f"values, or {legal_inf}); got {_describe_entries(nan, 'NaN')}. "
+                f"{_NA_OMIT_ADVICE}"
+            )
+    inf = np.isinf(y.exact)
+    if inf.any():
+        raise ValueError(
+            "CensoredData.exact must not be infinite (expected a finite value "
+            "on an exact row, or NaN on a censored row); got "
+            f"{_describe_entries(inf, 'infinite')}."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1195,15 +1055,18 @@ class ConditionalTransformationModel:
         """Coefficient matrix ``Θ`` of shape ``(p, q)`` for interaction models.
 
         ``None`` before :meth:`fit` or for non-interaction models.
-        ``theta_[i*q + j] = Θ[i, j]`` (row-major layout).
+        ``theta_[i*q + j] = Θ[i, j]`` (row-major layout), read from the
+        fitted transformation (#320) as a read-only array.
         """
         if self.theta_ is None or not isinstance(self.basis, InteractionBasis):
             return None
-        p = self.basis.n_y_params
-        q = self.basis.n_x_params
-        # On the scaled-interaction path theta_ = [vec_C(Θ) | γ]; reshape only
-        # the leading p·q block (ADR 0003 Decision 1).
-        return self.theta_[: p * q].reshape(p, q)
+        t = self._transformation()
+        if not isinstance(t, InteractionTransformation):
+            raise RuntimeError(
+                "Expected the interaction layout [vec_C(Theta) | gamma] for an "
+                f"InteractionBasis model, got a {type(t).__name__}."
+            )
+        return t.Theta
 
     @property
     def gamma_(self) -> NDArray[np.float64]:
@@ -1215,6 +1078,10 @@ class ConditionalTransformationModel:
         matches the other fitted-coefficient accessors (``coef_``, ``sigma_``,
         ``intercept_``).
 
+        The trailing block of either parameter layout, ``[θ_b | β | γ]`` or
+        ``[vec_C(Θ) | γ]``, read from the fitted transformation as a
+        read-only array.
+
         Raises
         ------
         NotFittedError
@@ -1225,72 +1092,49 @@ class ConditionalTransformationModel:
         self._check_is_fitted()
         if self.scaling is None:
             raise ValueError("Model was not fitted with scaling=; gamma_ is undefined.")
+        return self._transformation().gamma
+
+    def _transformation(self) -> FittedTransformation:
+        """The fitted transformation ``h(y|x)`` at :attr:`theta_`.
+
+        Built on demand by :func:`mltpy._transformation.fitted_transformation`,
+        which alone splits the parameter layout (``p`` from the basis,
+        ``q_s`` from ``scaling.shape[1]``, ``q_d`` the remainder); never
+        cached or stored on the model.
+
+        Raises
+        ------
+        RuntimeError
+            If ``theta_`` is missing (model not fitted).
+        ValueError
+            If ``theta_`` does not fit the basis and scaling blocks.
+        """
         if self.theta_ is None:
-            raise RuntimeError("Unexpected None theta_ for fitted model")
-        if isinstance(self.basis, InteractionBasis):
-            # Interaction layout is [vec_C(Θ) | γ]; γ is the trailing q_s block
-            # (ADR 0003).  No contiguous shift block, so _split_fitted_theta
-            # does not apply here.
-            n_theta = self.basis.n_y_params * self.basis.n_x_params
-            return self.theta_[n_theta:]
-        _, _, gamma, _, _, _ = self._split_fitted_theta()
-        if gamma is None:
-            raise RuntimeError("Unexpected None γ block for a scaled fit")
-        return gamma
+            raise RuntimeError(
+                "Model parameters (theta_) are unexpectedly missing; the model "
+                "must be fitted before its transformation can be built."
+            )
+        return fitted_transformation(self.basis, self.theta_, self.scaling)
 
-    def _split_fitted_theta(
-        self,
-    ) -> tuple[
-        NDArray[np.float64],
-        NDArray[np.float64] | None,
-        NDArray[np.float64] | None,
-        int,
-        int,
-        int,
-    ]:
-        """Decompose the fitted ``theta_`` into its ``[theta_b | β | γ]`` blocks.
-
-        Single source of truth for the shift-path parameter layout
-        ``theta_ = [theta_b (p) | β (q_d, shift) | γ (q_s, scaling)]``
-        (ADR 0002).  The actual slicing is delegated to
-        :func:`mltpy.likelihood._split_theta_scaled`, the same helper the
-        likelihood path uses, so the predict / Cox-Snell / confband / summary
-        call sites cannot drift apart (the failure mode behind the confband
-        and Cox-Snell scaling bugs fixed in this codebase's history).
-
-        Returns
-        -------
-        tuple
-            ``(theta_b, beta, gamma, p, q_d, q_s)``.  ``beta`` is ``None`` when
-            there are no shift covariates (``q_d == 0``); ``gamma`` is ``None``
-            when the model was fitted without ``scaling=`` (``q_s == 0``).  The
-            three integer sizes are returned alongside so callers that also
-            need the counts (Jacobian assembly, ``X``-shape validation) do not
-            re-derive them.
+    def _shift_transformation(self) -> ShiftTransformation:
+        """:meth:`_transformation` on a model with the shift layout.
 
         Raises
         ------
         RuntimeError
             If ``theta_`` is missing (model not fitted).
         NotImplementedError
-            If called on an :class:`~mltpy.basis.InteractionBasis` model, whose
-            layout is ``[vec_C(Θ) | γ]`` with no contiguous shift block.
+            If the model's layout is not ``[θ_b | β | γ]`` (an
+            :class:`~mltpy.basis.InteractionBasis` model): the shift-only
+            callers refuse it.
         """
-        if self.theta_ is None:
-            raise RuntimeError(
-                "Model parameters (theta_) are unexpectedly missing; the model "
-                "must be fitted before its parameter blocks can be split."
-            )
-        if isinstance(self.basis, InteractionBasis):
+        t = self._transformation()
+        if not isinstance(t, ShiftTransformation):
             raise NotImplementedError(
-                "_split_fitted_theta() is only valid on the shift-basis path; "
-                "InteractionBasis uses the [vec_C(Theta) | gamma] layout."
+                "Expected the shift layout [theta_b | beta | gamma], got a "
+                f"{type(t).__name__}."
             )
-        p = self.basis.order + 1
-        q_s = 0 if self.scaling is None else self.scaling.shape[1]
-        q_d = self.theta_.size - p - q_s
-        theta_b, beta, gamma = _split_theta_scaled(self.theta_, p, q_d, q_s)
-        return theta_b, beta, gamma, p, q_d, q_s
+        return t
 
     def _check_is_fitted(self) -> None:
         """Raise :exc:`NotFittedError` if the model has not been fitted yet."""
@@ -1314,11 +1158,10 @@ class ConditionalTransformationModel:
     def _warn_if_unverified(self, method: str) -> None:
         """Emit one :class:`ConvergenceWarning` if :attr:`theta_` is unverified.
 
-        Each public inference entry point calls this once, before computing;
-        they delegate to private implementations, so a call nested inside
-        another entry point stays silent. ``method="profile"`` selects the
-        profile-interval text: its reference likelihood can only widen the
-        intervals.
+        Each public inference entry point calls this once, before computing,
+        and none calls another (#323), so each call warns once.
+        ``method="profile"`` selects the profile-interval text: its reference
+        likelihood can only widen the intervals.
         """
         detail = self._unverified_detail()
         if detail is None:
@@ -1396,9 +1239,12 @@ class ConditionalTransformationModel:
         Raises
         ------
         ValueError
-            If ``y`` has no observations (array or ``CensoredData``), if
-            observations fall outside ``basis.support``, if ``X`` shape
-            does not match ``y``, or if censored bounds are inconsistent.
+            If ``y`` has no observations (array or ``CensoredData``), if it
+            is not finite where it must be (NaN or ``±inf`` in a plain
+            array, NaN in ``CensoredData`` bounds, ``±inf`` in
+            ``CensoredData.exact``), if observations fall outside
+            ``basis.support``, if ``X`` shape does not match ``y``, or if
+            censored bounds are inconsistent.
         """
         a, b = self.basis.support
 
@@ -1406,6 +1252,7 @@ class ConditionalTransformationModel:
             # #250: optimize()'s check, run here before weights, offset and
             # scaling are validated against n.
             _validate_nonempty(y.n)
+            _validate_finite_response(y)
             # Check finite lower/upper bounds lie within support
             fin_lo = y.lower[np.isfinite(y.lower)]
             fin_hi = y.upper[np.isfinite(y.upper)]
@@ -1421,6 +1268,7 @@ class ConditionalTransformationModel:
             # Coerce without importing pandas: np.asarray handles pd.Series
             y_arr = np.asarray(y, dtype=float).ravel()
             _validate_nonempty(y_arr.size)
+            _validate_finite_response(y_arr)
             if y_arr.min() < a or y_arr.max() > b:
                 raise ValueError(
                     f"y contains values outside support [{a}, {b}]. "
@@ -1490,12 +1338,20 @@ class ConditionalTransformationModel:
         Raises
         ------
         ValueError
-            If ``y`` has no observations (checked before ``weights``,
-            ``offset`` and ``scaling``), contains values outside
-            ``basis.support``, has censored rows that contradict the model's
-            ``censoring``, or if ``weights``/``offset`` have the wrong
-            shape or invalid values; or if pins in the optimizer config are
-            inconsistent.
+            If ``y`` has no observations or is not finite where it must be
+            (both checked before ``weights``, ``offset``, ``scaling`` and any
+            optimisation), contains values outside ``basis.support``, has
+            censored rows that contradict the model's ``censoring``, or if
+            ``weights``/``offset`` have the wrong shape or invalid values; or
+            if pins in the optimizer config are inconsistent. A plain ``y``
+            must be finite; ``CensoredData`` bounds must not be NaN (``±inf``
+            encodes censoring) and its ``exact`` must not be ``±inf`` (NaN
+            marks a censored row). The message counts the offending entries
+            and gives their first indices. Unlike R ``mlt``, whose model
+            frame drops NA rows through ``na.omit``, a missing response
+            raises: dropping rows silently would change ``n`` and the
+            weights without telling the caller. Remove such rows, with their
+            ``X``, ``weights``, ``offset`` and ``scaling``, before fitting.
         NotImplementedError
             For combinations without a likelihood: truncation bounds with
             ``scaling=`` or an :class:`~mltpy.basis.InteractionBasis`, and
@@ -1564,9 +1420,7 @@ class ConditionalTransformationModel:
                     ConvergenceWarning,
                     stacklevel=2,
                 )
-            _warn_competing_solutions(
-                result, float(n if weights_clean is None else np.sum(weights_clean))
-            )
+            _warn_competing_solutions(result, _total_weight_of(n, weights_clean))
 
             self.theta_ = result.theta
             self.result_ = result
@@ -1683,10 +1537,16 @@ class ConditionalTransformationModel:
             For ``what="quantile"``: probabilities in ``(0, 1)``.
             For all other ``what``: response values in ``basis.support``.
         X_new:
-            Optional covariate matrix of shape ``(m, q)``.
+            Covariate matrix of shape ``(m, q)``: required exactly when the
+            model was fitted with covariates, and ``None`` otherwise.  A
+            1-D array is one column.  On an ``InteractionBasis`` model it is
+            the x-basis covariate, always required, of shape ``(m,)`` or
+            ``(m, 1)``.  A single row of ``X_new``, ``offset_new`` or
+            ``X_scale_new`` is broadcast against the ``m`` values of
+            ``y_new``.
         offset_new:
-            Optional per-observation offset of shape ``(m,)``.  Added to
-            ``h(y|x)`` before distribution calls.
+            Optional finite per-observation offset of shape ``(m,)``.  Added
+            to ``h(y|x)`` before distribution calls.
         X_scale_new:
             New-data scaling-design matrix of shape ``(m, q_s)``, required
             when the model was fitted with ``scaling=``.  Enters via
@@ -1724,7 +1584,13 @@ class ConditionalTransformationModel:
         NotFittedError
             If called before :meth:`fit`.
         ValueError
-            If ``what`` is not one of the valid options.
+            If ``what`` is not one of the valid options; if ``X_new`` or
+            ``X_scale_new`` is omitted on a fit with that block (on an
+            ``InteractionBasis`` model ``X_new`` is always required), given
+            on a fit without it, or has the wrong number of columns; if
+            ``X_new``, ``X_scale_new`` or ``offset_new`` has neither 1 nor
+            ``m`` rows, or ``offset_new`` is not 1-D and finite; the message
+            names the argument.
 
         Warns
         -----
@@ -1764,8 +1630,8 @@ class ConditionalTransformationModel:
         form ``θ_b[0]·e^{0.5·x_s·γ} + x_d·β + offset``; that is convex in
         ``x``, so once ``scaling=`` is supported with this link it can also
         fire inside the hull.  On an :class:`~mltpy.basis.InteractionBasis`
-        the check uses ``h(a|x) = (a(a) ⊗ b(x))ᵀ vec(Θ) + offset`` from the
-        design at ``y = a``; ``b(x)`` is non-linear in ``x``, so it can fire
+        the check uses ``h(a|x) = a(a)ᵀΘ b(x)·e^{0.5·x_s·γ} + offset``;
+        ``b(x)`` is non-linear in ``x``, so it can fire
         between training points too (#158).  The density-scale targets (``"density"``,
         ``"hazard"``, …) describe the continuous part only and use the smooth
         extension ``log f = −h``, which stays finite for ``h < 0``; they
@@ -1787,261 +1653,197 @@ class ConditionalTransformationModel:
             raise ValueError(f"what={what!r} is invalid. Allowed: {_VALID_WHAT}")
 
         y_arr = np.asarray(y_new, dtype=float).ravel()
-        m = y_arr.shape[0]
-        offset_arr: NDArray[np.float64] | None = (
-            _validate_offset(offset_new, m) if offset_new is not None else None
-        )
-        X_arr: NDArray[np.float64] | None = None
-        if X_new is not None:
-            X_arr = np.asarray(X_new, dtype=float)
-            if X_arr.ndim == 1:
-                X_arr = X_arr[:, None]
-
-        # ------------------------------------------------------------------
-        # Scaling-design validation (ADR 0002; required when the model was
-        # fit with ``scaling=``).  Validated here so the same check fires
-        # before either the interaction or shift dispatch.
-        # ------------------------------------------------------------------
-        X_scale_arr: NDArray[np.float64] | None = None
-        if self.scaling is not None:
-            if X_scale_new is None:
-                raise ValueError(
-                    "Model was fitted with scaling=; X_scale_new must be "
-                    f"provided (shape (m, {self.scaling.shape[1]}))."
-                )
-            X_scale_arr = np.asarray(X_scale_new, dtype=float)
-            if X_scale_arr.ndim == 1:
-                X_scale_arr = X_scale_arr[:, None]
-            if X_scale_arr.ndim != 2:
-                raise ValueError(
-                    "X_scale_new must be a 2-D array of shape (m, q_s); "
-                    f"got shape {X_scale_arr.shape}."
-                )
-            if X_scale_arr.shape[0] != m:
-                raise ValueError(
-                    f"X_scale_new has {X_scale_arr.shape[0]} rows but y_new "
-                    f"has {m} elements; both must match."
-                )
-            if X_scale_arr.shape[1] != self.scaling.shape[1]:
-                raise ValueError(
-                    f"X_scale_new has {X_scale_arr.shape[1]} columns but the "
-                    f"fitted model has q_s={self.scaling.shape[1]} scaling "
-                    "coefficients."
-                )
-        elif X_scale_new is not None:
-            raise ValueError(
-                "Model was not fitted with scaling=; X_scale_new must be None."
-            )
-
-        # ------------------------------------------------------------------
-        # Interaction basis path
-        # ------------------------------------------------------------------
-        if isinstance(self.basis, InteractionBasis):
-            if X_arr is None:
-                raise ValueError(
-                    "InteractionBasis model requires X_new for prediction."
-                )
-            if X_arr.shape[0] != y_arr.shape[0]:
-                raise ValueError(
-                    f"X_new has {X_arr.shape[0]} rows but y_new has "
-                    f"{y_arr.shape[0]} elements; they must match for "
-                    "InteractionBasis prediction."
-                )
-            x_1d = self.basis._coerce_x(X_arr)
-            # θ = [vec_C(Θ) | γ] (ADR 0003): the design only spans vec_C(Θ).
-            pq = self.basis.n_params
-            theta_vec = self.theta_[:pq]
-            # Scaling factor f_i = exp(0.5 · x_s,i · γ) multiplies the
-            # interacting baseline and its y-derivative alike; the offset
-            # enters after scaling, as in the likelihood.
-            ia_scale: NDArray[np.float64] | None = None
-            if X_scale_arr is not None:
-                ia_scale = np.exp(0.5 * (X_scale_arr @ self.theta_[pq:]))
-            if self.base_distribution == "exponential":
-                # ADR 0005 on the interaction path (#158): h(a|x) =
-                # (a(a) ⊗ b(x))ᵀ vec(Θ) is non-linear in x, so the training
-                # support rows do not cover new x even inside the hull.
-                y_lower = self.basis.support[0]
-                h_a = self.basis.evaluate(np.full(m, y_lower), x_1d) @ theta_vec
-                if ia_scale is not None:
-                    h_a = h_a * ia_scale
-                if offset_arr is not None:
-                    h_a = h_a + offset_arr
-                _warn_exponential_support(h_a)
+        if not isinstance(self.basis, InteractionBasis):
             if what == "quantile":
-                return self._predict_quantile_interaction(
-                    y_arr, X_arr, offset=offset_arr, X_scale=X_scale_arr
+                return self._predict_quantile(
+                    y_arr, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
                 )
-            A, dA = self.basis.y_basis.evaluate_with_derivative(y_arr)  # (m, p)
-            Theta = theta_vec.reshape(self.basis.n_y_params, self.basis.n_x_params)
-            # Contract x first, as in quantile prediction, avoiding (m, p*q).
-            theta_rows = self.basis.x_basis.evaluate(x_1d) @ Theta.T  # (m, p)
-            h = np.einsum("ij,ij->i", A, theta_rows)
-            hp = np.einsum("ij,ij->i", dA, theta_rows)
-            if ia_scale is not None:
-                h = h * ia_scale
-                hp = hp * ia_scale
-            if offset_arr is not None:
-                h = h + offset_arr
-
-            # `what` is already validated against _VALID_WHAT at the top of
-            # predict(), and "quantile" returned above — so every remaining
-            # value is a distribution-scale target the shared ladder handles.
-            dist = _get_dist(self.base_distribution)
-            return _apply_what(what, h, hp, dist)
-
-        # ------------------------------------------------------------------
-        # Standard (shift) basis path
-        # ------------------------------------------------------------------
-        theta_b, beta_fit, gamma_fit, p, q_d, q_s = self._split_fitted_theta()
-        # Scaling factor f_i = exp(0.5 · x_s,i · γ).  Same convention as
-        # likelihood._ll_none (and R `mlt:::tmlt`), so γ is sign- and
-        # magnitude-aligned with R `tram`'s scaling block.
-        scale_factor: NDArray[np.float64] | None = None
-        if gamma_fit is not None and X_scale_arr is not None:
-            scale_factor = np.exp(0.5 * (X_scale_arr @ gamma_fit))
-        check_support = self.base_distribution == "exponential"
+            return self._predict_shift(
+                y_arr, what, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
+            )
 
         if what == "quantile":
-            xbeta: NDArray[np.float64] | None = None
-            if q_d > 0:
-                if X_arr is None:
-                    raise ValueError(
-                        "Model was fitted with covariates; X_new must be "
-                        "provided for conditional quantile prediction."
-                    )
-                if X_arr.shape[0] != y_arr.shape[0]:
-                    raise ValueError(
-                        f"X_new has {X_arr.shape[0]} rows but y_new has "
-                        f"{y_arr.shape[0]} elements; they must match for "
-                        "quantile prediction."
-                    )
-                assert beta_fit is not None
-                if X_arr.shape[1] != beta_fit.shape[0]:
-                    raise ValueError(
-                        f"X_new has {X_arr.shape[1]} columns but the fitted "
-                        f"model has {beta_fit.shape[0]} covariate coefficients."
-                    )
-                xbeta = X_arr @ beta_fit
-            if check_support:
-                _warn_exponential_support(
-                    _shift_h_at_lower_end(
-                        float(theta_b[0]),
-                        m,
-                        f_scale=scale_factor,
-                        xbeta=xbeta,
-                        offset=offset_arr,
-                    )
-                )
-            if gamma_fit is not None and X_scale_arr is not None:
-                return self._predict_quantile_scaling(
-                    y_arr,
-                    theta_b,
-                    gamma_fit,
-                    X_scale_arr,
-                    xbeta=xbeta,
-                    offset=offset_arr,
-                )
-            return self._predict_quantile(
-                y_arr, theta_b, xbeta=xbeta, offset=offset_arr
+            return self._predict_quantile_interaction(
+                y_arr, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
             )
+        return self._predict_interaction(
+            y_arr, what, X_new=X_new, X_scale_new=X_scale_new, offset_new=offset_new
+        )
 
-        # Evaluate transformation and its derivative
-        B = self.basis.evaluate(y_arr)  # (m, p)
-        D = self.basis.derivative(y_arr, order=1)  # (m, p)
-        h = B @ theta_b  # (m,)
-        hp = D @ theta_b  # (m,)
-        if scale_factor is not None:
-            h = h * scale_factor
-            hp = hp * scale_factor
+    def _interaction_transformation(self) -> InteractionTransformation:
+        """:meth:`_transformation` on an :class:`~mltpy.basis.InteractionBasis`.
 
-        xbeta_d: NDArray[np.float64] | None = None
-        if X_arr is not None and beta_fit is not None:
-            xbeta_d = X_arr @ beta_fit
-            h = h + xbeta_d
-
-        if offset_arr is not None:
-            h = h + offset_arr
-
-        if check_support:
-            _warn_exponential_support(
-                _shift_h_at_lower_end(
-                    float(theta_b[0]),
-                    m,
-                    f_scale=scale_factor,
-                    xbeta=xbeta_d,
-                    offset=offset_arr,
-                )
+        Raises
+        ------
+        RuntimeError
+            If ``theta_`` is missing, or the layout is not ``[vec_C(Θ) | γ]``
+            (an internal invariant violation).
+        """
+        t = self._transformation()
+        if not isinstance(t, InteractionTransformation):
+            raise RuntimeError(
+                "Expected the interaction layout [vec_C(Theta) | gamma], got a "
+                f"{type(t).__name__}; this is an internal invariant violation."
             )
+        return t
+
+    def _warn_interaction_support(
+        self,
+        trafo: InteractionTransformation,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
+        m: int,
+    ) -> None:
+        """ADR 0005 on the interaction path (#158), under the exponential base.
+
+        Warns where ``h(a|x) = g(a|x)·s + offset < 0``.  ``g(a|x) =
+        Θ[0, :]·b(x)`` is non-linear in ``x``, so the training support rows do
+        not cover new ``x`` even inside the hull.  Called by a ``predict``
+        helper, so the warning points at the caller of :meth:`predict`.
+        """
+        if self.base_distribution != "exponential":
+            return
+        names = _PREDICT_NAMES
+        s, shift = trafo.row_terms(
+            X_new, X_scale_new, offset_new, n_rows=m, names=names
+        )
+        g_a = trafo.row_baseline(X_new, n_rows=m, names=names).at(
+            trafo.basis.support[0]
+        )
+        # stacklevel 5: helper -> this method -> predict helper -> predict()
+        # -> its caller.
+        _warn_exponential_support(g_a * s + shift, stacklevel=5)
+
+    def _predict_interaction(
+        self,
+        y_arr: NDArray[np.float64],
+        what: str,
+        *,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
+    ) -> NDArray[np.float64]:
+        """:meth:`predict` for every ``what`` but ``"quantile"``, interaction.
+
+        ``h`` and ``h'`` come from the fitted transformation (#320), which
+        validates ``X_new`` (required: the x-basis covariate), ``X_scale_new``
+        and ``offset_new`` against the layout (a single row broadcasts against
+        the ``m`` values of ``y_new``) and names them in its errors.
+        """
+        trafo = self._interaction_transformation()
+        self._warn_interaction_support(
+            trafo, X_new, X_scale_new, offset_new, y_arr.shape[0]
+        )
+        ev = trafo.evaluate(y_arr, X_new, X_scale_new, offset_new, names=_PREDICT_NAMES)
+        dist = _get_dist(self.base_distribution)
+        return _apply_what(what, ev.h, ev.h_prime, dist)
+
+    def _predict_shift(
+        self,
+        y_arr: NDArray[np.float64],
+        what: str,
+        *,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
+    ) -> NDArray[np.float64]:
+        """:meth:`predict` for every ``what`` but ``"quantile"``, shift layout.
+
+        ``h`` and ``h'`` come from the fitted transformation (#317), which
+        validates ``X_new``, ``X_scale_new`` and ``offset_new`` against the
+        layout (a single row broadcasts against the ``m`` values of
+        ``y_new``) and names them in its errors.  Under the exponential base
+        it warns where ``h(a|x) = θ_b[0]·s + m < 0`` (ADR 0005: ``h_0(a) =
+        θ_b[0]``, the fit's own support rule), from the row terms.
+        """
+        trafo = self._shift_transformation()
+        names = _PREDICT_NAMES
+        ev = trafo.evaluate(y_arr, X_new, X_scale_new, offset_new, names=names)
+        if self.base_distribution == "exponential":
+            s_rows, m_rows = trafo.row_terms(
+                X_new, X_scale_new, offset_new, names=names
+            )
+            h_a = float(trafo.theta_b[0]) * s_rows + m_rows
+            _warn_exponential_support(np.broadcast_to(h_a, y_arr.shape), stacklevel=4)
 
         dist = _get_dist(self.base_distribution)
-        return _apply_what(what, h, hp, dist)
+        return _apply_what(what, ev.h, ev.h_prime, dist)
 
     def _predict_quantile(
         self,
         probs: NDArray[np.float64],
-        theta_b: NDArray[np.float64],
-        xbeta: NDArray[np.float64] | None = None,
-        offset: NDArray[np.float64] | None = None,
+        *,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
     ) -> NDArray[np.float64]:
-        """Numerically invert the fitted distribution for quantile prediction.
+        """:meth:`predict` for ``what="quantile"`` on the shift layout.
 
-        For right-censored models, follow R ``mlt::qmlt`` semantics
+        The one inversion for scaled and unscaled shift fits (#318).  The
+        fitted transformation (#317) gives the row terms ``(s, m)``, with
+        ``h(y|x) = g(y)·s + m``, ``g = h_0`` the baseline, ``s =
+        exp(0.5·x_sᵀγ)`` (ones without scaling) and ``m = x_dᵀβ + offset``;
+        it validates ``X_new``, ``X_scale_new`` and ``offset_new`` against
+        the layout, a single row broadcasting against the ``m``
+        probabilities.
+
+        Right-censored fits without scaling follow R ``mlt::qmlt``
         (:func:`_invert_right_censored`, every class including ``Survreg``):
-        evaluate the CDF on R's 50-point grid from 0 to ``b`` (``F = 0`` at
-        ``y = 0``; ``h_0`` through the response basis, extrapolated linearly
-        in its own coordinate below ``a``) and invert that curve by R's
-        Hyman spline and ``approx``.  Saturated points warn once, at the caller of
-        ``predict()``.
+        ``F(h_0(y) + m)`` on R's 50-point grid from 0 to ``b`` (``F = 0`` at
+        ``y = 0``; ``h_0`` from the transformation's baseline, extrapolated
+        linearly in the basis's own coordinate below ``a``), inverted by R's
+        Hyman spline and ``approx``.  Saturated points warn once.
 
-        For other censoring types, solve
-        ``h_baseline(q_i) = F⁻¹(p_i) − xbeta[i] − offset[i]`` directly via
-        vectorised bisection, where ``h_baseline(y) = a(y)ᵀ theta_b`` is
-        evaluated through the response basis ``a`` (so at ``log y`` for a
-        ``LogBernsteinBasis``) and ``F⁻¹`` is the base-distribution quantile
-        function.
+        Every other fit solves, row by row,
+
+        .. math::
+
+            g(q_i) = z_i = (F^{-1}(p_i) - m_i) / s_i
+
+        by vectorised bisection on ``[a, b]``, with ``g`` evaluated through
+        the response basis (so at ``log y`` for a ``LogBernsteinBasis``).
+        ``s_i > 0``, so ``h(q_i|x_i) = F⁻¹(p_i)`` holds exactly when it
+        does; folding ``s_i`` into the target leaves the bracket the ends
+        of ``θ_b``, ``[θ_b[0]+ε, θ_b[-1]−ε]``, on every row.  Without
+        scaling ``s_i = 1`` and the division is exact.  A target outside
+        the bracket is clipped with a warning (:func:`_warn_quantile_saturation`).
+
+        Under the exponential base it first warns where ``h(a|x) = θ_b[0]·s
+        + m < 0`` (ADR 0005), as :meth:`_predict_shift` does.  Every warning
+        points at the caller of :meth:`predict`.
 
         Parameters
         ----------
         probs:
-            Probabilities in (0, 1).
-        theta_b:
-            Bernstein coefficient vector of length ``order + 1``.
-        xbeta:
-            Per-row linear predictor ``X @ beta`` of shape ``(len(probs),)``,
-            or ``None`` for the baseline (no-covariate) case.
-        offset:
-            Per-row offset of shape ``(len(probs),)``, or ``None``.
+            Probabilities in ``(0, 1)``, shape ``(m,)``.
+        X_new, X_scale_new, offset_new:
+            As in :meth:`predict`.
 
         Returns
         -------
-        NDArray of same length as ``probs``.
+        NDArray of shape ``(m,)``.
         """
-        a, b = self.basis.support
-        theta_b = np.asarray(theta_b, dtype=float)
-        probs_arr = np.asarray(probs, dtype=np.float64)
-
-        n_probs = len(probs_arr)
-        if n_probs == 0:
-            return np.empty(0, dtype=float)
+        trafo = self._shift_transformation()
+        names = _PREDICT_NAMES
+        s, shift = trafo.row_terms(
+            X_new, X_scale_new, offset_new, n_rows=probs.size, names=names
+        )
+        theta_b = trafo.theta_b
+        exponential = self.base_distribution == "exponential"
+        if exponential:
+            # stacklevel 4: helper -> this method -> predict() -> its caller.
+            _warn_exponential_support(float(theta_b[0]) * s + shift, stacklevel=4)
+        if probs.size == 0:
+            return np.empty(0, dtype=np.float64)
 
         dist = _get_dist(self.base_distribution)
-        shift: NDArray[np.float64] = (
-            np.zeros(n_probs, dtype=np.float64)
-            if xbeta is None
-            else np.asarray(xbeta, dtype=np.float64)
-        )
-        if offset is not None:
-            shift = shift + np.asarray(offset, dtype=np.float64)
-
         # R's qmlt() for right-censored fits (#301): F(h_0(y) + shift) on
         # R's grid from 0 to b, inverted by Hyman spline and approx.  This
         # avoids support-bracket clipping artifacts in Coxph quantiles with
         # covariate shifts.
-        if self.censoring is CensoringType.RIGHT:
-            out, saturated = _invert_right_censored(
-                probs_arr, shift, self.basis, theta_b, dist
-            )
+        if self.censoring is CensoringType.RIGHT and trafo.q_s == 0:
+            out, saturated = _invert_right_censored(probs, shift, trafo, dist)
             if saturated:
                 # stacklevel 3: this method -> predict() -> predict's caller.
                 warnings.warn(
@@ -2052,192 +1854,80 @@ class ConditionalTransformationModel:
                 )
             return out
 
-        # Bracket-clip range for h_baseline — independent of xbeta.
+        a, b = trafo.basis.support
         z_min = float(theta_b[0]) + _BRENTQ_EPS
         z_max = float(theta_b[-1]) - _BRENTQ_EPS
-
-        z_raw = dist.ppf(probs_arr) - shift
-        _warn_quantile_saturation(
-            z_raw,
-            z_min,
-            z_max,
-            target="F⁻¹(p) − xβ",
-            bracket="[θ_b[0]+ε, θ_b[-1]−ε]",
-            lower_end=a,
-            exponential=self.base_distribution == "exponential",
-        )
-        z = np.clip(z_raw, z_min, z_max)
-
-        # h_0 through the response basis (#302): a LogBernsteinBasis maps
-        # y → log y before the Bernstein polynomial.
-        return _bisect_quantile(_shift_baseline_evaluator(self.basis, theta_b), z, a, b)
-
-    def _predict_quantile_scaling(
-        self,
-        probs: NDArray[np.float64],
-        theta_b: NDArray[np.float64],
-        gamma: NDArray[np.float64],
-        X_scale: NDArray[np.float64],
-        xbeta: NDArray[np.float64] | None = None,
-        offset: NDArray[np.float64] | None = None,
-    ) -> NDArray[np.float64]:
-        """Row-wise quantile inversion for scaled-baseline models (ADR 0002).
-
-        For each row ``i``, solve
-
-            h_0(q_i) · exp(0.5 · x_s,i · γ) + x_d,i · β + offset_i = F⁻¹(p_i)
-
-        for ``q_i`` via vectorised bisection.  Equivalently,
-
-            h_0(q_i) = (F⁻¹(p_i) − x_d,i·β − offset_i) / exp(0.5 · x_s,i · γ)
-                     =: z_i,
-
-        and ``z_i`` is bracketed by ``[θ_b[0]+ε, θ_b[-1]−ε]`` — *the same*
-        bracket as the shift-only path, because the scaling factor is folded
-        into ``z`` rather than into the bracket itself.  Saturation outside
-        that bracket triggers the same warning text used by the shift path.
-
-        Parameters
-        ----------
-        probs:
-            Probabilities in ``(0, 1)``, shape ``(m,)``.
-        theta_b:
-            Bernstein coefficient vector, length ``order + 1``.
-        gamma:
-            Scaling coefficients ``γ`` of length ``q_s``.
-        X_scale:
-            Scaling-design matrix of shape ``(m, q_s)``.
-        xbeta:
-            Optional per-row linear predictor ``X · β``, shape ``(m,)``.
-        offset:
-            Optional per-row offset, shape ``(m,)``.
-
-        Returns
-        -------
-        NDArray of shape ``(m,)`` with values in ``basis.support``.
-        """
-        a, b = self.basis.support
-        probs_arr = np.asarray(probs, dtype=np.float64)
-        m = probs_arr.shape[0]
-        if m == 0:
-            return np.empty(0, dtype=float)
-
-        dist = _get_dist(self.base_distribution)
-        shift: NDArray[np.float64] = (
-            np.zeros(m, dtype=np.float64)
-            if xbeta is None
-            else np.asarray(xbeta, dtype=np.float64)
-        )
-        if offset is not None:
-            shift = shift + np.asarray(offset, dtype=np.float64)
-
-        # f_i = exp(0.5 · x_s,i · γ); strictly positive.  Re-scale the
-        # F⁻¹(p)−xβ target into the baseline-h scale so the existing bracket
-        # [θ_b[0]+ε, θ_b[-1]−ε] applies row-wise without change.
-        f_scale = np.exp(0.5 * (X_scale @ gamma))
-        z_min = float(theta_b[0]) + _BRENTQ_EPS
-        z_max = float(theta_b[-1]) - _BRENTQ_EPS
-        z_raw = (dist.ppf(probs_arr) - shift) / f_scale
+        z_raw = (dist.ppf(probs) - shift) / s
         # Under the exponential link z_raw < θ_b[0] ⇔ F⁻¹(p) < h(a|x) ⇔
-        # p < F(a|x): the support-atom case, same as the shift path.
+        # p < F(a|x): the support atom, scaled or not.
         _warn_quantile_saturation(
             z_raw,
             z_min,
             z_max,
-            target="(F⁻¹(p) − xβ − offset) / exp(0.5·x_s·γ)",
+            target=(
+                "F⁻¹(p) − xβ"
+                if trafo.q_s == 0
+                else "(F⁻¹(p) − xβ − offset) / exp(0.5·x_s·γ)"
+            ),
             bracket="[θ_b[0]+ε, θ_b[-1]−ε]",
             lower_end=a,
-            exponential=self.base_distribution == "exponential",
+            exponential=exponential,
         )
         z = np.clip(z_raw, z_min, z_max)
-
-        # The same bisection as ``_predict_quantile``, h_0 through the
-        # response basis (#302).
-        return _bisect_quantile(
-            _shift_baseline_evaluator(self.basis, np.asarray(theta_b, dtype=float)),
-            z,
-            a,
-            b,
-        )
+        return _bisect_quantile(trafo.baseline, z, a, b)
 
     def _predict_quantile_interaction(
         self,
         probs: NDArray[np.float64],
-        X: NDArray[np.float64],
-        offset: NDArray[np.float64] | None = None,
-        X_scale: NDArray[np.float64] | None = None,
+        *,
+        X_new: NDArray[np.float64] | None,
+        X_scale_new: NDArray[np.float64] | None,
+        offset_new: NDArray[np.float64] | None,
     ) -> NDArray[np.float64]:
         """Row-wise quantile inversion for ``InteractionBasis`` models.
 
-        For each row ``i``, solve ``h(q_i | x_i) = F⁻¹(probs_i) − offset_i``
-        where ``h(y|x) = a(y)ᵀ Θ b(x)`` and ``F⁻¹`` is the base-distribution
-        quantile.  Per-row bracket: ``[h(a, x_i) + ε, h(b, x_i) − ε]``.
+        The fitted transformation (#320) gives the row terms ``(s, m)`` and
+        the per-row baseline ``g(y | x_i) = a(y)ᵀ Θ b(x_i)``, with ``h(y|x) =
+        g(y|x)·s + m``, ``s = exp(0.5·x_sᵀγ)`` (ones without scaling) and
+        ``m`` the offset (zeros without one).  For each row it solves
 
-        For scaled models (ADR 0003) ``h(y|x, x_s) = a(y)ᵀ Θ b(x) · f_i`` with
-        ``f_i = exp(0.5 · x_s,i · γ) > 0``; the target is divided by ``f_i``
-        so inversion runs against the unscaled baseline and its bracket.
+        .. math::
+
+            g(q_i \\mid x_i) = z_i = (F^{-1}(p_i) - m_i) / s_i
+
+        by vectorised bisection on ``[a, b]``; ``s_i > 0``, so dividing by
+        it leaves the per-row bracket ``[g(a|x_i) + ε, g(b|x_i) − ε]``.
+        A target outside it is clipped with a warning.  Under the
+        exponential base it first warns where ``h(a|x) < 0`` (ADR 0005).
 
         Parameters
         ----------
         probs:
             Probabilities in ``(0, 1)``, shape ``(m,)``.
-        X:
-            Covariate matrix, shape ``(m, ?)`` — already validated to match
-            the y-length and to be 2-D by the caller.
-        offset:
-            Optional per-row offset added to ``h`` before inversion,
-            shape ``(m,)`` or ``None``.
-        X_scale:
-            Scaling-design matrix of shape ``(m, q_s)`` for models fitted
-            with ``scaling=``; ``None`` otherwise.
+        X_new, X_scale_new, offset_new:
+            As in :meth:`predict`; a single row broadcasts against ``probs``.
 
         Returns
         -------
         NDArray of shape ``(m,)`` with values in ``basis.support``.
         """
-        if not isinstance(self.basis, InteractionBasis):
-            raise RuntimeError(
-                "_predict_quantile_interaction requires an InteractionBasis; "
-                "this is an internal invariant violation."
-            )
-        if self.theta_ is None:
-            raise RuntimeError(
-                "Model parameters (theta_) are missing; fit() must run first."
-            )
-        a, b = self.basis.support
-        probs_arr = np.asarray(probs, dtype=np.float64)
-        m = probs_arr.shape[0]
+        trafo = self._interaction_transformation()
+        names = _PREDICT_NAMES
+        m = probs.shape[0]
+        s, shift = trafo.row_terms(
+            X_new, X_scale_new, offset_new, n_rows=m, names=names
+        )
+        g = trafo.row_baseline(X_new, n_rows=m, names=names)
+        self._warn_interaction_support(trafo, X_new, X_scale_new, offset_new, m)
         if m == 0:
             return np.empty(0, dtype=float)
 
-        p = self.basis.n_y_params
-        q = self.basis.n_x_params
-        # θ = [vec_C(Θ) | γ]: only the leading p·q block reshapes to Θ.
-        Theta = self.theta_[: p * q].reshape(p, q)  # (p, q)
-
-        x_1d = self.basis._coerce_x(X)
-        B_x = self.basis.x_basis.evaluate(x_1d)  # (m, q)
-        # Per-row baseline-θ vector along the y-axis: theta_rows[i] = Θ · b(x_i).
-        theta_rows = B_x @ Theta.T  # (m, p)
-
-        # Endpoint values h(a, x_i) and h(b, x_i) define the per-row bracket.
-        A_a = self.basis.y_basis.evaluate(np.full(1, a, dtype=float))[0]  # (p,)
-        A_b = self.basis.y_basis.evaluate(np.full(1, b, dtype=float))[0]  # (p,)
-        h_a = theta_rows @ A_a  # (m,)
-        h_b = theta_rows @ A_b  # (m,)
-        z_min = h_a + _BRENTQ_EPS
-        z_max = h_b - _BRENTQ_EPS
-
+        a, b = trafo.basis.support
+        z_min = g.at(a) + _BRENTQ_EPS
+        z_max = g.at(b) - _BRENTQ_EPS
         dist = _get_dist(self.base_distribution)
-        shift: NDArray[np.float64] = (
-            np.zeros(m, dtype=np.float64)
-            if offset is None
-            else np.asarray(offset, dtype=np.float64)
-        )
-        z_raw = dist.ppf(probs_arr) - shift
-        if X_scale is not None:
-            z_raw = z_raw / np.exp(0.5 * (X_scale @ self.theta_[p * q :]))
-        # Under the exponential link z_raw < h(a, x_i) ⇔ F⁻¹(p) < h(a|x_i) ⇔
+        z_raw = (dist.ppf(probs) - shift) / s
+        # Under the exponential link z_raw < g(a|x_i) ⇔ F⁻¹(p) < h(a|x_i) ⇔
         # p < F(a|x_i): the support-atom case, same as the shift path.
         _warn_quantile_saturation(
             z_raw,
@@ -2249,19 +1939,7 @@ class ConditionalTransformationModel:
             exponential=self.base_distribution == "exponential",
         )
         z = np.clip(z_raw, z_min, z_max)
-
-        # Vectorised bisection: at each midpoint evaluate the y-basis once and
-        # take the row-wise inner product with the per-row baseline-θ.
-        # Midpoints are used once; avoid derivatives and shared-cache retention.
-        evaluate_mid = getattr(
-            self.basis.y_basis, "_evaluate_uncached", self.basis.y_basis.evaluate
-        )
-
-        def h_at(mid: NDArray[np.float64]) -> NDArray[np.float64]:
-            A_mid = evaluate_mid(mid)  # (m, p)
-            return cast(NDArray[np.float64], np.einsum("ij,ij->i", A_mid, theta_rows))
-
-        return _bisect_quantile(h_at, z, a, b)
+        return _bisect_quantile(g, z, a, b)
 
     def score(
         self,
@@ -2302,7 +1980,8 @@ class ConditionalTransformationModel:
         NotFittedError
             If called before :meth:`fit`.
         ValueError
-            If ``X_scale`` is missing for a scaled model, supplied for an
+            If ``y`` is not finite where it must be, as in :meth:`fit`, or
+            if ``X_scale`` is missing for a scaled model, supplied for an
             unscaled model, has the wrong shape, or contains non-finite values.
 
         Notes
@@ -2368,8 +2047,6 @@ class ConditionalTransformationModel:
             scaling=X_scale_clean,
         )
 
-    _ACTIVE_CONSTRAINT_TOL: float = 1e-8
-
     def vcov(self, regularize: str | None = "active") -> NDArray[np.float64]:
         """Asymptotic variance–covariance matrix of :attr:`theta_`.
 
@@ -2395,10 +2072,10 @@ class ConditionalTransformationModel:
             * ``'active'`` — if ``H`` is singular (see Notes), recover a
               finite covariance via the *active-set-constrained* form: the
               top-left block of the inverse of the bordered KKT matrix
-              ``[[H, A_aᵀ], [A_a, 0]]``, where ``A_a`` is the sub-matrix of
-              rows of ``_A_ineq_`` whose KKT multiplier exceeds
-              :attr:`_ACTIVE_CONSTRAINT_TOL` (see
-              :meth:`_constrained_vcov_active`).  When auglag data are not
+              ``[[H, A_aᵀ], [A_a, 0]]``, where ``A_a`` holds the *binding*
+              rows of ``_A_ineq_``: those whose KKT multiplier per unit of
+              total training weight exceeds ``1e-8`` (``result_.mu_ineq / W
+              > 1e-8``).  When auglag data are not
               available (SLSQP / trust-constr fits), no row binds, or the
               bordered matrix is singular too, R ``mlt::vcov.mlt``'s ridge
               fallback is used (see Notes).  This is the default because the
@@ -2544,38 +2221,24 @@ class ConditionalTransformationModel:
     def _vcov(
         self, regularize: str | None, *, refuse_ridge: bool = False
     ) -> NDArray[np.float64]:
-        """:meth:`vcov` without the per-call fit warnings, for internal callers.
+        """The fit's covariance, from :func:`mltpy._covariance.covariance`.
 
-        The single path every covariance consumer takes, so each inherits R's
-        refusal (ADR 0014, Decision 8): a strictly negative diagonal entry
-        anywhere in the returned matrix raises :class:`_VcovRefusedError`, a
-        ``RuntimeError``.  Where the matrix is R's ridge ``inv(H + λ·I)``
-        (Decision 2) this emits R's warning, or, with ``refuse_ridge=True``,
-        raises :class:`_VcovRidgedError` instead of warning; that is for the
-        profile bracket seed, which does not use a ridged covariance
-        (Decision 12).
-        """
-        V, ridge_message = self._vcov_matrix(regularize)
-        if ridge_message is not None:
-            if refuse_ridge:
-                raise _VcovRidgedError(ridge_message)
-            # _vcov ← vcov ← caller
-            warnings.warn(ridge_message, UserWarning, stacklevel=3)
-        diag = np.diag(V)
-        if np.any(diag < 0.0):
-            raise _VcovRefusedError(
-                self._non_pd_message(regularize, float(np.min(diag)))
-            )
-        return V
-
-    def _vcov_matrix(
-        self, regularize: str | None
-    ) -> tuple[NDArray[np.float64], str | None]:
-        """The ADR 0014 sequence and ADR 0010 embedding, before R's refusal.
-
-        Returns the matrix and, where it is R's ridge, R's warning for it
-        (``None`` otherwise).  Only :meth:`_vcov` calls this; every consumer
-        goes through :meth:`_vcov` so that none can skip the refusal.
+        The single path every covariance consumer takes, and the only caller
+        of :func:`mltpy._covariance.covariance`, which applies the ADR 0014
+        and ADR 0010 rules to the fitted Hessian, rows, multipliers, fixed
+        coefficients and total weight.  Each public consumer (:meth:`vcov`,
+        :meth:`standard_errors`, Wald :meth:`confint`, :meth:`sandwich_vcov`,
+        :meth:`sandwich_se`, :meth:`wald_test`, :meth:`confband`) emits its
+        fit warnings and then calls this once, from its own body, never
+        through another consumer (#323).  Each so inherits R's refusal (ADR
+        0014, Decision 8): a strictly negative diagonal entry anywhere in the
+        returned matrix raises :class:`_VcovRefusedError`, a
+        ``RuntimeError``, with a message that names the fit's verdict.  Where
+        the matrix is R's ridge ``inv(H + λ·I)`` (Decision 2) this emits R's
+        warning once, attributed to the consumer's caller, or, with
+        ``refuse_ridge=True``, raises :class:`_VcovRidgedError` instead of
+        warning; that is for the profile bracket seed, which does not use a
+        ridged covariance (Decision 12).
         """
         self._check_is_fitted()
         if self.hessian_ is None:
@@ -2583,152 +2246,24 @@ class ConditionalTransformationModel:
                 "hessian_ is unexpectedly missing after fitting. "
                 "Please call fit(y) again."
             )
-        if regularize not in ("active", "auglag", None):
-            raise ValueError(
-                f"regularize must be 'active', 'auglag', or None, got {regularize!r}"
-            )
-
-        H = self.hessian_
-        fixed = self._fixed_idx_
-        if fixed is None or fixed.size == 0:
-            return self._vcov_of(H, self._A_ineq_, regularize)
-        # ADR 0010: condition on the fixed coefficients, V = P (Pᵀ H P)⁻¹ Pᵀ
-        # with P selecting the free coordinates.  Substituting the pins
-        # x_F = 0 into the bordered KKT system with pin rows e_jᵀ leaves the
-        # same system on the free block, with each active row restricted to
-        # the free columns, so every mode runs on that block and is embedded
-        # with exactly zero fixed rows and columns.
-        n = H.shape[0]
-        free = np.setdiff1d(np.arange(n), fixed)
-        V = np.zeros((n, n), dtype=np.float64)
-        ridge_message: str | None = None
-        if free.size:
-            A_free = None if self._A_ineq_ is None else self._A_ineq_[:, free]
-            V[np.ix_(free, free)], ridge_message = self._vcov_of(
-                H[np.ix_(free, free)], A_free, regularize
-            )
-        return V, ridge_message
-
-    def _vcov_of(
-        self,
-        H: NDArray[np.float64],
-        A_ineq: NDArray[np.float64] | None,
-        regularize: str | None,
-    ) -> tuple[NDArray[np.float64], str | None]:
-        """Covariance from a Hessian and its inequality rows, per mode.
-
-        ``H`` and ``A_ineq`` are the full problem's, or their free block and
-        free columns on a fit with fixed coefficients (ADR 0010).  Returns the
-        matrix and R's ridge warning where it is R's ridge, else ``None``.
-        """
-        # 'auglag': pre-augment unconditionally when active constraints exist.
-        # The other two modes go through bare inv first.
-        if regularize == "auglag":
-            V_constrained = self._constrained_vcov_active(H, A_ineq)
-            if V_constrained is not None:
-                return V_constrained, None
-            # No binding constraint, no auglag artefacts, or a singular
-            # bordered matrix: R mlt::vcov.mlt (ADR 0014).
-            if _solve_rcond(H) >= _MACHINE_EPS:
-                return cast(NDArray[np.float64], np.linalg.inv(H)), None
-            return _vcov_mlt_ridge(H)
-
-        # ADR 0014: "singular" is R's solve() test, not an exactly zero pivot;
-        # np.linalg.inv returns a meaningless inverse for, e.g., the Laplace
-        # exact-data Hessian (reciprocal condition number ~1e-17).
-        rcond = _solve_rcond(H)
-        if rcond >= _MACHINE_EPS:
-            return cast(NDArray[np.float64], np.linalg.inv(H)), None
-        if regularize is None:
-            raise RuntimeError(
-                "vcov() could not be computed: the Hessian matrix is singular "
-                f"(reciprocal condition number {rcond:.3g} below machine "
-                f"epsilon {_MACHINE_EPS:.3g}, the test of R's solve()).  "
-                "Possible causes: active monotonicity constraint at the MLE, "
-                "basis order too high relative to sample size, collinear "
-                "covariates, or a base distribution without curvature on exact "
-                "data (Laplace).  Pass regularize='active' (active-set, then "
-                "R's ridge fallback) or 'auglag' (unconditional augmentation) "
-                "to recover a finite vcov."
-            )
-
-        # regularize='active' fallback: recover a finite covariance via the
-        # active-set-constrained (bordered KKT) form, else R's ridge.
-        V_constrained = self._constrained_vcov_active(H, A_ineq)
-        if V_constrained is not None:
-            return V_constrained, None
-        return _vcov_mlt_ridge(H)
-
-    def _constrained_vcov_active(
-        self, H: NDArray[np.float64], A_ineq: NDArray[np.float64] | None
-    ) -> NDArray[np.float64] | None:
-        """Constrained covariance under the active monotonicity constraints.
-
-        Returns the covariance of the constrained MLE, shaped like ``H`` —
-        the top-left block of the inverse of the bordered KKT matrix
-
-        .. math::
-            K = \\begin{bmatrix} H & A_a^\\top \\\\ A_a & 0 \\end{bmatrix},
-
-        where ``A_a`` collects the rows of ``A_ineq`` (``_A_ineq_``, or its
-        free columns on a fit with fixed coefficients) whose KKT multiplier
-        (``result_.mu_ineq / W``) exceeds :attr:`_ACTIVE_CONSTRAINT_TOL`.  An
-        active row with no non-zero left, one that touches only fixed
-        coefficients, constrains nothing once the pins hold and is dropped
-        (ADR 0010).  For a
-        non-singular ``H`` this equals the standard projection
-        ``H⁻¹ − H⁻¹A_aᵀ(A_a H⁻¹A_aᵀ)⁻¹A_a H⁻¹``; it is the ρ→∞ limit of the
-        penalty form ``(H + ρ·A_aᵀA_a)⁻¹`` and matches R ``mlt::vcov.mlt`` on
-        binding rows (where pinned coefficients share identical covariance
-        rows).  Crucially it is *independent* of the optimiser's final penalty
-        ``ρ`` — the earlier penalty form silently depended on ``rho_final``
-        being driven very large, which is no longer the case now that the
-        augmented-Lagrangian freezes ρ once feasible.
-
-        Where ``K`` passes R's ``solve()`` test, its block is
-
-        .. math::
-            [K^{-1}]_{1:n,\\,1:n} = Z\\,(Z^\\top H Z)^{-1} Z^\\top,
-
-        with ``Z`` an orthonormal basis of the null space of ``A_a`` (proof in
-        :func:`_bordered_vcov` and ADR 0014, #252 amendment).  It is evaluated
-        in that factored form: ``F Fᵀ`` with ``F = Z C⁻ᵀ`` when
-        ``ZᵀHZ = C Cᵀ`` is positive definite, so a variance that is exactly
-        zero (θ₀ held by the exponential support row) cannot round negative;
-        ``inv(K)[:n, :n]`` when ``ZᵀHZ`` is not positive definite.
-
-        Returns ``None`` when the auglag active-set metadata is unavailable
-        (SLSQP / trust-constr fits), no constraint binds, or R's ``solve()``
-        test refuses the bordered matrix (a singular direction of ``H`` that
-        the active rows do not remove, as on Laplace exact data), so the
-        caller can fall back to bare ``H⁻¹`` or R's ridge (ADR 0014).
-        """
-        if (
-            A_ineq is None
-            or self.result_ is None
-            or self.result_.mu_ineq is None
-            or self.n_obs_ is None
-        ):
-            return None
-        W = (
-            float(self.n_obs_)
-            if self._weights_train_ is None
-            else float(np.sum(self._weights_train_))
+        result = covariance(
+            self.hessian_,
+            A_ineq=self._A_ineq_,
+            mu_ineq=None if self.result_ is None else self.result_.mu_ineq,
+            fixed=self._fixed_idx_,
+            total_weight=self._total_weight(),
+            regularize=regularize,
         )
-        active_mask = self.result_.mu_ineq / W > self._ACTIVE_CONSTRAINT_TOL
-        if not np.any(active_mask):
-            return None
-        A_active = A_ineq[active_mask, :]
-        # A row restricted away by fixed coefficients (ADR 0010) is zero; on a
-        # fit without them every row has a non-zero and none is dropped.
-        A_active = A_active[np.any(A_active != 0.0, axis=1)]
-        if A_active.shape[0] == 0:
-            return None
-        # ADR 0014: a K that R's solve() test refuses leaves a singular
-        # direction the active rows do not remove; the caller then uses R's
-        # ridge.  Where K passes, its block is evaluated in factored form
-        # (Decisions 9 and 10).
-        return _bordered_vcov(H, A_active)
+        if result.ridge_message is not None:
+            if refuse_ridge:
+                raise _VcovRidgedError(result.ridge_message)
+            # _vcov ← the public consumer ← its caller
+            warnings.warn(result.ridge_message, UserWarning, stacklevel=3)
+        if result.refused:
+            raise _VcovRefusedError(
+                self._non_pd_message(regularize, float(np.min(np.diag(result.matrix))))
+            )
+        return result.matrix
 
     def estfun(self) -> NDArray[np.float64]:
         """Per-observation score contributions, ``(n, p+q)``.
@@ -2867,23 +2402,19 @@ class ConditionalTransformationModel:
 
         # Cox-Snell / deviance: evaluate -log S(y|x) at a single point per
         # observation.  Pick the point per censoring status of each row.
-        y_eval = self._cox_snell_eval_points()
-        # Parameter layout: theta_ = [theta_b (p) | beta (q_d, shift) |
-        # gamma (q_s, scaling)].  Split exactly as predict()/transform() do so
-        # the scaling block is honoured rather than mis-read as shift
-        # coefficients (ADR 0002).
-        theta_b, beta_fit, gamma_fit, _, _, _ = self._split_fitted_theta()
-        B = self.basis.evaluate(y_eval)
-        h = B @ theta_b
-        # Scaling factor f_i = exp(0.5 · x_s,i · γ); same convention as
-        # transform() and likelihood._ll_none.  Applies to h_0 before the
-        # shift and offset are added.
-        if gamma_fit is not None and self.scaling is not None:
-            h = h * np.exp(0.5 * (self.scaling @ gamma_fit))
-        if beta_fit is not None and self._X_train_ is not None:
-            h = h + self._X_train_ @ beta_fit
-        if self._offset_train_ is not None:
-            h = h + self._offset_train_
+        # h(y|x) = h_0(y)·exp(0.5·x_s·γ) + x_d·β + offset at the training
+        # rows, from the fitted-transformation module, which alone splits
+        # the parameter layout (ADR 0002, #319).
+        h = (
+            self._shift_transformation()
+            .evaluate(
+                self._cox_snell_eval_points(),
+                self._X_train_,
+                self.scaling,
+                self._offset_train_,
+            )
+            .h
+        )
         dist = _get_dist(self.base_distribution)
         r = -dist.logsf(h)
 
@@ -2967,15 +2498,7 @@ class ConditionalTransformationModel:
         self._check_is_fitted()
         self._warn_if_unverified("standard_errors")
         self._warn_if_laplace_kink_fit("standard_errors")
-        return self._standard_errors(regularize)
-
-    def _standard_errors(self, regularize: str | None) -> NDArray[np.float64]:
-        """:meth:`standard_errors` without the per-call fit warnings.
-
-        :meth:`_vcov` has refused any negative diagonal entry, so the square
-        root is real.
-        """
-        return cast(NDArray[np.float64], np.sqrt(np.diag(self._vcov(regularize))))
+        return standard_errors(self._vcov(regularize))
 
     def _is_verified(self) -> bool:
         """Whether :attr:`theta_` passed the library gate (``converged``)."""
@@ -3103,15 +2626,7 @@ class ConditionalTransformationModel:
         self._check_is_fitted()
         self._warn_if_unverified("sandwich_vcov")
         self._warn_if_laplace_kink_fit("sandwich_vcov")
-        return self._sandwich_vcov(regularize)
-
-    def _sandwich_vcov(self, regularize: str | None) -> NDArray[np.float64]:
-        """:meth:`sandwich_vcov` without the per-call fit warnings."""
-        self._check_is_fitted()
-        bread = self._vcov(regularize)
-        ef = self.estfun()
-        meat = ef.T @ ef
-        return bread @ meat @ bread
+        return sandwich(self._vcov(regularize), self.estfun())
 
     def sandwich_se(self, regularize: str | None = "active") -> NDArray[np.float64]:
         """Sandwich (robust) standard errors for :attr:`theta_`.
@@ -3159,7 +2674,7 @@ class ConditionalTransformationModel:
         self._check_is_fitted()
         self._warn_if_unverified("sandwich_se")
         self._warn_if_laplace_kink_fit("sandwich_se")
-        diag = np.diag(self._sandwich_vcov(regularize))
+        diag = np.diag(sandwich(self._vcov(regularize), self.estfun()))
         if np.any(diag < 0):
             msg = (
                 f"sandwich_vcov(regularize={regularize!r}) contains negative "
@@ -3182,7 +2697,7 @@ class ConditionalTransformationModel:
                         "not be a maximum."
                     )
             raise RuntimeError(msg)
-        return cast(NDArray[np.float64], np.sqrt(diag))
+        return np.sqrt(diag)
 
     def wald_test(
         self,
@@ -3268,37 +2783,17 @@ class ConditionalTransformationModel:
             raise RuntimeError(
                 "Model parameters (theta_) are unexpectedly missing after fitting."
             )
-        R = np.atleast_2d(np.asarray(R, dtype=np.float64))
-        k, p = R.shape
-        if p != self.theta_.size:
-            raise ValueError(
-                f"R has {p} columns but model has {self.theta_.size} parameters."
-            )
-        if r is None:
-            r_vec = np.zeros(k, dtype=np.float64)
-        else:
-            r_vec = np.asarray(r, dtype=np.float64).ravel()
-            if r_vec.size != k:
-                raise ValueError(f"r has {r_vec.size} elements but R has {k} rows.")
+        R, r_vec = restrictions(R, r, self.theta_.size)
         self._check_restrictions_on_free(R)
         self._warn_if_unverified("wald_test")
         self._warn_if_laplace_kink_fit("wald_test")
-        if vcov == "information":
-            V = self._vcov(regularize)
-        else:
-            V = self._sandwich_vcov(regularize)
-        diff = R @ self.theta_ - r_vec
-        RVR = R @ V @ R.T
-        try:
-            RVR_inv = np.linalg.inv(RVR)
-        except np.linalg.LinAlgError as exc:
-            raise RuntimeError(
-                "wald_test(): R V R^T is singular — the restrictions may be "
-                "collinear or the model is not identified."
-            ) from exc
-        W = float(diff @ RVR_inv @ diff)
-        p_value = float(chi2.sf(W, df=k))
-        return WaldTestResult(statistic=W, df=k, p_value=p_value, vcov_type=vcov)
+        V = self._vcov(regularize)
+        if vcov != "information":
+            V = sandwich(V, self.estfun())
+        W, p_value = wald(self.theta_, V, R, r_vec)
+        return WaldTestResult(
+            statistic=W, df=R.shape[0], p_value=p_value, vcov_type=vcov
+        )
 
     def _check_restrictions_on_free(self, R: NDArray[np.float64]) -> None:
         """Reject a restriction row whose non-zeros all fall on fixed coefficients.
@@ -3618,36 +3113,12 @@ class ConditionalTransformationModel:
             self._warn_if_unverified("confint")
             self._warn_if_laplace_kink_fit("confint")
             if np.any(free_rows):
-                se = self._standard_errors("active")
+                se = standard_errors(self._vcov("active"))
                 z = float(norm.ppf(0.5 * (1.0 + level)))
                 est = self.theta_[idx[free_rows]]
                 half = z * se[idx[free_rows]]
                 out[free_rows] = np.column_stack((est - half, est + half))
             return out
-
-    # Adaptive-bracket parameters for the profile-CI root search.  See the
-    # docstring on :meth:`_confint_profile` for the algorithm; constants are
-    # exposed as class attributes so that downstream tests / advanced users
-    # can override them on a subclass without monkey-patching the method.
-    _PROFILE_BRACKET_INIT: float = 3.0
-    _PROFILE_BRACKET_MAX_DOUBLINGS: int = 24
-    _PROFILE_BRENTQ_XTOL: float = 1e-6
-    # "Better solution found" threshold, in nats per unit of total weight
-    # (the mean-weight F scale).  This is the agreed competing-minima gap
-    # (decision 7 of #184): same-basin differences at the 1e-6 stationarity
-    # gate stay below about 5e-5, while refits pinned near theta_ on the R
-    # parity fixtures exceed the MLE by at most ~2e-10 per observation.
-    _PROFILE_BETTER_TOL: float = 1e-4
-    # ADR 0010 Decision 11: θ̂_j past an end of its range by at most this,
-    # relative to max(1, |end|), starts the profile from the end (the gate's
-    # feasibility tolerance); a zero SE seeds the far side with this step,
-    # relative to max(1, |θ̂_j|).
-    _PROFILE_END_TOL: float = 1e-8
-    _PROFILE_ZERO_SE_STEP: float = 1e-4
-    # ADR 0019: f below minus this just inside a root, on the likelihood-ratio
-    # scale (3.84 at level 0.95), marks a jump between local maxima, not a
-    # crossing. |f| at the healthy roots of the suite stays below 4e-4.
-    _PROFILE_JUMP_TOL: float = 0.1
 
     def _profile_base_config(self) -> OptimizerConfig:
         """The configuration profile refits copy: the fit's, or the default."""
@@ -3668,13 +3139,14 @@ class ConditionalTransformationModel:
         """
         if self.theta_ is None or isinstance(self.basis, InteractionBasis):
             return None
+        t = self._shift_transformation()
         return _range_rows(
-            self.basis.order + 1,
-            int(self.theta_.size),
+            t.p,
+            t.n_params,
             nonneg_lower=self.base_distribution == "exponential",
             X=self._X_train_,
             offset=self._offset_train_,
-            q_s=self.scaling.shape[1] if self.scaling is not None else 0,
+            q_s=t.q_s,
             X_scale=self.scaling,
         )
 
@@ -3727,7 +3199,7 @@ class ConditionalTransformationModel:
             )
         if isinstance(self.basis, InteractionBasis):
             return None, None
-        n_params = self.basis.order + 1
+        n_params = self._shift_transformation().p
         pins = dict(self.result_.fixed_coefficients)
         rows = self._profile_rows()
         if rows is not None:
@@ -3745,10 +3217,8 @@ class ConditionalTransformationModel:
         return lower, upper
 
     def _total_weight(self) -> float:
-        """Total training weight ``W``, the number of rows without weights."""
-        if self._weights_train_ is None:
-            return float(self.n_obs_ or 0)
-        return float(np.sum(self._weights_train_))
+        """Total training weight ``W`` of the fit (:func:`_total_weight_of`)."""
+        return _total_weight_of(self.n_obs_ or 0, self._weights_train_)
 
     def _profile_loglik_at(self, j: int, v: float) -> float:
         """Maximised log-likelihood with ``theta_[j]`` pinned to ``v``.
@@ -3764,7 +3234,9 @@ class ConditionalTransformationModel:
         (ADR 0010, Decision 9; an exact presolve).  The refit is
         warm-started from :attr:`theta_` with entry ``j`` set to ``v``.  The
         inner ``ConvergenceWarning`` is suppressed; the refit's own gate
-        decides instead.
+        decides instead.  This is the refit
+        :func:`~mltpy._profile.profile_interval` searches; "better solution
+        found" is its check, not this one's.
 
         Parameters
         ----------
@@ -3784,7 +3256,7 @@ class ConditionalTransformationModel:
 
         Raises
         ------
-        _ProfileInnerFailure
+        InnerFitFailure
             If the refit has no finite log-likelihood or no ``verified``
             certificate (missing and inconclusive certificates included), if
             the optimiser raises :class:`RuntimeError` (no usable candidate,
@@ -3793,16 +3265,12 @@ class ConditionalTransformationModel:
             the exponential support floor; ADR 0010, Decision 7), chained
             from that error.  Any other ``ValueError``, ``TypeError`` and
             ``NotImplementedError`` propagate unchanged.
-        RuntimeError
-            "Better solution found": the verified refit exceeds the fitted
-            log-likelihood by more than ``_PROFILE_BETTER_TOL`` per unit of
-            total weight.
         """
         # ``_y_train_`` is populated by ``fit()``; callers reach this helper
         # only via ``confint(type="profile")``, which has already passed
         # ``_check_is_fitted()``.  The guard is here purely to satisfy
         # type-narrowing on the cached attributes.
-        if self._y_train_ is None or self.theta_ is None or self.result_ is None:
+        if self._y_train_ is None or self.theta_ is None:
             raise RuntimeError(
                 "Training data cache is unavailable; profile-CI requires "
                 "the model to have been fit on this instance."
@@ -3851,22 +3319,16 @@ class ConditionalTransformationModel:
                 # feasible point.  Before solver setup this is found at once;
                 # it stays an inner-fit failure, as when the solvers found no
                 # usable candidate there.
-                raise _ProfileInnerFailure(
-                    j=int(j),
-                    diagnostic=(
-                        f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
-                        f"infeasible: {exc}"
-                    ),
+                raise InnerFitFailure(
+                    f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
+                    f"infeasible: {exc}"
                 ) from exc
             except RuntimeError as exc:
                 # #230: a RuntimeError from the optimiser is a convergence
                 # failure, chiefly "no finite, feasible candidate" (#217).
-                raise _ProfileInnerFailure(
-                    j=int(j),
-                    diagnostic=(
-                        f"pinned refit at theta[{int(j)}]={float(v):.6g} "
-                        f"failed in the optimiser: {exc}"
-                    ),
+                raise InnerFitFailure(
+                    f"pinned refit at theta[{int(j)}]={float(v):.6g} "
+                    f"failed in the optimiser: {exc}"
                 ) from exc
 
         # §5 of #179: the refit counts only with a finite original likelihood
@@ -3877,30 +3339,10 @@ class ConditionalTransformationModel:
         verdict = None if evidence is None else evidence.get("verdict")
         if not (np.isfinite(ll) and result.converged and verdict == "verified"):
             reason = "missing" if evidence is None else evidence.get("reason")
-            raise _ProfileInnerFailure(
-                j=int(j),
-                diagnostic=(
-                    f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
-                    f"unverified (log-likelihood {ll:.6g}, verdict {verdict!r}: "
-                    f"{reason}); solver message: {result.solver_message!r}"
-                ),
-            )
-
-        # Decision 10 of #184: a verified refit beating the MLE beyond the
-        # competing-minima gap invalidates every interval's reference.
-        ll_hat = float(self.result_.log_likelihood)
-        total_weight = self._total_weight()
-        excess = ll - ll_hat
-        if excess > self._PROFILE_BETTER_TOL * total_weight:
-            raise RuntimeError(
-                f"Profile-CI better solution found for parameter {int(j)}: the "
-                f"verified refit with theta[{int(j)}]={float(v):.6g} has "
-                f"log-likelihood {ll:.10g}, exceeding the fitted "
-                f"{ll_hat:.10g} by {excess:.3g} nats (tolerance "
-                f"{self._PROFILE_BETTER_TOL:g} per unit weight = "
-                f"{self._PROFILE_BETTER_TOL * total_weight:.3g}). theta_ is "
-                "not the maximum likelihood estimate; refit from a different "
-                "start before computing profile intervals."
+            raise InnerFitFailure(
+                f"pinned refit at theta[{int(j)}]={float(v):.6g} is "
+                f"unverified (log-likelihood {ll:.6g}, verdict {verdict!r}: "
+                f"{reason}); solver message: {result.solver_message!r}"
             )
         return ll
 
@@ -3912,32 +3354,14 @@ class ConditionalTransformationModel:
     ) -> NDArray[np.float64]:
         """Profile-likelihood confidence intervals for ``self.theta_[idx]``.
 
-        For each requested index ``j``, finds the two roots of
-
-        .. math::
-            f(v) = 2\\,(\\hat\\ell - \\ell_p(v)) - \\chi^2_{1, 1-\\alpha}
-
-        by :func:`scipy.optimize.brentq`.  The bracket is grown adaptively:
-        starting at ``θ̂_j ± 3·se_j``, the multiplier doubles up to 24
-        times until ``f`` changes sign.  Where a bracket refit fails, the
-        remaining steps bisect back toward ``θ̂_j`` (ADR 0019, Decisions
-        5–9).  ``se_j`` is
-        :meth:`_profile_seed_se`'s, or ``1e-4·max(1, |θ̂_j|)`` where
-        :meth:`vcov` is refused or ridged (ADR 0014, Decision 12).  Failure
-        to bracket within the widest multiplier raises :class:`RuntimeError` naming the
-        parameter and the largest ``|f|`` value observed.
-
-        The roots are sought inside the parameter space: an end ``c`` of
-        the coefficient's range (:meth:`_profile_bounds`: a fixed basis
-        neighbour, or on fits with exponential support rows an end of its
-        feasible range) bounds the bracket on its side, and ``c`` is that
-        side's endpoint when ``f(c) ≤ 0`` or ``θ̂_j`` already lies on it
-        (ADR 0010, Decisions 6, 11 and 12).  When ``θ̂_j`` lies past an end by at
-        most ``1e-8·max(1, |c|)`` the search starts from the end; on a
-        feasible range, further out the side facing it is an inner-fit
-        failure.  A zero SE is allowed only with ``θ̂_j`` on an end (within
-        that tolerance): the far side is then seeded with
-        ``1e-4·max(1, |θ̂_j|)``.
+        For each requested index ``j``, runs
+        :func:`~mltpy._profile.profile_interval` (ADR 0019; ADR 0010,
+        Decisions 6, 11 and 12; ADR 0014, Decision 12) with
+        :meth:`_profile_loglik_at` as its refit, ``θ̂_j``, ``ℓ̂``, the total
+        weight, the seed SE (:meth:`_profile_seed_se`; ``None`` where
+        :meth:`vcov` is refused or ridged), the coefficient's range
+        (:meth:`_profile_bounds`) and whether that range is a feasible range
+        from the LPs (:meth:`_profile_rows`).
 
         Parameters
         ----------
@@ -3945,6 +3369,9 @@ class ConditionalTransformationModel:
             Confidence level, already validated by :meth:`confint`.
         idx:
             Indices into :attr:`theta_` to compute intervals for.
+        strict:
+            ``True`` (explicit ``parm``) raises where a side has no endpoint;
+            ``False`` warns with :class:`ConvergenceWarning` instead.
 
         Returns
         -------
@@ -3959,82 +3386,26 @@ class ConditionalTransformationModel:
         se = self._profile_seed_se()
         theta_hat = self.theta_
         ll_hat = float(self.result_.log_likelihood)
-        crit = float(chi2.ppf(level, df=1))
-
-        # #280: a refit at θ̂_j this far below ℓ̂ has left θ̂'s basin.
-        shortfall_tol = self._PROFILE_BETTER_TOL * self._total_weight()
-
+        total_weight = self._total_weight()
         feasible_range = self._profile_rows() is not None
         out = np.empty((idx.size, 2), dtype=np.float64)
         for row, raw_j in enumerate(idx):
             j = int(raw_j)
-            th = float(theta_hat[j])
-            # None: vcov() is refused or ridged, so the small seed below.
-            s = None if se is None else float(se[j])
-            lower_bound, upper_bound = self._profile_bounds(j)
-            # ADR 0010 Decision 11: θ̂_j past an end by rounding starts from
-            # the end; with a zero SE, θ̂_j within the same tolerance inside
-            # it counts as on it.
-            anchor = th
-            outside: dict[str, float] = {}
-            for side, bound in (("lower", lower_bound), ("upper", upper_bound)):
-                if bound is None:
-                    continue
-                past = bound - th if side == "lower" else th - bound
-                tol = self._PROFILE_END_TOL * max(1.0, abs(bound))
-                if 0.0 < past <= tol or (s == 0.0 and abs(past) <= tol):
-                    anchor = bound
-                elif past > tol and feasible_range:
-                    outside[side] = past
-            on_end = anchor in (lower_bound, upper_bound)
-            if s is not None and (
-                not np.isfinite(s) or s < 0.0 or (s == 0.0 and not on_end)
-            ):
-                raise RuntimeError(
-                    f"Profile-CI requires a finite, positive Wald SE to "
-                    f"seed the bracket search; se[{j}] = {s!r}. The "
-                    f"Hessian may be singular at this parameter — try "
-                    f"confint(type='wald') with regularize='active' "
-                    f"first to diagnose."
-                )
-            # ADR 0010 Decision 11's zero-SE seed is also ADR 0014 Decision
-            # 12's seed where vcov() is refused or ridged.
-            if s is not None and s > 0.0:
-                step = s
-            else:
-                step = self._PROFILE_ZERO_SE_STEP * max(1.0, abs(th))
-
-            def f(v: float, _j: int = j) -> float:
-                return 2.0 * (ll_hat - self._profile_loglik_at(_j, v)) - crit
-
-            for col, side, bound in (
-                (0, "lower", lower_bound),
-                (1, "upper", upper_bound),
-            ):
-                if side in outside:
-                    out[row, col] = self._handle_inner_failure(
-                        _ProfileInnerFailure(
-                            j=j,
-                            diagnostic=(
-                                f"theta_hat[{j}]={th:.6g} lies "
-                                f"{outside[side]:.3g} past the {side} end "
-                                f"{bound!r} of its feasible range"
-                            ),
-                        ),
-                        side=cast("Literal['lower', 'upper']", side),
-                        strict=strict,
-                    )
-                    continue
-                out[row, col] = self._profile_root(
-                    f,
-                    anchor=anchor,
-                    step=step,
-                    j=j,
-                    side=cast("Literal['lower', 'upper']", side),
-                    strict=strict,
-                    bound=bound,
-                    anchor_max=min(0.0, 2.0 * shortfall_tol - crit),
-                )
+            lower, upper = self._profile_bounds(j)
+            out[row] = profile_interval(
+                partial(self._profile_loglik_at, j),
+                j=j,
+                theta_hat=float(theta_hat[j]),
+                ll_hat=ll_hat,
+                total_weight=total_weight,
+                se=None if se is None else float(se[j]),
+                lower=lower,
+                upper=upper,
+                feasible_range=feasible_range,
+                level=level,
+                strict=strict,
+                warning=ConvergenceWarning,
+            )
         return out
 
     def _profile_seed_se(self) -> NDArray[np.float64] | None:
@@ -4054,245 +3425,7 @@ class ConditionalTransformationModel:
             V = self._vcov("active", refuse_ridge=True)
         except (_VcovRefusedError, _VcovRidgedError):
             return None
-        return cast(NDArray[np.float64], np.sqrt(np.diag(V)))
-
-    def _profile_root(
-        self,
-        f: Callable[[float], float],
-        *,
-        anchor: float,
-        step: float,
-        j: int,
-        side: Literal["lower", "upper"],
-        strict: bool = True,
-        bound: float | None = None,
-        anchor_max: float = 0.0,
-    ) -> float:
-        """Adaptive bracket then ``brentq`` for one side of one parameter.
-
-        Returns the root ``v`` such that ``f(v) ≈ 0``.  ``bound`` is the
-        end of the parameter space on this side (:meth:`_profile_bounds`),
-        or ``None``.  A bracket endpoint past it is moved onto it; if
-        ``f(bound) ≤ 0`` there, ``bound`` is returned, since the
-        likelihood-ratio set ends at the parameter space.  When ``anchor``
-        already lies on ``bound`` (or past it by rounding), ``bound`` is
-        returned without evaluating ``f``.
-
-        If the refit at a bracket point fails, at ``bound`` or short of it,
-        the remaining steps bisect between the failed point and the last one
-        with ``f ≤ 0``, at first ``anchor``: a further failure moves the
-        outer point in, ``f ≤ 0`` moves the inner point out, and ``f > 0``
-        ends the search (ADR 0019, Decisions 5–9).  ``brentq`` then runs
-        between ``anchor`` and that point, so every failed point lies beyond
-        the root.  The retreat needs a valid refit at ``anchor``; without one
-        the side fails with the bracket point's failure.  A retreat that uses
-        up the bracket budget is an inner-fit failure naming its last failed
-        refit, for either ``strict``.  None of the successful cases warns.
-
-        ``f(anchor) > anchor_max`` means the refit at ``θ̂_j`` left its
-        basin; that, a refit that fails during ``brentq``, and a root where
-        ``f`` jumps (:meth:`_check_profile_crossing`) are inner-fit failures
-        (ADR 0019).  If no refit fails and no sign change is observed within
-        the bracket budget, the behaviour splits on ``strict``:
-
-        * ``strict=True`` (caller passed ``parm=[j]``) — raise
-          :class:`RuntimeError` with the largest ``|f|`` observed and the
-          widest bracket multiplier tried, so the caller can decide
-          whether to widen further.
-        * ``strict=False`` (caller passed ``parm=None``) — emit a
-          :class:`ConvergenceWarning` naming the parameter and return
-          ``-np.inf`` (lower side) or ``np.inf`` (upper side), so a
-          single un-bracketable parameter does not abort the whole call.
-        """
-        # brentq evaluates both ends of its bracket again.
-        known: dict[float, float] = {}
-
-        def f_known(v: float) -> float:
-            if v not in known:
-                known[v] = f(v)
-            return known[v]
-
-        def check_anchor() -> None:
-            f_anchor = f_known(anchor)
-            if f_anchor > anchor_max:
-                raise _ProfileInnerFailure(
-                    j=j,
-                    diagnostic=(
-                        f"the verified refit at the fitted value "
-                        f"theta[{j}]={anchor:.6g} does not reach the fitted "
-                        f"log-likelihood (likelihood-ratio excess {f_anchor:.6g} "
-                        f"over the critical value, expected at most "
-                        f"{anchor_max:.6g}): it left the fitted basin"
-                    ),
-                )
-
-        sign = -1.0 if side == "lower" else 1.0
-        if bound is not None and sign * (bound - anchor) <= 0.0:
-            # ADR 0010 Decision 6: θ̂_j sits on its fixed neighbour, so the
-            # parameter space ends at θ̂_j on this side.
-            return float(bound)
-        best_abs_f = -np.inf
-        endpoint = anchor
-        widest_mult = 0.0
-        # ADR 0019 Decision 5: the last bracket point with f ≤ 0, and the last
-        # one whose refit failed, with its failure. Once a refit has failed,
-        # the search bisects between the two.
-        inner = anchor
-        failed: tuple[float, _ProfileInnerFailure] | None = None
-        for k in range(1, self._PROFILE_BRACKET_MAX_DOUBLINGS + 1):
-            at_bound = False
-            if failed is not None:
-                endpoint = 0.5 * (inner + failed[0])
-            else:
-                mult = self._PROFILE_BRACKET_INIT * (2.0 ** (k - 1))
-                widest_mult = mult
-                endpoint = anchor + sign * mult * step
-                if bound is not None and sign * (endpoint - bound) >= 0.0:
-                    endpoint, at_bound = float(bound), True
-            try:
-                f_end = f_known(endpoint)
-            except _ProfileInnerFailure as exc:
-                if failed is None:
-                    # Decision 6: without a valid refit at θ̂_j there is
-                    # nothing to retreat to, and the side fails with this
-                    # point's failure.
-                    try:
-                        check_anchor()
-                    except _ProfileInnerFailure:
-                        return self._handle_inner_failure(exc, side=side, strict=strict)
-                failed = endpoint, exc
-                continue
-            if abs(f_end) > best_abs_f:
-                best_abs_f = abs(f_end)
-            if f_end > 0.0:
-                break
-            if at_bound:
-                # The likelihood ratio at the end of the range is still below
-                # the critical value: the interval ends at the bound.
-                return endpoint
-            inner = endpoint
-        else:
-            if failed is not None:
-                # Decision 8: ±inf would hide the failed refits.
-                last = failed[1]
-                exhausted = _ProfileInnerFailure(
-                    j=j,
-                    diagnostic=(
-                        f"a bracket refit failed, and no point closer to "
-                        f"theta[{j}]={anchor:.6g} reached the likelihood-ratio "
-                        f"critical value within "
-                        f"{self._PROFILE_BRACKET_MAX_DOUBLINGS} bracket steps; "
-                        f"the closest failure: {last.diagnostic}"
-                    ),
-                )
-                exhausted.__cause__ = last.__cause__
-                return self._handle_inner_failure(exhausted, side=side, strict=strict)
-            msg = (
-                f"Profile-CI bracket search for parameter {j} on the "
-                f"{side} side did not change sign after "
-                f"{self._PROFILE_BRACKET_MAX_DOUBLINGS} doublings (widest "
-                f"bracket multiplier {widest_mult:.6g}·se); the largest "
-                f"|f| observed was {best_abs_f:.6g}. The Wald SE may be "
-                f"too small to span the LR critical value, or theta_[{j}] "
-                f"may lie on a constraint boundary — try checking "
-                f"model.standard_errors()[{j}] and "
-                f"model.confint(type='wald')."
-            )
-            if strict:
-                raise RuntimeError(msg)
-            warnings.warn(msg, ConvergenceWarning, stacklevel=2)
-            return -np.inf if side == "lower" else np.inf
-        lo, hi = (endpoint, anchor) if side == "lower" else (anchor, endpoint)
-        try:
-            check_anchor()
-            root = float(brentq(f_known, lo, hi, xtol=self._PROFILE_BRENTQ_XTOL))
-            self._check_profile_crossing(f_known, known, root, anchor=anchor, j=j)
-            return root
-        except _ProfileInnerFailure as exc:
-            return self._handle_inner_failure(exc, side=side, strict=strict)
-
-    def _check_profile_crossing(
-        self,
-        f: Callable[[float], float],
-        known: dict[float, float],
-        root: float,
-        *,
-        anchor: float,
-        j: int,
-    ) -> None:
-        """Refuse a root where ``f`` jumps over zero (ADR 0019).
-
-        Where the pinned likelihood has several local maxima, refits on the
-        two sides of some ``v`` can settle in different ones.  ``f`` then
-        jumps there, and ``brentq`` converges onto the jump, which lies closer
-        to ``θ̂_j`` than the crossing of the better maximum.
-
-        ``known`` holds every evaluated ``f``.  The test is the inner side's
-        ``f ≤ 0`` next to the root, the distance the better maximum still has
-        to its own crossing: brentq returns the end of its last bracket with
-        the smaller ``|f|``, so a jump from −3 to 0.05 looks like a crossing
-        at the root itself.  ``f ≥ −_PROFILE_JUMP_TOL`` there passes with no
-        further refit.  A lower value is also what a continuous but steep
-        ``f`` leaves at brentq's absolute tolerance, so the bracket is shrunk
-        about a thousandfold first; only what survives is a jump.
-
-        Raises
-        ------
-        _ProfileInnerFailure
-            If ``f`` jumps at ``root``, or a refit of the finer search fails.
-        """
-
-        def nearest(v: float) -> tuple[float, float]:
-            inner = min((u for u in known if known[u] <= 0.0), key=lambda u: abs(u - v))
-            outer = min((u for u in known if known[u] > 0.0), key=lambda u: abs(u - v))
-            return inner, outer
-
-        inner, outer = nearest(root)
-        if known[inner] >= -self._PROFILE_JUMP_TOL:
-            return
-        xtol = max(
-            1e-3 * min(self._PROFILE_BRENTQ_XTOL, abs(outer - anchor)),
-            4.0 * float(np.finfo(np.float64).eps) * max(1.0, abs(root)),
-        )
-        inner, outer = nearest(float(brentq(f, inner, outer, xtol=xtol)))
-        if known[inner] >= -self._PROFILE_JUMP_TOL:
-            return
-        raise _ProfileInnerFailure(
-            j=j,
-            diagnostic=(
-                f"the profile jumps at theta[{j}]={inner:.6g}: the likelihood "
-                f"ratio minus its critical value goes from {known[inner]:.3g} to "
-                f"{known[outer]:.3g} there, so pinned refits on the two sides "
-                f"reach different local maxima and this is not an endpoint "
-                f"(expected at least -{self._PROFILE_JUMP_TOL:g} before the "
-                f"crossing)"
-            ),
-        )
-
-    def _handle_inner_failure(
-        self,
-        exc: _ProfileInnerFailure,
-        *,
-        side: Literal["lower", "upper"],
-        strict: bool,
-    ) -> float:
-        """Translate a :class:`_ProfileInnerFailure` into the user-facing
-        return value (or ``RuntimeError``) for the current side.
-
-        ``strict=True`` (explicit ``parm``) raises ``RuntimeError``, chained
-        from the optimiser's own error when the refit raised one and from
-        ``exc`` otherwise; ``strict=False`` (``parm=None``) warns and returns
-        ``NaN``.  No endpoint is built from an unverified refit on any solver.
-        """
-        msg = (
-            f"Profile-CI inner-fit failure for parameter {exc.j} on the "
-            f"{side} side: {exc.diagnostic}"
-        )
-        if strict:
-            cause = exc if exc.__cause__ is None else exc.__cause__
-            raise RuntimeError(msg) from cause
-        warnings.warn(msg, ConvergenceWarning, stacklevel=3)
-        return float("nan")
+        return np.sqrt(np.diag(V))
 
     def confband(
         self,
@@ -4430,12 +3563,11 @@ class ConditionalTransformationModel:
                 f"what={what!r} is invalid. Allowed: {_VALID_CONFBAND_WHAT}."
             )
 
-        # Parameter layout: theta_ = [theta_b (p) | beta (q_d, shift) |
-        # gamma (q_s, scaling)] (ADR 0002).  vcov() returns the matching full
-        # block, so the Jacobian below is assembled in the same
-        # [theta_b | beta | gamma] column order.
-        theta_b, beta, gamma, p, q_d, q_s = self._split_fitted_theta()
-        n_par = p + q_d + q_s
+        # The fitted-transformation module alone splits the parameter layout
+        # theta_ = [θ_b | β | γ] (ADR 0002) and gives ∂h/∂θ and ∂h'/∂θ in
+        # theta_'s column order, the order of vcov()'s full block (#319).
+        trafo = self._shift_transformation()
+        q_d, q_s = trafo.q_d, trafo.q_s
 
         # Validate X (shift profile) versus the fitted parameter layout.
         if q_d == 0:
@@ -4483,13 +3615,6 @@ class ConditionalTransformationModel:
                 )
             xs_row = Xs_arr[0]
 
-        # Scale factor s = exp(0.5·x_s·γ) > 0 (constant across y_grid for a
-        # single profile); s = 1 on the shift-only path.
-        if xs_row is not None and gamma is not None:
-            s = float(np.exp(0.5 * (xs_row @ gamma)))
-        else:
-            s = 1.0
-
         y_arr = np.asarray(y_grid, dtype=float).ravel()
         m = y_arr.size
         offset_arr: NDArray[np.float64] | None = (
@@ -4499,21 +3624,25 @@ class ConditionalTransformationModel:
         self._warn_if_laplace_kink_fit("confband")
         V = self._vcov("active")
 
-        B = self.basis.evaluate(y_arr)  # (m, p)
-        D = self.basis.derivative(y_arr, order=1)  # (m, p)
-        h0 = B @ theta_b  # baseline transformation h_0(y)
-        hp0 = D @ theta_b  # baseline derivative h_0'(y)
-        # Scaled transformation and its y-derivative: h = h_0·s + x_d·β,
-        # h' = h_0'·s.  s = 1 reduces to the shift-only model exactly.
-        h = h0 * s
-        hp = hp0 * s
-        if x_row is not None and beta is not None:
-            h = h + float(x_row @ beta)
+        # h = h_0·s + x_d·β + offset and h' = h_0'·s, with s = exp(0.5·x_s·γ),
+        # and their θ-gradients (m, n_θ); the single profile row broadcasts
+        # across y_grid.
+        ev = trafo.evaluate(
+            y_arr,
+            None if x_row is None else x_row[None, :],
+            None if xs_row is None else xs_row[None, :],
+            offset_arr,
+            jacobian=True,
+            names=ArgNames(y="y_grid"),
+        )
+        h, hp = ev.h, ev.h_prime
+        dh, dhp = ev.dh_dtheta, ev.dhprime_dtheta
+        if dh is None or dhp is None:
+            raise RuntimeError(
+                "Expected evaluate(jacobian=True) to return dh_dtheta and "
+                "dhprime_dtheta, got None."
+            )
 
-        if offset_arr is not None:
-            h = h + offset_arr
-
-        # Assemble per-grid-point Jacobian J of shape (m, n_par).
         # For scales whose η involves log h', also validate h' > 0.
         if what in ("density", "hazard") and np.any(hp <= 0.0):
             raise RuntimeError(
@@ -4526,16 +3655,8 @@ class ConditionalTransformationModel:
         dist = _get_dist(self.base_distribution)
 
         if what in ("trafo", "distribution", "survivor"):
-            # η = h = h_0·s + x_d·β.  Jacobian columns, in [θ_b | β | γ] order:
-            #   ∂η/∂θ_b = s · B(y)
-            #   ∂η/∂β   = x_d                       (broadcast across y_grid)
-            #   ∂η/∂γ_k = h_0 · s · 0.5 · x_s,k     (since ∂s/∂γ_k = 0.5·x_s,k·s)
-            J = np.empty((m, n_par), dtype=np.float64)
-            J[:, :p] = s * B
-            if q_d > 0 and x_row is not None:
-                J[:, p : p + q_d] = x_row[None, :]
-            if q_s > 0 and xs_row is not None:
-                J[:, p + q_d :] = (0.5 * s * h0)[:, None] * xs_row[None, :]
+            # η = h, so J = ∂h/∂θ.
+            J = dh
             eta = h
         else:
             # "density" or "hazard":
@@ -4543,15 +3664,12 @@ class ConditionalTransformationModel:
             #   hazard :  η = log f(h) + log h' - log S(h)
             #   ∂/∂h  of log f(h)   = ψ(h)
             #   ∂/∂h  of (-log S(h)) = λ(h) = f(h)/S(h)
-            # With h = h_0·s + x_d·β and log h' = log h_0' + 0.5·x_s·γ,
-            # the chain rule gives (columns in [θ_b | β | γ] order):
-            #   dη/dθ_b = coeff · s · B(y) + D(y) / h_0'
-            #   dη/dβ   = coeff · x_d
-            #   dη/dγ_k = 0.5 · x_s,k · (coeff · h_0 · s + 1)
-            #             └ from log f(h) ┘   └ from log h' ┘
+            # so, by the chain rule,
+            #   J = coeff · ∂h/∂θ + (∂h'/∂θ) / h'
             # with coeff = ψ(h)         (density)
             #      coeff = ψ(h) + λ(h)  (hazard)
-            # The "+1" on the γ term is ∂(0.5·x_s·γ)/∂γ_k from log h'.
+            # On the γ block (∂h'/∂γ)/h' = 0.5·x_s, the derivative of
+            # log h' = log h_0' + 0.5·x_s·γ.
             psi = -_neg_score(h, dist)  # ψ(h) = d log f(h)/dh
             if what == "hazard":
                 # λ(h) = f(h)/S(h); compute in log-space for tail stability.
@@ -4569,25 +3687,17 @@ class ConditionalTransformationModel:
             else:
                 coeff = psi
 
-            # Empty β/γ blocks are simply skipped (n_par == p when both absent).
-            J = np.empty((m, n_par), dtype=np.float64)
-            J[:, :p] = coeff[:, None] * (s * B) + D / hp0[:, None]
-            if q_d > 0 and x_row is not None:
-                J[:, p : p + q_d] = coeff[:, None] * x_row[None, :]
-            if q_s > 0 and xs_row is not None:
-                J[:, p + q_d :] = (0.5 * (coeff * h0 * s + 1.0))[:, None] * xs_row[
-                    None, :
-                ]
+            J = coeff[:, None] * dh + dhp / hp[:, None]
 
             if what == "density":
                 eta = dist.logpdf(h) + np.log(hp)
             else:  # hazard
                 eta = _log_tail_weight(h, dist, survival=True) + np.log(hp)
 
-        # Var(η_i) = J_i · V · J_i^T, vectorised across grid points.  Not
-        # clipped: V has passed R's rule in _vcov (ADR 0014, Decision 8), and
-        # no fit in the suite or the #252 corpus rounds J V Jᵀ below zero.
-        var_eta = np.einsum("ij,jk,ik->i", J, V, J)
+        # Var(η_i) = J_i · V · J_i^T.  Not clipped: V has passed R's rule in
+        # _vcov (ADR 0014, Decision 8), and no fit in the suite or the #252
+        # corpus rounds J V Jᵀ below zero.
+        var_eta = delta_method_variance(J, V)
         se_eta = np.sqrt(var_eta)
 
         z = float(norm.ppf(0.5 * (1.0 + level)))
@@ -4719,7 +3829,7 @@ class ConditionalTransformationModel:
             Seed or :class:`numpy.random.Generator` for reproducibility.
         X_scale:
             Scaling-design matrix of shape ``(n, q_s)``.  Required when the
-            model was fitted with ``scaling=``; ignored otherwise.  Each
+            model was fitted with ``scaling=``; must be ``None`` otherwise.  Each
             row yields one heteroskedastic conditional draw via
             ``q_i = h_0⁻¹((Φ⁻¹(u_i) − x_d,i·β) / exp(0.5·x_s,i·γ))``.
 
@@ -4733,7 +3843,9 @@ class ConditionalTransformationModel:
             If called before :meth:`fit`.
         ValueError
             If ``X`` is provided but its number of rows does not equal ``n``,
-            or if ``X_scale`` shape is inconsistent with the fit.
+            or if ``X`` or ``X_scale`` is missing, given or shaped
+            inconsistently with the fit (raised by the internal ``predict``,
+            naming ``X_new`` or ``X_scale_new``).
 
         Warns
         -----
@@ -4862,7 +3974,9 @@ class ConditionalTransformationModel:
             If matplotlib is not installed.
         ValueError
             If ``X`` is not provided for an interacting model, or if it
-            cannot be interpreted as a 2-D array.
+            cannot be interpreted as a 2-D array.  Also if the model was
+            fitted with ``scaling=``: every prediction then needs
+            ``X_scale_new``, so call :meth:`predict` instead.
         TypeError
             If ``ax`` is provided but cannot be unpacked into two axes nor
             used as a single axes.

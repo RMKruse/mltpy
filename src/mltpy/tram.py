@@ -23,17 +23,32 @@ Survreg
     Parametric survival model on the log-time scale (R ``tram::Survreg``).
 Polr
     Proportional-odds ordinal regression for ordered responses (R ``tram::Polr``).
+
+Sign of β
+---------
+mltpy fits ``h(y) + x·β`` in every model, while R ``tram`` fits
+``h(y) − x·β`` for ``BoxCox``, ``Lehmann``, ``Lm``, ``Survreg`` and ``Polr``
+(its ``negative = TRUE``) and ``h(y) + x·β`` for ``Coxph`` and ``Colr``.
+Every class here has a ``beta_`` property: the fitted shift coefficients
+with R ``tram``'s sign, equal to ``coef()`` of the matching ``tram`` fit,
+of shape ``(q_d,)`` (``(0,)`` without ``X``) and read-only.  It raises
+``NotFittedError`` before :meth:`fit` and ``NotImplementedError`` on a model
+fitted with ``interacting=``, which has no β block.  ``theta_`` keeps
+mltpy's sign, as do :attr:`Polr.coef_` and the ``summary()`` tables;
+:attr:`Lm.coef_` is the ``lm`` coefficient.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.stats import norm as _norm
 
+from mltpy._covariance import standard_errors
+from mltpy._transformation import ShiftTransformation
 from mltpy.basis import (
     BernsteinBasis,
     InteractionBasis,
@@ -88,16 +103,155 @@ def _format_wald_table(
 
 
 # ---------------------------------------------------------------------------
+# β with R tram's sign
+# ---------------------------------------------------------------------------
+
+
+class _TramBeta(ConditionalTransformationModel):
+    """``beta_``: the shift coefficients with R ``tram``'s sign.
+
+    mltpy always fits ``h(y) + x·β``.  Each wrapper declares, in
+    :attr:`_negative`, the value of R ``tram``'s ``negative`` argument for
+    the matching ``tram`` function: ``True`` where ``tram`` fits
+    ``h(y) − x·β`` (``BoxCox``, ``Lehmann``, ``Lm``, ``Survreg``, ``Polr``),
+    ``False`` where it fits ``h(y) + x·β`` (``Coxph``, ``Colr``).  Not part
+    of the public API.
+    """
+
+    _negative: ClassVar[bool]
+    """R ``tram``'s ``negative`` argument for this wrapper (checked against
+    ``tram`` 1.4.7)."""
+
+    @property
+    def beta_(self) -> NDArray[np.float64]:
+        """Fitted shift coefficients ``β`` with R ``tram``'s sign.
+
+        Equal to ``coef()`` of the matching R ``tram`` fit, so it needs no
+        sign flip for comparison with R: mltpy's own ``β`` (the
+        ``theta_[p : p + q_d]`` block of ``h(y) + x·β``) negated where
+        ``tram`` fits ``h(y) − x·β`` (``BoxCox``, ``Lehmann``, ``Lm``,
+        ``Survreg``, ``Polr``) and unchanged where it fits ``h(y) + x·β``
+        (``Coxph``, ``Colr``).  Like :attr:`gamma_`, a read-only array.
+
+        Returns
+        -------
+        NDArray of shape ``(q_d,)``, the number of columns of ``X`` at
+        :meth:`fit`; shape ``(0,)`` when no ``X`` was supplied.
+
+        Raises
+        ------
+        NotFittedError
+            If accessed before :meth:`fit`.
+        NotImplementedError
+            If the model was fitted with ``interacting=``: the layout
+            ``[vec_C(Θ) | γ]`` has no ``β`` block.
+
+        Notes
+        -----
+        ``tram`` writes the shift as ``h(y) − x·β_R`` when ``negative =
+        TRUE`` and as ``h(y) + x·β_R`` otherwise.  Matching either with
+        mltpy's ``h(y) + x·β`` gives ``β_R = −β`` and ``β_R = β``;
+        ``beta_`` is ``β_R``.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from mltpy.tram import BoxCox
+        >>> rng = np.random.default_rng(0)
+        >>> x = rng.normal(size=(200, 1))
+        >>> y = 1.0 + 0.5 * x[:, 0] + rng.normal(size=200)
+        >>> model = BoxCox(support=(y.min() - 0.1, y.max() + 0.1), order=3)
+        >>> model.fit(y, X=x)
+        >>> model.beta_  # tram::BoxCox's sign: positive, as y rises with x
+        """
+        self._check_is_fitted()
+        if isinstance(self.basis, InteractionBasis):
+            raise NotImplementedError(
+                "beta_ is undefined under interacting=: the layout "
+                "[vec_C(Theta) | gamma] has no beta block. Expected a "
+                "shift-basis model; use Theta_ or gamma_ instead."
+            )
+        beta = self._shift_transformation().beta
+        out = -beta if self._negative else beta.copy()
+        out.flags.writeable = False
+        return out
+
+
+# ---------------------------------------------------------------------------
 # Internal base class
 # ---------------------------------------------------------------------------
 
 
-class _TramModel(MLT):
+class _TramModel(_TramBeta, MLT):
     """Base class for all tram convenience models.
 
-    Extends :class:`~mltpy.model.MLT` with a diagnostic summary and an
-    optional matplotlib plot.  Not part of the public API.
+    Extends :class:`~mltpy.model.MLT` with a diagnostic summary and builds
+    each wrapper's model: the shift model on the response basis, or, with
+    ``interacting``, the interacting one.  Not part of the public API.
     """
+
+    _response_basis: type[BernsteinBasis] | type[LogBernsteinBasis] = BernsteinBasis
+    """Basis of the response ``y``; :class:`Survreg` uses the log-time one."""
+
+    def __init__(
+        self,
+        support: tuple[float, float],
+        order: int,
+        censoring: CensoringType,
+        optimizer_config: OptimizerConfig | None,
+        base_distribution: BaseDistribution,
+        interacting: BernsteinBasis | OrdinalBasis | OneHotBasis | None = None,
+        scaling: NDArray[np.float64] | None = None,
+    ) -> None:
+        """Build the wrapper's shift or interacting model.
+
+        Parameters
+        ----------
+        support:
+            Closed interval ``(a, b)`` of the response basis.
+        order:
+            Polynomial degree of the response basis.
+        censoring:
+            The wrapper's censoring type.
+        optimizer_config:
+            Optimisation settings.  If ``None``, library defaults are used.
+        base_distribution:
+            The wrapper's base distribution.
+        interacting:
+            If given, the model is fit on ``InteractionBasis(a, interacting)``
+            with ``a`` the response basis: ``θ = vec_C(Θ)``, or
+            ``[vec_C(Θ) | γ]`` when scaled (ADR 0003).  The interaction
+            likelihood is exact-data only, so ``optimize()`` rejects genuinely
+            censored rows.  If ``None``, the shift model on ``a``.
+        scaling:
+            Optional scaling design (ADR 0002).
+
+        Notes
+        -----
+        ``MLT.__init__`` is not called: it builds a
+        :class:`~mltpy.basis.BernsteinBasis` of its own, which neither the
+        interacting model nor :class:`Survreg`'s log-time basis can use.
+        ``order`` and ``support`` are stored as given, for :meth:`__repr__`
+        and :meth:`summary`.
+        """
+        y_basis = self._response_basis(order=order, support=support)
+        basis = (
+            y_basis
+            if interacting is None
+            else InteractionBasis(y_basis=y_basis, x_basis=interacting)
+        )
+        ConditionalTransformationModel.__init__(
+            self,
+            # A LogBernsteinBasis evaluates as the BernsteinBasis the model's
+            # signature names (the response-basis interface).
+            basis=basis,  # type: ignore[arg-type]
+            censoring=censoring,
+            optimizer_config=optimizer_config,
+            base_distribution=base_distribution,
+            scaling=scaling,
+        )
+        self._order = order
+        self._support = support
 
     def __repr__(self) -> str:
         name = type(self).__name__
@@ -120,8 +274,13 @@ class _TramModel(MLT):
         """Return a formatted diagnostic string.
 
         When covariates are present the output includes a Wald coefficient
-        table for the shift terms (``beta``), matching R ``tram::summary``:
-        ``Estimate``, ``Std. Error``, ``z value``, ``Pr(>|z|)``.  Models
+        table for the shift terms ``β``, with the columns of R
+        ``tram::summary``: ``Estimate``, ``Std. Error``, ``z value``,
+        ``Pr(>|z|)``.  The estimates are mltpy's ``β`` (``h(y) + x·β``), not
+        R's: where ``tram`` fits ``h(y) − x·β`` (``BoxCox``, ``Lehmann``,
+        ``Lm``, ``Survreg``), ``Estimate`` and ``z value`` are the negatives
+        of R's, while ``Std. Error`` and ``Pr(>|z|)`` agree; :attr:`beta_`
+        has R's sign.  Models
         fitted with ``scaling=`` add a *Scaling coefficients* table for ``γ``
         (on :class:`~mltpy.basis.InteractionBasis` models too, where it is
         the only table).  Baseline coefficients ``theta_b`` (or ``Θ``) are
@@ -174,25 +333,28 @@ class _TramModel(MLT):
         """
         if self.theta_ is None:
             return None
-        if isinstance(self.basis, InteractionBasis):
-            beta, p, q_d = None, 0, 0
-            q_s = 0 if self.scaling is None else self.scaling.shape[1]
-            gamma = self.gamma_ if q_s > 0 else None
+        t = self._transformation()
+        # γ is the trailing block on both layouts; only the shift layout
+        # has a β block.
+        gamma = t.gamma
+        q_s = gamma.size
+        if isinstance(t, ShiftTransformation):
+            beta, p, q_d = t.beta, t.p, t.q_d
         else:
-            _, beta, gamma, p, q_d, q_s = self._split_fitted_theta()
+            beta, p, q_d = gamma[:0], 0, 0
         if q_d <= 0 and q_s <= 0:
             return None
 
         try:
-            se = self._standard_errors("active")
+            se = standard_errors(self._vcov("active"))
         except RuntimeError:
             return "  [Standard errors not available: Hessian matrix is singular.]"
 
         sections: list[str] = []
-        if q_d > 0 and beta is not None:
+        if q_d > 0:
             names = self.feature_names_in_ or [f"X{j + 1}" for j in range(q_d)]
             sections.append(_format_wald_table(names, beta, se[p : p + q_d]))
-        if q_s > 0 and gamma is not None:
+        if q_s > 0:
             s_names = self.scaling_feature_names_in_ or [
                 f"X{j + 1}" for j in range(q_s)
             ]
@@ -201,104 +363,16 @@ class _TramModel(MLT):
             sections.append(_format_wald_table(s_names, gamma, se[-q_s:]))
         return "\n".join(sections)
 
-    def plot(
-        self,
-        y: NDArray[np.float64],
-        X: NDArray[np.float64] | None = None,
-        ax: Any = None,
-    ) -> Any | list[Any]:
-        """Plot the estimated CDF and density side by side.
-
-        Parameters
-        ----------
-        y:
-            Response values at which to evaluate the model.  Must lie within
-            ``basis.support``.
-        X:
-            Ignored — only the covariate-free baseline is plotted.  Accepted
-            for signature compatibility with the base class.  Models fitted
-            with ``interacting=`` or ``scaling=`` need covariates for every
-            prediction and so cannot be plotted here; call :meth:`predict`
-            with ``X_new`` / ``X_scale_new`` instead.
-        ax:
-            Optional 2-tuple ``(ax_cdf, ax_pdf)`` of ``matplotlib.axes.Axes``,
-            or a single ``matplotlib.axes.Axes`` instance. If a single axes is
-            provided, only the CDF is plotted. If ``None``, a new figure with
-            two subplots is created automatically.
-
-        Returns
-        -------
-        list of matplotlib.axes.Axes, or matplotlib.axes.Axes
-            Returns ``[ax_cdf, ax_pdf]`` if two panels are plotted, otherwise
-            returns the single ``ax_cdf``.
-
-        Raises
-        ------
-        NotFittedError
-            If called before :meth:`fit`.
-        ImportError
-            If matplotlib is not installed.
-        TypeError
-            If ``ax`` is provided but cannot be unpacked into two axes, nor used
-            as a single axes.
-        ValueError
-            If the model was fitted with ``interacting=`` or ``scaling=``
-            (predictions need ``X_new`` / ``X_scale_new``).
-        """
-        try:
-            import matplotlib.pyplot as plt
-        except ImportError:
-            raise ImportError(
-                "matplotlib is required for plot(). "
-                "Install with: pip install 'mltpy[plots]'"
-            )
-
-        self._check_is_fitted()
-        y_arr = np.asarray(y, dtype=float).ravel()
-        y_sorted = np.sort(y_arr)
-
-        cdf = self.predict(y_sorted, what="distribution")
-        pdf = self.predict(y_sorted, what="density")
-
-        if ax is not None:
-            if isinstance(ax, tuple) and len(ax) == 2:
-                ax_cdf, ax_pdf = ax
-            elif hasattr(ax, "plot"):
-                ax_cdf = ax
-                ax_pdf = None
-            else:
-                raise TypeError(
-                    "ax must be a 2-tuple (ax_cdf, ax_pdf) or a single Axes"
-                ) from None
-            fig = None
-        else:
-            fig, (ax_cdf, ax_pdf) = plt.subplots(1, 2, figsize=(10, 4))
-
-        ax_cdf.plot(y_sorted, cdf)
-        ax_cdf.set_xlabel("y")
-        ax_cdf.set_ylabel("F(y)")
-        ax_cdf.set_title(f"{type(self).__name__} — CDF")
-
-        if ax_pdf is not None:
-            ax_pdf.plot(y_sorted, pdf)
-            ax_pdf.set_xlabel("y")
-            ax_pdf.set_ylabel("f(y)")
-            ax_pdf.set_title(f"{type(self).__name__} — Density")
-
-        if fig is not None:
-            fig.tight_layout()
-
-        if ax_pdf is None:
-            return ax_cdf
-        return [ax_cdf, ax_pdf]
-
     def fitted_transformation(self, y: NDArray[np.float64]) -> NDArray[np.float64]:
-        """Evaluate the baseline transformation h(y) = B_k(y) @ theta_b.
+        """Return the baseline transformation ``h₀(y) = B_k(y) @ theta_b``.
 
-        This is the monotone function that maps the observed response scale
-        to the latent scale of the base distribution.  Useful for
-        visualising the shape of the estimated transformation.  It carries
-        no shift and no scaling.  On :class:`Survreg` the basis is the
+        Despite its name, this is the baseline transformation, not the
+        transformation ``h(y|x)``: it carries no shift, no scaling and no
+        offset (see ``GLOSSARY.md``).  It is the monotone function that maps
+        the observed response scale to the latent scale of the base
+        distribution, useful for visualising the shape of the estimated
+        transformation; :meth:`predict` with ``what="trafo"`` returns
+        ``h(y|x)``.  On :class:`Survreg` the basis is the
         log-time :class:`~mltpy.basis.LogBernsteinBasis`, so the result is
         ``h₀(y) = B(log y) @ theta_b``.
 
@@ -320,8 +394,6 @@ class _TramModel(MLT):
             which has no contiguous ``theta_b`` block.
         """
         self._check_is_fitted()
-        if self.theta_ is None:
-            raise RuntimeError("Unexpected None theta_ for fitted model")
         if isinstance(self.basis, InteractionBasis):
             raise NotImplementedError(
                 "fitted_transformation() is not supported for InteractionBasis "
@@ -329,11 +401,7 @@ class _TramModel(MLT):
                 "shift-basis model (BernsteinBasis, or Survreg's "
                 "LogBernsteinBasis)."
             )
-        p = self.basis.order + 1
-        theta_b = self.theta_[:p]
-        y_arr = np.asarray(y, dtype=float).ravel()
-        B = self.basis.evaluate(y_arr)  # (m, p)
-        return B @ theta_b
+        return self._shift_transformation().baseline(y)
 
     @property
     def feature_names_scaling_(self) -> list[str]:
@@ -380,7 +448,7 @@ class _SurvivalMixin(_TramModel):
         offset: NDArray[np.float64] | None = None,
         X_scale: NDArray[np.float64] | None = None,
     ) -> NDArray[np.float64]:
-        """Estimate the survival function S(y) = 1 − F(y|x).
+        """Estimate the survival function S(y|x) = P(Y > y | x).
 
         Parameters
         ----------
@@ -406,11 +474,20 @@ class _SurvivalMixin(_TramModel):
         ------
         NotFittedError
             If called before :meth:`fit`.
+
+        Notes
+        -----
+        Equal to :meth:`predict` with ``what="survivor"``: the base
+        distribution's survivor function ``S(h(y|x))`` is evaluated directly,
+        as R ``mlt``'s ``smlt`` does with ``lower.tail = FALSE``, never as
+        ``1 − F(h(y|x))``. In the upper tail, where ``F`` rounds to 1, the
+        difference would be 0 although ``S`` is representable; for
+        :class:`Coxph`, ``S = exp(−exp(h))``.
         """
-        return 1.0 - self.predict(
+        return self.predict(
             y,
             X_new=X,
-            what="distribution",
+            what="survivor",
             offset_new=offset,
             X_scale_new=X_scale,
         )
@@ -557,6 +634,8 @@ class BoxCox(_TramModel):
     >>> cdf = strat.predict(y[:5], X_new=s[:5], X_scale_new=z[:5])
     """
 
+    _negative: ClassVar[bool] = True  # tram::BoxCox(negative = TRUE)
+
     def __init__(
         self,
         support: tuple[float, float],
@@ -566,32 +645,15 @@ class BoxCox(_TramModel):
         interacting: BernsteinBasis | OrdinalBasis | OneHotBasis | None = None,
         scaling: NDArray[np.float64] | None = None,
     ) -> None:
-        if interacting is None:
-            super().__init__(
-                order=order,
-                support=support,
-                censoring=censoring,
-                optimizer_config=optimizer_config,
-                base_distribution="normal",
-                scaling=scaling,
-            )
-            return
-
-        # Stratified Box-Cox: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003).  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        y_basis = BernsteinBasis(order=order, support=support)
-        ib = InteractionBasis(y_basis=y_basis, x_basis=interacting)
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=ib,
+        super().__init__(
+            support=support,
+            order=order,
             censoring=censoring,
             optimizer_config=optimizer_config,
             base_distribution="normal",
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = order
-        self._support = support
 
 
 # ---------------------------------------------------------------------------
@@ -676,6 +738,8 @@ class Coxph(_SurvivalMixin):
     >>> surv = model.survival(y_time)
     """
 
+    _negative: ClassVar[bool] = False  # tram::Coxph(negative = FALSE)
+
     def __init__(
         self,
         support: tuple[float, float],
@@ -684,32 +748,15 @@ class Coxph(_SurvivalMixin):
         interacting: BernsteinBasis | OrdinalBasis | None = None,
         scaling: NDArray[np.float64] | None = None,
     ) -> None:
-        if interacting is None:
-            super().__init__(
-                order=order,
-                support=support,
-                censoring=CensoringType.RIGHT,
-                optimizer_config=optimizer_config,
-                base_distribution="min_extreme_value",
-                scaling=scaling,
-            )
-            return
-
-        # Non-proportional Cox: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003).  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        y_basis = BernsteinBasis(order=order, support=support)
-        ib = InteractionBasis(y_basis=y_basis, x_basis=interacting)
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=ib,
+        super().__init__(
+            support=support,
+            order=order,
             censoring=CensoringType.RIGHT,
             optimizer_config=optimizer_config,
             base_distribution="min_extreme_value",
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = order
-        self._support = support
 
 
 # ---------------------------------------------------------------------------
@@ -750,6 +797,8 @@ class Lehmann(_SurvivalMixin):
     >>> model.fit(cd)
     >>> surv = model.survival(y_time)
     """
+
+    _negative: ClassVar[bool] = True  # tram::Lehmann(negative = TRUE)
 
     def __init__(
         self,
@@ -858,6 +907,8 @@ class Colr(_TramModel):
     >>> cdf = model.predict(y, X_new=x, X_scale_new=x_s, what="distribution")
     """
 
+    _negative: ClassVar[bool] = False  # tram::Colr(negative = FALSE)
+
     def __init__(
         self,
         support: tuple[float, float],
@@ -866,32 +917,15 @@ class Colr(_TramModel):
         interacting: BernsteinBasis | OrdinalBasis | None = None,
         scaling: NDArray[np.float64] | None = None,
     ) -> None:
-        if interacting is None:
-            super().__init__(
-                order=order,
-                support=support,
-                censoring=CensoringType.NONE,
-                optimizer_config=optimizer_config,
-                base_distribution="logistic",
-                scaling=scaling,
-            )
-            return
-
-        # Non-proportional odds: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003).  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        y_basis = BernsteinBasis(order=order, support=support)
-        ib = InteractionBasis(y_basis=y_basis, x_basis=interacting)
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=ib,
+        super().__init__(
+            support=support,
+            order=order,
             censoring=CensoringType.NONE,
             optimizer_config=optimizer_config,
             base_distribution="logistic",
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = order
-        self._support = support
 
 
 # ---------------------------------------------------------------------------
@@ -1026,6 +1060,8 @@ class Lm(_TramModel):
     >>> cdf = strat.predict(y[:5], X_new=s[:5], X_scale_new=z[:5])
     """
 
+    _negative: ClassVar[bool] = True  # tram::Lm(negative = TRUE)
+
     def __init__(
         self,
         support: tuple[float, float],
@@ -1033,45 +1069,27 @@ class Lm(_TramModel):
         interacting: BernsteinBasis | OrdinalBasis | OneHotBasis | None = None,
         scaling: NDArray[np.float64] | None = None,
     ) -> None:
-        if interacting is None:
-            super().__init__(
-                order=1,
-                support=support,
-                censoring=CensoringType.NONE,
-                optimizer_config=optimizer_config,
-                base_distribution="normal",
-                scaling=scaling,
-            )
-            return
-
-        # Stratified Lm: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003).  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        y_basis = BernsteinBasis(order=1, support=support)
-        ib = InteractionBasis(y_basis=y_basis, x_basis=interacting)
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=ib,
+        super().__init__(
+            support=support,
+            order=1,
             censoring=CensoringType.NONE,
             optimizer_config=optimizer_config,
             base_distribution="normal",
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = 1
-        self._support = support
 
     def _baseline(self) -> tuple[float, float]:
         """Return the two baseline Bernstein coefficients (theta_0, theta_1)."""
         self._check_is_fitted()
-        if self.theta_ is None:
-            raise RuntimeError("Unexpected None theta_ for fitted model")
-        return float(self.theta_[0]), float(self.theta_[1])
+        theta_b = self._shift_transformation().theta_b
+        return float(theta_b[0]), float(theta_b[1])
 
     _SCALING_NOT_IMPLEMENTED_MSG = (
         "{prop} is undefined under scaling=: the constant-variance "
         "closed-form mapping from CTM to lm parameters no longer applies "
-        "when sigma depends on x_s via gamma. Use gamma_, predict(), or "
-        "the raw theta_ / beta_coef_ block instead "
+        "when sigma depends on x_s via gamma. Use gamma_, beta_ (the "
+        "shift coefficients with tram::Lm's sign) or predict() instead "
         "(see docs/adr/0002-scaling-terms.md)."
     )
 
@@ -1174,9 +1192,7 @@ class Lm(_TramModel):
             — see :attr:`sigma_`.
         """
         self._check_closed_form("coef_")
-        if self.theta_ is None:
-            raise RuntimeError("Unexpected None theta_ for fitted model")
-        beta_ctm = self.theta_[2:]
+        beta_ctm = self._shift_transformation().beta
         return -self.sigma_ * beta_ctm
 
 
@@ -1306,6 +1322,9 @@ class Survreg(_SurvivalMixin):
     >>> surv = model.survival(t, X=x, X_scale=x_s)
     """
 
+    _negative: ClassVar[bool] = True  # tram::Survreg(negative = TRUE)
+    _response_basis = LogBernsteinBasis
+
     def __init__(
         self,
         support: tuple[float, float],
@@ -1320,31 +1339,17 @@ class Survreg(_SurvivalMixin):
                 f"distribution={distribution!r} is not supported. "
                 f"Valid options: {sorted(_SURVREG_DIST_MAP)}."
             )
-        base_dist = cast(BaseDistribution, _SURVREG_DIST_MAP[distribution])
-        log_basis = LogBernsteinBasis(order=order, support=support)
-        # Non-proportional Survreg: θ = vec_C(Θ), or [vec_C(Θ) | γ] when scaled
-        # (ADR 0003), with the log-time basis as the y-axis of the tensor
-        # product.  The interaction likelihood is exact-data only, so
-        # optimize() rejects genuinely censored rows.
-        basis: LogBernsteinBasis | InteractionBasis = (
-            log_basis
-            if interacting is None
-            else InteractionBasis(y_basis=log_basis, x_basis=interacting)
-        )
-
-        # Bypass MLT.__init__ and call ConditionalTransformationModel directly,
-        # because MLT builds a BernsteinBasis internally.  We store _order/_support
-        # for _TramModel.__repr__.
-        ConditionalTransformationModel.__init__(
-            self,
-            basis=basis,  # type: ignore[arg-type]
+        # The log-time basis (_response_basis) is the shift model's basis,
+        # or the y-axis of the interacting model's tensor product.
+        super().__init__(
+            support=support,
+            order=order,
             censoring=CensoringType.RIGHT,
             optimizer_config=optimizer_config,
-            base_distribution=base_dist,
+            base_distribution=cast(BaseDistribution, _SURVREG_DIST_MAP[distribution]),
+            interacting=interacting,
             scaling=scaling,
         )
-        self._order = order
-        self._support = support
         self._distribution = distribution
 
 
@@ -1356,7 +1361,7 @@ class Survreg(_SurvivalMixin):
 PolrDistribution = Literal["logistic", "normal", "min_extreme_value"]
 
 
-class Polr(ConditionalTransformationModel):
+class Polr(_TramBeta):
     """Proportional-odds ordinal regression (R ``tram::Polr``).
 
     For an ordered response ``Y ∈ {1, ..., K}`` and covariates ``x``, models
@@ -1374,8 +1379,9 @@ class Polr(ConditionalTransformationModel):
 
     .. note::
        **Sign convention.** mltpy parameterises ``h(y|x) = h(y) + x'β``, so
-       the fitted ``β`` has the *opposite* sign of R's ``tram::Polr`` (which
-       uses ``h(y) - x'β``).  Negate ``coef_`` to compare with R output.
+       the fitted ``β`` in :attr:`coef_` has the *opposite* sign of R's
+       ``tram::Polr`` (which uses ``h(y) - x'β``).  :attr:`beta_` has R's
+       sign: compare it with R output.
 
     Parameters
     ----------
@@ -1408,6 +1414,8 @@ class Polr(ConditionalTransformationModel):
     >>> m = Polr().fit(y, X)
     >>> probs = m.predict_proba(X[:5])
     """
+
+    _negative: ClassVar[bool] = True  # tram::Polr(negative = TRUE)
 
     def __init__(
         self,
@@ -1450,11 +1458,13 @@ class Polr(ConditionalTransformationModel):
 
     @property
     def cutpoints_(self) -> NDArray[np.float64]:
-        """Estimated cutpoints ``θ_1, ..., θ_{K-1}``."""
+        """Estimated cutpoints ``θ_1, ..., θ_{K-1}``.
+
+        The ``θ_b`` block of the shift layout: the ordinal basis has
+        ``order + 1 = K − 1`` coefficients.
+        """
         self._check_is_fitted()
-        if self.theta_ is None or self._ordvar is None:
-            raise RuntimeError("Unexpected None theta_/_ordvar for fitted model")
-        return self.theta_[: self._ordvar.K - 1].copy()
+        return self._shift_transformation().theta_b.copy()
 
     @property
     def coef_(self) -> NDArray[np.float64]:
@@ -1462,13 +1472,11 @@ class Polr(ConditionalTransformationModel):
 
         Length equals ``X.shape[1]`` from :meth:`fit`; empty array when
         no ``X`` was supplied.  mltpy's sign convention (``h + Xβ``) flips
-        the sign relative to R ``tram::Polr`` (``h − Xβ``) — negate to
-        compare.
+        the sign relative to R ``tram::Polr`` (``h − Xβ``); :attr:`beta_`
+        is ``-coef_``, with R's sign.
         """
         self._check_is_fitted()
-        if self.theta_ is None or self._ordvar is None:
-            raise RuntimeError("Unexpected None theta_/_ordvar for fitted model")
-        return self.theta_[self._ordvar.K - 1 :].copy()
+        return self._shift_transformation().beta.copy()
 
     # ------------------------------------------------------------------
     # Fit / predict
@@ -1612,53 +1620,36 @@ class Polr(ConditionalTransformationModel):
         Parameters
         ----------
         X:
-            Optional covariate matrix of shape ``(m, q)``.  Must be supplied
-            iff the model was fitted with covariates.
+            Covariate matrix of shape ``(m, q)``; a 1-D array is one column.
+            Required exactly when the model was fitted with covariates.
         offset:
-            Optional offset of shape ``(m,)`` added to the linear predictor.
+            Optional 1-D, finite offset of shape ``(m,)`` added to the
+            linear predictor.  A single row of ``X`` or ``offset``
+            broadcasts against the other.
 
         Returns
         -------
-        NDArray of shape ``(m, K)``.  Rows sum to 1.
+        NDArray of shape ``(m, K)``; ``m = 1`` when neither ``X`` nor
+        ``offset`` is given.  Rows sum to 1.
+
+        Raises
+        ------
+        NotFittedError
+            If called before :meth:`fit`.
+        ValueError
+            If ``X`` is omitted on a fit with covariates, given on a fit
+            without them or with the wrong column count, if ``offset`` is
+            not 1-D and finite, or if their row counts differ and neither
+            is 1.
         """
         self._check_is_fitted()
-        if self.theta_ is None or self._ordvar is None:
-            raise RuntimeError("Unexpected None theta_/_ordvar for fitted model")
-
-        K = self._ordvar.K
-        cutpoints = self.theta_[: K - 1]
-        beta = self.theta_[K - 1 :]
-
-        if X is None:
-            if beta.size > 0:
-                raise ValueError(
-                    f"Model was fitted with {beta.size} covariates; "
-                    "X must be provided to predict_proba()."
-                )
-            xbeta = np.zeros(1, dtype=np.float64)
-            m = 1
-        else:
-            X_arr = np.asarray(X, dtype=float)
-            if X_arr.ndim == 1:
-                X_arr = X_arr[:, None]
-            if X_arr.shape[1] != beta.size:
-                raise ValueError(
-                    f"X has {X_arr.shape[1]} columns but the fitted model "
-                    f"has {beta.size} covariate coefficients."
-                )
-            xbeta = X_arr @ beta if beta.size > 0 else np.zeros(X_arr.shape[0])
-            m = X_arr.shape[0]
-
-        if offset is not None:
-            offset_arr = np.asarray(offset, dtype=float).ravel()
-            if offset_arr.shape != (m,):
-                raise ValueError(
-                    f"offset must have shape ({m},), got {offset_arr.shape}."
-                )
-            xbeta = xbeta + offset_arr
+        t = self._shift_transformation()
+        # Per-row ``x_iᵀβ + o_i``; the shift layout has no scaling (s = 1).
+        _, xbeta = t.row_terms(X, None, offset)
 
         # Linear predictors at each cutpoint, shape (m, K-1).
-        eta = cutpoints[None, :] + xbeta[:, None]
+        m = xbeta.shape[0]
+        eta = t.theta_b[None, :] + xbeta[:, None]
         dist = _get_dist(self._distribution)
         # Evaluate tails and interior levels on the same log-probability route
         # as the ordinal likelihood, retaining representable upper-tail mass.
@@ -1690,6 +1681,7 @@ class Polr(ConditionalTransformationModel):
         """Multi-line summary with cutpoints and a Wald table for ``β``."""
         if not self.is_fitted_ or self._ordvar is None or self.theta_ is None:
             return f"Polr(distribution={self._distribution!r}, fitted=False)"
+        t = self._shift_transformation()
         K = self._ordvar.K
         lines = [
             "Model:        Polr",
@@ -1704,7 +1696,7 @@ class Polr(ConditionalTransformationModel):
                 f"BIC:          {self.bic():.4f}",
                 f"Converged:    {'Yes' if self.result_.converged else 'No'}",
             ]
-        cuts = self.theta_[: K - 1]
+        cuts = t.theta_b
         cut_names = [
             f"{self._ordvar.levels[i]}|{self._ordvar.levels[i + 1]}"
             for i in range(K - 1)
@@ -1715,15 +1707,15 @@ class Polr(ConditionalTransformationModel):
             cut_lines.append(f"  {name:<{cut_width}}  {val:>10.4f}")
         lines += cut_lines
 
-        beta = self.theta_[K - 1 :]
+        beta = t.beta
         if beta.size:
             try:
-                se = self._standard_errors("active")
+                se = standard_errors(self._vcov("active"))
                 names = self.feature_names_in_ or [
                     f"X{j + 1}" for j in range(beta.size)
                 ]
                 lines += ["", "Coefficients (note: mltpy sign — negate for R):"]
-                lines.append(_format_wald_table(names, beta, se[K - 1 :]))
+                lines.append(_format_wald_table(names, beta, se[t.p :]))
             except RuntimeError:
                 lines += [
                     "",

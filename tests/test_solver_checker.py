@@ -21,6 +21,7 @@ import _solver_checker as S
 import numpy as np
 import pytest
 from numpy.testing import assert_allclose
+from numpy.typing import NDArray
 from scipy.optimize import OptimizeResult, brentq, linprog
 
 from mltpy._auglag import auglag_minimize
@@ -753,7 +754,7 @@ def test_mfcq_laplace_row_on_the_kink_is_out_of_class(
         a, ad = O.bernstein(y, 1, (0.0, 1.0))
         bx, _ = O.bernstein(np.linspace(0.1, 0.9, 5), 1, (0.0, 1.0))
         inter = O.InteractionDesign("laplace", a, ad, bx, weights=w)
-        A = np.kron([[-1.0, 1.0]], np.eye(2))
+        A = np.kron([[-1.0, 1.0]], np.eye(2)).astype(np.float64)
         prob = oracle_problem(inter, inter.F, A, np.ones(4))
         theta = np.array([theta0, theta0, 1.0, 1.0])  # h = θ0 (1 - y) + y
     else:
@@ -1450,7 +1451,7 @@ LAD_Y = np.array([0.05, 0.15, 0.22, 0.38, 0.47, 0.55, 0.69, 0.81, 0.93])
 LAD_X = np.array([0.7, -1.1, 0.4, 1.3, -0.2, -0.9, 0.8, -0.5, 1.6])
 
 
-def lad_optimum() -> tuple[S.Arr, S.Arr]:
+def lad_optimum() -> tuple[S.Arr, NDArray[np.intp]]:
     """The exact MLE of an unscaled Laplace shift fit, and its kink rows.
 
     With h(y|x) = θ0 (1 - y) + θ1 y + x β on support (0, 1), δ = θ1 - θ0 and
@@ -1687,7 +1688,7 @@ def test_kink_class_needs_a_positive_weight_exact_row_near_the_kink(
         a, ad = O.bernstein(y, 1, (0.0, 1.0))
         bx, _ = O.bernstein(np.linspace(0.1, 0.9, 5), 1, (0.0, 1.0))
         inter = O.InteractionDesign("laplace", a, ad, bx, weights=w)
-        A = np.kron([[-1.0, 1.0]], np.eye(2))
+        A = np.kron([[-1.0, 1.0]], np.eye(2)).astype(np.float64)
         prob = oracle_problem(inter, inter.F, A, np.ones(4))
         theta = np.array([theta0, theta0, 1.0, 1.0])  # h = θ0 (1 - y) + y
     else:

@@ -70,9 +70,14 @@ for `--pdb` and for `research/` plugins that log fits to one file.
   - `generate_auglag_reference.R` writes JSON (`input`, `expected`,
     `r_version`, `mlt_version`) to `reference/auglag/`.
 - **Conventions:** use pytest fixtures, and mirror source files in test files.
-  `ConvergenceWarning` is suppressed in tests.
+  `ConvergenceWarning` is suppressed in tests, by `tests/conftest.py`: an
+  ini `filterwarnings` entry naming an mltpy class imports mltpy before
+  pytest-cov starts and hides its import-time lines from coverage (#307).
+  CI fails below 95 % statement coverage.
 - **Refactoring:** the suite stays green before and after each step. Delete a
-  test only when its behaviour is removed on purpose, and say why.
+  test only when its behaviour is removed on purpose, or when it is dead, an
+  exact duplicate, or a strict subset of another test (same code path, equal
+  or weaker assertion); the commit names the surviving test and says why.
 
 ## Module map
 
@@ -83,14 +88,24 @@ _spline.py      R's Hyman spline and approx for the qmlt inversion (#303)
 variables.py    CensoredData, CensoringType, OrderedVariable
 basis.py        Bernstein, LogBernstein, Ordinal, Polynomial, Legendre, Log,
                 Intercept, OneHot, Interaction (a(y) ⊗ b(x))
-constraints.py  monotonicity / boundary / scaled-support constraints
+_transformation.py  fitted transformation h(y|x), h', ∂h/∂θ at given θ;
+                shift and interaction adapters, the θ splitters (#317, #320)
+constraints.py  monotonicity / support row blocks and their reduction (#316)
 _rows.py        FitRows: one fit's pins and Reduced row set, range LPs (#296)
 likelihood.py   (negative_)log_likelihood + gradients, _get_dist
 _kink.py        Laplace kink rows for the polish and the gate (ADRs 0008, 0018)
+_convergence.py library gate verify and kink certificate verify_kink
+                (ADRs 0015, 0018)
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
-_attempt.py     finish_attempt: each SciPy attempt's candidate (#298)
+_attempt.py     Solvers, the solver calls a run makes and tests script (#329);
+                Candidate and its ranking; finish_attempt: each attempt's
+                candidate on every solver (#298, #328)
 optimizer.py    OptimizerConfig, optimize(); per-fit problem and runs (#297)
+_covariance.py  covariance(): ADR 0014 / 0010 rules on plain matrices (#322);
+                sandwich, Wald, delta-method variance (#323)
+_profile.py     profile_interval(): the ADR 0019 search for one coefficient,
+                on a refit v → ℓ_p(v) or InnerFitFailure (#324)
 model.py        ConditionalTransformationModel, MLT
 tram.py         BoxCox, Coxph, Lehmann, Colr, Lm, Survreg, Polr
 __init__.py     sole public surface
@@ -105,6 +120,24 @@ __init__.py     sole public surface
   - Interaction: `theta_ = [vec_C(Θ) | γ]` (Θ flattened row-major), with no β
     block; the matrix is exposed as `Theta_`.
   - Never slice `theta_[:p]` without an `InteractionBasis` guard.
+  - `_transformation.py` is the single place where the layout is split
+    (`fitted_transformation`, built on demand by the model's
+    `_transformation()`, never stored; `_split_theta_scaled` and
+    `_split_interaction_theta` for the likelihood and the interaction
+    projection). `predict`'s shift path evaluates through it, quantiles
+    included (one bisection for scaled and unscaled fits; R `qmlt`'s grid
+    reads `h_0` from it, #318), as do `residuals`' Cox-Snell and deviance
+    h and `confband`, which takes ∂h/∂θ and ∂h′/∂θ from it and builds no
+    Jacobian of its own (#319); `simulate` inverts through `predict`.
+    On the interaction layout `predict`, its per-row quantile bracket
+    (`row_baseline`), `Theta_` and `gamma_` read it too (#320), as do the
+    tram wrappers: `fitted_transformation`, the summary tables, `Lm`'s
+    closed-form accessors and `Polr` (an `OrdinalBasis` is a shift basis
+    with `p = K − 1`), whose `predict_proba` takes `x·β + offset` from
+    `row_terms` and so validates `X` and `offset` as `predict` does (#321).
+    The model's profile rows and bounds take `p`, `n_params` and `q_s` from
+    it. `optimizer.py` builds the layout forward from the basis, `X` and
+    `scaling` before any θ exists, and takes `p = basis.order + 1` there.
 - **Monotonicity:**
   - Shift: `D θ_b ≥ 0`.
   - Interaction: `(D ⊗ I_q) vec(Θ) ≥ 0`, valid only for non-negative
@@ -113,7 +146,11 @@ __init__.py     sole public surface
 - **Scaling:** `h = h_0(y)·exp(0.5·x_s·γ) + x_d·β`. The 0.5 is mandatory for R
   parity. γ matches R's sign. β is negated relative to `tram` where it fits
   `h − x·β` (`BoxCox`, `Lm`, `Survreg`, `Lehmann`, `Polr` with its `coef_`) and
-  has R's sign for `Coxph`, `Colr` and plain `mlt::ctm`.
+  has R's sign for `Coxph`, `Colr` and plain `mlt::ctm`. Each wrapper declares
+  `tram`'s `negative` in `_negative`, and `beta_` (from `tram._TramBeta`, the
+  tram base and `Polr`'s) is β with R `tram`'s sign: compare it with R
+  directly, never a hand-flipped slice of `theta_`. `Lm.coef_` stays on the
+  `lm` scale and `Polr.coef_` keeps mltpy's sign.
 - **Base distributions:** `_get_dist()` is the single source of truth.
 - **Evaluation domain:** evaluate h without clipping using stable log-density,
   log-CDF, log-survival and interval formulas. Values, derivatives and scores
@@ -151,10 +188,17 @@ __init__.py     sole public surface
   weights, reweighted design, `q_s`, `FitRows`, traits), read-only starts,
   the polish problems and kink gate; its stateless evaluations are methods.
   Every solver call gets a fresh `_Run` (resolved config, RNG, `_Search`,
-  centred objective, perturbation, writable start, the polish it uses), and
-  the four solver paths take `(problem, run)`. The ADR 0016 fallback reuses
-  the problem with a new run. Nothing holds the problem or a run once
-  `_optimize` returns: never a result, model, cache or module state.
+  centred objective, perturbation, writable start, the polish it uses, the
+  solvers it calls), and the four solver paths take `(problem, run)`. The
+  ADR 0016 fallback reuses the problem with a new run. Nothing holds the
+  problem or a run once `_optimize` returns: never a result, model, cache or
+  module state. The solvers are a `_attempt.Solvers` pair (`minimize`,
+  `auglag`; #329), read once from its `ContextVar` holder where `_Run` is
+  built and nowhere else; every solver call goes through it, the SLSQP
+  refinement's via `_ScipyContext.solvers`. Only tests set the holder, with
+  the `script_solvers` fixture or `using_solvers`, never by patching a
+  module's `minimize`; auglag's inner solve is scripted through
+  `auglag_minimize(inner_minimize=...)`.
 - **Censored designs** (#220, #300): every shift fit (so each profile refit
   too, and the ADR 0016 fallback shares its fit's) builds one
   `likelihood._CensoredDesign` from its basis and data, in `_optimize_held`;
@@ -168,13 +212,34 @@ __init__.py     sole public surface
   `hessian` take `(θ, dist)`, the fit's base or `_LAPLACE_SMOOTH_OPS` for
   the kink polish. Every evaluation of a fit (objective, true NLL, polish,
   Hessian, gate, kink) reaches it only through the problem, never a cache,
-  model or result. The solver-weight evaluations use the problem's one
+  model or result. Its `score_rows` and `intercept_scores` take the same
+  `(θ, dist)` (#326): `_likelihood_kernels` is the shift path's one
+  censoring dispatch, and each censoring's per-row ∂ℓ/∂h exists once
+  (`_exact_neg_score`, `_tail_score`, `_interval_derivatives`), so the
+  gradient is minus the sum of the weighted score rows. The solver-weight evaluations use the problem's one
   `design.reweighted(obj_weights)`: it shares the slices and re-slices only
   the weights, or rebuilds (and revalidates) where rescaling zeroed a
-  subnormal weight. The private `_*_from_dist` dispatchers build a design
-  per call; `score_matrix` and `intercept_score` keep their own dispatch. A
+  subnormal weight. The private `_*_from_dist` dispatchers and the public
+  `score_matrix` and `intercept_score` build a design per call. A
   new fit-like path that evaluates the likelihood repeatedly builds one
   design and calls it.
+- **Interaction design** (#327): every interaction fit builds one
+  `likelihood._InteractionDesign` in `_optimize_held` (with `X`; without it
+  the inputs are validated there and the fit refuses the missing `X` after
+  the option checks); `_InteractionProblem.build` takes its basis and data
+  from it. It is validated once, at build, whatever the weights, and holds
+  the inputs and the positive-weight rows of `a(y)⊗b(x)`, `a'(y)⊗b(x)`,
+  `weights`, `offset` and `scaling`. `log_likelihood`, `nll`,
+  `nll_and_grad`, `hessian` and `score_rows` take `(θ, dist)`; each keeps
+  its own summation, and `score_rows` uses `_exact_neg_score`, so minus
+  their sum is the gradient. The problem holds `design` (caller's weights:
+  `original`, `true_nll`) and `obj_design = design.reweighted(obj_weights)`
+  (solver objective, polish problems, `hessian`, `solver_true_nll`, which
+  the trust-constr undefined-start probe calls, as on the shift path).
+  Both designs satisfy the private `_LikelihoodDesign` Protocol, and one
+  builder, `_polish_problem`, makes both problems' polish problems. The
+  public `log_likelihood`, `negative_log_likelihood`, `hessian` and
+  `score_matrix` build a design per call.
 - **Library gate** (`_convergence.verify`): `verified` needs the residual
   gates and a constraint qualification at every activity threshold: LICQ
   (full-rank active Jacobian, checked first and unchanged) or, only where it
@@ -182,6 +247,11 @@ __init__.py     sole public surface
   rank-deficient point without MFCQ is `inconclusive`. Exponential ordinal
   cutpoints keep the rank veto. The floor and LP are the
   library's own, never shared with `tests/_solver_checker.py` (ADR 0015).
+  `verify` and `verify_kink` screen a point with `_feasible_rows` and take
+  their evidence from one threshold loop, `_sweep` (#332), which gives no
+  verdict. Once LICQ fails at some threshold, `verify` reads MFCQ at every
+  one (ADR 0015, Decision 3) and `verify_kink` only where LICQ fails
+  (ADR 0017, Decision 4): keep that difference.
 - **Kink certificate** (ADR 0018, `_convergence.verify_kink`): on a Laplace
   fit with a positive-weight exact row, a feasible point that does not pass
   the smooth gate and has a movable, positive-weight exact row at
@@ -205,9 +275,20 @@ __init__.py     sole public surface
   a candidate, which competes with the attempt's raw point under the restart
   ranking. That candidate is what the failure-retry stop test, the ranking and
   the search records judge; nothing is polished after selection.
+- **Attempt's candidate** (#328): `_attempt.finish_attempt(raw, start, ctx)`
+  turns each raw result, auglag's (`_AuglagContext`) or SciPy's
+  (`_ScipyContext`), into a frozen `Candidate`: full θ, the raw message and
+  status, the stages that moved θ, and auglag's diagnostics at it.
+  `_restart_loop` takes candidates and ranks them by `score_candidate` on the
+  fit's `true_nll` and `gate`. `active_set_polish` and `_candidate_rank` are
+  called in `_attempt` only, so a test patches each there. `_build_result`
+  alone builds the `OptimizationResult`, the all-fixed one included. A rank is
+  a `CandidateRank` (#333): certificate class, then original NLL, read by name.
+  Where auglag's polish differs from SciPy's is on the context
+  (`polishes_unusable`, `diagnostics_at`), not in `_polish`.
 - **Kink-aware polish** (ADR 0008, amendment of 2026-12-08): on a Laplace
   fit with a positive-weight exact row, every usable attempt of every solver
-  (SciPy after `_scipy_polish`) is polished with kink rows (movable,
+  (SciPy after the SLSQP refinement) is polished with kink rows (movable,
   positive-weight exact rows, `_kink.laplace_kink_rows`) held at `h = 0`.
   It runs on the smooth part `_LAPLACE_SMOOTH_OPS`, and each kink multiplier
   is boxed, `|λᵢ| ≤ wᵢ/W`. Where the plain polish would not run, a candidate
@@ -218,11 +299,11 @@ __init__.py     sole public surface
   left-censored row) whose search yields no verified candidate, or no
   usable one, falls back to trust-constr, unless `solver_fallback=False`.
   The fallback is the direct trust-constr fit on the resolved config; its
-  point competes under `_candidate_rank`, a tie keeps auglag's, and
+  point competes under the restart ranking, a tie keeps auglag's, and
   `OptimizationResult.solver` names the winner (ADR 0016).
 - **trust-constr barrier:** every attempt with the exact objective Hessian
   starts at `initial_barrier_parameter = 1e-6` on `F`, whatever `tol`. That
-  includes interaction fits without support rows, on `_hessian_interaction`.
+  includes interaction fits without support rows, on the design's `hessian`.
   BFGS attempts (exponential interval censoring, interaction support-row
   designs, interaction Laplace, an undefined start NLL) keep SciPy's default
   (ADR 0012).
@@ -234,10 +315,10 @@ __init__.py     sole public surface
   refinement. trust-constr fits without support rows (Laplace kink fits
   aside) also get the polish, but only on attempts the refinement skips: a raw
   failure, no `max_iter` budget left, or more than 1000 rows
-  (`_refinement_skips`, shared with `_scipy_polish`). Interaction
+  (`_refinement_skips`, shared with `_refine`). Interaction
   support-row designs stay on BFGS (ADR 0012). This routing, the kink-aware
   polish's and the warm start's live only in `_attempt.finish_attempt`,
-  which both SciPy paths call on every attempt with their `_AttemptContext`
+  which both SciPy paths call on every attempt with their `_ScipyContext`
   (#298).
 - **Warm starts and profile jumps** (ADR 0012, Decision 10; ADR 0019): on
   trust-constr a caller's `theta_start` (profile refits only), polished on its
@@ -248,7 +329,8 @@ __init__.py     sole public surface
   it, on a bracket about 1e-9 wide. Smaller jumps and jumps before the root
   stay silent (documented). A refit starts only from θ̂ with entry j pinned;
   continuation from solved refits was measured and rejected (ADR 0019).
-- **Profile bracket search** (ADR 0019, Decisions 5–9): a failed bracket
+- **Profile bracket search** (ADR 0019, Decisions 5–9; `_profile.py`, whose
+  refit the model's `_profile_loglik_at` adapts): a failed bracket
   point, whatever the inner-fit failure, makes the search bisect between it
   and the last point with `f ≤ 0`, at first θ̂_j, whose refit must succeed.
   Doublings and bisections share 24 points. So no failed refit lies between
@@ -260,10 +342,10 @@ __init__.py     sole public surface
   (ADR 0005).
 - **`InteractionBasis`** supports exact data only; combined with scaling it is
   experimental. Its observed information is closed form over
-  `[vec_C(Θ) | γ]` (`_hessian_interaction`, #118): the eager `hessian_`, the
-  active-set polish, trust-constr (no support rows, not Laplace) and `vcov()`
-  use it; `_hessian_interaction_fd` is a test
-  reference only. On the Laplace kink `h = 0` it takes `ψ' = ψ = 0`, as the
+  `[vec_C(Θ) | γ]` (`_InteractionDesign.hessian`, #118): the eager
+  `hessian_`, the active-set polish, trust-constr (no support rows, not
+  Laplace) and `vcov()` use it; `_hessian_interaction_fd(design, θ, dist)`
+  is a test reference only. On the Laplace kink `h = 0` it takes `ψ' = ψ = 0`, as the
   shift path does (R's `.mlt_hessian_exact` puts `c = -1` there).
 - **Truncated fits** (a positive-weight row with a finite truncation bound)
   default to a K = 5 search with seed 0; all other fits default to K = 1
@@ -276,18 +358,26 @@ __init__.py     sole public surface
   at the linear start.
 - **Covariance:** a matrix is singular when R's `solve()` refuses it (LAPACK
   1-norm reciprocal condition number below machine epsilon), not only when
-  `np.linalg.inv` raises. A singular Hessian gets the active-set form if that
-  is not singular, else R `vcov.mlt`'s ridge `H + 1e-6·I`, then `2e-6·I`,
+  `np.linalg.inv` raises. A singular Hessian gets the active-set form on the
+  binding rows (`mu / W > 1e-8`, `_covariance.binding_rows`) if that is not
+  singular, else R `vcov.mlt`'s ridge `H + 1e-6·I`, then `2e-6·I`,
   with R's warning; never a pseudoinverse (ADR 0014). An accepted bordered
   matrix `K` is evaluated as `F Fᵀ`, `F = Z C⁻ᵀ` (`Z` the null space of the
-  active rows from a full QR, `ZᵀHZ = C Cᵀ`), so a zero variance never rounds
+  binding rows from a full QR, `ZᵀHZ = C Cᵀ`), so a zero variance never rounds
   negative; an indefinite `ZᵀHZ` keeps `inv(K)[:n, :n]`. `vcov()` then
   refuses (`RuntimeError`), in every `regularize` mode, any strictly
   negative diagonal entry of the returned matrix, as R `vcov.mlt` does: no
-  tolerance, no eigenvalue test, fixed rows (exactly 0) pass. The check
-  lives in `_vcov`, which every consumer (SEs, Wald `confint`, sandwich,
-  `wald_test`, `confband`, the profile seed) goes through; no library code
-  reads `_vcov_matrix` directly. Profile `confint()` alone does not inherit
+  tolerance, no eigenvalue test, fixed rows (exactly 0) pass. These rules
+  live in `_covariance.covariance` (#322), which returns a `Covariance`
+  (`matrix`, `form`, `ridge_message`, `refused`) and never warns. `_vcov`
+  alone calls it, emits R's ridge warning and raises the refusal with the
+  fit's verdict; every consumer (SEs, Wald `confint`, sandwich, `wald_test`,
+  `confband`, the profile seed) goes through `_vcov`, and no other library
+  code calls `covariance()`. No public consumer calls another or a private
+  twin (#323): each emits its fit warnings, calls `_vcov` once from its own
+  body (so R's ridge warning reaches its caller) and takes the sandwich,
+  Wald statistic and delta-method variance from the module (`sandwich`,
+  `wald`, `delta_method_variance`). Profile `confint()` alone does not inherit
   the refusal: where `_vcov` raises `_VcovRefusedError`, or with
   `refuse_ridge=True` `_VcovRidgedError` for R's ridge, the bracket is
   seeded with `1e-4·max(1, |θ̂_j|)` and nothing warns (Decisions 11–12).

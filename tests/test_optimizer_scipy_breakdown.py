@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any
 
@@ -17,13 +18,13 @@ import pytest
 from numpy.linalg import LinAlgError
 from numpy.testing import assert_allclose, assert_array_equal
 
-import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy import (
     ConditionalTransformationModel,
     ConvergenceWarning,
     OptimizerConfig,
 )
+from mltpy._attempt import REAL_SOLVERS, _minimize, using_solvers
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.variables import CensoredData
 
@@ -59,14 +60,13 @@ def _breaking(
     when: Callable[[int, str], bool], message: str = NONFINITE
 ) -> tuple[Callable[..., Any], list[str]]:
     """``minimize`` that raises ``ValueError(message)`` on the calls ``when`` names."""
-    real = attempt.minimize
     calls: list[str] = []
 
     def run(*args: Any, **kwargs: Any) -> Any:
         calls.append(kwargs["method"])
         if when(len(calls), kwargs["method"]):
             raise ValueError(message)
-        return real(*args, **kwargs)
+        return REAL_SOLVERS.minimize(*args, **kwargs)
 
     return run, calls
 
@@ -154,13 +154,11 @@ def test_pinned_fit_survives_the_overflow() -> None:
 
 @pytest.mark.parametrize("interaction", [False, True])
 @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
-def test_broken_attempt_is_skipped(
-    solver: str, interaction: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_broken_attempt_is_skipped(solver: str, interaction: bool) -> None:
     clean = _small_fit(solver, interaction)
     run, _ = _breaking(lambda call, _: call == 1)
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
-    result = _small_fit(solver, interaction)
+    with using_solvers(replace(REAL_SOLVERS, minimize=run)):
+        result = _small_fit(solver, interaction)
     assert result.search is not None
     assert result.search.statuses[0] == "failed"
     assert result.converged and result.n_restarts == 1
@@ -170,33 +168,29 @@ def test_broken_attempt_is_skipped(
 @pytest.mark.parametrize("interaction", [False, True])
 @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
 def test_fit_without_a_surviving_attempt_is_a_convergence_failure(
-    solver: str, interaction: bool, monkeypatch: pytest.MonkeyPatch
+    solver: str, interaction: bool, script_solvers: Callable[..., None]
 ) -> None:
     run, calls = _breaking(lambda *_: True)
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
+    script_solvers(minimize=run)
     with pytest.raises(RuntimeError, match=f"{solver} broke down numerically"):
         _small_fit(solver, interaction, max_restarts=2)
     assert calls == [solver] * 3
 
 
-def test_broken_refinement_keeps_the_raw_point(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_broken_refinement_keeps_the_raw_point() -> None:
     raw = _small_fit("trust-constr", False, polish=False)
     run, calls = _breaking(lambda _, method: method == "slsqp")
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
-    result = _small_fit("trust-constr", False, max_restarts=0)
+    with using_solvers(replace(REAL_SOLVERS, minimize=run)):
+        result = _small_fit("trust-constr", False, max_restarts=0)
     assert calls == ["trust-constr", "slsqp"]
     assert_array_equal(result.theta, raw.theta)
 
 
-def test_breakdown_is_chained_from_scipys_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_breakdown_is_chained_from_scipys_error() -> None:
     run, _ = _breaking(lambda *_: True)
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
+    scripted = replace(REAL_SOLVERS, minimize=run)
     with pytest.raises(LinAlgError, match="expected finite operands") as caught:
-        opt._minimize(lambda t: t @ t, np.zeros(2), method="trust-constr")
+        _minimize(lambda t: t @ t, np.zeros(2), method="trust-constr", solvers=scripted)
     assert str(caught.value.__cause__) == NONFINITE
 
 
@@ -205,13 +199,11 @@ def test_breakdown_is_chained_from_scipys_error(
 # ---------------------------------------------------------------------------
 
 
-def test_profile_side_without_a_surviving_attempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_profile_side_without_a_surviving_attempt() -> None:
     model = _witness("trust-constr")
     run, _ = _breaking(lambda *_: True)
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
-    with warnings.catch_warnings():
+    scripted = replace(REAL_SOLVERS, minimize=run)
+    with using_solvers(scripted), warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         with pytest.raises(RuntimeError, match="inner-fit failure for parameter 0"):
             model.confint(type="profile", parm=[0])
@@ -228,21 +220,19 @@ def test_profile_side_without_a_surviving_attempt(
 
 @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
 def test_other_value_errors_propagate(
-    solver: str, monkeypatch: pytest.MonkeyPatch
+    solver: str, script_solvers: Callable[..., None]
 ) -> None:
     run, calls = _breaking(lambda *_: True, message="x0 has the wrong shape")
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
+    script_solvers(minimize=run)
     with pytest.raises(ValueError, match="^x0 has the wrong shape$") as caught:
         _small_fit(solver, False)
     assert type(caught.value) is ValueError
     assert calls == [solver]
 
 
-def test_other_value_errors_leave_profile_confint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_other_value_errors_leave_profile_confint() -> None:
     model = _witness("trust-constr")
     run, _ = _breaking(lambda *_: True, message="x0 has the wrong shape")
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
-    with pytest.raises(ValueError, match="^x0 has the wrong shape$"):
-        model.confint(type="profile")
+    with using_solvers(replace(REAL_SOLVERS, minimize=run)):
+        with pytest.raises(ValueError, match="^x0 has the wrong shape$"):
+            model.confint(type="profile")

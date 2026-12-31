@@ -12,14 +12,16 @@ import numpy as np
 import scipy.linalg as sl
 
 from mltpy import MLT, OptimizerConfig
-from mltpy.model import _MACHINE_EPS, _solve_rcond
+from mltpy._covariance import ACTIVE_MULTIPLIER_TOL
+from mltpy._covariance import MACHINE_EPS as _MACHINE_EPS
+from mltpy._covariance import solve_rcond as _solve_rcond
 
 warnings.simplefilter("ignore")
 
 
 def active_rows(m):
     W = float(m.n_obs_)
-    A = m._A_ineq_[m.result_.mu_ineq / W > m._ACTIVE_CONSTRAINT_TOL]
+    A = m._A_ineq_[m.result_.mu_ineq / W > ACTIVE_MULTIPLIER_TOL]
     return A[np.any(A != 0.0, axis=1)]
 
 

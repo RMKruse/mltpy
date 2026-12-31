@@ -34,6 +34,7 @@ from scipy.special import comb
 
 import mltpy.tram
 from mltpy._spline import hyman_spline, r_seq
+from mltpy._transformation import fitted_transformation
 from mltpy.basis import BernsteinBasis, LogBernsteinBasis, OrdinalBasis
 from mltpy.likelihood import InfeasibleParameterError, _get_dist
 from mltpy.model import (
@@ -111,15 +112,15 @@ def at_r_theta(
 class TestGridTrafoMatchesR:
     def test_grid_is_r_mkgrid(self, at_r_theta):
         model, ref = at_r_theta
-        q, _ = _qmlt_grid_baseline(model.basis, model.theta_[:-1])
+        q, _ = _qmlt_grid_baseline(model._shift_transformation())
         assert q[0] == 0.0
         assert q[-1] == ref["support"][1]
         np.testing.assert_allclose(q, ref["q"], rtol=1e-6, atol=1e-10)
 
     def test_trafo_matches_r_at_every_positive_grid_point(self, at_r_theta):
         model, ref = at_r_theta
-        theta_b, beta = model.theta_[:-1], model.theta_[-1]
-        q, h0 = _qmlt_grid_baseline(model.basis, theta_b)
+        beta = model.theta_[-1]
+        q, h0 = _qmlt_grid_baseline(model._shift_transformation())
         a = ref["support"][0]
         assert np.count_nonzero((q > 0) & (q < a)) >= 2
         h = h0[None, 1:] + ref["newdata_x"][:, None] * beta
@@ -127,7 +128,7 @@ class TestGridTrafoMatchesR:
 
     def test_zero_gets_minus_inf_and_zero_cdf(self, at_r_theta):
         model, ref = at_r_theta
-        _, h0 = _qmlt_grid_baseline(model.basis, model.theta_[:-1])
+        _, h0 = _qmlt_grid_baseline(model._shift_transformation())
         assert h0[0] == -np.inf
         assert np.all(ref["trafo"][:, 0] == -np.inf)
         dist = _get_dist(model.base_distribution)
@@ -164,7 +165,7 @@ class TestBasisValuesInsideSupport:
         a, b = model.basis.support
         k = model.basis.order
         theta_b = model.theta_[:-1]
-        q, h0 = _qmlt_grid_baseline(model.basis, theta_b)
+        q, h0 = _qmlt_grid_baseline(model._shift_transformation())
         inside = q >= a
         # y = 0 and the 8 grid points in (0, a) lie outside the support.
         assert np.count_nonzero(inside) == _QMLT_GRID_POINTS - 9
@@ -184,7 +185,7 @@ class TestBasisValuesInsideSupport:
             if log_basis
             else BernsteinBasis(order=3, support=(a, b))
         )
-        q, h0 = _qmlt_grid_baseline(basis, theta_b)
+        q, h0 = _qmlt_grid_baseline(fitted_transformation(basis, theta_b, None))
         B_a, dB_a = basis.evaluate_with_derivative(np.array([a]))
         h_a, dh_a = float(B_a[0] @ theta_b), float(dB_a[0] @ theta_b)
         below = (q > 0) & (q < a)
@@ -198,7 +199,9 @@ class TestBasisValuesInsideSupport:
 
     def test_unsupported_response_basis_raises(self):
         with pytest.raises(TypeError, match="basis"):
-            _qmlt_grid_baseline(OrdinalBasis(K=3), np.array([0.0, 1.0]))
+            _qmlt_grid_baseline(
+                fitted_transformation(OrdinalBasis(K=3), np.array([0.0, 1.0]), None)
+            )
 
 
 class TestEdgeCases:
@@ -245,7 +248,7 @@ class TestEdgeCases:
         y = rng.uniform(a, b, 80)
         cd = CensoredData.right_censored(y, rng.random(80) < 0.3)
         model = Coxph(support=(a, b), order=3).fit(cd)
-        q, h0 = _qmlt_grid_baseline(model.basis, model.theta_)
+        q, h0 = _qmlt_grid_baseline(model._shift_transformation())
         assert np.all(np.isfinite(h0[1:]))
         np.testing.assert_allclose(h0[1], model.theta_[0], rtol=1e-12, atol=1e-12)
         probs = np.linspace(0.001, 0.6, 7)
@@ -292,7 +295,7 @@ class TestHymanQuantilesMatchR:
 
     def test_grid_is_r_mkgrid(self, at_r_theta):
         model, ref = at_r_theta
-        q, _ = _qmlt_grid_baseline(model.basis, model.theta_[:-1])
+        q, _ = _qmlt_grid_baseline(model._shift_transformation())
         np.testing.assert_allclose(q, ref["q"], rtol=1e-6, atol=1e-10)
 
     def test_quantiles_match_r(self, at_r_theta):

@@ -11,7 +11,8 @@ Reference data lives in ``reference/scaling_lm_*`` and is produced by
 Sign conventions:
 
 * ``tram::Lm`` uses ``negative = TRUE`` (so ``h − X_d·β``).  mltpy
-  parametrises ``h + X_d·β``; the β block compares against ``-β_R``.
+  parametrises ``h + X_d·β``; ``beta_`` has R's sign and compares against
+  ``β_R`` directly.
 * γ is sign-aligned across the two parameterisations
   (ADR 0002, Decision 5).
 
@@ -106,15 +107,15 @@ def test_lm_accepts_scaling_kwarg(lm_scaling_ref: dict) -> None:
 
 
 def test_lm_beta_gamma_match_R(fitted_lm: Lm, lm_scaling_ref: dict) -> None:
-    """Fitted β (sign-flipped) and γ match R at rtol=1e-5/atol=1e-7."""
+    """Fitted ``beta_`` (R's sign) and γ match R at rtol=1e-5/atol=1e-7."""
     p = lm_scaling_ref["p"]
     q_d = lm_scaling_ref["q_d"]
     assert fitted_lm.theta_ is not None
-    beta = fitted_lm.theta_[p : p + q_d]
     gamma = fitted_lm.theta_[p + q_d :]
 
-    # mltpy parametrises h + Xβ; tram::Lm uses h − Xβ_R.  Sign flip on β.
-    np.testing.assert_allclose(beta, -lm_scaling_ref["beta_r"], rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(
+        fitted_lm.beta_, lm_scaling_ref["beta_r"], rtol=1e-5, atol=1e-7
+    )
     # γ is sign-aligned across the two parameterisations (ADR 0002, Decision 5).
     np.testing.assert_allclose(gamma, lm_scaling_ref["gamma_r"], rtol=1e-5, atol=1e-7)
 
@@ -172,18 +173,6 @@ def test_lm_closed_form_accessors_raise_under_scaling(fitted_lm: Lm, prop: str) 
     """
     with pytest.raises(NotImplementedError, match="scaling="):
         _ = getattr(fitted_lm, prop)
-
-
-def test_lm_closed_form_accessors_still_work_without_scaling(
-    lm_scaling_ref: dict,
-) -> None:
-    """Without ``scaling=``, the closed-form accessors are unchanged."""
-    model = Lm(support=lm_scaling_ref["support"])
-    model.fit(lm_scaling_ref["y"], X=lm_scaling_ref["x_d"])
-    # Just check that no exception is raised — backward compatibility.
-    _ = model.sigma_
-    _ = model.intercept_
-    _ = model.coef_
 
 
 def test_lm_predict_requires_X_scale_new(fitted_lm: Lm, lm_scaling_ref: dict) -> None:
