@@ -7,13 +7,16 @@ reach for :class:`mltpy.MLT` directly.
 
 Reference data is reused from the #70 fit fixture
 (``scaling_boxcox_normal_*``) and the #72 predict fixtures
-(``scaling_predict_{distribution,density}.txt``), all produced by
-``reference/generate_reference.R``.
+(``scaling_predict_*``), all produced by ``reference/generate_reference.R``
+from a ``tram::BoxCox`` fit.  This module holds their only comparison with R;
+``test_scaling_basic`` and ``test_scaling_predict`` check that
+:class:`mltpy.MLT` gives the same fit and predictions as ``BoxCox`` (#312).
 
 Sign conventions:
 
 * ``tram::BoxCox`` uses ``negative = TRUE`` (so ``h − X·β``).  mltpy
-  parametrises ``h + X·β``; the β block compares against ``-β_R``.
+  parametrises ``h + X·β``; ``beta_`` has R's sign and compares against
+  ``β_R`` directly.
 * γ is sign-aligned across the two parameterisations
   (ADR 0002, Decision 5).
 """
@@ -25,6 +28,7 @@ import pathlib
 import numpy as np
 import pytest
 
+from mltpy.optimizer import OptimizerConfig
 from mltpy.tram import BoxCox
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
@@ -42,8 +46,12 @@ _PREDICT_FILES = [
     "scaling_predict_x_d_new.txt",
     "scaling_predict_x_s_new.txt",
     "scaling_predict_q_grid.txt",
+    "scaling_predict_prob_grid.txt",
     "scaling_predict_distribution.txt",
     "scaling_predict_density.txt",
+    "scaling_predict_hazard.txt",
+    "scaling_predict_survivor.txt",
+    "scaling_predict_quantile.txt",
 ]
 
 
@@ -98,6 +106,21 @@ def fitted_boxcox(boxcox_scaling_ref: dict) -> BoxCox:
     return model
 
 
+@pytest.fixture(scope="module", params=["auglag", "trust-constr"])
+def fitted_boxcox_per_solver(
+    request: pytest.FixtureRequest, boxcox_scaling_ref: dict
+) -> BoxCox:
+    """The fit compared with R, once per solver."""
+    model = BoxCox(
+        support=boxcox_scaling_ref["support"],
+        order=boxcox_scaling_ref["p"] - 1,
+        scaling=boxcox_scaling_ref["x_s"],
+        optimizer_config=OptimizerConfig(solver=request.param, random_state=0),
+    )
+    model.fit(boxcox_scaling_ref["y"], X=boxcox_scaling_ref["x_d"])
+    return model
+
+
 def test_boxcox_accepts_scaling_kwarg(boxcox_scaling_ref: dict) -> None:
     """BoxCox(support=..., scaling=X_s).fit(y, X=X_d) runs without raising."""
     p = boxcox_scaling_ref["p"]
@@ -115,22 +138,21 @@ def test_boxcox_accepts_scaling_kwarg(boxcox_scaling_ref: dict) -> None:
 
 
 def test_boxcox_theta_beta_gamma_match_R(
-    fitted_boxcox: BoxCox, boxcox_scaling_ref: dict
+    fitted_boxcox_per_solver: BoxCox, boxcox_scaling_ref: dict
 ) -> None:
-    """Fitted θ_b, β (sign-flipped), γ match R at rtol=1e-5/atol=1e-7."""
+    """Fitted θ_b, ``beta_`` (R's sign), γ match R at rtol=1e-5/atol=1e-7."""
+    model = fitted_boxcox_per_solver
     p = boxcox_scaling_ref["p"]
     q_d = boxcox_scaling_ref["q_d"]
-    assert fitted_boxcox.theta_ is not None
-    theta_b = fitted_boxcox.theta_[:p]
-    beta = fitted_boxcox.theta_[p : p + q_d]
-    gamma = fitted_boxcox.theta_[p + q_d :]
+    assert model.theta_ is not None
+    theta_b = model.theta_[:p]
+    gamma = model.theta_[p + q_d :]
 
     np.testing.assert_allclose(
         theta_b, boxcox_scaling_ref["theta_b"], rtol=1e-5, atol=1e-7
     )
-    # mltpy parametrises h + Xβ; tram::BoxCox uses h - Xβ_R.  Sign flip on β.
     np.testing.assert_allclose(
-        beta, -boxcox_scaling_ref["beta_r"], rtol=1e-5, atol=1e-7
+        model.beta_, boxcox_scaling_ref["beta_r"], rtol=1e-5, atol=1e-7
     )
     # γ is sign-aligned across the two parameterisations (ADR 0002, Decision 5).
     np.testing.assert_allclose(
@@ -139,13 +161,21 @@ def test_boxcox_theta_beta_gamma_match_R(
 
 
 def test_boxcox_log_likelihood_matches_R(
-    fitted_boxcox: BoxCox, boxcox_scaling_ref: dict
+    fitted_boxcox_per_solver: BoxCox, boxcox_scaling_ref: dict
 ) -> None:
-    """log-lik at the fitted parameters matches R at rtol=1e-6."""
-    assert fitted_boxcox.result_ is not None
+    """The fit's log-lik and ``score()`` on its data match R at rtol=1e-6."""
+    ref = boxcox_scaling_ref
+    model = fitted_boxcox_per_solver
+    assert model.result_ is not None
     np.testing.assert_allclose(
-        fitted_boxcox.result_.log_likelihood,
-        boxcox_scaling_ref["log_likelihood"],
+        model.result_.log_likelihood,
+        ref["log_likelihood"],
+        rtol=1e-6,
+        atol=1e-8,
+    )
+    np.testing.assert_allclose(
+        model.score(ref["y"], X=ref["x_d"], X_scale=ref["x_s"]),
+        ref["log_likelihood"],
         rtol=1e-6,
         atol=1e-8,
     )
@@ -190,28 +220,41 @@ def test_boxcox_gamma_raises_without_scaling(boxcox_scaling_ref: dict) -> None:
         _ = model.feature_names_scaling_
 
 
-@pytest.mark.parametrize("what", ["distribution", "density"])
-def test_boxcox_predict_matches_R(
-    fitted_boxcox: BoxCox, boxcox_scaling_ref: dict, what: str
-) -> None:
-    """``predict(y_new, X_new, X_scale_new, what=...)`` matches R on a grid."""
-    _maybe_skip(_PREDICT_FILES)
+def _predict_on_grid(model: BoxCox, grid: np.ndarray, what: str) -> np.ndarray:
+    """``predict`` at each grid point (slowest) × R newdata row, as R's files."""
     x_d_new = _load("scaling_predict_x_d_new.txt").reshape(-1, 1)
     x_s_new = _load("scaling_predict_x_s_new.txt").reshape(-1, 1)
-    q_grid = _load("scaling_predict_q_grid.txt")
-    k = q_grid.shape[0]
-    m = x_d_new.shape[0]
-    expected = _load(f"scaling_predict_{what}.txt").reshape(k, m)
+    k, m = grid.size, x_d_new.shape[0]
+    return model.predict(
+        np.repeat(grid, m),
+        X_new=np.tile(x_d_new, (k, 1)),
+        X_scale_new=np.tile(x_s_new, (k, 1)),
+        what=what,
+    )
 
-    # Row-major (k, m) broadcast: y rep'd m times per row; (X_d, X_s) tiled k times.
-    y_rep = np.repeat(q_grid[:, None], m, axis=1).ravel()
-    X_d_rep = np.tile(x_d_new, (k, 1))
-    X_s_rep = np.tile(x_s_new, (k, 1))
 
-    got = fitted_boxcox.predict(
-        y_rep, X_new=X_d_rep, X_scale_new=X_s_rep, what=what
-    ).reshape(k, m)
+@pytest.mark.parametrize("what", ["distribution", "survivor", "density", "hazard"])
+def test_boxcox_predict_matches_R(fitted_boxcox: BoxCox, what: str) -> None:
+    """``predict(y_new, X_new, X_scale_new, what=...)`` matches R on a grid."""
+    _maybe_skip(_PREDICT_FILES)
+    got = _predict_on_grid(fitted_boxcox, _load("scaling_predict_q_grid.txt"), what)
+    expected = _load(f"scaling_predict_{what}.txt")
     np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-7)
+
+
+def test_boxcox_predict_quantile_matches_R(fitted_boxcox: BoxCox) -> None:
+    """``predict(..., what='quantile')`` matches R on a probability grid.
+
+    The band is the ``rtol=1e-3`` of the interaction-basis quantile parity test
+    (#67).  It covers the error of R's grid-and-spline ``qmlt`` inversion:
+    mltpy's bisection differs from R by up to 2.7e-4 at R's own θ too, while
+    the difference between the two fits' θ moves the quantiles by 1e-6.
+    """
+    _maybe_skip(_PREDICT_FILES)
+    prob_grid = _load("scaling_predict_prob_grid.txt")
+    got = _predict_on_grid(fitted_boxcox, prob_grid, "quantile")
+    expected = _load("scaling_predict_quantile.txt")
+    np.testing.assert_allclose(got, expected, rtol=1e-3, atol=1e-3)
 
 
 def test_boxcox_predict_requires_X_scale_new(

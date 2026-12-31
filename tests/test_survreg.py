@@ -40,9 +40,6 @@ def make_weibull_data(
 
 
 class TestLogBernsteinBasis:
-    def test_import(self):
-        from mltpy.basis import LogBernsteinBasis  # noqa: F401
-
     def test_instantiate(self):
         from mltpy.basis import LogBernsteinBasis
 
@@ -142,9 +139,6 @@ class TestLogBernsteinBasis:
 
 
 class TestSurvregSmoke:
-    def test_import(self):
-        from mltpy.tram import Survreg  # noqa: F401
-
     def test_import_from_mltpy(self):
         import mltpy
 

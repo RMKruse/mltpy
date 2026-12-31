@@ -4405,3 +4405,168 @@ fit_qg_sv <- tram::Survreg(time ~ x, data = df_qg_sv,
                      n_below = 2L)
 
 .Random.seed <- .seed_qgrid
+
+# ---------------------------------------------------------------------------
+# Survivor deep in the upper tail (#314).
+#
+# Refits the vcov_coxph_* Coxph (same seed, data and call), sets its
+# coefficients to vcov_coxph_theta.txt (a refit today drifts about 1e-7 from
+# them in the tied Bernstein coefficients) and evaluates the survivor at one
+# newdata row where h ≈ 4.13. There F = 1 − exp(−exp(h)) rounds to 1, so
+# 1 − F is exactly 0, while the survivor exp(−exp(h)) ≈ 9.6e-28 is
+# representable; mlt's smlt() evaluates it with lower.tail = FALSE.
+# The block repeats the vcov_coxph_* simulation rather than reusing fit_cx so
+# that it runs on its own, as blocks are rerun (the whole script is not
+# reproducible); change both copies together.
+#
+#   survival_tail_coxph_point.txt    — "x q" of the newdata row
+#   survival_tail_coxph_expected.txt — predict(type = "survivor"), then
+#                                      predict(type = "logsurvivor")
+# The RNG state is restored afterwards so later blocks are unaffected.
+# ---------------------------------------------------------------------------
+
+.seed_tail <- .Random.seed
+set.seed(107)
+n_tail <- 200
+x_tail <- rnorm(n_tail)
+t_tail <- rexp(n_tail, rate = exp(0.3 * x_tail))
+cens_tail <- rexp(n_tail, rate = 0.4)
+y_tail <- pmin(t_tail, cens_tail)
+event_tail <- as.integer(t_tail <= cens_tail)
+fit_tail <- tram::Coxph(Surv(y, event) ~ x,
+                        data = data.frame(y = y_tail, event = event_tail,
+                                          x = x_tail),
+                        support = c(1e-3, max(y_tail) + 0.1), order = 4)
+mlt_tail <- as.mlt(fit_tail)
+coef(mlt_tail) <- as.numeric(readLines(file.path(out_dir,
+                                                 "vcov_coxph_theta.txt")))
+x_new_tail <- 10
+q_tail <- max(y_tail)
+nd_tail <- data.frame(x = x_new_tail)
+s_tail <- predict(mlt_tail, newdata = nd_tail, q = q_tail,
+                  type = "survivor")
+log_s_tail <- predict(mlt_tail, newdata = nd_tail, q = q_tail,
+                      type = "logsurvivor")
+one_minus_f_tail <- 1 - predict(mlt_tail, newdata = nd_tail,
+                                q = q_tail, type = "distribution")
+stopifnot(s_tail > 0, one_minus_f_tail == 0)
+writeLines(sprintf("%.17g", c(x_new_tail, q_tail)),
+           con = file.path(out_dir, "survival_tail_coxph_point.txt"))
+writeLines(sprintf("%.17g", c(s_tail, log_s_tail)),
+           con = file.path(out_dir, "survival_tail_coxph_expected.txt"))
+cat(sprintf("survival tail ref: S = %.6g, log S = %.6g\n", s_tail, log_s_tail))
+.Random.seed <- .seed_tail
+
+# ---------------------------------------------------------------------------
+# Sandwich and Wald chi-square on plain matrices (#323).
+#
+# Refits the vcov_boxcox_* BoxCox (same seed, data and call) and sets its
+# coefficients to vcov_boxcox_theta.txt, as the survival-tail block does for
+# Coxph, so that the block runs on its own; change both copies together.
+# vcov(), sandwich::estfun() and sandwich::sandwich() are evaluated there, in
+# mlt's parametrisation (no sign flip). The Wald statistic of K θ = rhs is
+# multcomp's chi-square test, with vcov() and with the sandwich.
+#
+#   sandwich_wald_boxcox_theta.txt    — coef(fit)
+#   sandwich_wald_boxcox_vcov.txt     — vcov(fit), flattened row-major
+#   sandwich_wald_boxcox_estfun.txt   — sandwich::estfun(fit), row-major
+#   sandwich_wald_boxcox_sandwich.txt — sandwich::sandwich(fit), row-major
+#   sandwich_wald_boxcox_K.txt        — (2, 6) contrast matrix, row-major
+#   sandwich_wald_boxcox_rhs.txt      — rhs
+#   sandwich_wald_boxcox_expected.txt — statistic and p-value with vcov(),
+#                                       then with the sandwich
+# The RNG state is restored afterwards so later blocks are unaffected.
+# ---------------------------------------------------------------------------
+
+suppressPackageStartupMessages({
+  library(sandwich)
+  library(multcomp)
+})
+.seed_sw <- .Random.seed
+set.seed(101)
+n_sw <- 150
+x_sw <- rnorm(n_sw)
+y_sw <- 1.0 + 0.8 * x_sw + rnorm(n_sw, sd = 0.6)
+fit_sw <- tram::BoxCox(y ~ x, data = data.frame(y = y_sw, x = x_sw),
+                       support = c(min(y_sw) - 0.1, max(y_sw) + 0.1),
+                       order = 4)
+mlt_sw <- as.mlt(fit_sw)
+coef(mlt_sw) <- as.numeric(readLines(file.path(out_dir,
+                                               "vcov_boxcox_theta.txt")))
+V_sw <- vcov(mlt_sw)
+E_sw <- sandwich::estfun(mlt_sw)
+S_sw <- sandwich::sandwich(mlt_sw)
+K_sw <- rbind(c(0, 0, 0, 0, 0, 1), c(-1, 1, 0, 0, 0, 0))
+rhs_sw <- c(0.5, 1)
+.chisq_sw <- function(vc) {
+  test <- summary(glht(mlt_sw, linfct = K_sw, rhs = rhs_sw, vcov = vc),
+                  test = Chisqtest())$test
+  c(as.numeric(test$SSH), as.numeric(test$pvalue))
+}
+.write_sw <- function(values, name) {
+  writeLines(sprintf("%.17g", values),
+             con = file.path(out_dir, paste0("sandwich_wald_boxcox_", name,
+                                             ".txt")))
+}
+.write_sw(coef(mlt_sw), "theta")
+.write_sw(flatten_row_major(V_sw), "vcov")
+.write_sw(flatten_row_major(E_sw), "estfun")
+.write_sw(flatten_row_major(S_sw), "sandwich")
+.write_sw(flatten_row_major(K_sw), "K")
+.write_sw(rhs_sw, "rhs")
+.write_sw(c(.chisq_sw(vcov), .chisq_sw(sandwich)), "expected")
+cat(sprintf("sandwich/Wald ref: W = %.6g (vcov), %.6g (sandwich)\n",
+            .chisq_sw(vcov)[1], .chisq_sw(sandwich)[1]))
+.Random.seed <- .seed_sw
+
+# ---------------------------------------------------------------------------
+# Lehmann with one shift covariate, right-censored (#330).
+#
+# tram::Lehmann fits h(y) - x·β (negative = TRUE) on the maximum extreme
+# value base, so coef(fit) is minus mltpy's internal β; the wrappers' beta_
+# accessor must return coef(fit) itself. The times follow the model, with a
+# baseline linear in t (T = 4 + 0.6·x + Z, Z standard Gumbel), so the fit
+# is interior: no monotonicity row is active, where R's auglag would leave
+# tied coefficients slightly infeasible. The tolerances are tightened to
+# 1e-12 because R's defaults (1e-7, 1e-6) stop with β about 1e-5 short.
+#
+#   lehmann_beta_y.txt       — observed times
+#   lehmann_beta_event.txt   — 1 = event, 0 = right-censored
+#   lehmann_beta_x.txt       — shift covariate
+#   lehmann_beta_support.txt — "a b" (Bernstein support)
+#   lehmann_beta_theta.txt   — coef(as.mlt(fit)): basis coefficients, then β
+#   lehmann_beta_coef.txt    — coef(fit): β with tram's sign
+#   lehmann_beta_loglik.txt  — logLik(fit)
+# The RNG state is restored afterwards so later blocks are unaffected.
+# ---------------------------------------------------------------------------
+
+.seed_lb <- .Random.seed
+set.seed(330)
+n_lb <- 150
+x_lb <- rnorm(n_lb)
+t_lb <- 4 + 0.6 * x_lb - log(-log(runif(n_lb)))
+cens_lb <- 3 + rexp(n_lb, rate = 0.15)
+y_lb <- pmin(t_lb, cens_lb)
+event_lb <- as.integer(t_lb <= cens_lb)
+a_lb <- 0.9 * min(y_lb)
+b_lb <- 1.1 * max(y_lb)
+fit_lb <- tram::Lehmann(Surv(y, event) ~ x,
+                        data = data.frame(y = y_lb, event = event_lb,
+                                          x = x_lb),
+                        support = c(a_lb, b_lb), order = 3,
+                        optim = mltoptim(abstol = 1e-12, reltol = 1e-12))
+.write_lb <- function(values, name) {
+  writeLines(sprintf("%.17g", values),
+             con = file.path(out_dir, paste0("lehmann_beta_", name, ".txt")))
+}
+.write_lb(y_lb, "y")
+writeLines(as.character(event_lb),
+           con = file.path(out_dir, "lehmann_beta_event.txt"))
+.write_lb(x_lb, "x")
+.write_lb(c(a_lb, b_lb), "support")
+.write_lb(coef(as.mlt(fit_lb)), "theta")
+.write_lb(coef(fit_lb), "coef")
+.write_lb(as.numeric(logLik(fit_lb)), "loglik")
+cat(sprintf("Lehmann beta ref: n=%d, events=%d, coef=%.6f\n",
+            n_lb, sum(event_lb), coef(fit_lb)))
+.Random.seed <- .seed_lb

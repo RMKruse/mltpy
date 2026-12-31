@@ -8,7 +8,7 @@ the basis-coefficient block of ∂(−ℓ)/∂θ over exact rows is
 (``A`` the design, ``D`` its y-derivative, ``ns`` the negative score
 ``−∂log f_Z/∂h``), which equals ``(A·diag f)ᵀ(w ∘ ns) − …`` exactly; only
 rounding differs.  Both kernels (shift ``_ll_and_grad_none`` and interaction
-``_ll_and_grad_interaction_none``) are checked through
+``_InteractionDesign.nll_and_grad``) are checked through
 :func:`negative_log_likelihood` against complex-step gradients of the
 oracle in ``tests/_likelihood_oracle.py``, which imports nothing from mltpy.
 """
@@ -28,7 +28,6 @@ from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.likelihood import (
     _get_dist,
     _InteractionDesign,
-    _ll_and_grad_interaction_none,
     negative_log_likelihood,
 )
 
@@ -157,15 +156,15 @@ def test_scaled_interaction_gradient_allocates_no_scaled_design() -> None:
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        kron = _InteractionDesign.build(basis, y, x)
+        design = _InteractionDesign.build(basis, y, x, None, None, xs)
     theta = np.r_[np.repeat(np.cumsum(np.r_[-2.0, np.full(p - 1, 0.6)]), q), 0.3]
     dist = _get_dist("normal")
-    _ll_and_grad_interaction_none(kron, theta, dist, scaling=xs)
+    design.nll_and_grad(theta, dist)
     tracemalloc.start()
     try:
         before, _ = tracemalloc.get_traced_memory()
         tracemalloc.reset_peak()
-        _ll_and_grad_interaction_none(kron, theta, dist, scaling=xs)
+        design.nll_and_grad(theta, dist)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()

@@ -30,21 +30,21 @@ from scipy.optimize import (
 from scipy.sparse import csr_matrix
 
 from mltpy._attempt import (
-    _POLISH_NLL_TOL,
-    _SCORING_ERRORS,
-    _AttemptContext,
-    _candidate_rank,
-    _identity,
+    UNUSABLE,
+    Candidate,
+    Solvers,
+    _AuglagContext,
     _minimize,
-    _polish_competes,
-    _polish_stage,
+    _ScipyContext,
     finish_attempt,
+    outranks,
+    score_candidate,
+    solvers_in_use,
 )
 from mltpy._auglag import (
     AugLagOptions,
     AugLagResult,
     _objective_center,
-    auglag_minimize,
     auglag_reevaluate,
 )
 from mltpy._convergence import (
@@ -57,8 +57,9 @@ from mltpy._convergence import (
     verify_kink,
 )
 from mltpy._kink import LaplaceKinkRows, laplace_kink_rows
-from mltpy._polish import PolishProblem, active_set_polish
+from mltpy._polish import PolishProblem
 from mltpy._rows import FitRows, _validate_parameter_pins
+from mltpy._transformation import _split_interaction_theta
 from mltpy.basis import (
     BernsteinBasis,
     InteractionBasis,
@@ -67,8 +68,8 @@ from mltpy.basis import (
 )
 from mltpy.constraints import (
     ConstraintMatrices,
-    MonotonicityConstraint,
     ScaledSupportConstraint,
+    _difference_matrix,
     _scaled_support_is_nonlinear,
 )
 from mltpy.likelihood import (
@@ -78,10 +79,8 @@ from mltpy.likelihood import (
     InfeasibleParameterError,
     _CensoredDesign,
     _get_dist,
-    _hessian_interaction,
-    _interaction_nll,
-    _interaction_nll_and_grad,
     _InteractionDesign,
+    _LikelihoodDesign,
     _validate_likelihood_input,
     _validate_nonempty,
     _validate_weights_offset,
@@ -946,11 +945,10 @@ def _make_objective(
         centered negative log-likelihood (and optionally its gradient vector).
     """
     n_params = design.basis.order + 1
-    # Forward-difference matrix D: monotonicity is D @ theta_b >= 0.  Identical
-    # to MonotonicityConstraint(n_params).as_matrix(); built inline to avoid a
-    # cross-module coupling in the hot path.  Shape (n_params-1, n_params);
-    # empty when n_params < 2 (order=0 — monotonicity is vacuous).
-    _D = np.diff(np.eye(n_params), axis=0) if n_params >= 2 else None
+    # Forward-difference matrix D: monotonicity is D @ theta_b >= 0.  Shape
+    # (n_params-1, n_params); None when n_params < 2 (order=0 — monotonicity
+    # is vacuous).
+    _D = _difference_matrix(n_params) if n_params >= 2 else None
     center = _objective_center()
 
     if use_gradient:
@@ -1030,20 +1028,22 @@ def _scipy_options(
     return options
 
 
-def _shift_polish_problem(
-    design: _CensoredDesign,
+def _polish_problem(
+    design: _LikelihoodDesign,
     dist: DistOps,
     cm: ConstraintMatrices,
     kink: LaplaceKinkRows | None = None,
 ) -> PolishProblem:
-    """ADR 0008's polish problem for a shift fit, in full-θ coordinates.
+    """ADR 0008's polish problem for a shift or interaction fit, in full θ.
 
     The objective is ``F`` itself on the unit-sum solver weights, which
-    ``design`` evaluates (#220, #300): it raises outside the likelihood's
-    domain instead of returning the solver's penalty, and is not centred.
-    ``∇²F`` is the analytic Hessian. The rows are those of ``cm``: linear
-    inequalities, equality rows (``lower`` / ``upper`` and ``fixed_params``
-    pins) and the scaled support rows as the nonlinear block.
+    ``design`` evaluates (the fit's solver-weight design: #220, #300 on the
+    shift path, #327 on the interaction path): it raises outside the
+    likelihood's domain instead of returning the solver's penalty, and is not
+    centred. ``∇²F`` is the analytic Hessian (closed form on the interaction
+    path, #118). The rows are those of ``cm``: linear inequalities, equality
+    rows (``lower`` / ``upper`` and ``fixed_params`` pins) and the scaled
+    support rows as the nonlinear block, which interaction rows never have.
 
     With ``kink`` (a Laplace kink fit, ADR 0008 amendment of 2026-12-08) the
     problem is the kink-aware one: its objective and Hessian are the smooth
@@ -1539,34 +1539,34 @@ def _restart_loop(
     theta_init: NDArray[np.float64],
     config: OptimizerConfig,
     perturb_fn: Callable[[NDArray[np.float64]], NDArray[np.float64]],
-    run_fn: Callable[[NDArray[np.float64]], Any],
-    success_fn: Callable[[Any], bool],
-    nll_fn: Callable[[Any], float],
+    run_fn: Callable[[NDArray[np.float64]], Candidate],
+    true_nll: Callable[[NDArray[np.float64]], float],
+    gate: Callable[[NDArray[np.float64]], Verification],
     *,
-    verification_fn: Callable[[Any], Verification],
     label: str = "optimizer.py",
-    message_fn: Callable[[Any], str] | None = None,
     search: _Search | None = None,
-) -> tuple[Any, float, int]:
+) -> tuple[Candidate, float, int]:
     """Run the exploration starts, then failure retries if none verifies.
 
     Every exploration start runs: ``theta_init`` first, then the feasible
     starts in ``search.perturbed`` (a ``None`` start is recorded as not run).
     No start ends exploration early. Only when no exploration start is
     verified do at most ``max_restarts`` failure retries perturb ``theta_init``
-    with ``perturb_fn``; the first verified retry ends them. Candidates from
-    all runs are ranked by :func:`_candidate_rank`: verified, then finite and
-    feasible, each by original NLL; ties keep the earlier run. ``success_fn``
-    (the raw backend status) is retained for diagnostics only.
+    with ``perturb_fn``; the first verified retry ends them.
 
-    ``nll_fn`` must evaluate the unpenalised likelihood; ``verification_fn``
+    ``run_fn`` maps a full-θ start to the attempt's candidate
+    (:func:`~mltpy._attempt.finish_attempt`). Candidates from all runs are
+    ranked by :func:`~mltpy._attempt.score_candidate`: verified, then finite
+    and feasible, each by original NLL; ties keep the earlier run. The raw
+    backend status is reported in verbose warnings only.
+
+    ``true_nll`` must evaluate the unpenalised likelihood; ``gate``
     checks the full returned point against the common anchor and all rows.
     Numerical failures and unusable candidates are skipped. If none survives,
     raise rather than presenting an invalid fallback as a fitted solution.
 
-    Returns ``(best_result, original_nll, n_restarts_used)``, where
-    ``n_restarts_used`` counts failure retries. Backend result objects and
-    their raw statuses are left unchanged. Per-start outcomes go to
+    Returns ``(best_candidate, original_nll, n_restarts_used)``, where
+    ``n_restarts_used`` counts failure retries. Per-start outcomes go to
     ``search.records``. With no perturbed starts (``K = 1``) this is the
     single-start loop: attempt 0, then retries until one verifies.
     """
@@ -1574,16 +1574,16 @@ def _restart_loop(
         search = _Search()
     search.records.clear()
     budget = 1 + len(search.perturbed)
-    best_result: Any = None
-    best_rank = (2, np.inf)
+    best: Candidate | None = None
+    best_rank = UNUSABLE
     last_failure = "no finite, feasible candidate"
 
     def attempt(
         theta_try: NDArray[np.float64], name: str, of: str
     ) -> tuple[StartStatus, float]:
-        nonlocal best_result, best_rank, last_failure
+        nonlocal best, best_rank, last_failure
         try:
-            result = run_fn(theta_try)
+            candidate = run_fn(theta_try)
         except LinAlgError as exc:
             last_failure = repr(exc)
             if config.verbose:
@@ -1594,16 +1594,9 @@ def _restart_loop(
                 )
             return "failed", np.nan
 
-        nll = np.nan
-        try:
-            nll = float(nll_fn(result))
-            evidence = verification_fn(result)
-            rank = _candidate_rank(nll, evidence)
-            last_failure = str(evidence["reason"])
-        except (InfeasibleParameterError, FloatingPointError, LinAlgError) as exc:
-            rank = (2, np.inf)
-            last_failure = str(exc)
-        if rank[0] == 2:
+        rank, evidence = score_candidate(candidate.theta, true_nll, gate)
+        last_failure = str(evidence["reason"])
+        if not rank.usable:
             if config.verbose:
                 warnings.warn(
                     f"{label}: {name} has nonfinite original NLL "
@@ -1614,18 +1607,18 @@ def _restart_loop(
             return "unusable", np.nan
 
         if rank < best_rank:
-            best_rank, best_result = rank, result
-        if rank[0] == 0:
-            return "verified", nll
-        if config.verbose and message_fn is not None:
+            best_rank, best = rank, candidate
+        if rank.verified:
+            return "verified", rank.nll
+        if config.verbose:
             warnings.warn(
                 f"{label}: {name}/{of} "
-                f"did not converge — {message_fn(result)} "
-                f"(raw success={success_fn(result)}; {last_failure})",
+                f"did not converge — {candidate.message} "
+                f"(raw success={candidate.raw_success}; {last_failure})",
                 RuntimeWarning,
                 stacklevel=3,
             )
-        return "unverified", nll
+        return "unverified", rank.nll
 
     # With K = 1 the start and retries keep their historical names.
     single = budget == 1
@@ -1641,7 +1634,7 @@ def _restart_loop(
         search.records.append((radius, perturbed.copy(), status, nll))
 
     n_restarts_used = 0
-    if best_rank[0] != 0:
+    if not best_rank.verified:
         retries_total = str(config.max_restarts + 1 if single else config.max_restarts)
         for retry in range(1, config.max_restarts + 1):
             n_restarts_used = retry
@@ -1650,7 +1643,7 @@ def _restart_loop(
             if status == "verified":
                 break
 
-    if best_result is None:
+    if best is None:
         attempted = budget - sum(r[2] == "not run" for r in search.records)
         not_run = budget - attempted
         skipped = f" ({not_run} exploration starts not run)" if not_run else ""
@@ -1659,7 +1652,7 @@ def _restart_loop(
             f"{attempted + n_restarts_used} optimisation attempts{skipped}. "
             f"Last failure: {last_failure}"
         )
-    return best_result, float(best_rank[1]), n_restarts_used
+    return best, best_rank.nll, n_restarts_used
 
 
 # ---------------------------------------------------------------------------
@@ -1921,7 +1914,7 @@ class _ShiftProblem:
         # where the smooth gate does not apply, whatever ``config.polish`` is.
         # ADR 0008, amendment of 2026-12-08: the fit's polish is then the
         # kink-aware one, on the same candidates and smooth part.
-        polish = _shift_polish_problem(obj_design, dist, cm)
+        polish = _polish_problem(obj_design, dist, cm)
         kink_polish: PolishProblem | None = None
         kink_gate: KinkGate | None = None
         if base_distribution == "laplace":
@@ -1929,7 +1922,7 @@ class _ShiftProblem:
                 basis, y, X, obj_weights, offset, scaling, pins
             )
             if kink_rows is not None:
-                kink_polish = _shift_polish_problem(obj_design, dist, cm, kink_rows)
+                kink_polish = _polish_problem(obj_design, dist, cm, kink_rows)
                 smooth_part = kink_polish.fun
                 kink_gate = KinkGate(kink_rows, lambda t: smooth_part(t)[1])
 
@@ -1995,7 +1988,7 @@ class _ShiftProblem:
         """The analytic Hessian of the NLL on the solver weights, full θ."""
         return self.polish.hess(theta)
 
-    def verify(self, theta: NDArray[np.float64]) -> Verification:
+    def gate(self, theta: NDArray[np.float64]) -> Verification:
         """The library gate's verdict at ``theta`` (:func:`_verify_point`)."""
         return _verify_point(
             theta,
@@ -2048,13 +2041,24 @@ class _InteractionProblem:
 
     The sibling of :class:`_ShiftProblem`, with the same contract: built
     once per fit by :meth:`build`, never written during a run, and never
-    held once :func:`_optimize` returns. The dense Kronecker designs ``kron``
-    (#147) reach every evaluation only through this problem.
+    held once :func:`_optimize` returns. Its two designs, the fit's
+    likelihood evaluators (#327), reach every evaluation only through this
+    problem.
 
     Attributes
     ----------
-    basis, dist, weights, offset, scaling:
-        The validated inputs; ``weights`` are the caller's.
+    basis, dist:
+        The basis and the base distribution.
+    design:
+        The fit's :class:`~mltpy.likelihood._InteractionDesign` on the
+        caller's weights, built and validated once in
+        :func:`_optimize_held`: the dense ``a(y)⊗b(x)`` and ``a'(y)⊗b(x)``
+        of its positive-weight rows (#147). :meth:`original` and
+        :meth:`true_nll` evaluate it.
+    obj_design:
+        ``design.reweighted(obj_weights)``, on the unit-sum solver weights:
+        the solver objective, the polish problems, :meth:`hessian` and
+        :meth:`solver_true_nll` evaluate it.
     n, q_s, n_params, total_params:
         Observations, scaling columns, y-basis and full parameter counts.
     p, q:
@@ -2062,10 +2066,8 @@ class _InteractionProblem:
     rows:
         The Kronecker monotonicity rows and, for the exponential base, the
         support rows (:meth:`~mltpy._rows.FitRows.interaction`).
-    kron:
-        The fit's dense designs ``a(y)⊗b(x)`` and ``a'(y)⊗b(x)``.
-    obj_weights, weight_sum:
-        The unit-sum solver weights and the total weight ``W``.
+    weight_sum:
+        The total weight ``W`` of the caller's weights.
     nonneg_lower, support_floor, basis_at_lower:
         The exponential support rows, their floor ``c`` and ``a(a)``.
     support_rows:
@@ -2091,9 +2093,8 @@ class _InteractionProblem:
 
     basis: InteractionBasis
     dist: DistOps
-    weights: NDArray[np.float64] | None
-    offset: NDArray[np.float64] | None
-    scaling: NDArray[np.float64] | None
+    design: _InteractionDesign
+    obj_design: _InteractionDesign
     n: int
     q_s: int
     n_params: int
@@ -2101,8 +2102,6 @@ class _InteractionProblem:
     p: int
     q: int
     rows: FitRows
-    kron: _InteractionDesign
-    obj_weights: NDArray[np.float64]
     weight_sum: float
     nonneg_lower: bool
     support_floor: float
@@ -2118,18 +2117,16 @@ class _InteractionProblem:
     @classmethod
     def build(
         cls,
-        basis: InteractionBasis,
-        y: NDArray[np.float64] | CensoredData,
-        X: NDArray[np.float64] | None,
+        design: _InteractionDesign,
         dist: DistOps,
-        weights: NDArray[np.float64] | None,
-        offset: NDArray[np.float64] | None,
-        scaling: NDArray[np.float64] | None,
         *,
         n: int,
         nonneg_lower: bool,
     ) -> _InteractionProblem:
-        """Build the rows, designs, start and polish problems of the fit.
+        """Build the rows, solver-weight design, start and polish problems.
+
+        ``design`` is the fit's validated design on the caller's weights; its
+        basis and data are the fit's.
 
         The Kronecker monotonicity constraint ``(D ⊗ I_q) vec(Θ) ≥ 0`` is
         built once (:meth:`~mltpy._rows.FitRows.interaction`), padded with
@@ -2139,17 +2136,9 @@ class _InteractionProblem:
         1), and the start is lifted so that each column's ``h(a)`` reaches
         ``c = max(0, max_i(−offset_i))``; with a partition-of-unity x-basis
         that makes every support row feasible.
-
-        Raises
-        ------
-        ValueError
-            If ``X`` is ``None``.
         """
-        if X is None:
-            raise ValueError(
-                "InteractionBasis.fit() requires X (covariate matrix). "
-                "Pass the stratum labels as X."
-            )
+        basis, y, X = design.basis, design.y, design.X
+        weights, offset, scaling = design.weights, design.offset, design.scaling
         x_arr = basis._coerce_x(X)
 
         q_s = scaling.shape[1] if scaling is not None else 0
@@ -2178,32 +2167,17 @@ class _InteractionProblem:
             [Theta_init.ravel(), np.zeros(q_s, dtype=np.float64)]
         )
 
-        # The dense Kronecker designs a(y)⊗b(x) and a'(y)⊗b(x) do not depend
-        # on θ: built once and shared by every objective, gradient and
-        # polish-Hessian evaluation of this fit (issue #147).
-        kron = _InteractionDesign.build(basis, y, x_arr, weights)
+        # The fit's design (#327) holds the dense Kronecker designs, which do
+        # not depend on θ (#147); the solver weights share its rows.
         obj_weights, weight_sum = _solver_weights(weights, n)
-
-        def hess(theta: NDArray[np.float64]) -> NDArray[np.float64]:
-            return _hessian_interaction(
-                kron, theta, dist, weights=obj_weights, offset=offset, scaling=scaling
-            )
-
-        def polish_fun(t: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
-            # F itself, raising outside the domain (no penalty, no centering).
-            value, grad = _interaction_nll_and_grad(
-                kron, t, dist, weights=obj_weights, offset=offset, scaling=scaling
-            )
-            return float(value), np.asarray(grad, dtype=np.float64)
+        obj_design = design.reweighted(obj_weights)
 
         # ADR 0008's polish problem: auglag polishes every attempt,
         # trust-constr every attempt of a support-row design and, without
         # support rows, the attempts the SLSQP refinement does not refine
         # (ADR 0012, Decision 6). The Hessian is the closed-form observed
         # information (#118).
-        polish = PolishProblem(
-            fun=polish_fun, hess=hess, A=cm.A_ineq, b=cm.b_ineq, C=cm.C_eq, d=cm.d_eq
-        )
+        polish = _polish_problem(obj_design, dist, cm)
         # ADR 0008, amendment of 2026-12-08: on a Laplace kink fit every
         # solver polishes every usable attempt with the kink-aware polish,
         # whose objective is the smooth part F_s (ADR 0017, Decision 5). The
@@ -2217,47 +2191,15 @@ class _InteractionProblem:
         kink_polish: PolishProblem | None = None
         kink_gate: KinkGate | None = None
         if kink is not None:
-
-            def smooth_fun(
-                t: NDArray[np.float64],
-            ) -> tuple[float, NDArray[np.float64]]:
-                value, grad = _interaction_nll_and_grad(
-                    kron,
-                    t,
-                    _LAPLACE_SMOOTH_OPS,
-                    weights=obj_weights,
-                    offset=offset,
-                    scaling=scaling,
-                )
-                return float(value), np.asarray(grad, dtype=np.float64)
-
-            def smooth_hess(t: NDArray[np.float64]) -> NDArray[np.float64]:
-                return _hessian_interaction(
-                    kron,
-                    t,
-                    _LAPLACE_SMOOTH_OPS,
-                    weights=obj_weights,
-                    offset=offset,
-                    scaling=scaling,
-                )
-
-            kink_gate = KinkGate(kink, lambda t: smooth_fun(t)[1])
-            kink_polish = PolishProblem(
-                fun=smooth_fun,
-                hess=smooth_hess,
-                A=cm.A_ineq,
-                b=cm.b_ineq,
-                C=cm.C_eq,
-                d=cm.d_eq,
-                kink=kink,
-            )
+            kink_polish = _polish_problem(obj_design, dist, cm, kink)
+            smooth_part = kink_polish.fun
+            kink_gate = KinkGate(kink, lambda t: smooth_part(t)[1])
 
         return cls(
             basis=basis,
             dist=dist,
-            weights=weights,
-            offset=offset,
-            scaling=scaling,
+            design=design,
+            obj_design=obj_design,
             n=n,
             q_s=q_s,
             n_params=rows.n_params,
@@ -2265,8 +2207,6 @@ class _InteractionProblem:
             p=p,
             q=q,
             rows=rows,
-            kron=kron,
-            obj_weights=obj_weights,
             weight_sum=weight_sum,
             nonneg_lower=nonneg_lower,
             support_floor=support_floor,
@@ -2282,31 +2222,21 @@ class _InteractionProblem:
 
     def original(self, theta: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         """The original NLL and its gradient, on the caller's weights."""
-        return _interaction_nll_and_grad(
-            self.kron,
-            theta,
-            self.dist,
-            weights=self.weights,
-            offset=self.offset,
-            scaling=self.scaling,
-        )
+        return self.design.nll_and_grad(theta, self.dist)
 
     def true_nll(self, theta: NDArray[np.float64]) -> float:
         """The unpenalised NLL on the caller's weights; an infeasible θ raises."""
-        return _interaction_nll(
-            self.kron,
-            theta,
-            self.dist,
-            weights=self.weights,
-            offset=self.offset,
-            scaling=self.scaling,
-        )
+        return self.design.nll(theta, self.dist)
+
+    def solver_true_nll(self, theta: NDArray[np.float64]) -> float:
+        """:meth:`true_nll` on the unit-sum solver weights."""
+        return self.obj_design.nll(theta, self.dist)
 
     def hessian(self, theta: NDArray[np.float64]) -> NDArray[np.float64]:
         """The closed-form Hessian on the solver weights (#118)."""
         return self.polish.hess(theta)
 
-    def verify(self, theta: NDArray[np.float64]) -> Verification:
+    def gate(self, theta: NDArray[np.float64]) -> Verification:
         """The library gate's verdict at ``theta`` (:func:`_verify_point`)."""
         return _verify_point(
             theta,
@@ -2325,9 +2255,9 @@ class _InteractionProblem:
 
     def project(self, theta: NDArray[np.float64]) -> NDArray[np.float64]:
         """Restore ``(D ⊗ I_q) vec(Θ) ≥ 0`` and the support lift; γ is free."""
-        pq = self.p * self.q
-        Theta_try = np.maximum.accumulate(theta[:pq].reshape(self.p, self.q), axis=0)
-        return np.concatenate([self.lift(Theta_try).ravel(), theta[pq:]])
+        vec, gamma = _split_interaction_theta(theta, self.p * self.q)
+        Theta_try = np.maximum.accumulate(vec.reshape(self.p, self.q), axis=0)
+        return np.concatenate([self.lift(Theta_try).ravel(), gamma])
 
     def start_feasible(self, theta: NDArray[np.float64]) -> bool:
         """Whether a start satisfies every row of the fit."""
@@ -2373,20 +2303,13 @@ def _interaction_objective(
     problem: _InteractionProblem,
 ) -> Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]]:
     """An interaction run's solver objective, centred on its first value."""
-    kron, dist, cm = problem.kron, problem.dist, problem.rows.matrices
+    obj_design, dist, cm = problem.obj_design, problem.dist, problem.rows.matrices
     center = _objective_center()
 
     def obj(theta: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
         try:
-            value, grad = _interaction_nll_and_grad(
-                kron,
-                theta,
-                dist,
-                weights=problem.obj_weights,
-                offset=problem.offset,
-                scaling=problem.scaling,
-            )
-            return center(float(value)), grad
+            value, grad = obj_design.nll_and_grad(theta, dist)
+            return center(value), grad
         except InfeasibleParameterError:
             # Same contract as the shift path's ``_make_objective``: a finite
             # penalty plus the subgradient of the column-wise monotonicity
@@ -2410,15 +2333,15 @@ def _interaction_perturb(
 ) -> Callable[[NDArray[np.float64]], NDArray[np.float64]]:
     """An interaction run's failure-retry perturbation of the vec(Θ) block."""
     p, q = problem.p, problem.q
-    pq = p * q
 
     def perturb(theta_seed: NDArray[np.float64]) -> NDArray[np.float64]:
         # Perturb-and-project only the vec(Θ) block; leave γ untouched.
-        Theta_try = theta_seed[:pq].reshape(p, q) + rng.normal(0.0, 0.1, size=(p, q))
+        vec, gamma = _split_interaction_theta(theta_seed, p * q)
+        Theta_try = vec.reshape(p, q) + rng.normal(0.0, 0.1, size=(p, q))
         for j in range(q):
             Theta_try[:, j] = np.maximum.accumulate(Theta_try[:, j])
         Theta_try = problem.lift(Theta_try)
-        return np.concatenate([Theta_try.ravel(), theta_seed[pq:]])
+        return np.concatenate([Theta_try.ravel(), gamma])
 
     return perturb
 
@@ -2457,6 +2380,10 @@ class _Run:
         The kink-aware polish problem of a Laplace kink fit with
         ``config.polish``; else ``None``. It replaces ``polish`` wherever
         both are given.
+    solvers:
+        The solvers this run calls (:class:`~mltpy._attempt.Solvers`): the
+        real pair, or the one a test put in the holder. The holder is read
+        here only, once, when the run is built (#329).
     """
 
     config: OptimizerConfig
@@ -2467,6 +2394,7 @@ class _Run:
     start: NDArray[np.float64]
     polish: PolishProblem | None
     kink_polish: PolishProblem | None
+    solvers: Solvers
 
     @classmethod
     def shift(cls, problem: _ShiftProblem, config: OptimizerConfig) -> _Run:
@@ -2551,6 +2479,7 @@ class _Run:
             start=problem.start.copy(),
             polish=problem.polish if polish and config.solver != "slsqp" else None,
             kink_polish=problem.kink_polish if polish else None,
+            solvers=solvers_in_use(),
         )
 
 
@@ -2563,7 +2492,7 @@ def _evaluate_all_fixed(
     pins: dict[int, float],
     total_params: int,
     original: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
-    verification_fn: Callable[[NDArray[np.float64]], Verification],
+    gate: Callable[[NDArray[np.float64]], Verification],
     weight_sum: float,
 ) -> OptimizationResult:
     """The result of a fit whose pins cover every coefficient (#243).
@@ -2584,32 +2513,70 @@ def _evaluate_all_fixed(
     """
     theta = np.empty(total_params, dtype=np.float64)
     theta[list(pins)] = list(pins.values())
-    try:
-        nll = float(original(theta)[0])
-        evidence = verification_fn(theta)
-        rank = _candidate_rank(nll, evidence)
-        reason = str(evidence["reason"])
-    except _SCORING_ERRORS as exc:
-        rank, reason = (2, np.inf), str(exc)
-    if rank[0] == 2:
+    rank, evidence = score_candidate(theta, lambda t: original(t)[0], gate)
+    if not rank.usable:
         raise RuntimeError(
             f"optimizer.py: {_ALL_FIXED_MESSAGE}, and it has no finite "
             f"original likelihood or fails final feasibility. Last failure: "
-            f"{reason}"
+            f"{evidence['reason']}"
         )
-    status: StartStatus = "verified" if rank[0] == 0 else "unverified"
+    status: StartStatus = "verified" if rank.verified else "unverified"
     search = _Search(weight_sum=weight_sum)
-    search.records.append((0.0, theta.copy(), status, nll))
-    return OptimizationResult(
-        theta=theta,
-        log_likelihood=-nll,
-        converged=status == "verified",
-        n_iter=0,
-        n_restarts=0,
-        solver_message=_ALL_FIXED_MESSAGE,
-        verification=evidence,
-        search=search.diagnostics(),
+    search.records.append((0.0, theta.copy(), status, rank.nll))
+    pinned = Candidate(
+        theta=theta, solver=None, raw_message=_ALL_FIXED_MESSAGE, raw_success=None
     )
+    return _build_result(pinned, rank.nll, evidence, search.diagnostics())
+
+
+def _build_result(
+    candidate: Candidate,
+    nll: float,
+    evidence: Verification,
+    search: SearchDiagnostics,
+    *,
+    n_restarts: int = 0,
+    rows: ConstraintMatrices | None = None,
+    weight_sum: float = 1.0,
+) -> OptimizationResult:
+    """The fit's result from its selected candidate, on every path (#328).
+
+    ``nll`` is the candidate's original NLL and ``evidence`` the gate's final
+    judgement of it. An auglag candidate also reports its diagnostics: its
+    multipliers restored to the original NLL scale by ``weight_sum``, with the
+    constraint ``rows`` they refer to. Those line up with ``mu_ineq``: the
+    linear rows, then the nonlinear support block, which enters as its
+    linearisation ``J(θ̂)`` at the returned θ, the constraint normals that the
+    KKT conditions and the active-set covariance
+    (``_covariance.binding_rows``) use.
+    """
+    result = OptimizationResult(
+        theta=candidate.theta,
+        log_likelihood=-nll,
+        converged=evidence["verdict"] == "verified",
+        raw_success=candidate.raw_success,
+        raw_status=candidate.raw_status,
+        n_iter=candidate.n_iter,
+        n_restarts=n_restarts,
+        solver_message=candidate.message,
+        verification=evidence,
+        search=search,
+        solver=candidate.solver,
+    )
+    diagnostics = candidate.auglag
+    if diagnostics is not None and rows is not None:
+        result.n_outer_iter = diagnostics.n_outer_iter
+        result.kkt_residual = diagnostics.kkt_residual
+        result.rho_final = diagnostics.rho_final
+        result.mu_ineq = diagnostics.mu_ineq * weight_sum
+        result.lambda_eq = diagnostics.lambda_eq * weight_sum
+        result.constraint_A_ineq = rows.A_ineq
+        if rows.nonlinear_ineq is not None:
+            result.constraint_A_ineq = np.vstack(
+                [rows.A_ineq, rows.nonlinear_ineq(candidate.theta)[1]]
+            )
+        result.constraint_C_eq = rows.C_eq if rows.C_eq.shape[0] > 0 else None
+    return result
 
 
 def _solver_fallback(
@@ -2622,10 +2589,11 @@ def _solver_fallback(
 
     ``auglag`` is auglag's finalised, unverified result, or ``None`` when its
     search had no usable candidate (``auglag_error``). The fallback's result
-    competes with it under :func:`_candidate_rank`: a better rank wins, and a
-    tie keeps auglag's point. The winner's diagnostics are returned with
-    ``search`` set to auglag's search, ``fallback_search`` to the fallback's,
-    ``solver`` to the winner and a ``solver_message`` naming both solvers.
+    competes with it under the restart ranking
+    (:func:`~mltpy._attempt.outranks`): a better rank wins, and a tie keeps
+    auglag's point. The winner's diagnostics are returned with ``search`` set
+    to auglag's search, ``fallback_search`` to the fallback's, ``solver`` to
+    the winner and a ``solver_message`` naming both solvers.
 
     Raises
     ------
@@ -2653,11 +2621,12 @@ def _solver_fallback(
     else:
         evidence = auglag.verification or {}
         why = f"{evidence.get('verdict')}: {auglag.solver_message}"
-        rank_auglag = _candidate_rank(-auglag.log_likelihood, evidence)
-        rank_fallback = _candidate_rank(
-            -fallback.log_likelihood, fallback.verification or {}
-        )
-        if not rank_fallback < rank_auglag:
+        if not outranks(
+            -fallback.log_likelihood,
+            fallback.verification or {},
+            -auglag.log_likelihood,
+            evidence,
+        ):
             auglag.fallback_search = fallback.search
             auglag.solver_message = (
                 f"{auglag.solver_message} The trust-constr fallback (ADR 0016) "
@@ -2858,13 +2827,22 @@ def _optimize_held(
     n = int(y.n) if isinstance(y, CensoredData) else len(y)
     _validate_nonempty(n)
     weights, offset = _validate_weights_offset(weights, offset, n)
-    # #300: a shift fit's design validates the inputs once, here, where the
-    # interaction path validates them directly.
-    design: _CensoredDesign | None = None
+    # #300, #327: the fit's design validates the inputs once, here. Without
+    # X an interaction fit has no design: its inputs are validated here and
+    # the missing X refused below, after the option checks, as before.
+    shift_design: _CensoredDesign | None = None
+    interaction_design: _InteractionDesign | None = None
     if isinstance(basis, InteractionBasis):
-        _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
+        if X is None:
+            _validate_likelihood_input(basis, y, X, weights, scaling, censoring)
+        else:
+            interaction_design = _InteractionDesign.build(
+                basis, y, X, weights, offset, scaling
+            )
     else:
-        design = _CensoredDesign.build(basis, y, censoring, X, weights, offset, scaling)
+        shift_design = _CensoredDesign.build(
+            basis, y, censoring, X, weights, offset, scaling
+        )
     if config is None:
         config = OptimizerConfig()
     _validate_search_budget(config.search_budget)
@@ -2876,25 +2854,25 @@ def _optimize_held(
     problem: _ShiftProblem | _InteractionProblem
     if isinstance(basis, InteractionBasis):
         _reject_interaction_options(config, scaling, base_distribution, theta_start)
+        if interaction_design is None:
+            raise ValueError(
+                "InteractionBasis.fit() requires X (covariate matrix). "
+                "Pass the stratum labels as X."
+            )
         problem = _InteractionProblem.build(
-            basis,
-            y,
-            X,
+            interaction_design,
             dist,
-            weights,
-            offset,
-            scaling,
             n=n,
             nonneg_lower=base_distribution == "exponential",
         )
     else:
-        if design is None:  # internal invariant: built above for a shift basis
+        if shift_design is None:  # internal invariant: built above for a shift basis
             raise RuntimeError(
                 "internal error: expected the _CensoredDesign built for a "
                 "BernsteinBasis fit; got None."
             )
         problem = _ShiftProblem.build(
-            design,
+            shift_design,
             base_distribution,
             dist,
             n=n,
@@ -2967,14 +2945,20 @@ def _reject_interaction_options(
 def _finish(
     problem: _ShiftProblem | _InteractionProblem,
     run: _Run,
-    result: OptimizationResult,
+    candidate: Candidate,
+    nll: float,
+    n_restarts: int,
 ) -> OptimizationResult:
-    """Judge a solver path's returned point and attach the run's diagnostics."""
-    result.verification = problem.verify(result.theta)
-    result.converged = result.verification["verdict"] == "verified"
-    result.search = run.search.diagnostics()
-    result.solver = run.config.solver
-    return result
+    """Judge the point a solver path selected and report it with its run."""
+    return _build_result(
+        candidate,
+        nll,
+        problem.gate(candidate.theta),
+        run.search.diagnostics(),
+        n_restarts=n_restarts,
+        rows=problem.rows.matrices,
+        weight_sum=problem.weight_sum,
+    )
 
 
 def _optimize_shift(
@@ -2997,12 +2981,12 @@ def _optimize_shift(
             problem.rows.pins,
             problem.total_params,
             problem.original,
-            problem.verify,
+            problem.gate,
             problem.weight_sum,
         )
     if config.solver != "auglag":
         run = _Run.shift(problem, config)
-        return _finish(problem, run, _optimize_scipy(problem, run))
+        return _optimize_scipy(problem, run)
 
     fallback = config.solver_fallback and problem.walled
 
@@ -3010,7 +2994,7 @@ def _optimize_shift(
         direct = _Run.shift(
             problem, replace(config, solver="trust-constr", solver_fallback=False)
         )
-        return _finish(problem, direct, _optimize_scipy(problem, direct))
+        return _optimize_scipy(problem, direct)
 
     run = _Run.shift(problem, config)
     try:
@@ -3019,7 +3003,6 @@ def _optimize_shift(
         if not fallback:
             raise
         return _solver_fallback(None, exc, run.search.diagnostics(), trust_constr_fit)
-    result = _finish(problem, run, result)
     if not fallback or result.converged:
         return result
     return _solver_fallback(
@@ -3068,7 +3051,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
     constraints = rows.scipy(solver)
     total_params = problem.total_params
     true_nll = problem.true_nll
-    verification_fn = problem.verify
+    gate = problem.gate
     weight_sum = problem.weight_sum
     theta_init = run.start
 
@@ -3209,7 +3192,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
     # only), the kink-aware polish of a Laplace kink fit (``run.kink_polish``,
     # ADR 0008, amendment of 2026-12-08) and, on trust-constr, the caller's
     # warm start (ADR 0012, Decision 10).
-    attempt = _AttemptContext(
+    attempt = _ScipyContext(
         solver=solver,
         polish=config.polish,
         max_iter=config.max_iter,
@@ -3220,7 +3203,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
         to_full=_full_theta,
         to_free=_free_theta,
         true_nll=true_nll,
-        verify=verification_fn,
+        gate=gate,
         weight_sum=weight_sum,
         polish_problem=run.polish,
         kink_problem=run.kink_polish,
@@ -3228,9 +3211,10 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
         warm_start=(
             theta_init if problem.warm_start and solver == "trust-constr" else None
         ),
+        solvers=run.solvers,
     )
 
-    def _run(theta_try_full: NDArray[np.float64]) -> Any:
+    def _run(theta_try_full: NDArray[np.float64]) -> Candidate:
         theta_try = theta_try_full[free_idx] if free_idx is not None else theta_try_full
         hess_try, options_try = hess_used, options
         if hess_try is not None:
@@ -3251,6 +3235,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
             hess=hess_try,
             constraints=constraints_used,
             options=options_try,
+            solvers=run.solvers,
         )
         return finish_attempt(result, theta_try_full, attempt)
 
@@ -3273,32 +3258,16 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
         # status 4 (#237). So the barrier is fixed, not ``tol`` (ADR 0012).
         options["initial_barrier_parameter"] = _TRUST_CONSTR_BARRIER
 
-    best_scipy_result, best_nll, n_restarts_used = _restart_loop(
+    selected = _restart_loop(
         theta_init,
         config,
         run.perturb,
         _run,
-        lambda r: bool(r.success),
-        lambda r: true_nll(_full_theta(r.x)),
-        verification_fn=lambda r: verification_fn(_full_theta(r.x)),
-        message_fn=lambda r: str(r.message),
+        true_nll,
+        gate,
         search=run.search,
     )
-
-    return OptimizationResult(
-        theta=_full_theta(best_scipy_result.x),
-        log_likelihood=float(-best_nll),
-        converged=bool(best_scipy_result.success),
-        raw_success=bool(
-            getattr(best_scipy_result, "raw_success", best_scipy_result.success)
-        ),
-        raw_status=getattr(
-            best_scipy_result, "raw_status", getattr(best_scipy_result, "status", None)
-        ),
-        n_iter=int(getattr(best_scipy_result, "nit", 0)),
-        n_restarts=n_restarts_used,
-        solver_message=str(best_scipy_result.message),
-    )
+    return _finish(problem, run, *selected)
 
 
 def _optimize_interaction(
@@ -3317,10 +3286,8 @@ def _optimize_interaction(
     """
     run = _Run.interaction(problem, config)
     if config.solver == "auglag":
-        result = _interaction_auglag(problem, run)
-    else:
-        result = _interaction_scipy(problem, run)
-    return _finish(problem, run, result)
+        return _interaction_auglag(problem, run)
+    return _interaction_scipy(problem, run)
 
 
 def _interaction_auglag(problem: _InteractionProblem, run: _Run) -> OptimizationResult:
@@ -3333,75 +3300,16 @@ def _interaction_auglag(problem: _InteractionProblem, run: _Run) -> Optimization
     The run's objective, ``problem.true_nll`` and the polish problem all
     evaluate on the problem's designs.
     """
-    config = run.config
-    obj = run.objective
-    true_nll = problem.true_nll
-    verification_fn = problem.verify
-    obj_scale = problem.weight_sum
-    polish_problem = run.polish if run.kink_polish is None else run.kink_polish
-    auglag_opts = _fit_auglag_options(
-        config, rho_init=1.0 if problem.nonneg_lower else 0.1
+    options = _fit_auglag_options(
+        run.config, rho_init=1.0 if problem.nonneg_lower else 0.1
     )
-    cm = problem.rows.matrices
-
-    def reevaluate(t: NDArray[np.float64], res: AugLagResult) -> AugLagResult:
-        return auglag_reevaluate(
-            obj,
-            t,
-            res,
-            A_ineq=cm.A_ineq,
-            b_ineq=cm.b_ineq,
-            C_eq=cm.C_eq,
-            d_eq=cm.d_eq,
-            options=auglag_opts,
-        )
-
-    def run_attempt(t: NDArray[np.float64]) -> AugLagResult:
-        result = auglag_minimize(
-            obj,
-            t,
-            A_ineq=cm.A_ineq,
-            b_ineq=cm.b_ineq,
-            C_eq=cm.C_eq,
-            d_eq=cm.d_eq,
-            options=auglag_opts,
-        )
-        if polish_problem is None:
-            return result
-        return _polish_auglag(
-            result, polish_problem, reevaluate, true_nll, verification_fn, obj_scale
-        )
-
-    best_result, ia_final_nll, n_restarts_used = _restart_loop(
-        run.start,
-        config,
-        run.perturb,
-        run_attempt,
-        lambda r: bool(r.converged),
-        lambda r: true_nll(r.theta),
-        verification_fn=lambda r: verification_fn(r.theta),
-        label="optimizer.py (interaction)",
-        search=run.search,
+    solve, reevaluate = _linear_auglag(
+        run.objective, problem.rows.matrices, options, auglag=run.solvers.auglag
     )
-    ia_final_theta = best_result.theta
-
-    ia_c_eq: NDArray[np.float64] | None = cm.C_eq if cm.C_eq.shape[0] > 0 else None
-    return OptimizationResult(
-        theta=ia_final_theta,
-        log_likelihood=float(-ia_final_nll),
-        converged=best_result.converged,
-        raw_success=best_result.converged,
-        n_iter=best_result.n_inner_iter,
-        n_restarts=n_restarts_used,
-        solver_message=best_result.message,
-        n_outer_iter=best_result.n_outer_iter,
-        kkt_residual=best_result.kkt_residual,
-        rho_final=best_result.rho_final,
-        mu_ineq=best_result.mu_ineq * obj_scale,
-        lambda_eq=best_result.lambda_eq * obj_scale,
-        constraint_A_ineq=cm.A_ineq,
-        constraint_C_eq=ia_c_eq,
+    selected = _auglag_search(
+        problem, run, solve, reevaluate, label="optimizer.py (interaction)"
     )
+    return _finish(problem, run, *selected)
 
 
 def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationResult:
@@ -3462,7 +3370,7 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
     # What happens to each attempt after ``minimize`` returns (#298), as on
     # the shift path. The solver works on full θ, and no caller's start
     # reaches this path.
-    attempt = _AttemptContext(
+    attempt = _ScipyContext(
         solver=config.solver,
         polish=config.polish,
         max_iter=config.max_iter,
@@ -3470,21 +3378,20 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
         objective=obj,
         jac=True,
         constraints=constraints,
-        to_full=_identity,
-        to_free=_identity,
         true_nll=true_nll,
-        verify=problem.verify,
+        gate=problem.gate,
         weight_sum=problem.weight_sum,
         polish_problem=run.polish,
         kink_problem=run.kink_polish,
         support_rows=problem.support_rows,
+        solvers=run.solvers,
     )
 
-    def run_attempt(theta: NDArray[np.float64]) -> Any:
+    def run_attempt(theta: NDArray[np.float64]) -> Candidate:
         hess_try, options_try = hess, options
         if hess_try is not None:
             try:
-                true_nll(theta)
+                problem.solver_true_nll(theta)
             except InfeasibleParameterError:
                 # The finite penalty lets BFGS recover from an undefined NLL;
                 # the closed-form Hessian is undefined at this start too.
@@ -3500,142 +3407,104 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
             hess=hess_try,
             constraints=constraints,
             options=options_try,
+            solvers=run.solvers,
         )
         return finish_attempt(result, theta, attempt)
 
-    best_scipy_result, best_nll, n_restarts_used = _restart_loop(
+    selected = _restart_loop(
         run.start,
         config,
         run.perturb,
         run_attempt,
-        lambda r: bool(r.success),
-        lambda r: true_nll(r.x),
-        verification_fn=lambda r: problem.verify(r.x),
+        true_nll,
+        problem.gate,
         label="optimizer.py (interaction)",
         search=run.search,
     )
-
-    return OptimizationResult(
-        theta=best_scipy_result.x,
-        log_likelihood=float(-best_nll),
-        converged=bool(best_scipy_result.success),
-        raw_success=bool(
-            getattr(best_scipy_result, "raw_success", best_scipy_result.success)
-        ),
-        raw_status=getattr(
-            best_scipy_result, "raw_status", getattr(best_scipy_result, "status", None)
-        ),
-        n_iter=int(getattr(best_scipy_result, "nit", 0)),
-        n_restarts=n_restarts_used,
-        solver_message=str(best_scipy_result.message),
-    )
+    return _finish(problem, run, *selected)
 
 
-def _polish_auglag(
-    result: AugLagResult,
-    problem: PolishProblem,
-    reevaluate: Callable[[NDArray[np.float64], AugLagResult], AugLagResult],
-    true_nll: Callable[[NDArray[np.float64]], float],
-    verification_fn: Callable[[NDArray[np.float64]], Verification],
-    weight_sum: float,
-) -> AugLagResult:
-    """Polish one auglag attempt's point on its active set (ADR 0008).
-
-    Every attempt is polished before the restart loop judges it (#228), so
-    the stop test, the ranking and the search records all see the attempt's
-    candidate: its raw point or its accepted polish.
-
-    Only a polish whose Newton iteration converged proposes a candidate: its
-    last full Newton step was negligible and its multiplier signs hold. An
-    iteration-limit or line-search exit can still pass the first-order gate
-    in a nearly flat valley far from any minimiser, so it is never offered.
-    The polished θ is then a new candidate (:func:`_accept_auglag_polish`).
-    Its original NLL may exceed auglag's by the first-order price of moving
-    auglag's working rows exactly onto their boundaries, plus round-off of
-    ``_POLISH_NLL_TOL`` per unit weight. Both terms are differences, so the
-    allowance does not depend on an objective constant (ADR 0006). If the
-    polish fails numerically, auglag's point is kept unchanged. A nonfinite
-    raw θ is unusable and gives the polish no start, so it is kept as is.
-    """
-    if not np.all(np.isfinite(result.theta)):
-        return result
-    try:
-        polished = active_set_polish(problem, result.theta)
-    except (InfeasibleParameterError, LinAlgError):
-        return result
-    if not polished.converged:
-        return result
-    # The polish's multipliers refer to the same rows as auglag's (inequality
-    # rows, then the nonlinear block; equality rows), so the diagnostics at
-    # the polished θ are evaluated with them in force rather than with
-    # auglag's estimates from its own, less stationary, end point.
-    seeded = result
-    if result.mu_ineq.size >= polished.working.size and (
-        result.lambda_eq.size == polished.multipliers_eq.size
-    ):
-        mu = np.zeros_like(result.mu_ineq)
-        mu[polished.working] = polished.multipliers_ineq
-        seeded = replace(result, mu_ineq=mu, lambda_eq=polished.multipliers_eq.copy())
-
-    def reevaluate_polished(
-        theta: NDArray[np.float64], _: AugLagResult
-    ) -> AugLagResult:
-        return reevaluate(theta, seeded)
-
-    return _accept_auglag_polish(
-        result,
-        polished.theta,
-        reevaluate_polished,
-        true_nll,
-        verification_fn,
-        nll_allowance=weight_sum * (polished.price + _POLISH_NLL_TOL),
-        stage=_polish_stage(polished),
-    )
+type _AuglagSolve = Callable[[NDArray[np.float64]], AugLagResult]
+type _AuglagReevaluate = Callable[[NDArray[np.float64], AugLagResult], AugLagResult]
 
 
-def _accept_auglag_polish(
-    result: AugLagResult,
-    theta_polished: NDArray[np.float64],
-    reevaluate: Callable[[NDArray[np.float64], AugLagResult], AugLagResult],
-    true_nll: Callable[[NDArray[np.float64]], float],
-    verification_fn: Callable[[NDArray[np.float64]], Verification],
+def _auglag_search(
+    problem: _ShiftProblem | _InteractionProblem,
+    run: _Run,
+    solve: _AuglagSolve,
+    reevaluate: _AuglagReevaluate,
     *,
-    nll_allowance: float = 0.0,
-    stage: str = "active-set polish",
-) -> AugLagResult:
-    """Treat an accepted polish as a new candidate with its own diagnostics.
+    label: str = "optimizer.py",
+) -> tuple[Candidate, float, int]:
+    """Search with auglag, each attempt finished by ``finish_attempt`` (#328).
 
-    Candidates are ranked as in :func:`_candidate_rank`: a polished θ in a
-    better class (verified over finite and feasible) replaces auglag's, and an
-    unusable or worse-class one never does. Within one class the polished θ
-    replaces auglag's when its original NLL is at most ``nll_allowance``
-    higher. The KKT residual and multiplier estimates are recomputed at the
-    polished θ (``reevaluate``), and the message records both stages.  The raw
-    status stays the auglag status; the verification gate judges the polished θ.
-
-    A raw θ that cannot be scored is unusable, as :func:`_restart_loop` ranks
-    it, so a usable polished θ replaces it. Since #228 every attempt is
-    polished, so such a raw θ can reach this comparison.
+    ``solve`` maps a full-θ start to auglag's raw result and ``reevaluate``
+    recomputes a result's diagnostics at another θ, in the same coordinates
+    (:func:`_linear_auglag`, :func:`_increment_auglag`). The active-set polish
+    (ADR 0008) runs inside each attempt (#228), on the θ-coordinate problem:
+    every row, including the boxed ones of the increment solve, is a row of
+    ``problem.rows.matrices``. Returns :func:`_restart_loop`'s selection.
     """
-    if np.array_equal(theta_polished, result.theta):
-        return result
-    try:
-        before = _candidate_rank(true_nll(result.theta), verification_fn(result.theta))
-    except _SCORING_ERRORS:
-        before = (2, np.inf)
-    if not _polish_competes(
-        before, theta_polished, true_nll, verification_fn, nll_allowance
-    ):
-        return result
-    step = float(np.max(np.abs(theta_polished - result.theta)))
-    out = reevaluate(theta_polished, result)
-    return replace(
-        out,
-        message=(
-            f"auglag: {result.message}; {stage} moved θ by {step:.2e} "
-            f"(max abs); KKT residual at the polished θ {out.kkt_residual:.2e}."
-        ),
+    attempt = _AuglagContext(
+        solver="auglag",
+        true_nll=problem.true_nll,
+        gate=problem.gate,
+        weight_sum=problem.weight_sum,
+        polish_problem=run.polish,
+        kink_problem=run.kink_polish,
+        reevaluate=reevaluate,
     )
+    return _restart_loop(
+        run.start,
+        run.config,
+        run.perturb,
+        lambda start: finish_attempt(solve(start), start, attempt),
+        problem.true_nll,
+        problem.gate,
+        label=label,
+        search=run.search,
+    )
+
+
+def _linear_auglag(
+    obj: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
+    cm: ConstraintMatrices,
+    options: AugLagOptions,
+    *,
+    auglag: Callable[..., AugLagResult],
+) -> tuple[_AuglagSolve, _AuglagReevaluate]:
+    """auglag runner in θ, on the linear rows of ``cm``.
+
+    The sibling of :func:`_increment_auglag` for every fit that does not solve
+    in increment coordinates, shift or interaction. ``auglag`` is the solver
+    it calls, the run's ``solvers.auglag``. Returns ``(run, reevaluate)`` with
+    the same contracts.
+    """
+
+    def run(t: NDArray[np.float64]) -> AugLagResult:
+        return auglag(
+            obj,
+            t,
+            A_ineq=cm.A_ineq,
+            b_ineq=cm.b_ineq,
+            C_eq=cm.C_eq,
+            d_eq=cm.d_eq,
+            options=options,
+        )
+
+    def reevaluate(theta: NDArray[np.float64], res: AugLagResult) -> AugLagResult:
+        return auglag_reevaluate(
+            obj,
+            theta,
+            res,
+            A_ineq=cm.A_ineq,
+            b_ineq=cm.b_ineq,
+            C_eq=cm.C_eq,
+            d_eq=cm.d_eq,
+            options=options,
+        )
+
+    return run, reevaluate
 
 
 def _increment_auglag(
@@ -3648,10 +3517,8 @@ def _increment_auglag(
     *,
     intercept_lower: float = -np.inf,
     pinned: dict[int, float] | None = None,
-) -> tuple[
-    Callable[[NDArray[np.float64]], AugLagResult],
-    Callable[[NDArray[np.float64], AugLagResult], AugLagResult],
-]:
+    auglag: Callable[..., AugLagResult],
+) -> tuple[_AuglagSolve, _AuglagReevaluate]:
     """auglag runner for the scaled exponential paths (issues #115, #161).
 
     Solves in the increment coordinates
@@ -3692,6 +3559,8 @@ def _increment_auglag(
         equality row stays in ``cm`` (ADR 0010, Decision 12, implementation
         record). A pinned ``θ_b[k]``, k ≥ 1, is a sum of increments and stays
         an equality row only.
+    auglag:
+        The solver each run calls: the run's ``solvers.auglag``.
 
     Returns
     -------
@@ -3752,7 +3621,7 @@ def _increment_auglag(
         )
     # T: θ ↦ δ (first differences on θ_b); T_inv: cumulative sums on δ_b.
     T = np.eye(total_params, dtype=np.float64)
-    T[1:n_params, :n_params] = MonotonicityConstraint(n_params).as_matrix()
+    T[1:n_params, :n_params] = _difference_matrix(n_params)
     T_inv = np.eye(total_params, dtype=np.float64)
     T_inv[:n_params, :n_params] = np.tril(np.ones((n_params, n_params)))
     lb = np.full(total_params, -np.inf)
@@ -3798,7 +3667,7 @@ def _increment_auglag(
         support_d = _support_d
 
     def run(t: NDArray[np.float64]) -> AugLagResult:
-        res = auglag_minimize(
+        res = auglag(
             obj_d,
             T @ t,
             A_ineq=A_d,
@@ -3841,7 +3710,6 @@ def _optimize_auglag(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
     problem is the kink-aware one on a Laplace kink fit (ADR 0008, amendment
     of 2026-12-08), else the plain one.
     """
-    config = run.config
     n_params = problem.n_params
     total_params = problem.total_params
     rows = problem.rows
@@ -3866,9 +3734,8 @@ def _optimize_auglag(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
     # The starting point is overwritten on those indices so the very first
     # inner iteration already satisfies them (cuts down auglag's outer-loop
     # multiplier-update count).
-    theta_init = run.start
     for idx, val in rows.pin_rows.items():
-        theta_init[idx] = val
+        run.start[idx] = val
     # Issue #114 — scaled exponential path without a shift block and with a
     # zero offset (the other cases are the nonlinear block above).  The
     # support rule has collapsed to the single row θ_b[0] ≥ 0, the last row
@@ -3903,34 +3770,7 @@ def _optimize_auglag(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
                     f"{cm.A_ineq[support_row].tolist()}."
                 )
             intercept_lower = float(cm.b_ineq[support_row])
-    true_nll = problem.true_nll
-    verification_fn = problem.verify
-    obj_scale = problem.weight_sum
-    obj = run.objective
-    auglag_opts = _fit_auglag_options(config)
-
-    def run_linear(t: NDArray[np.float64]) -> AugLagResult:
-        return auglag_minimize(
-            obj,
-            t,
-            A_ineq=cm.A_ineq,
-            b_ineq=cm.b_ineq,
-            C_eq=cm.C_eq,
-            d_eq=cm.d_eq,
-            options=auglag_opts,
-        )
-
-    def reevaluate_linear(t: NDArray[np.float64], res: AugLagResult) -> AugLagResult:
-        return auglag_reevaluate(
-            obj,
-            t,
-            res,
-            A_ineq=cm.A_ineq,
-            b_ineq=cm.b_ineq,
-            C_eq=cm.C_eq,
-            d_eq=cm.d_eq,
-            options=auglag_opts,
-        )
+    options = _fit_auglag_options(run.config)
 
     # Every scaled exponential fit (#114 scale-only, #115 shift / offset)
     # solves in increment coordinates, where D θ_b ≥ 0 is a hard box in each
@@ -3938,54 +3778,26 @@ def _optimize_auglag(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
     # censored rows (no −log h' term) drive the NLL down exponentially in γ
     # (issue #161, _increment_auglag Notes).  Every other fit keeps the
     # θ-coordinate solve unchanged.
-    use_increment_coords = problem.nonneg_lower and problem.scaling is not None
-    run_auglag: Callable[[NDArray[np.float64]], AugLagResult] = run_linear
-    reevaluate: Callable[[NDArray[np.float64], AugLagResult], AugLagResult] = (
-        reevaluate_linear
-    )
-    if use_increment_coords:
-        run_auglag, reevaluate = _increment_auglag(
-            obj,
-            cm,
-            support_nl,
-            n_params,
-            total_params,
-            auglag_opts,
-            intercept_lower=intercept_lower,
-            pinned=pins,
+    if not (problem.nonneg_lower and problem.scaling is not None):
+        solve, reevaluate = _linear_auglag(
+            run.objective, cm, options, auglag=run.solvers.auglag
         )
-
-    # Active-set polish (ADR 0008) on the θ-coordinate problem: every row,
-    # including the boxed ones of the increment solve, is a row of ``cm``
-    # (its nonlinear block is ``support_nl``). On a Laplace kink fit it is
-    # the kink-aware polish (amendment of 2026-12-08).
-    polish = run.polish if run.kink_polish is None else run.kink_polish
-
-    def run_attempt(t: NDArray[np.float64]) -> AugLagResult:
-        # Each attempt's candidate is its raw point or its accepted polish
-        # (#228), so the stop test and the ranking judge what would be returned.
-        result = run_auglag(t)
-        if polish is None:
-            return result
-        return _polish_auglag(
-            result, polish, reevaluate, true_nll, verification_fn, obj_scale
-        )
-
-    best_auglag_result, final_nll, n_restarts_used = _restart_loop(
-        theta_init,
-        config,
-        run.perturb,
-        run_attempt,
-        lambda r: bool(r.converged),
-        lambda r: true_nll(r.theta),
-        verification_fn=lambda r: verification_fn(r.theta),
-        message_fn=lambda r: str(r.message),
-        search=run.search,
+        return _finish(problem, run, *_auglag_search(problem, run, solve, reevaluate))
+    solve, reevaluate = _increment_auglag(
+        run.objective,
+        cm,
+        support_nl,
+        n_params,
+        total_params,
+        options,
+        intercept_lower=intercept_lower,
+        pinned=pins,
+        auglag=run.solvers.auglag,
     )
+    candidate, nll, n_restarts = _auglag_search(problem, run, solve, reevaluate)
 
-    def row_multipliers(res: AugLagResult) -> NDArray[np.float64]:
-        if not use_increment_coords:
-            return res.mu_ineq
+    def fold_bounds(res: AugLagResult) -> AugLagResult:
+        """``res`` with each bound's multiplier on the row it stands for."""
         # Increment coordinates (_increment_auglag): monotonicity row k is the
         # bound δ_{k+1} ≥ 0, whose multiplier is ν_lo[k+1]; the PHR copy of
         # the row (the first rows of A_ineq, ``mono_rows``) never goes
@@ -3997,11 +3809,6 @@ def _optimize_auglag(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
             # Likewise the boxed support row θ_b[0] ≥ b (scale-only path):
             # its force is the bound multiplier on δ_0 = θ_b[0].
             mu[support_row] += res.nu_lower[0]
-        return mu
-
-    def eq_multipliers(res: AugLagResult) -> NDArray[np.float64]:
-        if not use_increment_coords:
-            return res.lambda_eq
         # A pin on an identity coordinate is boxed (_increment_auglag): its
         # equality row e_iᵀθ = c never goes infeasible, and its force is the
         # bound multiplier ν_lo[i] − ν_up[i]. The row is the first e_i of C_eq.
@@ -4013,33 +3820,8 @@ def _optimize_auglag(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
                 matches = np.flatnonzero(np.all(cm.C_eq == e_i, axis=1))
                 if matches.size:
                     lam[matches[0]] += res.nu_lower[i] - res.nu_upper[i]
-        return lam
+        return replace(res, mu_ineq=mu, lambda_eq=lam)
 
-    mu_ineq = row_multipliers(best_auglag_result)
-    final_theta = best_auglag_result.theta
-
-    # Reported inequality rows line up with ``mu_ineq`` (linear rows, then the
-    # nonlinear block).  The nonlinear rows enter as their linearisation
-    # J(θ̂) at the returned θ — the constraint normals that the KKT
-    # conditions and the active-set covariance (model._constrained_vcov_active)
-    # use.
-    a_ineq_report = cm.A_ineq
-    if support_nl is not None:
-        a_ineq_report = np.vstack([cm.A_ineq, support_nl(final_theta)[1]])
-    c_eq: NDArray[np.float64] | None = cm.C_eq if cm.C_eq.shape[0] > 0 else None
-    return OptimizationResult(
-        theta=final_theta,
-        log_likelihood=float(-final_nll),
-        converged=best_auglag_result.converged,
-        raw_success=best_auglag_result.converged,
-        n_iter=best_auglag_result.n_inner_iter,
-        n_restarts=n_restarts_used,
-        solver_message=best_auglag_result.message,
-        n_outer_iter=best_auglag_result.n_outer_iter,
-        kkt_residual=best_auglag_result.kkt_residual,
-        rho_final=best_auglag_result.rho_final,
-        mu_ineq=mu_ineq * obj_scale,
-        lambda_eq=eq_multipliers(best_auglag_result) * obj_scale,
-        constraint_A_ineq=a_ineq_report,
-        constraint_C_eq=c_eq,
-    )
+    if candidate.auglag is not None:
+        candidate = replace(candidate, auglag=fold_bounds(candidate.auglag))
+    return _finish(problem, run, candidate, nll, n_restarts)

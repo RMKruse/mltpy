@@ -3,18 +3,41 @@
 Tests every analytical gradient in :mod:`mltpy.likelihood` against a
 finite-difference approximation computed via
 :func:`scipy.optimize.approx_fprime`. This is an independent correctness
-check that does not depend on R: it catches bugs that the R-comparison
-validation would miss if both implementations share the same error.
+check that does not depend on R: the R comparisons check outputs (θ, the
+log-likelihood, the CDF), so if R and mltpy shared a wrong gradient they could
+converge to the same wrong answer and still agree. Only a comparison with
+finite differences confirms that the analytical gradient is the derivative of
+the objective.
 
 The test matrix is the full cross-product of:
 
-* censoring type: ``none``, ``right``, ``left``, ``interval``
+* censoring type: ``none``, ``right``, ``left``, ``interval``, each with its
+  own log-likelihood term (``log f(h) + log h'``, ``log S(h)``, ``log F(h)``
+  and ``log(F(h_upper) − F(h_lower))``)
 * base distribution: ``normal``, ``logistic``, ``min_extreme_value``,
-  ``max_extreme_value``, ``exponential``
-* theta position: ``initial``, ``perturbed``, ``converged``
-* covariate mode: without ``X``, with ``X`` (2 covariates)
+  ``max_extreme_value``, ``exponential``, which have different score
+  functions
+* theta position: ``initial`` (the linear start), ``perturbed`` (a random
+  strictly ascending vector inside the feasible region, a mid-optimisation
+  point) and ``converged`` (the fitted ``theta_``, where the gradient is
+  near zero and a sign error is hardest to see)
+* covariate mode: without ``X``, with ``X`` (2 covariates), so the gradient
+  with respect to β is checked as well as that with respect to θ_b
 
-See ``GRADIENT_VALIDATION.md`` for rationale and method.
+Method: the analytical gradient comes from
+``negative_log_likelihood(..., gradient=True)``; the forward-difference
+gradient from ``approx_fprime`` with step ``sqrt(eps)``. They are compared
+component-wise with ``assert_allclose``. ``approx_fprime`` is used rather than
+:func:`scipy.optimize.check_grad` because ``check_grad`` returns one scalar
+error norm, which can hide a failing component; the full vector gives a
+component-wise comparison and a failure message that names the component.
+
+Every test θ_b is strictly ascending, so ``h' > 0`` and ``log h'`` is finite;
+exponential test points are shifted so that ``h ≥ 0``. Two targeted tests
+complement the cross-product: narrow intervals exercise the midpoint branch
+of the interval log-probability, and the gradient at a converged point is
+checked to be near zero, which catches an error that the analytical and
+finite-difference gradients could share by construction.
 """
 
 from __future__ import annotations
@@ -28,7 +51,7 @@ from numpy.typing import NDArray
 from scipy.optimize import approx_fprime
 
 from mltpy.basis import BernsteinBasis
-from mltpy.likelihood import negative_log_likelihood
+from mltpy.likelihood import _get_dist, _narrow_interval, negative_log_likelihood
 from mltpy.model import MLT
 from mltpy.variables import CensoredData, CensoringType
 
@@ -65,8 +88,8 @@ SUPPORT = (0.0, 1.0)
 CENSORING_RATE = 0.35
 
 # Half-width of interval-censored observations. Wide enough that the
-# ``_log_diff_ndtr`` wide-interval branch is exercised; ``test_narrow_interval``
-# below also covers the Taylor branch.
+# wide-interval branch of the interval log-probability is exercised;
+# ``test_narrow_interval_triggers_taylor_branch`` covers the midpoint branch.
 INTERVAL_HALF_WIDTH = 0.04
 
 
@@ -408,20 +431,36 @@ def test_analytical_gradient_matches_finite_difference(
 def test_narrow_interval_triggers_taylor_branch(
     base_distribution: BaseDistName,
 ) -> None:
-    """Narrow intervals exercise the Taylor fallback in ``_log_diff_ndtr``.
+    """Narrow intervals take the midpoint branch, with a consistent gradient.
 
-    The switch threshold in ``_log_diff_ndtr`` is ``ratio < -1e-6`` where
-    ``ratio = log F(lo) - log F(hi)``. Intervals narrow enough to trigger the
-    Taylor branch use the first-order approximation ``logpdf(mid) + log(width)``
-    for the log-likelihood, while ``_grad_interval`` always uses the
-    wide-formula gradient ``(B_hi.T @ w_hi - B_lo.T @ w_lo)``. These two are
-    not *exactly* consistent in the narrow regime — they differ by O(width^2)
-    terms from the Taylor truncation — but the analytical gradient remains a
-    smooth approximation that avoids singularities as width -> 0.
+    Every row is an interval of width 1e-6, so ``width·(1 + max|ψ|)`` is far
+    below the narrow-interval threshold and the log-probability is the
+    midpoint rule ``log f(mid) + log(width)``. Its gradient is the derivative
+    of that same value, so the two agree up to the finite-difference error.
+    The min- and max-extreme-value links never take the midpoint branch: they
+    use their exact ``expm1`` identity at every width, which this design
+    checks at a width of 1e-6.
 
-    The relaxed ``rtol=5e-2`` below accommodates this deliberate
-    inconsistency (well below any sign or order-of-magnitude error the test
-    is meant to detect).
+    Reference: central differences with step 1e-4, not the forward
+    differences of the cross-product test. ``h(upper) − h(lower)`` cancels on
+    a 1e-6-wide interval, so each row's ``log(width)`` carries noise of about
+    1e-10 and the summed NLL (about 580) about 4e-9; a forward step of
+    ``sqrt(eps)`` turns that into gradient errors of about 0.03. Measured on
+    this design, the largest gap over the five links and all components is
+
+    ==========  ==================  ==================
+    step        max absolute gap    max relative gap
+    ==========  ==================  ==================
+    1e-6        2.9e-4              9.5e-5
+    1e-5        4.3e-5              1.2e-5
+    1e-4        3.6e-6              3.8e-7
+    1e-3        2.9e-6              1.6e-6
+    ==========  ==================  ==================
+
+    with ``|∂ℓ/∂θ| ≥ 0.60`` on every component. The gap shrinks tenfold per
+    decade of step up to 1e-4 and levels off at about 3e-6 beyond it. At step
+    1e-4, ``rtol=1e-5`` leaves 26 times headroom over the largest relative
+    gap; no absolute floor is needed.
     """
     rng = np.random.default_rng(99)
     centers = np.sort(rng.uniform(0.2, 0.8, N))
@@ -429,14 +468,6 @@ def test_narrow_interval_triggers_taylor_branch(
     lower = centers - half_width
     upper = centers + half_width
     cd = CensoredData.interval_censored(lower, upper)
-
-    case = GradCase(
-        y=cd,
-        X=None,
-        censoring=CensoringType.INTERVAL,
-        base_distribution=base_distribution,
-        n_covariates=0,
-    )
     theta = _perturbed_theta_b(seed=99)
     # Keep theta feasible for exponential support (theta_b[0] >= margin).
     if base_distribution == "exponential":
@@ -445,11 +476,50 @@ def test_narrow_interval_triggers_taylor_branch(
         if deficit > 0:
             theta = theta + deficit
 
-    analytical, finite_diff = _compare_gradients(theta, case)
-    # Exponential's constant score amplifies Taylor-vs-wide drift on
-    # small-magnitude components — widen the absolute floor for that link.
-    atol = 1e-1 if base_distribution == "exponential" else 1e-4
-    np.testing.assert_allclose(analytical, finite_diff, rtol=5e-2, atol=atol)
+    # The design must really take the midpoint branch on every row, so the
+    # test keeps its meaning if the threshold moves.
+    basis = _make_basis()
+    narrow = _narrow_interval(
+        basis.evaluate(lower) @ theta,
+        basis.evaluate(upper) @ theta,
+        _get_dist(base_distribution),
+    )
+    extreme_value = base_distribution in ("min_extreme_value", "max_extreme_value")
+    assert not narrow.any() if extreme_value else narrow.all()
+
+    def nll(t: NDArray[np.float64]) -> float:
+        value = negative_log_likelihood(
+            t,
+            basis,
+            cd,
+            None,
+            CensoringType.INTERVAL,
+            gradient=False,
+            base_distribution=base_distribution,
+        )
+        assert not isinstance(value, tuple)
+        return float(value)
+
+    result = negative_log_likelihood(
+        theta,
+        basis,
+        cd,
+        None,
+        CensoringType.INTERVAL,
+        gradient=True,
+        base_distribution=base_distribution,
+    )
+    assert isinstance(result, tuple)
+    analytical = result[1]
+
+    step = 1e-4
+    central = np.array(
+        [
+            (nll(theta + step * e) - nll(theta - step * e)) / (2 * step)
+            for e in np.eye(P)
+        ]
+    )
+    np.testing.assert_allclose(analytical, central, rtol=1e-5, atol=0.0)
 
 
 @pytest.mark.parametrize("censoring", CENSORING_TYPES)

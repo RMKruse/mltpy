@@ -24,10 +24,10 @@ from scipy.optimize import LinearConstraint, NonlinearConstraint, linprog
 
 from mltpy.constraints import (
     ConstraintMatrices,
-    MonotonicityConstraint,
     ScaledSupportConstraint,
     _constraint_parts,
     _ConstraintParts,
+    _difference_matrix,
     build_constraint_matrices_interaction,
     fixed_only_rows,
 )
@@ -188,7 +188,8 @@ def _range_rows(
     """The rows of the feasible-range LP of a fit with exponential support rows.
 
     These are the rows of ADR 0010, Decisions 10–12, as :class:`FitRows`
-    builds them, before any pin is applied.
+    builds them, before any pin is applied (:func:`_parts_range_rows` on
+    the fit's unreduced row parts).
 
     Parameters
     ----------
@@ -197,7 +198,8 @@ def _range_rows(
     nonneg_lower:
         ``True`` for the exponential base, the only one with support rows.
     X, offset, q_s, X_scale:
-        As for :func:`~mltpy.constraints.build_constraint_matrices`.
+        The fit's shift design, offset, scaling column count and scaling
+        design (:func:`~mltpy.constraints._constraint_parts`).
 
     Returns
     -------
@@ -210,48 +212,34 @@ def _range_rows(
     """
     if not nonneg_lower:
         return None
-    cm = _constraint_parts(
-        n_params,
-        total_params=total_params,
-        nonneg_lower=True,
-        X=X,
-        offset=offset,
-        q_s=q_s,
-        X_scale=X_scale,
-    ).matrices()
-    if cm.nonlinear_ineq is not None:
-        return _ScaledRows((cm.A_ineq, cm.b_ineq), cm.nonlinear_ineq)
-    if cm.A_ineq.shape[0] <= max(n_params - 1, 0):
-        return None
-    return cm.A_ineq, cm.b_ineq
-
-
-def _linear_support_rows(
-    n_params: int,
-    total_params: int,
-    *,
-    nonneg_lower: bool,
-    X: NDArray[np.float64] | None,
-    offset: NDArray[np.float64] | None,
-    q_s: int,
-    X_scale: NDArray[np.float64] | None,
-) -> _LinearRows | None:
-    """The linear rows ``A θ ≥ b`` of a fit with linear exponential support rows.
-
-    :func:`_range_rows` where its rows are linear (ADR 0010, Decisions 10
-    and 11); ``None`` for a base other than exponential and for scaled
-    support rows that are nonlinear in γ (ADR 0005, Decision 2).
-    """
-    rows = _range_rows(
-        n_params,
-        total_params,
-        nonneg_lower=nonneg_lower,
-        X=X,
-        offset=offset,
-        q_s=q_s,
-        X_scale=X_scale,
+    return _parts_range_rows(
+        _constraint_parts(
+            n_params,
+            total_params,
+            nonneg_lower=True,
+            X=X,
+            offset=offset,
+            q_s=q_s,
+            X_scale=X_scale,
+        )
     )
-    return rows if isinstance(rows, tuple) else None
+
+
+def _parts_range_rows(parts: _ConstraintParts) -> _RangeRows | None:
+    """The range rows of unreduced row parts; ``None`` without support rows.
+
+    See :func:`_range_rows`: ``(A, b)`` stacks ``D θ ≥ 0`` over the linear
+    support rows, :class:`_ScaledRows` pairs ``D`` with the scaled block.
+    """
+    D = parts.D
+    if parts.nonlinear is not None:
+        return _ScaledRows((D, np.zeros(D.shape[0], dtype=np.float64)), parts.nonlinear)
+    if parts.support_rows is None or parts.support_rhs is None:
+        return None
+    return (
+        np.vstack([D, parts.support_rows]),
+        np.concatenate([np.zeros(D.shape[0], dtype=np.float64), parts.support_rhs]),
+    )
 
 
 # A linear programme ``A_ub x ≤ b_ub`` over the free columns, with the map
@@ -267,7 +255,7 @@ def _range_lp(
     Rows that are zero on every free coordinate are constant and are left
     out; identical rows are merged. Both steps leave the feasible set
     unchanged. ``None`` when a constant row is broken, so that no point is
-    feasible (the builders raise ``ConstantRowError`` for it, ADR 0010,
+    feasible (``FitRows.shift`` raises ``ConstantRowError`` for it, ADR 0010,
     Decision 7). Pin indices are columns of ``A``.
     """
     total = A.shape[1]
@@ -503,8 +491,8 @@ def _forced_coefficients(
       shift coefficient β, and, on scaled support rows with θ0 fixed at
       a < 0, a scaling coefficient γ_k, whose midpoint is ``d_k/a`` with
       ``d_k`` the midpoint of δ_k's range. A row it makes constant is then
-      checked against the gate's feasibility tolerance (``forced=`` of the
-      constraint builders), not exactly.
+      checked against the gate's feasibility tolerance (``forced`` of
+      :meth:`~mltpy.constraints._ConstraintParts.reduced`), not exactly.
 
     On scaled support rows a first pass that forces θ0 is followed by one
     more with θ0 (and every coefficient forced so far) pinned, since only
@@ -534,52 +522,6 @@ def _forced_coefficients(
         later = _forced_pass({**pins, **forced}, rows, n_params)
         forced.update(later)
     return forced
-
-
-def _parameter_pins(
-    n_params: int,
-    rows: _RangeRows | None = None,
-    *,
-    fixed_params: Mapping[int, float] | None,
-    lower: float | None,
-    upper: float | None,
-) -> dict[int, float]:
-    """The coefficients a fit pins on a non-interaction basis.
-
-    These are the *fixed coefficients* of ADR 0010: ``fixed_params``, then
-    ``lower`` on θ[0] and ``upper`` on θ[n_params − 1], then every free basis
-    coefficient that monotonicity squeezes between two of them of equal value
-    (Decision 9, :func:`_squeezed_coefficients`), then, on a fit with
-    exponential support rows, every coefficient that the pins and those rows
-    force onto one value (Decisions 10 and 12, :func:`_forced_coefficients`).
-    Inference conditions on them (zero covariance, no interval, no degree of
-    freedom). The interaction path pins nothing.
-
-    Parameters
-    ----------
-    n_params:
-        Number of basis coefficients, ``basis.order + 1``.
-    rows:
-        The fit's range rows (:func:`_range_rows`), or ``None`` (default)
-        when it has no exponential support rows; then no coefficient is
-        forced and the result depends on the user's pins alone.
-    fixed_params, lower, upper:
-        The pins of :class:`~mltpy.optimizer.OptimizerConfig`, validated by
-        :func:`_validate_parameter_pins` when a fit uses them, so a
-        ``fixed_params`` entry on index 0 or ``n_params − 1`` equals
-        ``lower`` / ``upper``.
-
-    Returns
-    -------
-    dict[int, float]
-        ``{index: value}`` into the full ``[θ_b | β | γ]`` vector; empty when
-        nothing is pinned.
-    """
-    pins = _user_pins(n_params, fixed_params=fixed_params, lower=lower, upper=upper)
-    pins.update(_squeezed_coefficients(pins, n_params))
-    if rows is not None:
-        pins.update(_forced_coefficients(pins, rows, n_params))
-    return pins
 
 
 def _fixed_params_split(
@@ -690,11 +632,13 @@ class FitRows:
     ) -> FitRows:
         """The rows of a shift fit, ``θ = [θ_b | β | γ]``.
 
-        In order: the range rows and the pins (the user's, then the squeezed,
-        then the forced coefficients), then the row blocks, each row on fixed
-        coefficients only checked and dropped, the boundary rows of ``lower``
-        and ``upper`` unless a pin row fixes their coefficient, and the pin
-        rows.
+        In order: the row blocks, built and validated once
+        (:func:`~mltpy.constraints._constraint_parts`); the range rows from
+        them and the pins (the user's, then the squeezed, then the forced
+        coefficients), computed once; then the blocks reduced, each row on
+        fixed coefficients only checked and dropped, the boundary rows of
+        ``lower`` and ``upper`` unless a pin row fixes their coefficient,
+        and the pin rows.
 
         Parameters
         ----------
@@ -716,13 +660,22 @@ class FitRows:
             7).
         """
         q_s = scaling.shape[1] if scaling is not None else 0
+        # The fit's row blocks, built and validated once: the range rows
+        # below read them unreduced, the solvers and the gate reduced.
+        parts = _constraint_parts(
+            n_params,
+            total_params,
+            nonneg_lower=nonneg_lower,
+            X=X if nonneg_lower else None,
+            offset=offset if nonneg_lower else None,
+            q_s=q_s,
+            X_scale=scaling if nonneg_lower else None,
+        )
         pin_rows = {int(i): float(v) for i, v in (fixed_params or {}).items()}
+        user = _user_pins(n_params, fixed_params=pin_rows, lower=lower, upper=upper)
         # ADR 0010 Decision 9: a squeezed coefficient is fixed, and held as
         # the user's fixed_params are.
-        squeezed = _squeezed_coefficients(
-            _user_pins(n_params, fixed_params=pin_rows, lower=lower, upper=upper),
-            n_params,
-        )
+        squeezed = _squeezed_coefficients(user, n_params)
         if squeezed:
             pin_rows = dict(sorted({**pin_rows, **squeezed}.items()))
         # ADR 0010 Decisions 10 and 12: on a fit with exponential support rows
@@ -730,49 +683,27 @@ class FitRows:
         # coefficient they force onto one value is fixed too.
         range_rows: _RangeRows | None = None
         forced: dict[int, float] = {}
-        if pin_rows or lower is not None or upper is not None:
-            range_rows = _range_rows(
-                n_params,
-                total_params,
-                nonneg_lower=nonneg_lower,
-                X=X,
-                offset=offset,
-                q_s=q_s,
-                X_scale=scaling,
-            )
+        if user:
+            range_rows = _parts_range_rows(parts)
             if range_rows is not None:
-                pinned = _parameter_pins(
-                    n_params, fixed_params=pin_rows, lower=lower, upper=upper
+                forced = _forced_coefficients(
+                    {**user, **squeezed}, range_rows, n_params
                 )
-                with_rows = _parameter_pins(
-                    n_params,
-                    range_rows,
-                    fixed_params=pin_rows,
-                    lower=lower,
-                    upper=upper,
-                )
-                forced = {k: v for k, v in with_rows.items() if k not in pinned}
         if forced:
             pin_rows = dict(sorted({**pin_rows, **forced}.items()))
-        pins = _parameter_pins(
-            n_params, fixed_params=pin_rows, lower=lower, upper=upper
-        )
+        # Every fixed coefficient: the pin rows with lower and upper, and
+        # any coefficient they squeeze (Decision 9).
+        pins = _user_pins(n_params, fixed_params=pin_rows, lower=lower, upper=upper)
+        pins.update(_squeezed_coefficients(pins, n_params))
 
         # ADR 0010 Decision 7: rows that touch only fixed coefficients are
         # validated here, before solver setup, and dropped. A boundary row
         # whose coefficient a pin row fixes would duplicate that row.
-        parts = _constraint_parts(
-            n_params,
+        parts = parts.reduced(
+            pins,
+            forced=forced,
             lower=None if 0 in pin_rows else lower,
             upper=None if n_params - 1 in pin_rows else upper,
-            total_params=total_params,
-            nonneg_lower=nonneg_lower,
-            X=X if nonneg_lower else None,
-            offset=offset if nonneg_lower else None,
-            q_s=q_s,
-            X_scale=scaling if nonneg_lower else None,
-            fixed=pins,
-            forced=forced,
         )
         cm = parts.matrices()
         if pin_rows:
@@ -878,6 +809,5 @@ class FitRows:
         increment-coordinate solve; the rows that remain head ``A_ineq`` of
         :attr:`matrices` in this order.
         """
-        D_full = np.zeros((self.n_params - 1, self.total_params), dtype=np.float64)
-        D_full[:, : self.n_params] = MonotonicityConstraint(self.n_params).as_matrix()
+        D_full = _difference_matrix(self.n_params, self.total_params)
         return np.flatnonzero(~fixed_only_rows(D_full, self.pins))

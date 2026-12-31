@@ -23,6 +23,7 @@ import warnings
 
 import numpy as np
 import pytest
+from _fit_rows import shift_rows
 
 from mltpy import CompetingSolutionsWarning
 from mltpy.optimizer import OptimizerConfig
@@ -197,15 +198,12 @@ def test_default_coxph_search_records_polished_candidates(
 
 
 @pytest.mark.parametrize("constant", [0.0, 1e6, -1e6])
-def test_audit_nonstationary_cox_stall_is_rejected(
-    coxph_scaling_ref, constant, monkeypatch
-):
+def test_audit_nonstationary_cox_stall_is_rejected(coxph_scaling_ref, constant):
     """Freeze the audit's 0.0242-stationarity witness, including its slack rows."""
     from scipy.optimize import OptimizeResult
 
     from mltpy._auglag import auglag_minimize
     from mltpy.basis import BernsteinBasis
-    from mltpy.constraints import build_constraint_matrices
     from mltpy.likelihood import negative_log_likelihood
     from mltpy.variables import CensoringType
 
@@ -241,13 +239,10 @@ def test_audit_nonstationary_cox_stall_is_rejected(
         )
         return value + constant, grad
 
-    cm = build_constraint_matrices(ref["p"], total_params=len(theta), q_s=1)
+    # The fit's rows: monotonicity, with β and γ free.
+    cm = shift_rows(ref["p"], total_params=len(theta)).matrices
     assert np.min(cm.A_ineq @ theta - cm.b_ineq) > 1e-6
     assert np.max(np.abs(objective(theta)[1])) == pytest.approx(0.0242477144677)
-    monkeypatch.setattr(
-        "mltpy._auglag.minimize",
-        lambda fun, x, **kwargs: OptimizeResult(x=x.copy(), nit=0, success=True),
-    )
     result = auglag_minimize(
         objective,
         theta,
@@ -255,6 +250,9 @@ def test_audit_nonstationary_cox_stall_is_rejected(
         b_ineq=cm.b_ineq,
         C_eq=cm.C_eq,
         d_eq=cm.d_eq,
+        inner_minimize=lambda fun, x, **kwargs: OptimizeResult(
+            x=x.copy(), nit=0, success=True
+        ),
     )
     assert not result.converged
     assert "stalled" in result.message
@@ -288,14 +286,14 @@ def test_coxph_theta_beta_gamma_match_R(
     q_d = coxph_scaling_ref["q_d"]
     assert fitted_coxph.theta_ is not None
     theta_b = fitted_coxph.theta_[:p]
-    beta = fitted_coxph.theta_[p : p + q_d]
     gamma = fitted_coxph.theta_[p + q_d :]
 
     np.testing.assert_allclose(
         theta_b, coxph_scaling_ref["theta_b"], rtol=1e-4, atol=1e-5
     )
-    # tram::Coxph uses negative=FALSE; β sign-aligned with mltpy.
-    np.testing.assert_allclose(beta, coxph_scaling_ref["beta_r"], rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(
+        fitted_coxph.beta_, coxph_scaling_ref["beta_r"], rtol=1e-4, atol=1e-5
+    )
     # γ is sign-aligned across the two parameterisations.
     np.testing.assert_allclose(
         gamma, coxph_scaling_ref["gamma_r"], rtol=1e-4, atol=1e-5

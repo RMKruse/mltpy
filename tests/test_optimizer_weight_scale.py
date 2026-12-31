@@ -8,9 +8,9 @@ import numpy as np
 import pytest
 from numpy.testing import assert_allclose
 
-import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy import MLT, OptimizerConfig
+from mltpy._attempt import REAL_SOLVERS
 from mltpy.basis import BernsteinBasis, InteractionBasis, OrdinalBasis
 from mltpy.likelihood import negative_log_likelihood
 from mltpy.variables import CensoredData, CensoringType
@@ -193,12 +193,10 @@ def test_weight_sweep(solver, path):
     "path", ["shift", "scaled", "pinned", "interaction", "scaled_interaction"]
 )
 @pytest.mark.parametrize("weighted", [False, True])
-def test_solver_callbacks_use_F(solver, path, weighted, monkeypatch):
+def test_solver_callbacks_use_F(solver, path, weighted, script_solvers):
     """Observe real solver and polish calls, including reduced pin coordinates."""
     weights = np.linspace(1.0, 3.0, 40) if weighted else None
     basis, y, kwargs, pins, prob, F = problem(path, weights)
-    scipy_minimize = attempt.minimize
-    auglag_minimize = opt.auglag_minimize
     seen = []
     anchor = None
 
@@ -218,14 +216,13 @@ def test_solver_callbacks_use_F(solver, path, weighted, monkeypatch):
 
     def scipy_run(fun, x, **options):
         inspect(fun, x, options.get("hess"))
-        return scipy_minimize(fun, x, **options)
+        return REAL_SOLVERS.minimize(fun, x, **options)
 
     def auglag_run(fun, x, **options):
         inspect(fun, x)
-        return auglag_minimize(fun, x, **options)
+        return REAL_SOLVERS.auglag(fun, x, **options)
 
-    monkeypatch.setattr("mltpy._attempt.minimize", scipy_run)
-    monkeypatch.setattr(opt, "auglag_minimize", auglag_run)
+    script_solvers(minimize=scipy_run, auglag=auglag_run)
     opt.optimize(
         basis,
         y,

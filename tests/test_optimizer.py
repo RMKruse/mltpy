@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import re
 import warnings
+from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
-import scipy.optimize
+from _scripted_attempts import Outcome, evidence, scripted_restart_loop
 
+from mltpy._attempt import REAL_SOLVERS, UNUSABLE, using_solvers
 from mltpy._auglag import AugLagOptions
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.constraints import MonotonicityConstraint
@@ -30,7 +33,6 @@ from mltpy.optimizer import (
     _optimize,
     _perturb_and_project,
     _project_to_feasible,
-    _restart_loop,
     optimize,
 )
 from mltpy.variables import CensoredData, CensoringType
@@ -303,9 +305,8 @@ class TestThetaStart:
 
         # Every attempt ranks unusable, so all failure retries run.
         def unusable(nll, evidence):
-            return (2, np.inf)
+            return UNUSABLE
 
-        monkeypatch.setattr(opt, "_candidate_rank", unusable)
         monkeypatch.setattr("mltpy._attempt._candidate_rank", unusable)
         config = OptimizerConfig(solver=solver, random_state=0, fixed_params={1: 5.0})
         with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
@@ -315,13 +316,13 @@ class TestThetaStart:
             assert start[1] == 5.0
             assert np.all(np.diff(start) >= 0.0)
 
-    def test_laplace_refit_at_infeasible_pin_keeps_exact_hessian(self, monkeypatch):
+    def test_laplace_refit_at_infeasible_pin_keeps_exact_hessian(self):
         """#242: trust-constr drops its exact Hessian for SciPy's BFGS when the
         start's likelihood is undefined; on Laplace's piecewise-linear
         likelihood BFGS then warns ``delta_grad == 0.0``. Projected starts
         are feasible, so refits keep the exact Hessian and never warn."""
         from mltpy import MLT
-        from mltpy.model import _ProfileInnerFailure
+        from mltpy._profile import InnerFitFailure
 
         y = np.random.default_rng(3).uniform(0.05, 0.95, size=30)
         model = MLT(
@@ -331,21 +332,20 @@ class TestThetaStart:
             optimizer_config=OptimizerConfig(solver="trust-constr", random_state=0),
         ).fit(y)
         hessians = []
-        real_minimize = scipy.optimize.minimize
 
         def spy(*args, **kwargs):
             if kwargs.get("method") == "trust-constr":
                 hessians.append(kwargs.get("hess"))
-            return real_minimize(*args, **kwargs)
+            return REAL_SOLVERS.minimize(*args, **kwargs)
 
-        monkeypatch.setattr("mltpy._attempt.minimize", spy)
         theta = model.theta_
-        with warnings.catch_warnings():
+        spied = replace(REAL_SOLVERS, minimize=spy)
+        with using_solvers(spied), warnings.catch_warnings():
             warnings.filterwarnings("error", message="delta_grad == 0.0")
             for j, v in ((2, theta[2] + 10.8), (3, theta[3] - 10.8)):
                 try:
                     model._profile_loglik_at(j, float(v))
-                except _ProfileInnerFailure:
+                except InnerFitFailure:
                     pass  # unverified refits are fine; the warning is not
         assert hessians
         assert all(h is not None for h in hessians)
@@ -382,20 +382,19 @@ class TestThetaStart:
         assert np.all(np.diff(starts[0]) >= 0.0)
 
     @pytest.mark.parametrize("design", list(PINNED_DESIGNS))
-    def test_pinned_trust_constr_keeps_exact_hessian(self, design, monkeypatch):
+    def test_pinned_trust_constr_keeps_exact_hessian(self, design, script_solvers):
         """#246: every trust-constr attempt of a pinned fit runs on the exact
         Hessian, and SciPy's BFGS never warns ``delta_grad == 0.0``."""
 
         basis, y, pins = _pinned_design(design)
         hessians = []
-        real_minimize = scipy.optimize.minimize
 
         def spy(*args, **kwargs):
             if kwargs.get("method") == "trust-constr":
                 hessians.append(kwargs.get("hess"))
-            return real_minimize(*args, **kwargs)
+            return REAL_SOLVERS.minimize(*args, **kwargs)
 
-        monkeypatch.setattr("mltpy._attempt.minimize", spy)
+        script_solvers(minimize=spy)
         config = OptimizerConfig(solver="trust-constr", fixed_params=pins)
         with warnings.catch_warnings():
             warnings.filterwarnings("error", message="delta_grad == 0.0")
@@ -874,11 +873,11 @@ class TestOptimizeReproducibility:
         assert cfg.random_state == "auto"  # untruncated "auto" draws (#209)
 
     @pytest.mark.parametrize("interaction", [False, True])
-    def test_all_failed_attempts_raise(self, monkeypatch, interaction):
+    def test_all_failed_attempts_raise(self, script_solvers, interaction):
         def fail(*args, **kwargs):
             raise np.linalg.LinAlgError("forced solver failure")
 
-        monkeypatch.setattr("mltpy._attempt.minimize", fail)
+        script_solvers(minimize=fail)
         basis = make_basis()
         X = None
         if interaction:
@@ -1056,93 +1055,44 @@ class TestRestartLoopVerifiesLikelihood:
     """``_restart_loop`` scores candidates by the unpenalised likelihood, never
     by the solver's ``.fun``, which is the penalty on an infeasible θ."""
 
-    @staticmethod
-    def _run(results):
-        it = iter(results)
-        return lambda t: next(it)
+    _INFEASIBLE = InfeasibleParameterError("h' <= 0")
 
-    @staticmethod
-    def _verification(result):
-        return {
-            "verdict": "verified" if getattr(result, "ok", False) else "rejected",
-            "primal_violation": 0.0,
-            "reason": "synthetic certificate",
-        }
-
-    @staticmethod
-    def _nll(result):
-        if result.infeasible:
-            raise InfeasibleParameterError("h' <= 0")
-        return result.true_nll
-
-    def test_penalty_result_is_never_retained(self):
-        """A penalty value below the real likelihood loses to the real fit,
-        and its ``converged`` flag does not end the loop."""
-        penalty = SimpleNamespace(
-            fun=1e10, true_nll=None, infeasible=True, ok=True, name="penalty"
+    def test_undefined_likelihood_is_never_retained(self):
+        """A point whose NLL raises loses to the real fit, and its
+        ``verified`` evidence and raw success do not end the loop."""
+        undefined = Outcome(self._INFEASIBLE, evidence("verified"))
+        real = Outcome(9.2e10, evidence("verified"))
+        (best, best_nll, n_restarts), _ = scripted_restart_loop(
+            [undefined, real], OptimizerConfig(max_restarts=3)
         )
-        real = SimpleNamespace(
-            fun=9.2e10, true_nll=9.2e10, infeasible=False, ok=True, name="real"
-        )
-        best, best_nll, n_restarts = _restart_loop(
-            np.zeros(2),
-            OptimizerConfig(max_restarts=3),
-            lambda t: t,
-            self._run([penalty, real]),
-            lambda r: r.ok,
-            self._nll,
-            verification_fn=self._verification,
-        )
-        assert best.name == "real"
+        assert best is real
         assert best_nll == 9.2e10
         assert n_restarts == 1
 
     def test_selects_on_original_likelihood(self):
-        a = SimpleNamespace(fun=1.0, true_nll=5.0, infeasible=False, name="a")
-        b = SimpleNamespace(fun=2.0, true_nll=3.0, infeasible=False, name="b")
-        best, best_nll, _ = _restart_loop(
-            np.zeros(2),
-            OptimizerConfig(max_restarts=1),
-            lambda t: t,
-            self._run([a, b]),
-            lambda r: False,
-            self._nll,
-            verification_fn=self._verification,
+        a = Outcome(5.0, evidence("rejected"))
+        b = Outcome(3.0, evidence("rejected"))
+        (best, best_nll, _), _ = scripted_restart_loop(
+            [a, b], OptimizerConfig(max_restarts=1)
         )
-        assert best.name == "b"
+        assert best is b
         assert best_nll == 3.0
 
     def test_all_infeasible_raises(self):
         bad = [
-            SimpleNamespace(fun=1e10, true_nll=None, infeasible=True),
-            SimpleNamespace(fun=1e10, true_nll=np.inf, infeasible=False),
+            Outcome(self._INFEASIBLE, evidence("rejected")),
+            Outcome(np.inf, evidence("rejected")),
         ]
         with pytest.raises(RuntimeError, match="no finite, feasible candidate"):
-            _restart_loop(
-                np.zeros(2),
-                OptimizerConfig(max_restarts=1),
-                lambda t: t,
-                self._run(bad),
-                lambda r: True,
-                self._nll,
-                verification_fn=self._verification,
-            )
+            scripted_restart_loop(bad, OptimizerConfig(max_restarts=1))
 
     def test_verbose_warns_on_discarded_attempt(self):
-        bad = SimpleNamespace(fun=1e10, true_nll=None, infeasible=True)
+        bad = Outcome(self._INFEASIBLE, evidence("rejected"))
         with (
             pytest.warns(RuntimeWarning, match="discarding"),
             pytest.raises(RuntimeError, match="no finite, feasible candidate"),
         ):
-            _restart_loop(
-                np.zeros(2),
-                OptimizerConfig(max_restarts=0, verbose=True),
-                lambda t: t,
-                self._run([bad]),
-                lambda r: True,
-                self._nll,
-                verification_fn=self._verification,
-            )
+            scripted_restart_loop([bad], OptimizerConfig(max_restarts=0, verbose=True))
 
 
 # ---------------------------------------------------------------------------
@@ -1151,20 +1101,19 @@ class TestRestartLoopVerifiesLikelihood:
 
 
 class TestOptimizeExceptionFailure:
-    """SLSQP-specific failure handling: the SLSQP / trust-constr path calls
-    ``scipy.optimize.minimize`` directly, so monkeypatching that import
-    is the lever for forcing a ``LinAlgError``.  The auglag path goes through
+    """SLSQP-specific failure handling: a scripted ``minimize`` forces the
+    ``LinAlgError`` on the SLSQP / trust-constr path.  The auglag path calls
     :func:`~mltpy._auglag.auglag_minimize`; equivalent failure-mode coverage
     for that path lives in ``tests/test_auglag.py``."""
 
-    def test_linalg_error_retries_and_raises(self, monkeypatch):
+    def test_linalg_error_retries_and_raises(self, script_solvers):
         """Exhausted numerical retries must not return the unoptimised start."""
         from numpy.linalg import LinAlgError
 
         def boom(*args, **kwargs):
             raise LinAlgError("singular matrix")
 
-        monkeypatch.setattr("mltpy._attempt.minimize", boom)
+        script_solvers(minimize=boom)
 
         cfg = OptimizerConfig(solver="slsqp", max_restarts=2)
         basis = make_basis(order=3)
@@ -1173,26 +1122,26 @@ class TestOptimizeExceptionFailure:
         ):
             optimize(basis, simple_data(), config=cfg)
 
-    def test_unrelated_exception_propagates(self, monkeypatch):
+    def test_unrelated_exception_propagates(self, script_solvers):
         """A non-LinAlgError from minimize must bubble out — not be silenced."""
 
         def boom(*args, **kwargs):
             raise RuntimeError("scipy blew up")
 
-        monkeypatch.setattr("mltpy._attempt.minimize", boom)
+        script_solvers(minimize=boom)
 
         cfg = OptimizerConfig(solver="slsqp", max_restarts=2)
         with pytest.raises(RuntimeError, match="scipy blew up"):
             optimize(make_basis(order=3), simple_data(), config=cfg)
 
-    def test_linalg_error_with_verbose_warns(self, monkeypatch):
+    def test_linalg_error_with_verbose_warns(self, script_solvers):
         """verbose=True → RuntimeWarning emitted on each LinAlgError retry."""
         from numpy.linalg import LinAlgError
 
         def boom(*args, **kwargs):
             raise LinAlgError("singular matrix")
 
-        monkeypatch.setattr("mltpy._attempt.minimize", boom)
+        script_solvers(minimize=boom)
 
         cfg = OptimizerConfig(solver="slsqp", max_restarts=0, verbose=True)
         with (
@@ -1255,6 +1204,30 @@ class TestOptimizeVerboseNonConvergence:
         cfg = OptimizerConfig(solver="slsqp", max_iter=1, max_restarts=3, verbose=True)
         with pytest.warns(RuntimeWarning, match="did not converge"):
             optimize(make_basis(order=3), simple_data(n=80), config=cfg)
+
+    @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
+    @pytest.mark.parametrize("interaction", [False, True])
+    def test_every_path_reports_an_unverified_attempt(self, interaction, solver):
+        """The warning carries the raw message and status on every path (#328);
+        the interaction paths used to skip it."""
+        basis, y, X = make_basis(order=3), simple_data(n=80), None
+        if interaction:
+            basis = InteractionBasis(basis, OneHotBasis(K=2))
+            X = np.repeat([0.0, 1.0], 40)[:, None]
+        cfg = OptimizerConfig(
+            solver=solver,
+            max_iter=1,
+            auglag_options=AugLagOptions(max_outer_iter=1, inner_options={"maxiter": 1})
+            if solver == "auglag"
+            else None,
+            polish=False,
+            max_restarts=0,
+            random_state=0,
+            verbose=True,
+        )
+        with pytest.warns(RuntimeWarning, match=r"did not converge — .*raw success="):
+            result = optimize(basis, y, X, config=cfg)
+        assert not result.converged
 
 
 # ---------------------------------------------------------------------------
@@ -1494,7 +1467,6 @@ class TestActiveSetPolish:
 
     @pytest.mark.parametrize("exc", [np.linalg.LinAlgError, InfeasibleParameterError])
     def test_polish_failure_keeps_the_auglag_point(self, exc, monkeypatch):
-        import mltpy.optimizer as opt
 
         def fail(*args, **kwargs):
             raise exc("polish failed")
@@ -1502,7 +1474,7 @@ class TestActiveSetPolish:
         basis, y = make_basis(order=3), simple_data(n=60)
         cfg = OptimizerConfig(solver="auglag", fixed_params={1: 0.3}, random_state=0)
         expected = optimize(basis, y, config=replace(cfg, polish=False))
-        monkeypatch.setattr(opt, "active_set_polish", fail)
+        monkeypatch.setattr("mltpy._attempt.active_set_polish", fail)
         result = optimize(basis, y, config=cfg)
         np.testing.assert_array_equal(result.theta, expected.theta)
         assert result.solver_message == expected.solver_message
@@ -1695,7 +1667,7 @@ class TestFixedParamsAuglag:
 @pytest.mark.parametrize("scaled", [False, True])
 @pytest.mark.parametrize("fixed", [False, True])
 def test_trust_constr_objective_hessian(
-    monkeypatch, censoring, base_distribution, scaled, fixed
+    script_solvers, censoring, base_distribution, scaled, fixed
 ):
     """SciPy receives the curvature of its weighted, possibly reduced objective."""
     basis = make_basis(order=3)
@@ -1725,7 +1697,7 @@ def test_trust_constr_objective_hessian(
         np.testing.assert_allclose(hess(theta), fd, rtol=1e-5, atol=1e-6)
         return SimpleNamespace(x=theta, success=True, nit=1, message="checked")
 
-    monkeypatch.setattr("mltpy._attempt.minimize", minimize_with_hessian_check)
+    script_solvers(minimize=minimize_with_hessian_check)
     result = optimize(
         basis,
         y,
@@ -1845,7 +1817,7 @@ class TestFixedParamsScipy:
     @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
     def test_fixed_params_stacks_with_lower_upper(self, solver):
         """``lower`` / ``upper`` boundary pins are equality constraints
-        emitted by :class:`~mltpy.constraints.BoundaryConstraint`.  When the
+        of the fit's rows (``_rows.FitRows``).  When the
         SLSQP / trust-constr branch reduces away ``fixed_params`` indices,
         the boundary equality rows must be sliced through the same shift so
         the pins continue to hold on the reduced subvector."""
@@ -1959,11 +1931,11 @@ class TestInteractionDesignReuse:
 
     def test_polish_hessian_reuses_design(self, monkeypatch):
         """The FD polish Hessian (2m(m+1) likelihood calls each) adds no builds."""
-        import mltpy.optimizer as optimizer_module
+        import mltpy._attempt as attempt_module
 
         basis, y, X, _ = self._setup(scaled=False)
         polish_calls: list[int] = []
-        original_polish = optimizer_module.active_set_polish
+        original_polish = attempt_module.active_set_polish
 
         def counting_polish(*args, **kwargs):  # type: ignore[no-untyped-def]
             polish_calls.append(1)
@@ -1971,7 +1943,7 @@ class TestInteractionDesignReuse:
             assert result.n_iter >= 1  # the Hessian was evaluated
             return result
 
-        monkeypatch.setattr(optimizer_module, "active_set_polish", counting_polish)
+        monkeypatch.setattr(attempt_module, "active_set_polish", counting_polish)
         built = self._spy_builds(monkeypatch)
         optimize(basis, y, X=X, config=OptimizerConfig(random_state=0))
         assert polish_calls == [1]
@@ -2055,7 +2027,6 @@ class TestDiagnosticsAfterPolish:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """A polish that moves θ off the optimum cannot replace a verified fit."""
-        import mltpy.optimizer as opt
         from mltpy._polish import PolishResult
 
         rng = np.random.default_rng(2)
@@ -2079,7 +2050,7 @@ class TestDiagnosticsAfterPolish:
                 price=0.0,
             )
 
-        monkeypatch.setattr(opt, "active_set_polish", shifted)
+        monkeypatch.setattr("mltpy._attempt.active_set_polish", shifted)
         result = optimize(basis, y, X, config=OptimizerConfig(random_state=0))
         assert result.kkt_residual is not None
         assert "polish" not in result.solver_message
@@ -2109,7 +2080,9 @@ class TestDiagnosticsAfterPolish:
             C_eq=np.zeros((0, 3)),
             d_eq=np.zeros(0),
         )
-        run, reevaluate = _increment_auglag(obj, cm, None, 3, 3, AugLagOptions())
+        run, reevaluate = _increment_auglag(
+            obj, cm, None, 3, 3, AugLagOptions(), auglag=REAL_SOLVERS.auglag
+        )
         solved = run(np.array([0.0, 1.0, 2.0]))
         assert solved.converged
         theta = solved.theta + np.array([0.1, 0.3, 0.2])
@@ -2124,12 +2097,12 @@ class TestDiagnosticsAfterPolish:
         assert out.kkt_residual > 1e-2
 
     def test_auglag_linalg_error_reaches_solver_message(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, script_solvers: Callable[..., None]
     ) -> None:
         def broken(*args: object, **kwargs: object) -> None:
             raise np.linalg.LinAlgError("injected singular matrix")
 
-        monkeypatch.setattr("mltpy._auglag.minimize", broken)
+        script_solvers(auglag=partial(REAL_SOLVERS.auglag, inner_minimize=broken))
         config = OptimizerConfig(max_restarts=0, random_state=0)
         raw = optimize(
             make_basis(), simple_data(), config=replace(config, polish=False)

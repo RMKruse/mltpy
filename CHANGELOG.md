@@ -6,6 +6,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `beta_` on every tram wrapper (`BoxCox`, `Coxph`, `Lehmann`, `Colr`, `Lm`,
+  `Survreg`, `Polr`): the shift coefficients with R `tram`'s sign, equal to
+  `coef()` of the matching `tram` fit, so no sign flip is needed to compare
+  with R. It is mltpy's β negated where `tram` fits `h − x·β` (`BoxCox`,
+  `Lehmann`, `Lm`, `Survreg`, `Polr`) and unchanged for `Coxph` and `Colr`;
+  each wrapper declares which. `Lm.coef_` (the `lm` coefficient) and
+  `Polr.coef_` (mltpy's sign) are unchanged. (#330)
+
+### Changed
+
+- `plot()` on `BoxCox`, `Coxph`, `Lehmann`, `Colr`, `Lm` and `Survreg` is the
+  model's own `plot()`. On a fit with `interacting=`, `plot(y, X=rows)` draws
+  one conditional CDF and density curve per row of `X`, labelled `F(y|x)` and
+  `f(y|x)`, where it used to raise from `predict`. Shift fits draw the same
+  data, labels and titles as before; a scaled fit still raises. (#331)
+- `result_.verification["per_threshold"]` records `ranks`, the numerical ranks
+  of the active Jacobian, at every activity threshold of every fit. Smooth
+  fits verified under LICQ used to leave it out. Verdicts, reasons and fits are
+  unchanged. (#332)
+
+### Fixed
+
+- `Lm`'s `sigma_`, `intercept_` and `coef_` under `scaling=` raise with a
+  message that points to `gamma_`, `beta_` and `predict()`; it named a
+  `beta_coef_` attribute that does not exist. (#330)
+
+### Removed
+
+- From the documented `mltpy.constraints` module (none was in `__all__`):
+  `build_constraints`, `build_constraint_matrices`, `BoundaryConstraint`,
+  `build_scaled_support_constraint` and the SciPy conversions
+  `MonotonicityConstraint.as_scipy_constraint` / `.as_LinearConstraint`.
+  No fit used them: every solver and the gate read a fit's rows from
+  `_rows.FitRows`, which now builds its row blocks once and its pins once.
+  `MonotonicityConstraint.as_matrix`, `ConstraintMatrices`,
+  `ScaledSupportConstraint`, `build_constraint_matrices_interaction`,
+  `fixed_only_rows` and `ConstantRowError` remain. (#316)
+
+### Fixed
+
+- With `OptimizerConfig(verbose=True)`, a fit on an `InteractionBasis` warns
+  of each attempt that is not verified, as shift fits do and the option
+  documents; it used to stay silent. On SLSQP and trust-constr the warning's
+  `raw success=` is now the solver's own status, where it was the SLSQP
+  refinement's after a refined attempt. Fits are unchanged. (#328)
+- `predict()` on a shift-basis model, for every `what` but `"quantile"`,
+  raises a `ValueError` naming `X_new` where it used to pass silently or fail
+  with a raw numpy error: `X_new` omitted on a fit with covariates (`x·β` was
+  dropped), `X_new` given on a fit without covariates (it was ignored), or
+  `X_new` with the wrong number of columns. On the same targets a single row
+  of `X_new`, `offset_new` or `X_scale_new` broadcasts against the `m` values
+  of `y_new`, and a wrong `offset_new` or `X_scale_new` raises a message that
+  names it (`offset_new has 5 rows, expected 1 or 20 …` in place of
+  `offset must have shape (20,) …`). Values on valid input are unchanged bit
+  for bit; they now come from the new private fitted-transformation module,
+  the single place where the parameter layout is split. (#317)
+- `survival()` on `Coxph`, `Lehmann` and `Survreg` returns
+  `predict(what="survivor")`, the base distribution's survivor function at
+  `h`, instead of `1 − predict(what="distribution")`. In the upper tail,
+  where `F` rounds to 1, the old form returned 0 or lost its relative
+  precision although the survivor is representable. A `Coxph` at
+  `h ≈ 4.13` now returns R `predict(type = "survivor")`'s 9.6e-28, where it
+  returned 0. Elsewhere values move only by roundoff. (#314)
+
 ## [0.6.0] — 2026-12-13
 
 This release also contains the changes first published with the `v0.5.0` tag

@@ -1,4 +1,13 @@
-"""Linear constraints for monotone Bernstein coefficient optimisation."""
+"""Constraint rows for monotone Bernstein coefficient optimisation.
+
+The row blocks of a fit: the monotonicity rows ``D θ_b ≥ 0``, the
+exponential support rows (linear, or the nonlinear block
+:class:`ScaledSupportConstraint` under a scaling term, ADR 0005) and the
+interaction rows (:func:`build_constraint_matrices_interaction`). A shift
+fit's rows are assembled by ``_rows.FitRows.shift``, which checks and drops
+every row on fixed coefficients only (ADR 0010, Decision 7); every solver
+and the gate read them from there.
+"""
 
 from __future__ import annotations
 
@@ -18,8 +27,8 @@ if TYPE_CHECKING:
 class ConstantRowError(ValueError):
     """A constraint row on fixed coefficients only is violated at their values.
 
-    Raised by :func:`build_constraint_matrices` and :func:`build_constraints`
-    given ``fixed=`` (ADR 0010, Decision 7): the row takes one value wherever
+    Raised when a fit's rows are built (``_rows.FitRows.shift``, before
+    solver setup; ADR 0010, Decision 7): the row takes one value wherever
     the fixed coefficients hold, so the problem has no feasible point. A
     subclass of :class:`ValueError`, so callers that catch bad input keep
     working; profile refits catch it to report an infeasible pinned value as
@@ -30,6 +39,32 @@ class ConstantRowError(ValueError):
 # ---------------------------------------------------------------------------
 # Monotonicity constraint
 # ---------------------------------------------------------------------------
+
+
+def _difference_matrix(n_params: int, total: int | None = None) -> NDArray[np.float64]:
+    """The forward-difference rows ``D`` of monotonicity, ``D θ_b ≥ 0``.
+
+    The one builder of ``D``: :class:`MonotonicityConstraint`, the shift and
+    interaction rows, the auglag increment map and the objective's recovery
+    gradient all take it from here.
+
+    Parameters
+    ----------
+    n_params:
+        Number of basis coefficients ``p`` (at least 1).
+    total:
+        Width of the rows, ``p`` plus any trailing zero columns for β and γ;
+        ``None`` (default) for ``p``.
+
+    Returns
+    -------
+    NDArray of shape ``(p − 1, total)``
+        Row ``k`` is ``θ_{k+1} − θ_k``; empty (``(0, total)``) for ``p = 1``.
+    """
+    D = np.diff(np.eye(n_params), axis=0)
+    if total is not None and total > n_params:
+        D = np.hstack([D, np.zeros((D.shape[0], total - n_params))])
+    return D
 
 
 @dataclass
@@ -64,143 +99,15 @@ class MonotonicityConstraint:
     def __post_init__(self) -> None:
         if self.n_params < 1:
             raise ValueError(f"n_params must be >= 1, got {self.n_params}")
-        # Computed once — Jacobian is constant (linear constraint).  When
-        # n_params == 1 (e.g. K=2 ordinal model) this is a (0, 1) array and
-        # ``D @ theta`` is the empty constraint vector — the monotonicity
-        # condition is vacuous and SLSQP/trust-constr accept zero-row blocks.
-        self._D = np.diff(np.eye(self.n_params), axis=0)
+        # When n_params == 1 (e.g. K=2 ordinal model) this is a (0, 1) array
+        # and ``D @ theta`` is empty: the monotonicity condition is vacuous.
+        self._D = _difference_matrix(self.n_params)
 
     # ------------------------------------------------------------------
 
     def as_matrix(self) -> NDArray[np.float64]:
         """Return the (n_params-1, n_params) difference matrix D."""
         return self._D.copy()
-
-    def as_scipy_constraint(self) -> dict[str, Any]:
-        """Return an SLSQP-compatible constraint dict.
-
-        ``fun(theta)`` returns the vector ``D @ theta``; each element must
-        be >= 0 for the constraint to be satisfied.  ``jac(theta)`` returns
-        ``D`` (constant, computed once in ``__post_init__``).
-        """
-        D = self._D  # captured by closure — not recomputed on each call
-        return {
-            "type": "ineq",
-            "fun": lambda theta: D @ theta,
-            "jac": lambda theta: D,
-        }
-
-    def as_LinearConstraint(self) -> LinearConstraint:
-        """Return a ``LinearConstraint`` for use with ``trust-constr``."""
-        return LinearConstraint(self._D, lb=0.0, ub=np.inf)
-
-
-# ---------------------------------------------------------------------------
-# Boundary constraint
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class BoundaryConstraint:
-    """Fix one or both boundary coefficients of the Bernstein expansion.
-
-    Enforces equality constraints::
-
-        theta[0]          == lower   (if lower is not None)
-        theta[n_params-1] == upper   (if upper is not None)
-
-    Parameters
-    ----------
-    n_params:
-        Number of Bernstein coefficients.
-    lower:
-        Value to fix ``theta[0]`` to, or ``None`` to leave it free.
-    upper:
-        Value to fix ``theta[n_params-1]`` to, or ``None`` to leave it free.
-    total_params:
-        Total length of the parameter vector passed to the optimiser, including
-        any regression coefficients.  When ``total_params > n_params`` the
-        constraint rows are padded with zero columns for the beta entries so
-        that ``_A`` has shape ``(n_active, total_params)``.  Defaults to
-        ``n_params`` (no beta).
-    """
-
-    n_params: int
-    lower: float | None
-    upper: float | None
-    total_params: int | None = None
-    _A: NDArray[np.float64] = field(init=False, repr=False)
-    _rhs: NDArray[np.float64] = field(init=False, repr=False)
-    _jacs: list[NDArray[np.float64]] = field(init=False, repr=False)
-
-    def __post_init__(self) -> None:
-        if self.lower is None and self.upper is None:
-            raise ValueError("At least one of lower or upper must be provided")
-
-        total = self.total_params if self.total_params is not None else self.n_params
-
-        rows: list[NDArray[np.float64]] = []
-        rhs: list[float] = []
-        jacs: list[NDArray[np.float64]] = []
-
-        e0 = np.zeros(total)
-        e0[0] = 1.0
-        e_upper = np.zeros(total)
-        e_upper[self.n_params - 1] = 1.0
-
-        if self.lower is not None:
-            rows.append(e0)
-            rhs.append(float(self.lower))
-            jacs.append(e0)
-        if self.upper is not None:
-            rows.append(e_upper)
-            rhs.append(float(self.upper))
-            jacs.append(e_upper)
-
-        # _A: shape (n_active, total); _rhs: shape (n_active,)
-        self._A = np.array(rows)
-        self._rhs = np.array(rhs)
-        self._jacs = jacs  # per-constraint row vectors (precomputed)
-
-    # ------------------------------------------------------------------
-
-    def as_scipy_constraint(self) -> list[dict[str, Any]]:
-        """Return SLSQP-compatible equality constraint dicts.
-
-        Returns one dict per active boundary (one or two elements).
-        """
-        constraints: list[dict[str, Any]] = []
-        idx = 0
-        if self.lower is not None:
-            lo = self.lower
-            jac_row = self._jacs[idx]
-            constraints.append(
-                {
-                    "type": "eq",
-                    "fun": lambda theta, lo=lo: theta[0] - lo,
-                    "jac": lambda theta, j=jac_row: j,
-                }
-            )
-            idx += 1
-        if self.upper is not None:
-            up = self.upper
-            n = self.n_params
-            jac_row = self._jacs[idx]
-            constraints.append(
-                {
-                    "type": "eq",
-                    "fun": lambda theta, up=up, n=n: theta[n - 1] - up,
-                    "jac": lambda theta, j=jac_row: j,
-                }
-            )
-        return constraints
-
-    def as_LinearConstraint(self) -> LinearConstraint:
-        """Return a ``LinearConstraint`` for use with ``trust-constr``.
-
-        Both ``lb`` and ``ub`` are set to ``rhs`` (equality).
-        """
-        return LinearConstraint(self._A, lb=self._rhs, ub=self._rhs)
 
 
 # ---------------------------------------------------------------------------
@@ -253,9 +160,9 @@ class ScaledSupportConstraint:
         g_i(θ) = θ_b[0] · f_i + x_d,i · β + offset_i ≥ 0,
         f_i = exp(0.5 · x_s,i · γ),    i = 1, …, n,
 
-    on the parameter vector ``θ = [θ_b | β | γ]``.  Build it with
-    :func:`build_scaled_support_constraint`, which validates and copies the
-    design.
+    on the parameter vector ``θ = [θ_b | β | γ]``.  A fit's block is built
+    from its validated, copied design when its rows are
+    (``_rows.FitRows.shift``); the fields are used as given.
 
     Parameters
     ----------
@@ -292,7 +199,7 @@ class ScaledSupportConstraint:
     Examples
     --------
     >>> import numpy as np
-    >>> g = build_scaled_support_constraint(
+    >>> g = ScaledSupportConstraint(
     ...     2, np.array([[1.0]]), np.array([[2.0]]), np.array([0.5])
     ... )
     >>> values, jac = g(np.array([1.0, 2.0, -1.0, 0.0]))  # [θ_b | β | γ]
@@ -430,99 +337,6 @@ class ScaledSupportConstraint:
         return hess
 
 
-def build_scaled_support_constraint(
-    n_params: int,
-    X: NDArray[np.float64] | None,
-    X_scale: NDArray[np.float64],
-    offset: NDArray[np.float64] | None = None,
-) -> ScaledSupportConstraint:
-    """Build the nonlinear exponential support rows under a scaling term.
-
-    Parameters
-    ----------
-    n_params:
-        Number of Bernstein coefficients ``p`` (``BernsteinBasis.order + 1``).
-    X:
-        Shift design, shape ``(n, q_d)``, or ``None`` for no shift block.
-    X_scale:
-        Scaling design, shape ``(n, q_s)`` with ``q_s ≥ 1``.
-    offset:
-        Per-observation offset, shape ``(n,)``, or ``None`` (zero).
-
-    Returns
-    -------
-    ScaledSupportConstraint
-        Callable ``θ ↦ (g(θ), J(θ))`` over ``θ = [θ_b | β | γ]`` of length
-        ``p + q_d + q_s``; the design is copied.
-
-    Raises
-    ------
-    TypeError
-        If ``n_params`` is not an integer.
-    ValueError
-        If ``n_params < 1``; if ``X_scale`` is not 2-D with at least one
-        column; if ``X`` is not 2-D or its row count differs from
-        ``X_scale``'s; if ``offset`` does not have one entry per row; or if
-        ``X``, ``X_scale`` or ``offset`` contain NaN or infinite entries.
-
-    Notes
-    -----
-    ``g_i(θ) = θ_b[0]·exp(0.5·x_s,i·γ) + x_d,i·β + offset_i``: ADR 0005
-    Decision 2's exact nonlinear constraint, offset included as in the
-    #160 amendment.  See :class:`ScaledSupportConstraint` for the Jacobian.
-
-    Examples
-    --------
-    >>> import numpy as np
-    >>> g = build_scaled_support_constraint(
-    ...     3, np.array([[0.5], [1.0]]), np.array([[0.0], [1.0]])
-    ... )
-    >>> g.n_rows, g.n_total
-    (2, 5)
-    """
-    if isinstance(n_params, bool) or not isinstance(n_params, (int, np.integer)):
-        raise TypeError(
-            f"n_params must be an int (number of Bernstein coefficients); got "
-            f"{type(n_params).__name__}."
-        )
-    if n_params < 1:
-        raise ValueError(f"n_params must be at least 1; got n_params={n_params}.")
-    xs = np.array(X_scale, dtype=np.float64, copy=True)
-    if xs.ndim != 2 or xs.shape[1] == 0:
-        raise ValueError(
-            "X_scale must be a 2-D scaling design of shape (n, q_s) with "
-            f"q_s >= 1; got shape {xs.shape}."
-        )
-    n = xs.shape[0]
-    if X is None:
-        xd = np.zeros((n, 0), dtype=np.float64)
-    else:
-        xd = np.array(X, dtype=np.float64, copy=True)
-        if xd.ndim != 2:
-            raise ValueError(f"X must be 2-D (n, q_d); got shape {xd.shape}.")
-        if xd.shape[0] != n:
-            raise ValueError(
-                f"X and X_scale must have the same number of rows; got "
-                f"{xd.shape[0]} and {n}."
-            )
-    if offset is None:
-        off = np.zeros(n, dtype=np.float64)
-    else:
-        off = np.array(offset, dtype=np.float64, copy=True).ravel()
-        if off.shape[0] != n:
-            raise ValueError(
-                f"offset must have one entry per row of X_scale ({n}); got "
-                f"{off.shape[0]}."
-            )
-    for name, arr in (("X", xd), ("X_scale", xs), ("offset", off)):
-        if not np.all(np.isfinite(arr)):
-            raise ValueError(
-                f"{name} must be finite to define the exponential support rows "
-                "h(a|x_i) >= 0; got NaN or infinite entries."
-            )
-    return ScaledSupportConstraint(n_params=int(n_params), X=xd, X_scale=xs, offset=off)
-
-
 def _scaled_support_is_nonlinear(
     n_params: int,
     total: int,
@@ -535,7 +349,7 @@ def _scaled_support_is_nonlinear(
     ``θ_b[0]·f_i + x_d,i·β ≥ −offset_i`` collapses to the linear row
     ``θ_b[0] ≥ 0`` only with no shift block and a zero (or absent) offset
     (ADR 0005 Decision 2, simplification 1; issue #114).  Shape errors are
-    left to the builders.
+    left to :func:`_assemble_constraint_arrays` and :func:`_scaled_support_block`.
     """
     q_d = total - n_params - q_s
     if X is not None and np.ndim(X) == 2:
@@ -643,8 +457,8 @@ def _scaled_support_row(
     ------
     NotImplementedError
         If a shift block is present (``q_d > 0``) or the offset is non-zero:
-        an internal guard, since both builders route those cases to the
-        nonlinear block (:func:`_split_support`) before reaching this helper.
+        an internal guard, since :func:`_constraint_parts` routes those cases
+        to the nonlinear block before reaching this helper.
     ValueError
         If ``X`` is not 2-D, or ``offset`` is empty, not finite, or does not
         match the rows of ``X``.
@@ -656,10 +470,9 @@ def _scaled_support_row(
     rule ``h(a|x_i) ≥ 0`` is ``θ_b[0]·f_i ≥ 0 ⇔ θ_b[0] ≥ 0`` for every ``i``
     (ADR 0005 Decision 2, simplification 1).  Otherwise the row is non-linear
     in ``γ`` (``θ_b[0] ≥ −offset_i / f_i``, or the β term), which needs the
-    nonlinear inequality block of ADR 0005 Decision 2.  Both builders provide
-    it from ``X_scale=`` (:func:`build_constraint_matrices`, issue #115;
-    :func:`build_constraints`, issue #116) and never reach this helper in
-    that case.
+    nonlinear inequality block of ADR 0005 Decision 2 (issues #115, #116);
+    :func:`_constraint_parts` builds it and never reaches this helper in that
+    case.
     """
     q_d = total - n_params - q_s
     n_rows: int | None = None
@@ -673,18 +486,17 @@ def _scaled_support_row(
         raise NotImplementedError(
             "The exponential support row with scaling= and a shift block "
             f"(q_d={q_d}) is θ_b[0]·exp(0.5·x_s·γ) + x·β ≥ 0, which is "
-            "non-linear in γ and has no linear-row form; build it as the "
-            "nonlinear block via build_constraints / build_constraint_matrices "
-            "with X_scale= (see docs/adr/0005-exponential-scaling-constraint.md, "
-            "Decision 2)."
+            "non-linear in γ and has no linear-row form; it is the nonlinear "
+            "block of _constraint_parts (see "
+            "docs/adr/0005-exponential-scaling-constraint.md, Decision 2)."
         )
     off = _validate_support_offset(offset, n_rows)
     if off is not None and np.any(off != 0.0):
         raise NotImplementedError(
             "The exponential support row with scaling= and a non-zero offset "
             "is θ_b[0] ≥ −offset_i·exp(−0.5·x_s,i·γ), which is non-linear in "
-            "γ and has no linear-row form; build it as the nonlinear block via "
-            "build_constraints / build_constraint_matrices with X_scale= (see "
+            "γ and has no linear-row form; it is the nonlinear block of "
+            "_constraint_parts (see "
             "docs/adr/0005-exponential-scaling-constraint.md, Decision 2)."
         )
     rows = np.zeros((1, total), dtype=np.float64)
@@ -694,39 +506,33 @@ def _scaled_support_row(
 
 def _assemble_constraint_arrays(
     n_params: int,
+    total: int,
     *,
-    total_params: int | None,
     nonneg_lower: bool,
     X: NDArray[np.float64] | None,
     offset: NDArray[np.float64] | None = None,
     q_s: int = 0,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64] | None, NDArray[np.float64] | None]:
-    """Build the inequality rows shared by both constraint builders.
+    """Build the linear inequality rows of a shift fit.
 
     Returns the padded monotonicity matrix ``D`` (shape
     ``(n_params-1, total)``), the optional support-feasibility rows
     ``support_rows`` (shape ``(n_rows, total)`` or ``None``) and their
-    right-hand side ``support_rhs`` (shape ``(n_rows,)`` or ``None``).  This is the
-    block that :func:`build_constraints` and :func:`build_constraint_matrices`
-    previously duplicated character-for-character; both now consume its output
-    — :func:`build_constraints` keeps ``D`` and ``support_rows`` as separate
-    inequality blocks (SLSQP dict / ``LinearConstraint`` per block), while
-    :func:`build_constraint_matrices` stacks them into a single ``A_ineq``.
+    right-hand side ``support_rhs`` (shape ``(n_rows,)`` or ``None``).
 
     Parameters
     ----------
     n_params:
         Number of Bernstein coefficients (= ``BernsteinBasis.order + 1``).
-    total_params:
-        Total parameter-vector length including regression coefficients.
-        When ``total_params > n_params`` the monotonicity matrix and the
-        support rows are padded with zero columns for the ``beta`` block.
-        Defaults to ``n_params``.
+    total:
+        Full parameter-vector length ``n_params + q_d + q_s``; the
+        monotonicity matrix and the support rows are padded with zero
+        columns for the ``β`` and ``γ`` blocks.
     nonneg_lower:
         If ``True``, append support-feasibility rows enforcing
-        ``h(y|x) >= 0`` (exponential support).  See :func:`build_constraints`.
+        ``h(a|x_i) >= 0`` (exponential support, ADR 0005).
     X:
-        Covariate matrix, shape ``(n, q)``.  Only consulted when
+        Shift design, shape ``(n, q_d)``.  Only consulted when
         ``nonneg_lower=True``.
     offset:
         Per-observation offset, shape ``(n,)``, or ``None``.  Only consulted
@@ -751,19 +557,17 @@ def _assemble_constraint_arrays(
 
     Raises
     ------
-    TypeError
-        If ``q_s`` is not an integer.
     ValueError
-        If ``X`` has invalid shape, if ``X`` columns do not match
-        ``total_params - n_params``, if ``nonneg_lower=True`` with ``X``
-        but ``total_params`` is omitted, if ``offset`` is empty, not
-        finite, or does not have one entry per row of ``X``, or if ``q_s``
-        is negative or exceeds ``total_params - n_params``.
+        If ``nonneg_lower=True`` and ``X`` is not 2-D, ``X`` columns do not
+        match ``total - n_params``, ``X`` is missing while
+        ``total > n_params``, ``offset`` is empty, not finite, or does not
+        have one entry per row of ``X``, or ``q_s`` exceeds
+        ``total - n_params``.
     NotImplementedError
         If ``nonneg_lower=True`` and ``q_s > 0`` with a shift block or a
-        non-zero offset (the support row is then non-linear in ``γ``).  The
-        builders never pass that case here: :func:`_split_support` routes it
-        to the nonlinear block first.
+        non-zero offset (the support row is then non-linear in ``γ``).
+        :func:`_constraint_parts` never passes that case here: it builds the
+        nonlinear block instead.
 
     Notes
     -----
@@ -780,23 +584,14 @@ def _assemble_constraint_arrays(
     offset it collapses to ``θ_b[0]·f_i ≥ 0 ⇔ θ_b[0] ≥ 0`` (ADR 0005
     Decision 2, simplification 1): the single row ``[1, 0, …, 0 | 0_{q_s}]``
     (issue #114).  Every other scaled case needs the nonlinear block of ADR
-    0005 Decision 2 (:func:`_split_support`) and raises
-    ``NotImplementedError`` here.
+    0005 Decision 2 and raises ``NotImplementedError`` here.
     """
-    total = total_params if total_params is not None else n_params
-    if isinstance(q_s, bool) or not isinstance(q_s, (int, np.integer)):
-        raise TypeError(
-            f"q_s must be an int (number of scaling columns); got {type(q_s).__name__}."
-        )
-    if q_s < 0 or q_s > total - n_params:
+    if q_s > total - n_params:
         raise ValueError(
             f"q_s must lie in [0, total_params - n_params] = "
             f"[0, {total - n_params}]; got q_s={q_s}."
         )
-    D = MonotonicityConstraint(n_params).as_matrix()  # (n_params-1, n_params)
-
-    if total > n_params:
-        D = np.hstack([D, np.zeros((D.shape[0], total - n_params))])
+    D = _difference_matrix(n_params, total)
 
     # Support-feasibility rows.  No covariates: one row [1, 0, ..., 0].
     # With covariates: n rows [1, 0, ..., 0 | X_i].
@@ -821,12 +616,6 @@ def _assemble_constraint_arrays(
             X_arr = np.asarray(X, dtype=np.float64)
             if X_arr.ndim != 2:
                 raise ValueError(f"X must be 2-D, got shape {X_arr.shape}")
-            if total_params is None:
-                raise ValueError(
-                    "total_params must be provided when nonneg_lower=True and "
-                    "X is passed. Expected full parameter length "
-                    "n_params + X.shape[1]."
-                )
             if X_arr.shape[1] != total - n_params:
                 raise ValueError(
                     f"X has {X_arr.shape[1]} columns but total_params - "
@@ -999,7 +788,7 @@ def build_constraint_matrices_interaction(
     total = p * q + q_s
 
     if p >= 2:
-        D = np.diff(np.eye(p), axis=0)  # (p-1, p)
+        D = _difference_matrix(p)  # (p-1, p)
         A_kron = np.kron(D, np.eye(q)).astype(np.float64)  # ((p-1)*q, p*q)
         if q_s > 0:
             # γ is unconstrained: pad with q_s zero columns to match the
@@ -1026,175 +815,6 @@ def build_constraint_matrices_interaction(
     )
 
 
-def build_constraint_matrices(
-    n_params: int,
-    lower: float | None = None,
-    upper: float | None = None,
-    *,
-    total_params: int | None = None,
-    nonneg_lower: bool = False,
-    X: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    q_s: int = 0,
-    X_scale: NDArray[np.float64] | None = None,
-    fixed: Mapping[int, float] | None = None,
-    forced: Collection[int] = (),
-) -> ConstraintMatrices:
-    """Build constraint matrices for the augmented Lagrangian solver.
-
-    Returns a :class:`ConstraintMatrices` dataclass whose fields are passed
-    directly to :func:`~mltpy._auglag.auglag_minimize`.
-
-    Monotonicity (``A_ineq @ θ ≥ 0``) is always included.  When ``lower`` or
-    ``upper`` are provided, equality rows pinning ``θ[0] = lower`` and/or
-    ``θ[n_params-1] = upper`` are added to ``C_eq``/``d_eq`` — mirroring
-    :class:`BoundaryConstraint`.
-
-    Parameters
-    ----------
-    n_params:
-        Number of Bernstein coefficients (= ``BernsteinBasis.order + 1``).
-    lower:
-        If not ``None``, pins ``θ[0] = lower`` (equality).
-    upper:
-        If not ``None``, pins ``θ[n_params-1] = upper`` (equality).
-    total_params:
-        Total parameter-vector length including any regression coefficients.
-        When ``total_params > n_params`` both the monotonicity matrix and the
-        boundary rows are padded with zero columns for the ``beta`` block.
-        Defaults to ``n_params``.
-    nonneg_lower:
-        If ``True``, append support-feasibility inequality rows so the
-        transformation stays in the exponential support ``[0, ∞)``.  Mirrors
-        the ``nonneg_lower`` branch of :func:`build_constraints`:
-
-        * No covariates (``X is None``): a single row ``[1, 0, …, 0]``
-          enforcing ``θ_b[0] ≥ max_i(−offset_i)`` (``θ_b[0] ≥ 0`` without an
-          offset).
-        * With covariates: one row ``[1, 0, …, 0 | X_i]`` per observation,
-          enforcing ``θ_b[0] + X_i · β ≥ −offset_i``.
-
-    X:
-        Covariate matrix, shape ``(n, q)``.  Only consulted when
-        ``nonneg_lower=True``; ``q`` must equal ``total_params - n_params``.
-    offset:
-        Optional per-observation offset, shape ``(n,)``.  Only consulted when
-        ``nonneg_lower=True``; it moves the support-row right-hand side to
-        ``−offset_i`` so the rule covers ``h(a|x_i) = θ_b[0] + X_i·β +
-        offset_i`` as the likelihood evaluates it (ADR 0005 Decision 1,
-        issue #160).  ``None`` leaves the right-hand side at zero.
-    q_s:
-        Number of scaling-design columns (the trailing ``γ`` block of
-        ``[θ_b | β | γ]``), included in ``total_params``.  Monotonicity
-        rows leave ``γ`` free.  With ``nonneg_lower=True`` and ``q_s > 0``
-        the support rule ``θ_b[0]·exp(0.5·x_s,i·γ) + X_i·β ≥ −offset_i`` is
-        linear only without a shift block and with a zero offset, where it
-        collapses to the single row ``[1, 0, …, 0 | 0_{q_s}]``, i.e.
-        ``θ_b[0] ≥ 0`` (ADR 0005 Decision 2, simplification 1; issue #114).
-        Otherwise the rows are returned as the nonlinear block
-        ``nonlinear_ineq`` built from ``X_scale`` (issue #115).
-    X_scale:
-        Scaling design, shape ``(n, q_s)``.  Required when
-        ``nonneg_lower=True`` and ``q_s > 0`` with a shift block or a
-        non-zero offset; it defines the nonlinear support rows
-        ``θ_b[0]·exp(0.5·x_s,i·γ) + X_i·β ≥ −offset_i``
-        (:func:`build_scaled_support_constraint`).  Ignored otherwise.
-    fixed:
-        ``{index: value}`` of the *fixed coefficients* (ADR 0010): every
-        coefficient the caller pins, ``lower`` and ``upper`` included, with
-        the same values.  Inequality rows whose non-zeros all fall on these
-        indices are constant once the pins hold; each is checked at the fixed
-        values and then dropped (see Notes).  ``None`` (default) keeps every
-        row.  The equality rows of ``lower`` / ``upper`` are not affected.
-    forced:
-        Indices of ``fixed`` whose values a feasible-range LP determined
-        (the pins force them, ADR 0010 Decision 10). A constant row with a
-        non-zero on one of them is checked against the gate's normalised
-        feasibility tolerance ``1e-8`` instead of exactly (see Notes of
-        :func:`_drop_fixed_rows`). Empty (default) checks every constant
-        row exactly.
-
-    Returns
-    -------
-    ConstraintMatrices
-        ``A_ineq`` is the padded forward-difference matrix D (shape
-        ``(n_params-1, total_params)``) optionally followed by the linear
-        support rows; ``b_ineq`` is zero on the monotonicity rows and
-        ``−offset`` (or zero) on the support rows.  ``C_eq`` has 0, 1, or 2
-        rows depending on which of ``lower``/``upper`` are provided; ``d_eq``
-        carries the corresponding right-hand-side values.  On the scaled
-        nonlinear case ``A_ineq`` holds the monotonicity rows only and
-        ``nonlinear_ineq`` the support rows; ``nonlinear_ineq`` is ``None``
-        otherwise.  With ``fixed`` the constant rows are missing from
-        ``A_ineq`` and ``nonlinear_ineq`` (``None`` if none of its rows
-        remain); the remaining rows keep their order.
-
-    Raises
-    ------
-    TypeError
-        If ``q_s`` is not an integer, or an index of ``fixed`` or
-        ``forced`` is not.
-    ValueError
-        If ``X`` has invalid shape, if ``X`` columns do not match
-        ``total_params - n_params``, if ``nonneg_lower=True`` with ``X``
-        but ``total_params`` is omitted, if ``offset`` is empty, not
-        finite, or does not have one entry per row of ``X``, or if ``q_s``
-        is negative or exceeds ``total_params - n_params``; or, on the scaled
-        nonlinear case, if ``X_scale`` is missing, does not have ``q_s``
-        columns, or does not match the rows of ``X`` / ``offset`` (see
-        :func:`build_scaled_support_constraint`); or if an index of ``fixed``
-        lies outside ``[0, total_params)`` or a value is not finite; or if
-        an index of ``forced`` is not a key of ``fixed``.
-    ConstantRowError
-        A :class:`ValueError`: a row that touches only ``fixed`` coefficients
-        is violated at their values, so no feasible point exists.
-
-    Notes
-    -----
-    Let ``F`` be the ``fixed`` indices and ``c_F`` their values. A row
-    ``a_rᵀθ ≥ b_r`` with all its non-zeros in ``F`` equals ``a_r,Fᵀ c_F``
-    wherever ``θ_F = c_F``, so it holds there everywhere or nowhere. Holding,
-    it is implied by the pins and dropping it leaves the feasible set
-    unchanged: an exact presolve, as R ``mlt``'s ``.mlt_setup`` drops the same
-    rows (it does not check them). Kept, an active constant row is linearly
-    dependent on the pin rows, which no rank-based first-order check can
-    certify. A scaled support row ``g_i`` is constant there when θ_b[0] and
-    the β_k with ``x_d,ik ≠ 0`` are fixed, and γ_k with ``x_s,ik ≠ 0`` are
-    fixed unless ``c_0 = 0`` (:class:`ScaledSupportConstraint`).
-
-    Examples
-    --------
-    >>> import numpy as np
-    >>> cm = build_constraint_matrices(
-    ...     3,
-    ...     total_params=4,
-    ...     nonneg_lower=True,
-    ...     X=np.array([[0.0], [1.0]]),
-    ...     offset=np.array([0.5, -0.25]),
-    ... )
-    >>> cm.b_ineq.tolist()
-    [0.0, 0.0, -0.5, 0.25]
-
-    Two equal fixed neighbours make the row between them ``0 ≥ 0``:
-
-    >>> build_constraint_matrices(4, fixed={1: 2.0, 2: 2.0}).A_ineq.tolist()
-    [[-1.0, 1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 1.0]]
-    """
-    return _constraint_parts(
-        n_params,
-        lower,
-        upper,
-        total_params=total_params,
-        nonneg_lower=nonneg_lower,
-        X=X,
-        offset=offset,
-        q_s=q_s,
-        X_scale=X_scale,
-        fixed=fixed,
-        forced=forced,
-    ).matrices()
-
-
 def _scaled_support_nonlinear_constraint(
     g: ScaledSupportConstraint,
 ) -> NonlinearConstraint:
@@ -1215,133 +835,10 @@ def _scaled_support_nonlinear_constraint(
     )
 
 
-def _split_support(
-    n_params: int,
-    *,
-    total_params: int | None,
-    nonneg_lower: bool,
-    X: NDArray[np.float64] | None,
-    offset: NDArray[np.float64] | None,
-    q_s: int,
-    X_scale: NDArray[np.float64] | None,
-) -> tuple[
-    NDArray[np.float64],
-    NDArray[np.float64] | None,
-    NDArray[np.float64] | None,
-    ScaledSupportConstraint | None,
-]:
-    """Split the inequality rows into linear rows and the nonlinear block.
-
-    Shared by :func:`build_constraint_matrices` (auglag) and
-    :func:`build_constraints` (SLSQP / trust-constr), so every solver gets
-    the same support form.
-
-    Returns
-    -------
-    D : NDArray of shape ``(n_params-1, total)``
-        Padded monotonicity matrix.
-    support_rows, support_rhs : NDArray or None
-        Linear support rows ``support_rows @ θ ≥ support_rhs``; ``None`` on
-        the scaled nonlinear case and when ``nonneg_lower=False``.
-    nonlinear : ScaledSupportConstraint or None
-        The scaled support rows ``θ_b[0]·f_i + X_i·β ≥ −offset_i`` when they
-        are non-linear in ``γ`` (``q_s > 0`` with a shift block or a non-zero
-        offset; ADR 0005 Decision 2), else ``None``.
-
-    Raises
-    ------
-    TypeError, ValueError
-        As :func:`_assemble_constraint_arrays` and
-        :func:`_scaled_support_block`.
-    """
-    total = total_params if total_params is not None else n_params
-    if (
-        nonneg_lower
-        and isinstance(q_s, (int, np.integer))
-        and not isinstance(q_s, bool)
-        and q_s > 0
-        and _scaled_support_is_nonlinear(n_params, total, q_s, X, offset)
-    ):
-        # Issues #115 / #116: θ_b[0]·f_i + X_i·β ≥ −offset_i is non-linear in
-        # γ; the linear block keeps monotonicity only and the support rows
-        # become the nonlinear block (ADR 0005 Decision 3).
-        nonlinear = _scaled_support_block(n_params, total, q_s, X, X_scale, offset)
-        D, _, _ = _assemble_constraint_arrays(
-            n_params, total_params=total_params, nonneg_lower=False, X=None, q_s=q_s
-        )
-        return D, None, None, nonlinear
-    D, support_rows, support_rhs = _assemble_constraint_arrays(
-        n_params,
-        total_params=total_params,
-        nonneg_lower=nonneg_lower,
-        X=X,
-        offset=offset,
-        q_s=q_s,
-    )
-    return D, support_rows, support_rhs, None
-
-
-def _validate_fixed(fixed: Mapping[int, float] | None, total: int) -> dict[int, float]:
-    """Check the ``fixed=`` mapping of the builders; return it as a dict.
-
-    Raises
-    ------
-    TypeError
-        If an index is not an integer.
-    ValueError
-        If an index lies outside ``[0, total)`` or a value is not finite.
-    """
-    if not fixed:
-        return {}
-    out: dict[int, float] = {}
-    for index, value in fixed.items():
-        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
-            raise TypeError(
-                "fixed must map integer parameter indices to values; got index "
-                f"{index!r} of type {type(index).__name__}."
-            )
-        if not 0 <= int(index) < total:
-            raise ValueError(
-                f"fixed indices must lie in [0, {total}); got index {int(index)}."
-            )
-        if not np.isfinite(value):
-            raise ValueError(f"fixed[{int(index)}] must be finite, got {value}.")
-        out[int(index)] = float(value)
-    return out
-
-
 # ADR 0010 Decision 10: the gate's normalised primal tolerance
 # (``_convergence.verify``), against which rows made constant by a forced
 # coefficient are checked.
 _FORCED_ROW_TOL = 1e-8
-
-
-def _validate_forced(
-    forced: Collection[int], fixed: Mapping[int, float]
-) -> frozenset[int]:
-    """Check the ``forced=`` indices of the builders; return them as a set.
-
-    Raises
-    ------
-    TypeError
-        If an index is not an integer.
-    ValueError
-        If an index is not a key of ``fixed``.
-    """
-    out: set[int] = set()
-    for index in forced:
-        if isinstance(index, bool) or not isinstance(index, (int, np.integer)):
-            raise TypeError(
-                "forced must hold integer parameter indices; got "
-                f"{index!r} of type {type(index).__name__}."
-            )
-        if int(index) not in fixed:
-            raise ValueError(
-                f"forced indices must be keys of fixed; got index {int(index)}, "
-                f"fixed keys {sorted(fixed)}."
-            )
-        out.add(int(index))
-    return frozenset(out)
 
 
 def fixed_only_rows(
@@ -1350,10 +847,9 @@ def fixed_only_rows(
     """Rows of ``A`` whose non-zeros all fall on the ``fixed`` columns.
 
     Such a row is constant wherever the fixed coefficients hold (ADR 0010,
-    Decision 7). :func:`build_constraint_matrices` and
-    :func:`build_constraints` with ``fixed=`` validate and drop exactly these
-    rows; callers that need to map their own row bookkeeping onto the reduced
-    set use the same test.
+    Decision 7). A fit's rows are reduced by checking and dropping exactly
+    these rows (``_rows.FitRows.shift``); callers that need to map their own
+    row bookkeeping onto the reduced set use the same test.
 
     Parameters
     ----------
@@ -1428,7 +924,7 @@ def _drop_fixed_rows(
 ]:
     """Validate, then drop, every row that touches only fixed coefficients.
 
-    Takes and returns the blocks of :func:`_split_support`. A block left
+    Takes and returns the blocks of :class:`_ConstraintParts`. A block left
     with no rows becomes ``None`` (the monotonicity block an empty matrix).
     Without ``fixed``, or when no row is constant, the blocks are returned
     unchanged.
@@ -1544,54 +1040,75 @@ def _scaled_support_block(
 ) -> ScaledSupportConstraint:
     """Validate the layout and build the nonlinear scaled support block.
 
+    ``g_i(θ) = θ_b[0]·exp(0.5·x_s,i·γ) + x_d,i·β + offset_i``: ADR 0005
+    Decision 2's exact nonlinear constraint, offset included as in the #160
+    amendment. The design is copied.
+
     Raises
     ------
     ValueError
-        If ``q_s`` exceeds ``total − n_params``, ``X_scale`` is missing or
-        does not have ``q_s`` columns, ``X`` columns do not match
-        ``total − n_params − q_s``, or the design is otherwise invalid (see
-        :func:`build_scaled_support_constraint`).
+        If ``X_scale`` is not a 2-D design with ``q_s`` columns; if ``X``
+        is not 2-D, its columns do not match ``total − n_params − q_s`` or
+        its rows differ from ``X_scale``'s; if ``X`` is missing while
+        ``total > n_params + q_s``; if ``offset`` does not have one entry
+        per row; or if ``X``, ``X_scale`` or ``offset`` contain NaN or
+        infinite entries; or if ``q_s`` exceeds ``total − n_params``.
     """
     if q_s > total - n_params:
         raise ValueError(
             f"q_s must lie in [0, total_params - n_params] = "
             f"[0, {total - n_params}]; got q_s={q_s}."
         )
-    if X_scale is None:
-        raise ValueError(
-            "X_scale must be provided when nonneg_lower=True and q_s > 0 with "
-            "a shift block or a non-zero offset: the exponential support rows "
-            "θ_b[0]·exp(0.5·x_s,i·γ) + X_i·β >= −offset_i depend on the scaling "
-            "design (docs/adr/0005-exponential-scaling-constraint.md, Decision 2)."
-        )
-    xs = np.asarray(X_scale)
+    xs = np.array(X_scale, dtype=np.float64, copy=True)
     if xs.ndim != 2 or xs.shape[1] != q_s:
         raise ValueError(
             f"X_scale must have shape (n, q_s) with q_s={q_s}; got shape {xs.shape}."
         )
+    n = xs.shape[0]
     q_d = total - n_params - q_s
-    if X is not None:
-        x_arr = np.asarray(X)
-        if x_arr.ndim != 2:
+    if X is None:
+        if q_d > 0:
             raise ValueError(
-                f"X must be a 2-D shift design of shape (n, q_d); got shape "
-                f"{x_arr.shape}."
+                "X must be provided when nonneg_lower=True and total_params > "
+                "n_params + q_s so the support rows can include the shift block."
             )
-        if x_arr.shape[1] != q_d:
+        xd = np.zeros((n, 0), dtype=np.float64)
+    else:
+        xd = np.array(X, dtype=np.float64, copy=True)
+        if xd.ndim != 2:
+            raise ValueError(
+                f"X must be a 2-D shift design of shape (n, q_d); got shape {xd.shape}."
+            )
+        if xd.shape[1] != q_d:
             raise ValueError(
                 f"X must have q_d = total_params - n_params - q_s = {q_d} "
-                f"column(s); got {x_arr.shape[1]}."
+                f"column(s); got {xd.shape[1]}."
             )
-    elif q_d > 0:
-        raise ValueError(
-            "X must be provided when nonneg_lower=True and total_params > "
-            "n_params + q_s so the support rows can include the shift block."
-        )
-    return build_scaled_support_constraint(n_params, X, X_scale, offset)
+        if xd.shape[0] != n:
+            raise ValueError(
+                f"X and X_scale must have the same number of rows; got "
+                f"{xd.shape[0]} and {n}."
+            )
+    if offset is None:
+        off = np.zeros(n, dtype=np.float64)
+    else:
+        off = np.array(offset, dtype=np.float64, copy=True).ravel()
+        if off.shape[0] != n:
+            raise ValueError(
+                f"offset must have one entry per row of X_scale ({n}); got "
+                f"{off.shape[0]}."
+            )
+    for name, arr in (("X", xd), ("X_scale", xs), ("offset", off)):
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(
+                f"{name} must be finite to define the exponential support rows "
+                "h(a|x_i) >= 0; got NaN or infinite entries."
+            )
+    return ScaledSupportConstraint(n_params=n_params, X=xd, X_scale=xs, offset=off)
 
 
 # ---------------------------------------------------------------------------
-# Row parts shared by both builders and ``_rows.FitRows``
+# Row parts of ``_rows.FitRows``
 # ---------------------------------------------------------------------------
 
 
@@ -1599,10 +1116,12 @@ def _scaled_support_block(
 class _ConstraintParts:
     """The validated row blocks of a shift fit, before assembly.
 
-    :func:`_constraint_parts` builds them. :func:`build_constraint_matrices`
-    assembles them as :meth:`matrices`, :func:`build_constraints` as
-    :meth:`scipy`, and ``_rows.FitRows.shift`` as both, so the gate and every
-    solver path read one row set.
+    :func:`_constraint_parts` builds them once per fit, unreduced;
+    :meth:`reduced` checks and drops the rows on fixed coefficients only and
+    adds the boundary rows. ``_rows.FitRows.shift`` reads its feasible-range
+    rows from the unreduced parts and assembles the reduced ones as
+    :meth:`matrices` and :meth:`scipy`, so the gate and every solver path
+    read one row set.
 
     Attributes
     ----------
@@ -1627,8 +1146,96 @@ class _ConstraintParts:
     support_rows: NDArray[np.float64] | None
     support_rhs: NDArray[np.float64] | None
     nonlinear: ScaledSupportConstraint | None
-    lower: float | None
-    upper: float | None
+    lower: float | None = None
+    upper: float | None = None
+
+    def reduced(
+        self,
+        fixed: dict[int, float],
+        *,
+        forced: Collection[int] = (),
+        lower: float | None = None,
+        upper: float | None = None,
+    ) -> _ConstraintParts:
+        """The parts with every row on ``fixed`` coefficients only dropped.
+
+        Parameters
+        ----------
+        fixed:
+            ``{index: value}`` of the fixed coefficients (ADR 0010), into
+            ``[0, total)``.
+        forced:
+            Indices of ``fixed`` whose values a feasible-range LP determined
+            (ADR 0010, Decision 10). A constant row with a non-zero on one of
+            them is checked against the gate's normalised feasibility
+            tolerance ``1e-8`` instead of exactly (:func:`_drop_fixed_rows`).
+        lower, upper:
+            The boundary equality rows ``θ[0] = lower`` and
+            ``θ[n_params − 1] = upper`` to hold, each ``None`` for none.
+
+        Returns
+        -------
+        _ConstraintParts
+            The remaining rows, in their order; a support block left with no
+            rows is ``None``.
+
+        Raises
+        ------
+        ConstantRowError
+            A :class:`ValueError`: a row that touches only ``fixed``
+            coefficients is violated at their values, so no feasible point
+            exists.
+
+        Notes
+        -----
+        Let ``F`` be the ``fixed`` indices and ``c_F`` their values. A row
+        ``a_rᵀθ ≥ b_r`` with all its non-zeros in ``F`` equals
+        ``a_r,Fᵀ c_F`` wherever ``θ_F = c_F``, so it holds there everywhere or
+        nowhere. Holding, it is implied by the pins and dropping it leaves
+        the feasible set unchanged: an exact presolve, as R ``mlt``'s
+        ``.mlt_setup`` drops the same rows (it does not check them). Kept, an
+        active constant row is linearly dependent on the pin rows, which no
+        rank-based first-order check can certify. A scaled support row
+        ``g_i`` is constant there when θ_b[0] and the β_k with
+        ``x_d,ik ≠ 0`` are fixed, and γ_k with ``x_s,ik ≠ 0`` are fixed
+        unless ``c_0 = 0`` (:class:`ScaledSupportConstraint`).
+        """
+        D, support_rows, support_rhs, nonlinear = _drop_fixed_rows(
+            self.D,
+            self.support_rows,
+            self.support_rhs,
+            self.nonlinear,
+            fixed,
+            self.total,
+            forced=frozenset(forced),
+        )
+        return _ConstraintParts(
+            n_params=self.n_params,
+            total=self.total,
+            D=D,
+            support_rows=support_rows,
+            support_rhs=support_rhs,
+            nonlinear=nonlinear,
+            lower=lower,
+            upper=upper,
+        )
+
+    def _boundary(self) -> list[tuple[int, float]]:
+        """``(index, value)`` of each boundary row, ``lower`` first."""
+        rows: list[tuple[int, float]] = []
+        if self.lower is not None:
+            rows.append((0, float(self.lower)))
+        if self.upper is not None:
+            rows.append((self.n_params - 1, float(self.upper)))
+        return rows
+
+    def _boundary_matrix(self) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        """``(C, d)`` of the boundary rows ``C θ = d``: row ``e_i`` per pin."""
+        boundary = self._boundary()
+        C = np.zeros((len(boundary), self.total), dtype=np.float64)
+        for r, (index, _) in enumerate(boundary):
+            C[r, index] = 1.0
+        return C, np.array([value for _, value in boundary], dtype=np.float64)
 
     def matrices(self) -> ConstraintMatrices:
         """The rows in auglag's canonical form (:class:`ConstraintMatrices`).
@@ -1637,35 +1244,14 @@ class _ConstraintParts:
         ``C_eq`` the boundary rows (``lower`` first), ``nonlinear_ineq`` the
         scaled block.
         """
-        D, total = self.D, self.total
+        D = self.D
         b_ineq = np.zeros(D.shape[0], dtype=np.float64)
         if self.support_rows is not None and self.support_rhs is not None:
             A_ineq = np.vstack([D, self.support_rows])
             b_ineq = np.concatenate([b_ineq, self.support_rhs])
         else:
             A_ineq = D
-
-        # Boundary equality rows.  Mirrors BoundaryConstraint: a single row per
-        # active side picking out θ[0] (lower) or θ[n_params-1] (upper).
-        if self.lower is None and self.upper is None:
-            C_eq = np.zeros((0, total), dtype=np.float64)
-            d_eq = np.zeros(0, dtype=np.float64)
-        else:
-            rows: list[NDArray[np.float64]] = []
-            rhs: list[float] = []
-            if self.lower is not None:
-                e0 = np.zeros(total, dtype=np.float64)
-                e0[0] = 1.0
-                rows.append(e0)
-                rhs.append(float(self.lower))
-            if self.upper is not None:
-                e_upper = np.zeros(total, dtype=np.float64)
-                e_upper[self.n_params - 1] = 1.0
-                rows.append(e_upper)
-                rhs.append(float(self.upper))
-            C_eq = np.vstack(rows)
-            d_eq = np.array(rhs, dtype=np.float64)
-
+        C_eq, d_eq = self._boundary_matrix()
         return ConstraintMatrices(
             A_ineq=A_ineq,
             b_ineq=b_ineq,
@@ -1688,12 +1274,14 @@ class _ConstraintParts:
         """The rows as SciPy constraints, one entry per non-empty block.
 
         In order: ``D``, the linear support rows, the scaled block, the
-        boundary rows. SLSQP gets ``{"type", "fun", "jac"}`` dicts,
-        trust-constr :class:`~scipy.optimize.LinearConstraint` and
-        :class:`~scipy.optimize.NonlinearConstraint` objects.
+        boundary rows. SLSQP gets ``{"type", "fun", "jac"}`` dicts, one
+        ``"eq"`` dict per boundary row; trust-constr
+        :class:`~scipy.optimize.LinearConstraint` objects (the boundary rows
+        as one, ``lb = ub``) and a :class:`~scipy.optimize.NonlinearConstraint`
+        for the scaled block.
         """
         D, support_rows, support_rhs = self.D, self.support_rows, self.support_rhs
-        nonlinear, lower, upper = self.nonlinear, self.lower, self.upper
+        nonlinear = self.nonlinear
         if solver == "slsqp":
             result: list[dict[str, Any]] = []
             if D.shape[0]:
@@ -1724,11 +1312,15 @@ class _ConstraintParts:
                         "jac": lambda theta, _g=nonlinear: _g(theta)[1],
                     }
                 )
-            if lower is not None or upper is not None:
-                bc = BoundaryConstraint(
-                    self.n_params, lower=lower, upper=upper, total_params=self.total
+            C, _ = self._boundary_matrix()
+            for row, (index, value) in zip(C, self._boundary(), strict=True):
+                result.append(
+                    {
+                        "type": "eq",
+                        "fun": lambda theta, _i=index, _v=value: theta[_i] - _v,
+                        "jac": lambda theta, _e=row: _e,
+                    }
                 )
-                result.extend(bc.as_scipy_constraint())
             return result
 
         lcs: list[LinearConstraint | NonlinearConstraint] = []
@@ -1738,52 +1330,95 @@ class _ConstraintParts:
             lcs.append(LinearConstraint(support_rows, lb=support_rhs, ub=np.inf))
         if nonlinear is not None:
             lcs.append(_scaled_support_nonlinear_constraint(nonlinear))
-        if lower is not None or upper is not None:
-            bc = BoundaryConstraint(
-                self.n_params, lower=lower, upper=upper, total_params=self.total
-            )
-            lcs.append(bc.as_LinearConstraint())
+        if self.lower is not None or self.upper is not None:
+            C, d = self._boundary_matrix()
+            lcs.append(LinearConstraint(C, lb=d, ub=d))
         return lcs
 
 
 def _constraint_parts(
     n_params: int,
-    lower: float | None = None,
-    upper: float | None = None,
+    total: int,
     *,
-    total_params: int | None = None,
     nonneg_lower: bool = False,
     X: NDArray[np.float64] | None = None,
     offset: NDArray[np.float64] | None = None,
     q_s: int = 0,
     X_scale: NDArray[np.float64] | None = None,
-    fixed: Mapping[int, float] | None = None,
-    forced: Collection[int] = (),
 ) -> _ConstraintParts:
-    """Build, validate and reduce the row blocks of a shift fit.
+    """Build and validate the unreduced row blocks of a shift fit.
 
-    The single parts constructor behind :func:`build_constraint_matrices`,
-    :func:`build_constraints` and ``_rows.FitRows.shift``: the support form
-    is split (:func:`_split_support`), then every row on ``fixed``
-    coefficients only is checked and dropped (:func:`_drop_fixed_rows`).
-    Parameters, errors and the reduction are those of
-    :func:`build_constraint_matrices`.
+    Built once per fit by ``_rows.FitRows.shift``, which reads its range
+    rows from them and then reduces them (:meth:`_ConstraintParts.reduced`).
+
+    Parameters
+    ----------
+    n_params:
+        Number of Bernstein coefficients (= ``BernsteinBasis.order + 1``).
+    total:
+        Full parameter-vector length ``n_params + q_d + q_s``.
+    nonneg_lower:
+        If ``True``, add the exponential support rows ``h(a|x_i) ≥ 0``
+        (ADR 0005).
+    X:
+        Shift design, shape ``(n, q_d)``; consulted only with
+        ``nonneg_lower``.
+    offset:
+        Per-observation offset, shape ``(n,)``, or ``None``; consulted only
+        with ``nonneg_lower``. It moves the support right-hand side to
+        ``−offset_i`` (issue #160).
+    q_s:
+        Number of scaling columns, the trailing ``γ`` block, which no linear
+        row touches.
+    X_scale:
+        Scaling design, shape ``(n, q_s)``; consulted only with
+        ``nonneg_lower`` where the support rows are nonlinear.
+
+    Returns
+    -------
+    _ConstraintParts
+        ``D``, padded to ``total`` columns; with ``nonneg_lower`` either the
+        linear support rows or, when they are non-linear in ``γ``
+        (``q_s > 0`` with a shift block or a non-zero offset; ADR 0005
+        Decision 2, issues #115 and #116), the nonlinear block
+        :class:`ScaledSupportConstraint`. No boundary row.
+
+    Raises
+    ------
+    ValueError
+        As :func:`_assemble_constraint_arrays` and
+        :func:`_scaled_support_block`.
+
+    Notes
+    -----
+    Without a shift block and with a zero offset the scaled support rule
+    ``θ_b[0]·exp(0.5·x_s,i·γ) ≥ 0`` collapses to the linear row
+    ``θ_b[0] ≥ 0`` (ADR 0005 Decision 2, simplification 1; issue #114).
     """
-    total = total_params if total_params is not None else n_params
-    pins = _validate_fixed(fixed, total)
-    D, support_rows, support_rhs, nonlinear = _drop_fixed_rows(
-        *_split_support(
-            n_params,
-            total_params=total_params,
-            nonneg_lower=nonneg_lower,
-            X=X,
-            offset=offset,
-            q_s=q_s,
-            X_scale=X_scale,
-        ),
-        pins,
+    if (
+        nonneg_lower
+        and q_s > 0
+        and _scaled_support_is_nonlinear(n_params, total, q_s, X, offset)
+    ):
+        # Issues #115 / #116: θ_b[0]·f_i + X_i·β ≥ −offset_i is non-linear in
+        # γ; the linear block keeps monotonicity only and the support rows
+        # become the nonlinear block (ADR 0005 Decision 3).
+        nonlinear = _scaled_support_block(n_params, total, q_s, X, X_scale, offset)
+        return _ConstraintParts(
+            n_params=n_params,
+            total=total,
+            D=_difference_matrix(n_params, total),
+            support_rows=None,
+            support_rhs=None,
+            nonlinear=nonlinear,
+        )
+    D, support_rows, support_rhs = _assemble_constraint_arrays(
+        n_params,
         total,
-        forced=_validate_forced(forced, pins),
+        nonneg_lower=nonneg_lower,
+        X=X,
+        offset=offset,
+        q_s=q_s,
     )
     return _ConstraintParts(
         n_params=n_params,
@@ -1791,226 +1426,5 @@ def _constraint_parts(
         D=D,
         support_rows=support_rows,
         support_rhs=support_rhs,
-        nonlinear=nonlinear,
-        lower=lower,
-        upper=upper,
+        nonlinear=None,
     )
-
-
-# ---------------------------------------------------------------------------
-# Public builder (SLSQP / trust-constr)
-# ---------------------------------------------------------------------------
-
-
-@overload
-def build_constraints(
-    n_params: int,
-    lower: float | None = None,
-    upper: float | None = None,
-    *,
-    solver: Literal["slsqp"] = "slsqp",
-    total_params: int | None = None,
-    nonneg_lower: bool = False,
-    X: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    q_s: int = 0,
-    X_scale: NDArray[np.float64] | None = None,
-    fixed: Mapping[int, float] | None = None,
-    forced: Collection[int] = (),
-) -> list[dict[str, Any]]: ...
-
-
-@overload
-def build_constraints(
-    n_params: int,
-    lower: float | None = None,
-    upper: float | None = None,
-    *,
-    solver: Literal["trust-constr"],
-    total_params: int | None = None,
-    nonneg_lower: bool = False,
-    X: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    q_s: int = 0,
-    X_scale: NDArray[np.float64] | None = None,
-    fixed: Mapping[int, float] | None = None,
-    forced: Collection[int] = (),
-) -> list[LinearConstraint | NonlinearConstraint]: ...
-
-
-def build_constraints(
-    n_params: int,
-    lower: float | None = None,
-    upper: float | None = None,
-    *,
-    solver: Literal["slsqp", "trust-constr"] = "slsqp",
-    total_params: int | None = None,
-    nonneg_lower: bool = False,
-    X: NDArray[np.float64] | None = None,
-    offset: NDArray[np.float64] | None = None,
-    q_s: int = 0,
-    X_scale: NDArray[np.float64] | None = None,
-    fixed: Mapping[int, float] | None = None,
-    forced: Collection[int] = (),
-) -> list[dict[str, Any]] | list[LinearConstraint | NonlinearConstraint]:
-    r"""Build all optimisation constraints for a Bernstein model.
-
-    Includes nonempty monotonicity constraints (non-decreasing ``theta``).
-    Optionally adds boundary equality constraints when ``lower`` or ``upper``
-    are specified, and support-feasibility inequalities when ``nonneg_lower``
-    is set (see below).
-
-    ``optimizer.py`` calls this function — it does **not** instantiate the
-    constraint classes directly.
-
-    Parameters
-    ----------
-    n_params:
-        Number of Bernstein coefficients (= ``BernsteinBasis.order + 1``).
-    lower:
-        If not ``None``, fix ``theta[0] == lower``.
-    upper:
-        If not ``None``, fix ``theta[-1] == upper``.
-    solver:
-        ``"slsqp"``  → returns ``list[dict]`` (for ``scipy.optimize.minimize``
-                        with ``method="SLSQP"``).
-        ``"trust-constr"`` → returns ``list[LinearConstraint]`` (for
-                             ``method="trust-constr"``), with a
-                             ``NonlinearConstraint`` for the scaled
-                             support rows (see ``q_s``).
-    total_params:
-        Total length of the parameter vector passed to the optimiser, including
-        any regression coefficients (``beta``).  When ``total_params > n_params``
-        the constraint matrix is padded with zero columns so that it maps the
-        full ``theta`` vector.  Defaults to ``n_params`` (no beta).  If
-        ``nonneg_lower=True`` and ``X`` is passed, this must be provided as the
-        full parameter length ``n_params + X.shape[1]``.
-    nonneg_lower:
-        If ``True``, require ``h(y|x) >= 0``.  Used for
-        ``base_distribution="exponential"``, whose support is ``[0, ∞)``.
-
-        * No covariates (``X is None``): the single inequality
-          ``theta_b[0] >= 0`` is sufficient, since ``h(y) = B_k(y) · theta_b``
-          and ``min_y B_k(y) · theta_b = theta_b[0]`` under monotonicity.
-        * With covariates: ``h(y|x) = B_k(y) · theta_b + x'β``; the minimum
-          over ``y`` is attained at ``y_min`` (because ``theta_b`` is
-          non-decreasing and ``B_k(y_min) = [1, 0, ..., 0]``), giving
-          ``min_y h(y|x_i) = theta_b[0] + X_i · β`` per observation ``i``.
-          One inequality ``theta_b[0] + X_i · β >= 0`` is added per row of
-          ``X``, making the training fit feasible under the exponential
-          support.
-
-        With an ``offset`` the rule covers ``h(a|x_i) = theta_b[0] + X_i·β
-        + offset_i`` (ADR 0005 Decision 1, issue #160): the rows become
-        ``theta_b[0] + X_i · β >= −offset_i``, and without covariates the
-        single row becomes ``theta_b[0] >= max_i(−offset_i)``.  The SLSQP
-        dict returns ``S @ theta − b`` and the ``LinearConstraint`` uses
-        ``lb = b``.
-
-        Kept distinct from ``lower`` because ``lower`` is an *equality* that
-        pins ``theta[0]``.
-    X:
-        Optional covariate matrix of shape ``(n, q)``.  Only consulted when
-        ``nonneg_lower=True`` — see above.  ``q`` must equal
-        ``total_params - n_params``.
-    offset:
-        Optional per-observation offset, shape ``(n,)``.  Only consulted when
-        ``nonneg_lower=True`` — see above.  ``None`` leaves the support
-        right-hand side at zero.
-    q_s:
-        Number of scaling-design columns (trailing ``γ`` block), included in
-        ``total_params``.  With ``nonneg_lower=True`` and ``q_s > 0`` the
-        support rule ``θ_b[0]·exp(0.5·x_s,i·γ) + X_i·β ≥ −offset_i`` collapses
-        to the linear row ``θ_b[0] ≥ 0`` without a shift block and with a
-        zero offset (issue #114).  Otherwise it is non-linear in ``γ`` and is
-        returned as one nonlinear inequality built from ``X_scale`` (issue
-        #116): an SLSQP ``{"type": "ineq", "fun": g, "jac": J}`` dict, or a
-        :class:`scipy.optimize.NonlinearConstraint` ``0 ≤ g(θ) < ∞`` with
-        ``jac=J`` and the analytic ``hess`` of
-        :meth:`ScaledSupportConstraint.hessian`.  Its position is where the
-        linear support rows would be: after monotonicity, before the
-        ``lower`` / ``upper`` pins.
-    X_scale:
-        Scaling design, shape ``(n, q_s)``.  Required in the nonlinear case
-        above; ignored otherwise.  See :func:`build_scaled_support_constraint`.
-    fixed:
-        ``{index: value}`` of the *fixed coefficients* (ADR 0010), ``lower``
-        and ``upper`` included.  Inequality rows that touch only these
-        indices are checked at the fixed values and dropped, exactly as in
-        :func:`build_constraint_matrices`; a block left with no rows is
-        omitted from the list.  ``None`` (default) keeps every row.
-    forced:
-        Indices of ``fixed`` whose values a feasible-range LP determined
-        (the pins force them, ADR 0010 Decision 10). A constant row with a
-        non-zero on one of them is checked against the gate's normalised
-        feasibility tolerance ``1e-8`` instead of exactly (see Notes of
-        :func:`_drop_fixed_rows`). Empty (default) checks every constant
-        row exactly.
-
-    Raises
-    ------
-    TypeError
-        If ``q_s`` is not an integer, or an index of ``fixed`` or
-        ``forced`` is not.
-    ValueError
-        If ``X`` has invalid shape, if ``X`` columns do not match
-        ``total_params - n_params``, if ``nonneg_lower=True`` with ``X``
-        but ``total_params`` is omitted, if ``offset`` is empty, not
-        finite, or does not have one entry per row of ``X``, or if ``q_s``
-        is negative or exceeds ``total_params - n_params``; or, in the
-        scaled nonlinear case, if ``X_scale`` is missing, does not have
-        ``q_s`` columns, or does not match the rows of ``X`` / ``offset``;
-        or if an index of ``fixed`` lies outside ``[0, total_params)`` or a
-        value is not finite, or an index of ``forced`` is not a key of
-        ``fixed``.
-    ConstantRowError
-        A :class:`ValueError`: a row that touches only ``fixed`` coefficients
-        is violated at their values.
-
-    Returns
-    -------
-    list[dict] for ``solver="slsqp"``, list[LinearConstraint |
-    NonlinearConstraint] for ``solver="trust-constr"``.
-
-    Notes
-    -----
-    The scaled nonlinear rows are those of :class:`ScaledSupportConstraint`
-    (ADR 0005 Decision 2), shared with the auglag builder
-    :func:`build_constraint_matrices`:
-
-    .. math::
-
-        g_i(θ) = θ_b[0]\, e^{0.5\, x_{s,i} γ} + x_{d,i} β + \mathrm{offset}_i
-        \ge 0 .
-
-    The rows dropped under ``fixed`` and why the feasible set is unchanged:
-    see the Notes of :func:`build_constraint_matrices`.
-
-    Examples
-    --------
-    >>> import numpy as np
-    >>> cons = build_constraints(
-    ...     3,
-    ...     solver="slsqp",
-    ...     total_params=4,
-    ...     nonneg_lower=True,
-    ...     X=np.array([[0.0], [1.0]]),
-    ...     offset=np.array([0.5, -0.25]),
-    ... )
-    >>> theta = np.array([0.25, 0.5, 1.0, 0.0])  # [θ_b | β]
-    >>> cons[1]["fun"](theta).tolist()  # h(a|x_i) = θ_b[0] + x_i·β + offset_i
-    [0.75, 0.0]
-    """
-    return _constraint_parts(
-        n_params,
-        lower,
-        upper,
-        total_params=total_params,
-        nonneg_lower=nonneg_lower,
-        X=X,
-        offset=offset,
-        q_s=q_s,
-        X_scale=X_scale,
-        fixed=fixed,
-        forced=forced,
-    ).scipy(solver)

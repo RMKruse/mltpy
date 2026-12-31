@@ -317,7 +317,8 @@ so R offers no profile reference.
 
 Decisions 10 and 11 are implemented in `optimizer._linear_support_rows`,
 `_feasible_ranges`, `_forced_coefficients` and `_parameter_pins`, and in
-`_profile_bounds`, `_confint_profile` and `_profile_root`. Two cases the
+`_profile_bounds`, `_confint_profile` and `_profile_root` (the search, in
+`mltpy._profile` since #324). Two cases the
 decisions left open were settled with RMKruse in the implementation session:
 
 - **A forced shift coefficient takes the range midpoint.** A basis

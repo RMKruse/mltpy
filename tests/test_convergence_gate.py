@@ -11,6 +11,7 @@ from pathlib import Path
 import _solver_checker as S
 import numpy as np
 import pytest
+from _fit_rows import shift_rows
 from numpy.testing import assert_allclose
 from scipy.optimize import OptimizeResult, brentq
 from test_optimizer_weight_scale import PATHS, SOLVERS, problem
@@ -18,6 +19,13 @@ from test_solver_checker import quadratic
 
 import mltpy._convergence as gate
 import mltpy.optimizer as opt
+from mltpy._attempt import (
+    CandidateRank,
+    CertificateClass,
+    Solvers,
+    _candidate_rank,
+    using_solvers,
+)
 from mltpy._auglag import AugLagResult
 from mltpy._kink import laplace_kink_rows
 from mltpy._polish import PolishResult
@@ -227,15 +235,36 @@ def test_full_rank_point_with_a_small_margin_stays_licq():
     assert_allclose(out["per_threshold"]["1e-06"]["mu_ineq"], [1e6], rtol=1e-9)
 
 
-def test_mfcq_false_keeps_the_rank_veto_record():
+def test_mfcq_is_read_at_every_threshold_once_licq_fails_at_one():
+    """Two parallel rows, the second active only from 1e-7 on.
+
+    LICQ holds at 1e-8 and fails above it. The smooth gate then needs MFCQ at
+    all three thresholds, 1e-8 included (ADR 0015, Decision 3). The kink
+    certificate reads it per threshold (ADR 0017, Decision 4):
+    ``test_kink_gate.test_constraint_qualification_is_per_threshold``.
+    """
     rows = np.array([[1.0, 0.0], [1.0, 0.0]])
-    prob = _mfcq_problem(rows, np.ones(2))
+    prob = _mfcq_problem(rows, np.array([1.0, 1.0 - 5e-8]))
+    out = production(prob, np.array([1.0, 2.0]))
+    assert out["verdict"] == "verified"
+    assert out["constraint_qualification"] == "MFCQ"
+    per = out["per_threshold"]
+    assert [row["active"].size for row in per.values()] == [1, 2, 2]
+    assert_allclose([row["t_star"] for row in per.values()], 1.0, rtol=1e-9)
+    assert list(out["t_star"]) == list(per)
+
+
+@pytest.mark.parametrize("slack,tau", [(0.0, 1e-8), (5e-8, 1e-7), (5e-7, 1e-6)])
+def test_mfcq_false_keeps_the_rank_veto_record(slack, tau):
+    """The record names the first threshold where the rank falls short."""
+    rows = np.array([[1.0, 0.0], [1.0, 0.0]])
+    prob = _mfcq_problem(rows, np.array([1.0, 1.0 - slack]))
     value, grad = prob.f_lib(np.array([1.0, 2.0]))
     cm = ConstraintMatrices(prob.A, prob.b, prob.C, prob.d)
     out = gate.verify(np.array([1.0, 2.0]), value, grad, cm, prob.anchor, mfcq=False)
     assert out["verdict"] == "inconclusive"
     assert out["reason"] == "rank-deficient or rank-sensitive active Jacobian"
-    assert out["activity_threshold"] == 1e-8
+    assert out["activity_threshold"] == tau
     assert out["ranks"] == [1, 1, 1]
     assert "constraint_qualification" not in out and "per_threshold" not in out
 
@@ -353,7 +382,9 @@ def test_nonfinite_evaluation_cannot_verify(value, gradient):
     if np.isfinite(value):
         # A bad gradient cannot verify, but must not erase known feasibility.
         assert checked["primal_violation"] == 0.0
-        assert opt._candidate_rank(value, checked) == (1, value)
+        assert _candidate_rank(value, checked) == CandidateRank(
+            CertificateClass.UNVERIFIED, value
+        )
 
 
 @pytest.mark.parametrize(
@@ -453,13 +484,11 @@ def test_undefined_original_likelihood_cannot_be_a_penalty_certificate():
     assert evidence["verdict"] == "rejected"
 
 
-def test_polish_cannot_replace_verified_point(monkeypatch):
+def test_polish_cannot_replace_verified_point(monkeypatch, script_solvers):
     y = np.array([0.2, 0.4, 0.6, 0.8])
     optimum = np.array([-y.mean(), 1.0 - y.mean()]) / y.std()
-    monkeypatch.setattr(
-        opt,
-        "auglag_minimize",
-        lambda *a, **kw: AugLagResult(
+    script_solvers(
+        auglag=lambda *a, **kw: AugLagResult(
             optimum.copy(),
             0.0,
             1,
@@ -473,8 +502,7 @@ def test_polish_cannot_replace_verified_point(monkeypatch):
         ),
     )
     monkeypatch.setattr(
-        opt,
-        "active_set_polish",
+        "mltpy._attempt.active_set_polish",
         lambda *a, **kw: PolishResult(
             theta=np.array([0.0, 1.0]),
             converged=True,
@@ -495,7 +523,7 @@ def test_polish_cannot_replace_verified_point(monkeypatch):
     assert_allclose(result.theta, optimum, atol=0, rtol=0)
 
 
-def test_scipy_polish_keeps_original_backend_status(monkeypatch):
+def test_scipy_polish_keeps_original_backend_status(script_solvers):
     y = np.array([0.2, 0.4, 0.6, 0.8])
     optimum = np.array([-y.mean(), 1.0 - y.mean()]) / y.std()
 
@@ -510,7 +538,7 @@ def test_scipy_polish_keeps_original_backend_status(monkeypatch):
             message="polished" if polished else "xtol termination",
         )
 
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
+    script_solvers(minimize=run)
     result = opt.optimize(
         BernsteinBasis(1, (0.0, 1.0)),
         y,
@@ -579,17 +607,14 @@ def test_complementarity_is_sum_and_negative_multipliers_fail(monkeypatch):
     "violation,verdict", [(0.999e-8, "verified"), (1.001e-8, "rejected")]
 )
 def test_each_canonical_row_at_feasibility_boundary(kind, violation, verdict):
-    from mltpy.constraints import build_constraint_matrices
-
-    cm = build_constraint_matrices(
+    cm = shift_rows(
         2,
         total_params=3,
         nonneg_lower="support" in kind,
         X=np.array([[3.0]]) if kind == "linear_support" else None,
         offset=np.array([-2.0]) if "support" in kind else None,
-        q_s=1 if kind == "scaled_support" else 0,
         X_scale=np.ones((1, 1)) if kind == "scaled_support" else None,
-    )
+    ).matrices
     anchor, point = np.array([2.0, 4.0, 0.0]), np.array([2.0, 4.0, 0.0])
     if kind == "bound":
         cm = replace(cm, A_ineq=np.array([[1.0, 0.0, 0.0]]), b_ineq=np.array([2.0]))
@@ -612,7 +637,7 @@ def test_each_canonical_row_at_feasibility_boundary(kind, violation, verdict):
 @pytest.mark.parametrize("raw_success", [False, True])
 @pytest.mark.parametrize("stationary", [False, True])
 def test_raw_status_cannot_decide_convergence(
-    solver, link, raw_success, stationary, monkeypatch
+    solver, link, raw_success, stationary, script_solvers
 ):
     y = np.array([0.2, 0.4, 0.6, 0.8])
     scale = y.std() if link == "normal" else np.mean(np.abs(y - y.mean()))
@@ -651,8 +676,7 @@ def test_raw_status_cannot_decide_convergence(
             1.0,
         )
 
-    monkeypatch.setattr("mltpy._attempt.minimize", scipy)
-    monkeypatch.setattr(opt, "auglag_minimize", auglag)
+    script_solvers(minimize=scipy, auglag=auglag)
     result = opt.optimize(
         BernsteinBasis(1, (0.0, 1.0)),
         y,
@@ -713,7 +737,7 @@ REPORTING = json.loads(
 @pytest.mark.parametrize(
     "record", REPORTING, ids=lambda r: r["case"] + ":" + r["route"]
 )
-def test_fifteen_false_success_reporting_fixtures(record, monkeypatch):
+def test_fifteen_false_success_reporting_fixtures(record, script_solvers):
     rng = np.random.default_rng(record["seed"])
     n = record["n"]
     X = rng.normal(size=(n, 2))
@@ -739,9 +763,8 @@ def test_fifteen_false_success_reporting_fixtures(record, monkeypatch):
     ).hexdigest()
     assert digest == record["data_sha256"]
     theta = np.array(record["theta"])
-    monkeypatch.setattr(
-        "mltpy._attempt.minimize",
-        lambda *a, **kw: OptimizeResult(
+    script_solvers(
+        minimize=lambda *a, **kw: OptimizeResult(
             x=theta.copy(),
             fun=0.0,
             success=True,
@@ -775,22 +798,17 @@ KINK_VERIFIED = "kink certificate: all first-order gates pass"
 UNIT = BernsteinBasis(1, (0.0, 1.0))
 
 
-def _raw_success(monkeypatch, theta, message="raw success", free=None):
-    """Make every backend return ``theta`` with raw success.
+def _raw_success(theta, message="raw success", free=None):
+    """Solvers that all return ``theta`` with raw success.
 
     The SciPy shift path optimises only the unpinned entries ``free``.
     """
     x = theta if free is None else theta[free]
-    monkeypatch.setattr(
-        "mltpy._attempt.minimize",
-        lambda *a, **kw: OptimizeResult(
+    return Solvers(
+        minimize=lambda *a, **kw: OptimizeResult(
             x=x.copy(), fun=0.0, success=True, status=0, message=message, nit=1
         ),
-    )
-    monkeypatch.setattr(
-        opt,
-        "auglag_minimize",
-        lambda *a, **kw: AugLagResult(
+        auglag=lambda *a, **kw: AugLagResult(
             theta=theta.copy(),
             fun=0.0,
             n_outer_iter=1,
@@ -846,7 +864,7 @@ KINKS = {
 
 @pytest.mark.parametrize("solver", SOLVERS)
 @pytest.mark.parametrize("case", list(KINKS))
-def test_laplace_analytic_kinks_get_the_kink_certificate(solver, case, monkeypatch):
+def test_laplace_analytic_kinks_get_the_kink_certificate(solver, case):
     y_list, offset_list, weight_list, s, slope, verdict, weight = KINKS[case]
     y = np.array(y_list)
     offset = None if offset_list is None else np.array(offset_list)
@@ -863,17 +881,17 @@ def test_laplace_analytic_kinks_get_the_kink_certificate(solver, case, monkeypat
     )
     assert grad[0] == pytest.approx(slope, abs=1e-15)
 
-    _raw_success(monkeypatch, theta, free=[0])
-    result = opt.optimize(
-        UNIT,
-        y,
-        config=opt.OptimizerConfig(
-            solver=solver, max_restarts=0, polish=False, fixed_params={1: s}
-        ),
-        base_distribution="laplace",
-        weights=weights,
-        offset=offset,
-    )
+    with using_solvers(_raw_success(theta, free=[0])):
+        result = opt.optimize(
+            UNIT,
+            y,
+            config=opt.OptimizerConfig(
+                solver=solver, max_restarts=0, polish=False, fixed_params={1: s}
+            ),
+            base_distribution="laplace",
+            weights=weights,
+            offset=offset,
+        )
     _assert_kink_verdict(result, theta, verdict)
     for row in result.verification["per_threshold"].values():
         assert row["kink_rows"].tolist() == [0]
@@ -881,19 +899,19 @@ def test_laplace_analytic_kinks_get_the_kink_certificate(solver, case, monkeypat
 
 
 @pytest.mark.parametrize("solver", SOLVERS)
-def test_laplace_interaction_kink_off_the_optimum_is_rejected(solver, monkeypatch):
+def test_laplace_interaction_kink_off_the_optimum_is_rejected(solver):
     basis = InteractionBasis(UNIT, BernsteinBasis(1, (0.0, 1.0)))
     # Monotone Theta with h(0 | x = 0.5) = (Theta_00 + Theta_01) / 2 = 0. The
     # kink moves Theta_0 only, and -log h' descends in Theta_1.
     theta = np.array([-1.0, 1.0, 2.0, 3.0])
-    _raw_success(monkeypatch, theta)
-    result = opt.optimize(
-        basis,
-        np.array([0.0]),
-        X=np.array([[0.5]]),
-        config=opt.OptimizerConfig(solver=solver, max_restarts=0, polish=False),
-        base_distribution="laplace",
-    )
+    with using_solvers(_raw_success(theta)):
+        result = opt.optimize(
+            basis,
+            np.array([0.0]),
+            X=np.array([[0.5]]),
+            config=opt.OptimizerConfig(solver=solver, max_restarts=0, polish=False),
+            base_distribution="laplace",
+        )
     _assert_kink_verdict(result, theta, "rejected")
 
 
@@ -912,7 +930,7 @@ def _symmetric_censored_laplace_data():
 
 
 @pytest.mark.parametrize("solver", SOLVERS)
-def test_laplace_zero_censoring_endpoints_use_the_ordinary_gate(solver, monkeypatch):
+def test_laplace_zero_censoring_endpoints_use_the_ordinary_gate(solver):
     y = _symmetric_censored_laplace_data()
     direction = np.array([-1.0, 1.0])
 
@@ -941,14 +959,14 @@ def test_laplace_zero_censoring_endpoints_use_the_ordinary_gate(solver, monkeypa
     assert fitted.converged, fitted.verification
     assert_allclose(fitted.theta, theta, rtol=1e-7)
 
-    _raw_success(monkeypatch, theta)
-    exact_mle = opt.optimize(
-        UNIT,
-        y,
-        censoring=CensoringType.INTERVAL,
-        config=opt.OptimizerConfig(solver=solver, max_restarts=0, polish=False),
-        base_distribution="laplace",
-    )
+    with using_solvers(_raw_success(theta)):
+        exact_mle = opt.optimize(
+            UNIT,
+            y,
+            censoring=CensoringType.INTERVAL,
+            config=opt.OptimizerConfig(solver=solver, max_restarts=0, polish=False),
+            base_distribution="laplace",
+        )
     assert exact_mle.converged
     assert exact_mle.verification["verdict"] == "verified"
 
@@ -1047,9 +1065,11 @@ def test_historical_laplace_primal_violation_stays_rejected(
 
         monkeypatch.setattr(opt, "kink_point", unresolved)
     message = "Inner solver stalled"
-    _raw_success(monkeypatch, theta, message)
-    with pytest.raises(
-        RuntimeError, match="no finite, feasible candidate.*primal violation"
+    with (
+        using_solvers(_raw_success(theta, message)),
+        pytest.raises(
+            RuntimeError, match="no finite, feasible candidate.*primal violation"
+        ),
     ):
         opt.optimize(
             basis,
@@ -1060,9 +1080,8 @@ def test_historical_laplace_primal_violation_stays_rejected(
         )
 
 
-def test_laplace_kink_fit_warns_with_raw_reason(monkeypatch):
+def test_laplace_kink_fit_warns_with_raw_reason():
     theta = np.array([0.0, 0.5])  # the "descent" kink
-    _raw_success(monkeypatch, theta, "raw backend success")
     model = ConditionalTransformationModel(
         UNIT,
         base_distribution="laplace",
@@ -1070,7 +1089,8 @@ def test_laplace_kink_fit_warns_with_raw_reason(monkeypatch):
             max_restarts=0, polish=False, fixed_params={1: 0.5}
         ),
     )
-    with pytest.warns(ConvergenceWarning) as record:
+    scripted = _raw_success(theta, "raw backend success")
+    with using_solvers(scripted), pytest.warns(ConvergenceWarning) as record:
         model.fit(np.array([0.0]))
     text = str(record[0].message)
     assert "raw backend success" in text
@@ -1122,7 +1142,7 @@ def test_constant_offset_vertex_fit_is_verified_under_mfcq(recwarn):
     assert min(v["t_star"].values()) == pytest.approx(0.16, abs=0.01)
     # It ranks as verified among candidates.
     nll = -result.log_likelihood
-    assert opt._candidate_rank(nll, v) == (0, nll)
+    assert _candidate_rank(nll, v) == CandidateRank(CertificateClass.VERIFIED, nll)
 
 
 def test_inference_on_an_mfcq_verified_fit_is_not_unverified():
@@ -1237,22 +1257,22 @@ def test_laplace_kink_rows_ignore_censored_rows():
 
 @pytest.mark.parametrize("solver", SOLVERS)
 @pytest.mark.parametrize("theta0,near", [(5e-7, True), (-5e-7, True), (2e-6, False)])
-def test_laplace_descent_near_the_kink_is_rejected(solver, theta0, near, monkeypatch):
+def test_laplace_descent_near_the_kink_is_rejected(solver, theta0, near):
     # The "descent" kink: f(t) = |t| + 2 t near 0 with theta_1 = 0.5 pinned.
     # Off the roundoff band the smooth gate applies and rejects (slope 1 or 3).
     # Within 1e-6 the kink certificate judges the point and rejects it too.
     s = 0.5
     theta = np.array([theta0, s])
     assert _signs_resolved(theta, UNIT, np.array([0.0]), None, None, None, None, {1: s})
-    _raw_success(monkeypatch, theta, free=[0])
-    result = opt.optimize(
-        UNIT,
-        np.array([0.0]),
-        config=opt.OptimizerConfig(
-            solver=solver, max_restarts=0, polish=False, fixed_params={1: s}
-        ),
-        base_distribution="laplace",
-    )
+    with using_solvers(_raw_success(theta, free=[0])):
+        result = opt.optimize(
+            UNIT,
+            np.array([0.0]),
+            config=opt.OptimizerConfig(
+                solver=solver, max_restarts=0, polish=False, fixed_params={1: s}
+            ),
+            base_distribution="laplace",
+        )
     assert not result.converged
     assert not any(row["pass"] for row in result.verification["per_threshold"].values())
     assert result.verification["verdict"] == "rejected"
@@ -1260,18 +1280,18 @@ def test_laplace_descent_near_the_kink_is_rejected(solver, theta0, near, monkeyp
 
 
 @pytest.mark.parametrize("solver", SOLVERS)
-def test_laplace_interaction_descent_near_the_kink_is_rejected(solver, monkeypatch):
+def test_laplace_interaction_descent_near_the_kink_is_rejected(solver):
     basis = InteractionBasis(UNIT, BernsteinBasis(1, (0.0, 1.0)))
     # h(0 | x = 0.5) = (Theta_00 + Theta_01) / 2 = 4e-7: near, not on, the kink.
     theta = np.array([-1.0, 1.0 + 8e-7, 2.0, 3.0])
-    _raw_success(monkeypatch, theta)
-    result = opt.optimize(
-        basis,
-        np.array([0.0]),
-        X=np.array([[0.5]]),
-        config=opt.OptimizerConfig(solver=solver, max_restarts=0, polish=False),
-        base_distribution="laplace",
-    )
+    with using_solvers(_raw_success(theta)):
+        result = opt.optimize(
+            basis,
+            np.array([0.0]),
+            X=np.array([[0.5]]),
+            config=opt.OptimizerConfig(solver=solver, max_restarts=0, polish=False),
+            base_distribution="laplace",
+        )
     assert not result.converged
     assert result.verification["verdict"] == "rejected"
     assert result.verification["reason"] == KINK_REJECTED
