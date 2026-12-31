@@ -1,20 +1,20 @@
 """R parity for scaled likelihood × every censoring branch — issue #71.
 
-Covers the three censoring types that #71 closes off (``RIGHT``, ``LEFT``,
-``INTERVAL``) by fitting each against an R ``tram::*(scale = ~x_s)``
-reference and asserting θ_b, β (sign-flipped), γ, and the log-likelihood
-match at ``rtol=1e-5`` / ``atol=1e-7``.
+Covers ``RIGHT`` and ``INTERVAL`` censoring, and exact data on the logistic
+base, by fitting each on the data of an R ``tram::*(scale = ~x_s)`` reference,
+through :class:`mltpy.variables.CensoredData` where censored.  The ``Coxph``
+and ``Colr`` references are compared with the wrappers in
+``test_tram_coxph_scaling`` and ``test_tram_colr_scaling``; here ``MLT`` must
+give exactly the wrapper's fit (#312).  The interval ``BoxCox`` and the
+fixed-time references are compared with R here.
 
-``LEFT`` is exercised indirectly through the ``Colr(scale=...)`` fixture
-flipped to upper-tail censoring (R does not expose a Colr left-censoring
-helper, so we mirror the upper-tail data through ``-y`` and use the same
-likelihood path).  The dedicated ``RIGHT`` and ``INTERVAL`` fixtures
-exercise their branches directly via :class:`mltpy.variables.CensoredData`.
+``LEFT``, the third type #71 closes off, has no R reference here; its scaled
+gradient is checked in ``test_scaling_distributions``.
 
 Sign convention: ``tram::BoxCox`` uses ``negative = TRUE`` (so ``h − X·β``)
 and mltpy's β compares against ``-β_R``.  ``tram::Coxph`` and ``tram::Colr``
-use ``negative = FALSE`` (``h + X·β``) — same sign as mltpy — so the parity
-test does *not* flip those β blocks.  γ is sign-aligned across all three
+use ``negative = FALSE`` (``h + X·β``) — same sign as mltpy — so their
+wrappers' ``beta_`` is ``MLT``'s β unflipped.  γ is sign-aligned across all three
 (ADR 0002 Decision 5).
 """
 
@@ -31,6 +31,7 @@ from mltpy import MLT
 from mltpy.basis import BernsteinBasis
 from mltpy.likelihood import negative_log_likelihood
 from mltpy.optimizer import OptimizerConfig
+from mltpy.tram import Colr, Coxph
 from mltpy.variables import CensoredData, CensoringType
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
@@ -62,7 +63,6 @@ def coxph_ref() -> dict:
         "scaling_coxph_x_s.txt",
         "scaling_coxph_support.txt",
         "scaling_coxph_theta.txt",
-        "scaling_coxph_loglik.txt",
     ]
     _maybe_skip(files)
     y = _load("scaling_coxph_y.txt")
@@ -70,11 +70,9 @@ def coxph_ref() -> dict:
     x_d = _load("scaling_coxph_x_d.txt").reshape(-1, 1)
     x_s = _load("scaling_coxph_x_s.txt").reshape(-1, 1)
     support = tuple(_load("scaling_coxph_support.txt"))
-    theta = _load("scaling_coxph_theta.txt")
-    ll = float(_load("scaling_coxph_loglik.txt"))
     q_d = x_d.shape[1]
     q_s = x_s.shape[1]
-    p = len(theta) - q_d - q_s
+    p = len(_load("scaling_coxph_theta.txt")) - q_d - q_s
     return {
         "y": y,
         "event": event,
@@ -84,41 +82,39 @@ def coxph_ref() -> dict:
         "p": p,
         "q_d": q_d,
         "q_s": q_s,
-        "theta_b": theta[:p],
-        "beta_r": theta[p : p + q_d],
-        "gamma_r": theta[p + q_d :],
-        "log_likelihood": ll,
     }
 
 
-def test_coxph_right_scaled_matches_R(coxph_ref: dict) -> None:
-    """tram::Coxph(Surv(y, event) ~ x_d | x_s) θ/β/γ/loglik parity."""
+def test_coxph_right_scaled_matches_wrapper(coxph_ref: dict) -> None:
+    """``MLT``'s right-censored fit is exactly ``Coxph``'s, compared with R.
+
+    Both classes make the same ``optimize()`` call, so the fits are identical.
+    """
     p, q_d = coxph_ref["p"], coxph_ref["q_d"]
     cd = CensoredData.right_censored(coxph_ref["y"], ~coxph_ref["event"])
+    config = OptimizerConfig(solver="slsqp", random_state=0)
     model = MLT(
         order=p - 1,
         support=coxph_ref["support"],
         censoring=CensoringType.RIGHT,
         base_distribution="min_extreme_value",
         scaling=coxph_ref["x_s"],
-        optimizer_config=OptimizerConfig(solver="slsqp", random_state=0),
+        optimizer_config=config,
     )
     model.fit(cd, X=coxph_ref["x_d"])
     assert model.result_.converged
+    coxph = Coxph(
+        order=p - 1,
+        support=coxph_ref["support"],
+        scaling=coxph_ref["x_s"],
+        optimizer_config=config,
+    )
+    coxph.fit(cd, X=coxph_ref["x_d"])
 
-    np.testing.assert_allclose(
-        model.theta_[:p], coxph_ref["theta_b"], rtol=1e-4, atol=1e-5
-    )
-    # Coxph uses negative=FALSE; β sign-aligned with mltpy.
-    np.testing.assert_allclose(
-        model.theta_[p : p + q_d], coxph_ref["beta_r"], rtol=1e-4, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        model.theta_[p + q_d :], coxph_ref["gamma_r"], rtol=1e-4, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        model.result_.log_likelihood, coxph_ref["log_likelihood"], rtol=1e-6, atol=1e-7
-    )
+    np.testing.assert_array_equal(model.theta_, coxph.theta_)
+    # tram's Coxph fits h + x·β, so ``beta_`` (R's sign) is MLT's β.
+    np.testing.assert_array_equal(model.theta_[p : p + q_d], coxph.beta_)
+    assert model.result_.log_likelihood == coxph.result_.log_likelihood
 
 
 def test_coxph_right_scaled_gradient_matches_fd(coxph_ref: dict) -> None:
@@ -185,18 +181,15 @@ def colr_ref() -> dict:
         "scaling_colr_x_s.txt",
         "scaling_colr_support.txt",
         "scaling_colr_theta.txt",
-        "scaling_colr_loglik.txt",
     ]
     _maybe_skip(files)
     y = _load("scaling_colr_y.txt")
     x_d = _load("scaling_colr_x_d.txt").reshape(-1, 1)
     x_s = _load("scaling_colr_x_s.txt").reshape(-1, 1)
     support = tuple(_load("scaling_colr_support.txt"))
-    theta = _load("scaling_colr_theta.txt")
-    ll = float(_load("scaling_colr_loglik.txt"))
     q_d = x_d.shape[1]
     q_s = x_s.shape[1]
-    p = len(theta) - q_d - q_s
+    p = len(_load("scaling_colr_theta.txt")) - q_d - q_s
     return {
         "y": y,
         "x_d": x_d,
@@ -205,15 +198,16 @@ def colr_ref() -> dict:
         "p": p,
         "q_d": q_d,
         "q_s": q_s,
-        "theta_b": theta[:p],
-        "beta_r": theta[p : p + q_d],
-        "gamma_r": theta[p + q_d :],
-        "log_likelihood": ll,
     }
 
 
-def test_colr_scaled_matches_R(colr_ref: dict) -> None:
-    """tram::Colr(y ~ x_d | x_s) θ/β/γ/loglik parity (logistic base)."""
+def test_colr_scaled_matches_wrapper(colr_ref: dict) -> None:
+    """``MLT``'s logistic fit is exactly ``Colr``'s, which is compared with R.
+
+    Both classes make the same ``optimize()`` call, so the fits are identical:
+    the default settings set no seed, but the first attempt is verified, so no
+    random restart is drawn.
+    """
     p, q_d = colr_ref["p"], colr_ref["q_d"]
     model = MLT(
         order=p - 1,
@@ -222,20 +216,13 @@ def test_colr_scaled_matches_R(colr_ref: dict) -> None:
         scaling=colr_ref["x_s"],
     )
     model.fit(colr_ref["y"], X=colr_ref["x_d"])
+    colr = Colr(order=p - 1, support=colr_ref["support"], scaling=colr_ref["x_s"])
+    colr.fit(colr_ref["y"], X=colr_ref["x_d"])
 
-    np.testing.assert_allclose(
-        model.theta_[:p], colr_ref["theta_b"], rtol=1e-4, atol=1e-5
-    )
-    # Colr uses negative=FALSE; β sign-aligned with mltpy.
-    np.testing.assert_allclose(
-        model.theta_[p : p + q_d], colr_ref["beta_r"], rtol=1e-4, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        model.theta_[p + q_d :], colr_ref["gamma_r"], rtol=1e-4, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        model.result_.log_likelihood, colr_ref["log_likelihood"], rtol=1e-6, atol=1e-7
-    )
+    np.testing.assert_array_equal(model.theta_, colr.theta_)
+    # tram's Colr fits h + x·β, so ``beta_`` (R's sign) is MLT's β.
+    np.testing.assert_array_equal(model.theta_[p : p + q_d], colr.beta_)
+    assert model.result_.log_likelihood == colr.result_.log_likelihood
 
 
 # ---------------------------------------------------------------------------

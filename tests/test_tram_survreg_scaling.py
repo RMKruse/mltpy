@@ -267,7 +267,7 @@ def test_survreg_quantile_matches_R(
 
     The fixture is R's grid-and-spline ``qmlt`` with ``K = 10000``, within
     about 4e-8 of the closed form for R's coefficients.  mltpy's θ matches R
-    only at ``rtol=1e-5``, and the band is the one ``test_scaling_predict``
+    only at ``rtol=1e-5``, and the band is the one ``test_tram_boxcox_scaling``
     uses for R's ``qmlt`` against mltpy's bisection.
     """
     tag = f"scaling_survreg_{survreg_scaling_ref['distribution']}"

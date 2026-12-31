@@ -1,4 +1,4 @@
-"""Tracer-bullet R parity for scaling terms — issue #70.
+"""Tracer bullet for scaling terms — issue #70.
 
 The smallest vertical slice exercising the heteroskedastic CTM path:
 ``CensoringType.NONE`` × normal base × scaling design.
@@ -10,13 +10,12 @@ Acceptance criteria (from #70):
 * ``_ll_none`` and its gradient handle the ``[theta_b | beta | gamma]`` layout;
   analytical gradient matches ``scipy.optimize.check_grad`` at the fitted point.
 * R reference fixture for ``tram::BoxCox(scale=~x_s)`` lands in ``reference/``.
-* θ, β, γ, and log-lik match R at ``rtol=1e-6``.
+* θ, β, γ, and log-lik match R: ``test_tram_boxcox_scaling`` compares the
+  ``BoxCox`` wrapper with the fixture, and the tests here check that ``MLT``
+  gives the wrapper's fit on the same solver (#312).
 
 The fixture is produced by ``reference/generate_reference.R`` (block "Scaling-terms
-tracer (issue #70)").  R / tram parameterises the shift block with the *minus*
-sign (``negative=TRUE`` on BoxCox), so ``mltpy.coef_`` compares against
-``-r.beta``.  The scaling block (γ) is sign-aligned across R and mltpy; see
-``docs/adr/0002-scaling-terms.md``, Decision 5.
+tracer (issue #70)").
 """
 
 from __future__ import annotations
@@ -30,6 +29,7 @@ from mltpy import MLT
 from mltpy.basis import BernsteinBasis
 from mltpy.likelihood import negative_log_likelihood
 from mltpy.optimizer import OptimizerConfig
+from mltpy.tram import BoxCox
 from mltpy.variables import CensoringType
 
 REF_DIR = pathlib.Path(__file__).parent.parent / "reference"
@@ -39,7 +39,6 @@ _FIXTURE_FILES = [
     "scaling_boxcox_normal_x_s.txt",
     "scaling_boxcox_normal_support.txt",
     "scaling_boxcox_normal_theta.txt",
-    "scaling_boxcox_normal_loglik.txt",
 ]
 
 
@@ -54,11 +53,9 @@ def _load_scaling_fixture() -> dict:
     x_d = np.loadtxt(paths[1]).reshape(-1, 1)
     x_s = np.loadtxt(paths[2]).reshape(-1, 1)
     support = tuple(np.loadtxt(paths[3]))
-    theta_full = np.loadtxt(paths[4])
-    ll = float(np.loadtxt(paths[5]))
     q_d = x_d.shape[1]
     q_s = x_s.shape[1]
-    p = len(theta_full) - q_d - q_s
+    p = len(np.loadtxt(paths[4])) - q_d - q_s
     return {
         "y": y,
         "x_d": x_d,
@@ -67,16 +64,31 @@ def _load_scaling_fixture() -> dict:
         "p": p,
         "q_d": q_d,
         "q_s": q_s,
-        "theta_b": theta_full[:p],
-        "beta_r": theta_full[p : p + q_d],
-        "gamma_r": theta_full[p + q_d :],
-        "log_likelihood": ll,
     }
 
 
 @pytest.fixture(scope="module")
 def scaling_ref() -> dict:
     return _load_scaling_fixture()
+
+
+@pytest.fixture(scope="module", params=["auglag", "trust-constr"])
+def mlt_and_boxcox(
+    request: pytest.FixtureRequest, scaling_ref: dict
+) -> tuple[MLT, BoxCox]:
+    """``MLT`` and ``BoxCox`` fitted on the same data with the same settings."""
+    models = tuple(
+        cls(
+            order=scaling_ref["p"] - 1,
+            support=scaling_ref["support"],
+            scaling=scaling_ref["x_s"],
+            optimizer_config=OptimizerConfig(solver=request.param, random_state=0),
+        )
+        for cls in (MLT, BoxCox)
+    )
+    for model in models:
+        model.fit(scaling_ref["y"], X=scaling_ref["x_d"])
+    return models
 
 
 def test_mlt_accepts_scaling_kwarg(scaling_ref: dict) -> None:
@@ -94,63 +106,41 @@ def test_mlt_accepts_scaling_kwarg(scaling_ref: dict) -> None:
     )
 
 
-@pytest.mark.parametrize("solver", ["auglag", "trust-constr"])
-def test_scaling_theta_beta_gamma_match_R(scaling_ref: dict, solver: str) -> None:
-    """Fitted θ_b, β (sign-flipped), γ match R at rtol=1e-6."""
-    p = scaling_ref["p"]
-    q_d = scaling_ref["q_d"]
-    model = MLT(
-        order=p - 1,
-        support=scaling_ref["support"],
-        scaling=scaling_ref["x_s"],
-        optimizer_config=OptimizerConfig(solver=solver, random_state=0),  # type: ignore[arg-type]
-    )
-    model.fit(scaling_ref["y"], X=scaling_ref["x_d"])
-    theta_b = model.theta_[:p]
-    beta = model.theta_[p : p + q_d]
-    gamma = model.theta_[p + q_d :]
+def test_scaling_theta_matches_wrapper(
+    mlt_and_boxcox: tuple[MLT, BoxCox], scaling_ref: dict
+) -> None:
+    """``MLT``'s θ is exactly ``BoxCox``'s, which is compared with R.
 
-    np.testing.assert_allclose(theta_b, scaling_ref["theta_b"], rtol=1e-5, atol=1e-7)
-    # mltpy parametrises h + Xβ; tram BoxCox uses h - Xβ_R.  Sign flip on β.
-    np.testing.assert_allclose(beta, -scaling_ref["beta_r"], rtol=1e-5, atol=1e-7)
-    # γ is sign-aligned across the two parameterisations (ADR 0002, Decision 5).
-    np.testing.assert_allclose(gamma, scaling_ref["gamma_r"], rtol=1e-5, atol=1e-7)
+    Both classes make the same ``optimize()`` call, so the fits are identical.
+    """
+    p, q_d = scaling_ref["p"], scaling_ref["q_d"]
+    mlt, boxcox = mlt_and_boxcox
+    np.testing.assert_array_equal(mlt.theta_, boxcox.theta_)
+    # tram's BoxCox fits h − x·β, so ``beta_`` (R's sign) is MLT's β negated.
+    np.testing.assert_array_equal(mlt.theta_[p : p + q_d], -boxcox.beta_)
 
 
-@pytest.mark.parametrize("solver", ["auglag", "trust-constr"])
-def test_scaling_log_likelihood_matches_R(scaling_ref: dict, solver: str) -> None:
-    """log-lik at the fitted parameters matches R at rtol=1e-6."""
-    model = MLT(
-        order=scaling_ref["p"] - 1,
-        support=scaling_ref["support"],
-        scaling=scaling_ref["x_s"],
-        optimizer_config=OptimizerConfig(solver=solver, random_state=0),  # type: ignore[arg-type]
-    )
-    model.fit(scaling_ref["y"], X=scaling_ref["x_d"])
-    np.testing.assert_allclose(
-        model.result_.log_likelihood,
-        scaling_ref["log_likelihood"],
-        rtol=1e-6,
-        atol=1e-8,
-    )
-    np.testing.assert_allclose(
-        model.score(scaling_ref["y"], X=scaling_ref["x_d"], X_scale=scaling_ref["x_s"]),
-        scaling_ref["log_likelihood"],
-        rtol=1e-6,
-        atol=1e-8,
-    )
+def test_scaling_log_likelihood_matches_wrapper(
+    mlt_and_boxcox: tuple[MLT, BoxCox], scaling_ref: dict
+) -> None:
+    """The fit's log-lik and ``score()`` are exactly ``BoxCox``'s."""
+    mlt, boxcox = mlt_and_boxcox
+    assert mlt.result_.log_likelihood == boxcox.result_.log_likelihood
+    y, x_d, x_s = scaling_ref["y"], scaling_ref["x_d"], scaling_ref["x_s"]
+    assert mlt.score(y, X=x_d, X_scale=x_s) == boxcox.score(y, X=x_d, X_scale=x_s)
 
 
 def test_scaling_gamma_exposed(scaling_ref: dict) -> None:
-    """``gamma_`` returns the γ block (sign-aligned with R)."""
+    """``gamma_`` returns the γ block of ``theta_``."""
     model = MLT(
         order=scaling_ref["p"] - 1,
         support=scaling_ref["support"],
         scaling=scaling_ref["x_s"],
     )
     model.fit(scaling_ref["y"], X=scaling_ref["x_d"])
-    gamma = model.gamma_
-    np.testing.assert_allclose(gamma, scaling_ref["gamma_r"], rtol=1e-5, atol=1e-7)
+    p, q_d = scaling_ref["p"], scaling_ref["q_d"]
+    assert model.gamma_.shape == (scaling_ref["q_s"],)
+    np.testing.assert_array_equal(model.gamma_, model.theta_[p + q_d :])
 
 
 def test_scaling_analytical_gradient_matches_finite_difference(
