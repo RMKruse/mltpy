@@ -5,9 +5,8 @@ import pytest
 from numpy.testing import assert_allclose
 from scipy.optimize import OptimizeResult
 
-import mltpy._attempt as attempt
 import mltpy.optimizer as opt
-from mltpy._attempt import Candidate
+from mltpy._attempt import REAL_SOLVERS, Candidate
 from mltpy._auglag import _objective_center, auglag_minimize
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.likelihood import (
@@ -28,14 +27,8 @@ def test_nonfinite_values_cannot_set_the_center():
 
 
 @pytest.mark.parametrize("constant", [0.0, 1e3, -1e3])
-def test_stall_cannot_use_force_on_a_slack_row_to_hide_the_gap(constant, monkeypatch):
+def test_stall_cannot_use_force_on_a_slack_row_to_hide_the_gap(constant):
     steps = iter([-0.1, 5e-7, 5e-7])
-    monkeypatch.setattr(
-        "mltpy._auglag.minimize",
-        lambda fun, x, **kwargs: OptimizeResult(
-            x=np.array([next(steps)]), nit=1, success=True
-        ),
-    )
     result = auglag_minimize(
         lambda x: (constant + float(x[0]), np.ones(1)),
         np.zeros(1),
@@ -43,6 +36,9 @@ def test_stall_cannot_use_force_on_a_slack_row_to_hide_the_gap(constant, monkeyp
         b_ineq=np.zeros(1),
         C_eq=None,
         d_eq=None,
+        inner_minimize=lambda fun, x, **kwargs: OptimizeResult(
+            x=np.array([next(steps)]), nit=1, success=True
+        ),
     )
     assert not result.converged
     assert "duality gap" in result.message
@@ -50,15 +46,13 @@ def test_stall_cannot_use_force_on_a_slack_row_to_hide_the_gap(constant, monkeyp
 
 @pytest.mark.parametrize("constant", [0.0, 1e3, -1e3, 1e6, -1e6])
 @pytest.mark.parametrize("slope", [0.0, 1e-6, 0.024, 1.0])
-def test_smooth_stall_classification(constant, slope, monkeypatch):
-    # A failed inner solve leaves this smooth quadratic at the same point.
-    monkeypatch.setattr(
-        "mltpy._auglag.minimize",
-        lambda fun, x, **kwargs: OptimizeResult(x=x.copy(), nit=0, success=True),
-    )
-
+def test_smooth_stall_classification(constant, slope):
     def fun(x):
         return constant + 0.5 * float(x @ x), x.copy()
+
+    def unmoved(fun, x, **kwargs):
+        # A failed inner solve leaves this smooth quadratic at the same point.
+        return OptimizeResult(x=x.copy(), nit=0, success=True)
 
     result = auglag_minimize(
         fun,
@@ -67,6 +61,7 @@ def test_smooth_stall_classification(constant, slope, monkeypatch):
         b_ineq=None,
         C_eq=None,
         d_eq=None,
+        inner_minimize=unmoved,
     )
     assert result.converged == (slope <= 1e-6)
     assert_allclose(result.fun, fun(result.theta)[0])
@@ -132,7 +127,7 @@ def test_invalid_trials_before_and_after_first_valid_value(
     "path", ["shift", "scaled", "pinned", "interaction", "scaled_interaction"]
 )
 def test_fit_callbacks_and_invalid_trials_are_translation_invariant(
-    solver, path, monkeypatch
+    solver, path, monkeypatch, script_solvers
 ):
     rng = np.random.default_rng(202)
     y = rng.uniform(0.15, 0.85, 40)
@@ -158,7 +153,8 @@ def test_fit_callbacks_and_invalid_trials_are_translation_invariant(
         (design_type, "nll"): design_type.nll,
         (design_type, "nll_and_grad"): design_type.nll_and_grad,
     }
-    actual_solver = opt.auglag_minimize if solver == "auglag" else attempt.minimize
+    name = "auglag" if solver == "auglag" else "minimize"
+    actual_solver = getattr(REAL_SOLVERS, name)
     seen = []
 
     def inspect(fun, x, **options):
@@ -171,12 +167,7 @@ def test_fit_callbacks_and_invalid_trials_are_translation_invariant(
         seen.append(True)
         return actual_solver(fun, x, **options)
 
-    monkeypatch.setattr(
-        "mltpy.optimizer.auglag_minimize"
-        if solver == "auglag"
-        else "mltpy._attempt.minimize",
-        inspect,
-    )
+    script_solvers(**{name: inspect})
     baseline = None
     for constant in [0.0, 1e3, -1e3]:
         for (owner, name), raw in raws.items():

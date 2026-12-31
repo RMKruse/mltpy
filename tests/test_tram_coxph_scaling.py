@@ -198,9 +198,7 @@ def test_default_coxph_search_records_polished_candidates(
 
 
 @pytest.mark.parametrize("constant", [0.0, 1e6, -1e6])
-def test_audit_nonstationary_cox_stall_is_rejected(
-    coxph_scaling_ref, constant, monkeypatch
-):
+def test_audit_nonstationary_cox_stall_is_rejected(coxph_scaling_ref, constant):
     """Freeze the audit's 0.0242-stationarity witness, including its slack rows."""
     from scipy.optimize import OptimizeResult
 
@@ -245,10 +243,6 @@ def test_audit_nonstationary_cox_stall_is_rejected(
     cm = shift_rows(ref["p"], total_params=len(theta)).matrices
     assert np.min(cm.A_ineq @ theta - cm.b_ineq) > 1e-6
     assert np.max(np.abs(objective(theta)[1])) == pytest.approx(0.0242477144677)
-    monkeypatch.setattr(
-        "mltpy._auglag.minimize",
-        lambda fun, x, **kwargs: OptimizeResult(x=x.copy(), nit=0, success=True),
-    )
     result = auglag_minimize(
         objective,
         theta,
@@ -256,6 +250,9 @@ def test_audit_nonstationary_cox_stall_is_rejected(
         b_ineq=cm.b_ineq,
         C_eq=cm.C_eq,
         d_eq=cm.d_eq,
+        inner_minimize=lambda fun, x, **kwargs: OptimizeResult(
+            x=x.copy(), nit=0, success=True
+        ),
     )
     assert not result.converged
     assert "stalled" in result.message
