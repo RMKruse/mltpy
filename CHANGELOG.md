@@ -6,73 +6,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Added
-
-- `beta_` on every tram wrapper (`BoxCox`, `Coxph`, `Lehmann`, `Colr`, `Lm`,
-  `Survreg`, `Polr`): the shift coefficients with R `tram`'s sign, equal to
-  `coef()` of the matching `tram` fit, so no sign flip is needed to compare
-  with R. It is mltpy's β negated where `tram` fits `h − x·β` (`BoxCox`,
-  `Lehmann`, `Lm`, `Survreg`, `Polr`) and unchanged for `Coxph` and `Colr`;
-  each wrapper declares which. `Lm.coef_` (the `lm` coefficient) and
-  `Polr.coef_` (mltpy's sign) are unchanged. (#330)
-
-### Changed
-
-- `plot()` on `BoxCox`, `Coxph`, `Lehmann`, `Colr`, `Lm` and `Survreg` is the
-  model's own `plot()`. On a fit with `interacting=`, `plot(y, X=rows)` draws
-  one conditional CDF and density curve per row of `X`, labelled `F(y|x)` and
-  `f(y|x)`, where it used to raise from `predict`. Shift fits draw the same
-  data, labels and titles as before; a scaled fit still raises. (#331)
-- `result_.verification["per_threshold"]` records `ranks`, the numerical ranks
-  of the active Jacobian, at every activity threshold of every fit. Smooth
-  fits verified under LICQ used to leave it out. Verdicts, reasons and fits are
-  unchanged. (#332)
-
-### Fixed
-
-- `Lm`'s `sigma_`, `intercept_` and `coef_` under `scaling=` raise with a
-  message that points to `gamma_`, `beta_` and `predict()`; it named a
-  `beta_coef_` attribute that does not exist. (#330)
-
-### Removed
-
-- From the documented `mltpy.constraints` module (none was in `__all__`):
-  `build_constraints`, `build_constraint_matrices`, `BoundaryConstraint`,
-  `build_scaled_support_constraint` and the SciPy conversions
-  `MonotonicityConstraint.as_scipy_constraint` / `.as_LinearConstraint`.
-  No fit used them: every solver and the gate read a fit's rows from
-  `_rows.FitRows`, which now builds its row blocks once and its pins once.
-  `MonotonicityConstraint.as_matrix`, `ConstraintMatrices`,
-  `ScaledSupportConstraint`, `build_constraint_matrices_interaction`,
-  `fixed_only_rows` and `ConstantRowError` remain. (#316)
-
-### Fixed
-
-- With `OptimizerConfig(verbose=True)`, a fit on an `InteractionBasis` warns
-  of each attempt that is not verified, as shift fits do and the option
-  documents; it used to stay silent. On SLSQP and trust-constr the warning's
-  `raw success=` is now the solver's own status, where it was the SLSQP
-  refinement's after a refined attempt. Fits are unchanged. (#328)
-- `predict()` on a shift-basis model, for every `what` but `"quantile"`,
-  raises a `ValueError` naming `X_new` where it used to pass silently or fail
-  with a raw numpy error: `X_new` omitted on a fit with covariates (`x·β` was
-  dropped), `X_new` given on a fit without covariates (it was ignored), or
-  `X_new` with the wrong number of columns. On the same targets a single row
-  of `X_new`, `offset_new` or `X_scale_new` broadcasts against the `m` values
-  of `y_new`, and a wrong `offset_new` or `X_scale_new` raises a message that
-  names it (`offset_new has 5 rows, expected 1 or 20 …` in place of
-  `offset must have shape (20,) …`). Values on valid input are unchanged bit
-  for bit; they now come from the new private fitted-transformation module,
-  the single place where the parameter layout is split. (#317)
-- `survival()` on `Coxph`, `Lehmann` and `Survreg` returns
-  `predict(what="survivor")`, the base distribution's survivor function at
-  `h`, instead of `1 − predict(what="distribution")`. In the upper tail,
-  where `F` rounds to 1, the old form returned 0 or lost its relative
-  precision although the survivor is representable. A `Coxph` at
-  `h ≈ 4.13` now returns R `predict(type = "survivor")`'s 9.6e-28, where it
-  returned 0. Elsewhere values move only by roundoff. (#314)
-
-## [0.6.0] — 2026-12-13
+## [0.6.0] — 2026-12-31
 
 This release also contains the changes first published with the `v0.5.0` tag
 (2026-10-31). That tag kept the version strings of 0.4.0 and had no section of
@@ -820,8 +754,8 @@ Intentional differences from R are listed in
   setup, naming the row, the bound and the value; a profile refit pinned
   there remains an inner-fit failure. `_A_ineq_` and `mu_ineq` describe the
   reduced row set, and `build_constraint_matrices` / `build_constraints` take
-  `fixed=`. Fits without a constant row are bit-identical (a 669-output
-  replay of 51 fits). (#232)
+  `fixed=` (both since removed, #316, below). Fits without a constant row are
+  bit-identical (a 669-output replay of 51 fits). (#232)
 
 - Profile intervals respect fixed coefficients (ADR 0010, Decision 6). Two
   defects in `confint(type="profile")` on fits with `lower`, `upper` or
@@ -1085,6 +1019,13 @@ Intentional differences from R are listed in
 
 ### Added
 
+- `beta_` on every tram wrapper (`BoxCox`, `Coxph`, `Lehmann`, `Colr`, `Lm`,
+  `Survreg`, `Polr`): the shift coefficients with R `tram`'s sign, equal to
+  `coef()` of the matching `tram` fit, so no sign flip is needed to compare
+  with R. It is mltpy's β negated where `tram` fits `h − x·β` (`BoxCox`,
+  `Lehmann`, `Lm`, `Survreg`, `Polr`) and unchanged for `Coxph` and `Colr`;
+  each wrapper declares which. `Lm.coef_` (the `lm` coefficient) and
+  `Polr.coef_` (mltpy's sign) are unchanged. (#330)
 - `scaling=` with `base_distribution="exponential"` **with a shift block or a
   non-zero offset** on the default auglag solver
   (`MLT(..., base_distribution="exponential", scaling=X_s).fit(y, X=X_d,
@@ -1105,7 +1046,8 @@ Intentional differences from R are listed in
   `delta_grad == 0.0`. On the #115 fixture, all three solvers match the
   reference logLik at `rtol=1e-6`. trust-constr also matches θ at `rtol=1e-6`.
   SLSQP matches θ at `1e-4`: it stops about 3e-5 short along a flat direction.
-  `fixed_params` works on both scipy solvers. (#116)
+  `fixed_params` works on both scipy solvers. `build_constraints` has since
+  been removed (#316, below). (#116)
 - `auglag_minimize(..., nonlinear_ineq=g)`: an optional smooth inequality
   block `g(θ) ≥ 0`, `g: θ ↦ (values, Jacobian)`, stacked below the linear rows
   with the same PHR penalty, multiplier update, KKT residual and ADR 0004
@@ -1120,7 +1062,8 @@ Intentional differences from R are listed in
   and a violated monotonicity row lets the smooth exponential extension fall
   exponentially in `γ` (a right-censored fit ran off to logLik `+1.5·10³`
   without it). The reported `constraint_A_ineq` holds the support rows as
-  their Jacobian `J(θ̂)`. (#115)
+  their Jacobian `J(θ̂)`. Both builder functions have since been removed
+  (#316, below); `ScaledSupportConstraint` remains. (#115)
 - `scaling=` with `base_distribution="exponential"` on the shift basis when
   there is no shift block (`MLT(..., base_distribution="exponential",
   scaling=X_s).fit(y)`). The support rule `h(a|x_i) ≥ 0` collapses to the
@@ -1142,7 +1085,8 @@ Intentional differences from R are listed in
   `−t·Σ exp(0.5·x_s·γ)` below the row, so the PHR subproblem over `ℝⁿ` has no
   minimiser. (#114)
 - `build_constraint_matrices` / `build_constraints` accept `q_s=` (number of
-  trailing `γ` columns) for the exponential support row under scaling. (#114)
+  trailing `γ` columns) for the exponential support row under scaling. Both
+  have since been removed (#316, below). (#114)
 
 - `BoxCox(..., interacting=...)` — stratified / fully-interacting Box-Cox
   models `h(y|x) = (a(y) ⊗ b(x))ᵀ vec(Θ)` through the convenience surface,
@@ -1201,8 +1145,85 @@ Intentional differences from R are listed in
   sibling `stram_*` blocks use (the default alabama fit stopped ~5e-5 short
   on `γ` and ~1e-8 infeasible). (#125)
 
+### Changed
+
+- `plot()` on `BoxCox`, `Coxph`, `Lehmann`, `Colr`, `Lm` and `Survreg` is the
+  model's own `plot()`. On a fit with `interacting=`, `plot(y, X=rows)` draws
+  one conditional CDF and density curve per row of `X`, labelled `F(y|x)` and
+  `f(y|x)`, where it used to raise from `predict`. Shift fits draw the same
+  data, labels and titles as before; a scaled fit still raises. (#331)
+- `result_.verification["per_threshold"]` records `ranks`, the numerical ranks
+  of the active Jacobian, at every activity threshold of every fit. Smooth
+  fits verified under LICQ used to leave it out. Verdicts, reasons and fits are
+  unchanged. (#332)
+
+### Removed
+
+- From the documented `mltpy.constraints` module (none was in `__all__`):
+  `build_constraints`, `build_constraint_matrices`, `BoundaryConstraint`,
+  `build_scaled_support_constraint` and the SciPy conversions
+  `MonotonicityConstraint.as_scipy_constraint` / `.as_LinearConstraint`.
+  No fit used them: every solver and the gate read a fit's rows from
+  `_rows.FitRows`, which now builds its row blocks once and its pins once.
+  `MonotonicityConstraint.as_matrix`, `ConstraintMatrices`,
+  `ScaledSupportConstraint`, `build_constraint_matrices_interaction`,
+  `fixed_only_rows` and `ConstantRowError` remain. (#316)
+
 ### Fixed
 
+- **Quantiles and simulations of scaled `Survreg` fits were wrong.**
+  `predict(what="quantile")` evaluated `h_0` with a Bernstein polynomial in
+  `y`, also where the response basis works in `log y`, so it inverted the wrong
+  function and `F(Q(p)) ≠ p`. This affected every `Survreg` fit with
+  `scaling=`, and every `ConditionalTransformationModel` on a
+  `LogBernsteinBasis` that was scaled or not right-censored. `simulate()` draws
+  from the same quantiles and was wrong too. `h_0` now comes from the fitted
+  response basis, so `F(Q(p)) = p` to `atol=1e-8`, and scaled `Survreg`
+  quantiles match R `predict(type = "quantile")` to `rtol=atol=1e-3` for all
+  three distributions. Coefficients, log-likelihoods and every other prediction
+  type were not affected. **Recompute quantiles and simulations from such
+  fits.** (#302)
+- `Lm`'s `sigma_`, `intercept_` and `coef_` under `scaling=` raise with a
+  message that points to `gamma_`, `beta_` and `predict()`; it named a
+  `beta_coef_` attribute that does not exist. (#330)
+- With `OptimizerConfig(verbose=True)`, a fit on an `InteractionBasis` warns
+  of each attempt that is not verified, as shift fits do and the option
+  documents; it used to stay silent. On SLSQP and trust-constr the warning's
+  `raw success=` is now the solver's own status, where it was the SLSQP
+  refinement's after a refined attempt. Fits are unchanged. (#328)
+- `predict()` on a shift-basis model, for every `what` but `"quantile"`,
+  raises a `ValueError` naming `X_new` where it used to pass silently or fail
+  with a raw numpy error: `X_new` omitted on a fit with covariates (`x·β` was
+  dropped), `X_new` given on a fit without covariates (it was ignored), or
+  `X_new` with the wrong number of columns. On the same targets a single row
+  of `X_new`, `offset_new` or `X_scale_new` broadcasts against the `m` values
+  of `y_new`, and a wrong `offset_new` or `X_scale_new` raises a message that
+  names it (`offset_new has 5 rows, expected 1 or 20 …` in place of
+  `offset must have shape (20,) …`). Values on valid input are unchanged bit
+  for bit; they now come from the new private fitted-transformation module,
+  the single place where the parameter layout is split. (#317)
+- `survival()` on `Coxph`, `Lehmann` and `Survreg` returns
+  `predict(what="survivor")`, the base distribution's survivor function at
+  `h`, instead of `1 − predict(what="distribution")`. In the upper tail,
+  where `F` rounds to 1, the old form returned 0 or lost its relative
+  precision although the survivor is representable. A `Coxph` at
+  `h ≈ 4.13` now returns R `predict(type = "survivor")`'s 9.6e-28, where it
+  returned 0. Elsewhere values move only by roundoff. (#314)
+- A missing or infinite response raises `ValueError` in `fit()` and `score()`
+  before any optimisation, and the message counts the entries and gives their
+  first indices. A NaN used to pass validation and fail later with an error
+  about the likelihood. A plain `y` must be finite. In `CensoredData`, `lower`
+  and `upper` must not be NaN and `exact` must not be infinite; infinite bounds
+  and a NaN `exact` still encode censoring. mltpy does not drop missing rows as
+  R's `na.omit` does, because that would change `n` and the weights silently.
+  (#308)
+- Right-censored quantiles invert the CDF grid with R's own interpolation, a
+  port of `spline(method = "hyman")` and `approx`, where SciPy's not-a-knot
+  cubic spline was used. At R's coefficients they match `qmlt` to `rtol=1e-6`,
+  and fitted `Coxph` quantiles are now tested against R at `rtol=1e-5,
+  atol=2e-5` instead of `1e-3, 7e-4` (#304). A CDF grid at most 1e-7 below its
+  running maximum is inverted on that maximum; a larger drop raises
+  `InfeasibleParameterError`. R stops on both. (#303)
 - Right-censored quantile prediction (`predict(what="quantile")` on an
   unscaled shift fit) evaluates `h` on R `qmlt`'s grid as R does. The grid
   runs from 0 to `b` with `F = 0` at `y = 0`. On `[a, b]`, `h_0` now comes
@@ -1214,15 +1235,15 @@ Intentional differences from R are listed in
   routine, and the model's saturation warning, which now points at the
   caller of `predict()`. `Coxph` and `Survreg` grid `h` matches R
   `predict(type = "trafo")` to `rtol=1e-6`, and their quantiles match R's
-  within the existing grid band. Quantiles that saturate at the lower end
-  now return 0 on `Survreg`, as on the other classes; they used to return
-  `a`. Other `Survreg` quantiles move by up to 8e-4 relative in the existing
-  tests. Exact, left- and interval-censored, scaled, interaction and `Polr`
-  quantiles are unchanged. A right-censored fit on any other response basis
-  (such as `LogBasis` or `PolynomialBasis`, outside the constructor's typed
-  `BernsteinBasis | InteractionBasis`) used to get quantiles from the
-  Bernstein formula whatever its basis. It now raises `TypeError` there.
-  (#301)
+  within the existing grid band, since tightened (#303, above). Quantiles that
+  saturate at the lower end now return 0 on `Survreg`, as on the other classes;
+  they used to return `a`. Other `Survreg` quantiles move by up to 8e-4
+  relative in the existing tests. Exact, left- and interval-censored, scaled,
+  interaction and `Polr` quantiles are unchanged. A right-censored fit on any
+  other response basis (such as `LogBasis` or `PolynomialBasis`, outside the
+  constructor's typed `BernsteinBasis | InteractionBasis`) used to get
+  quantiles from the Bernstein formula whatever its basis. It now raises
+  `TypeError` there. (#301)
 - `Polr.score()` takes the same ordinal labels as `Polr.fit()` (a sequence,
   an ndarray or a pandas ordered `Categorical`/`Series`) and encodes them
   with the fitted levels. It used to inherit the continuous `score()`, which
@@ -1373,16 +1394,17 @@ Intentional differences from R are listed in
   The rows are now `θ_b[0] + x_i·β ≥ −offset_i`; without covariates they
   collapse to the single row `θ_b[0] ≥ max_i(−offset_i)`. They are built by
   `build_constraint_matrices(..., offset=...)` / `build_constraints(...,
-  offset=...)` and honoured by auglag, SLSQP (`S θ − b`) and trust-constr
-  (`lb = b`), including under `fixed_params`. Starts and restarts lift
-  `θ_b[0]` to `max(0, max_i(−offset_i))`, and the auglag Newton-CG polish
-  checks the support rows too. Both signs of the reproduction now reach
-  logLik −5.1326 with `θ_b` shifted by exactly `−offset`. New R reference
-  `reference/mlt_exponential_offset_*` (per-row offset + covariate): an
-  explicit-constraint `alabama::auglag` fit on mlt's likelihood, Newton-polished
-  on its active set and cross-checked by an exact LP + `mlt(fixed=)`
-  decomposition. All three solvers match it at logLik `rtol=1e-6`. With
-  `offset=None` nothing changes. Recorded as an amendment to ADR 0005. (#160)
+  offset=...)` (both since removed, #316, above) and honoured by auglag, SLSQP
+  (`S θ − b`) and trust-constr (`lb = b`), including under `fixed_params`.
+  Starts and restarts lift `θ_b[0]` to `max(0, max_i(−offset_i))`, and the
+  auglag Newton-CG polish checks the support rows too. Both signs of the
+  reproduction now reach logLik −5.1326 with `θ_b` shifted by exactly
+  `−offset`. New R reference `reference/mlt_exponential_offset_*` (per-row
+  offset + covariate): an explicit-constraint `alabama::auglag` fit on mlt's
+  likelihood, Newton-polished on its active set and cross-checked by an exact
+  LP + `mlt(fixed=)` decomposition. All three solvers match it at logLik
+  `rtol=1e-6`. With `offset=None` nothing changes. Recorded as an amendment to
+  ADR 0005. (#160)
 
 ### Performance
 
