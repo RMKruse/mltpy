@@ -38,7 +38,7 @@ L-BFGS-B, intentionally differing from alabama 2025.1.0's BFGS default.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 from numpy.linalg import LinAlgError
@@ -637,6 +637,7 @@ def auglag_minimize(
     options: AugLagOptions | None = None,
     bounds: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None,
     nonlinear_ineq: NonlinearInequality | None = None,
+    inner_minimize: Callable[..., Any] | None = None,
 ) -> AugLagResult:
     """Minimise a smooth objective subject to equality/inequality constraints.
 
@@ -671,6 +672,11 @@ def auglag_minimize(
         ``(g(θ), J(θ))`` with shapes (m_nl,) and (m_nl, n), ``J = ∂g/∂θ``.
         Its rows are stacked below ``A_ineq`` (see Notes).  ``None``
         (default) leaves the solve exactly as with linear rows only.
+    inner_minimize:
+        The minimiser each inner solve calls, with the signature of
+        :func:`scipy.optimize.minimize`, the default.  Tests script it
+        (#329).  ``Any`` because ``OptimizeResult``'s fields have no static
+        types.
 
     Returns
     -------
@@ -726,6 +732,10 @@ def auglag_minimize(
     """
     if options is None:
         options = AugLagOptions()
+    if inner_minimize is None:
+        # Transitional (#329): looks ``minimize`` up at call time, for the
+        # tests that still patch this module's name.
+        inner_minimize = minimize
 
     x0_arr = np.asarray(x0, dtype=np.float64)
     n = x0_arr.size
@@ -818,7 +828,7 @@ def auglag_minimize(
             m_nl=m_nl,
         )
         try:
-            result = minimize(
+            result = inner_minimize(
                 inner_obj,
                 theta,
                 method=options.inner_method,

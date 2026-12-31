@@ -30,13 +30,16 @@ from scipy.optimize import (
 from scipy.sparse import csr_matrix
 
 from mltpy._attempt import (
+    REAL_SOLVERS,
     Candidate,
+    Solvers,
     _AuglagContext,
     _minimize,
     _ScipyContext,
     finish_attempt,
     outranks,
     score_candidate,
+    solvers_in_use,
 )
 from mltpy._auglag import (
     AugLagOptions,
@@ -2378,6 +2381,10 @@ class _Run:
         The kink-aware polish problem of a Laplace kink fit with
         ``config.polish``; else ``None``. It replaces ``polish`` wherever
         both are given.
+    solvers:
+        The solvers this run calls (:class:`~mltpy._attempt.Solvers`): the
+        real pair, or the one a test put in the holder. The holder is read
+        here only, once, when the run is built (#329).
     """
 
     config: OptimizerConfig
@@ -2388,6 +2395,7 @@ class _Run:
     start: NDArray[np.float64]
     polish: PolishProblem | None
     kink_polish: PolishProblem | None
+    solvers: Solvers = REAL_SOLVERS
 
     @classmethod
     def shift(cls, problem: _ShiftProblem, config: OptimizerConfig) -> _Run:
@@ -2463,6 +2471,12 @@ class _Run:
         # trust-constr, none on SLSQP; the kink-aware polish (ADR 0008,
         # amendment of 2026-12-08) on every solver of a Laplace kink fit.
         polish = config.polish
+        solvers = solvers_in_use()
+        if solvers.auglag is REAL_SOLVERS.auglag:
+            # Transitional (#329): looks ``auglag_minimize`` up at call time,
+            # for the tests that still patch this module's name. Goes when the
+            # last one is moved.
+            solvers = replace(solvers, auglag=auglag_minimize)
         return cls(
             config=config,
             rng=rng,
@@ -2472,6 +2486,7 @@ class _Run:
             start=problem.start.copy(),
             polish=problem.polish if polish and config.solver != "slsqp" else None,
             kink_polish=problem.kink_polish if polish else None,
+            solvers=solvers,
         )
 
 
@@ -3203,6 +3218,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
         warm_start=(
             theta_init if problem.warm_start and solver == "trust-constr" else None
         ),
+        solvers=run.solvers,
     )
 
     def _run(theta_try_full: NDArray[np.float64]) -> Candidate:
@@ -3226,6 +3242,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
             hess=hess_try,
             constraints=constraints_used,
             options=options_try,
+            solvers=run.solvers,
         )
         return finish_attempt(result, theta_try_full, attempt)
 
@@ -3293,7 +3310,9 @@ def _interaction_auglag(problem: _InteractionProblem, run: _Run) -> Optimization
     options = _fit_auglag_options(
         run.config, rho_init=1.0 if problem.nonneg_lower else 0.1
     )
-    solve, reevaluate = _linear_auglag(run.objective, problem.rows.matrices, options)
+    solve, reevaluate = _linear_auglag(
+        run.objective, problem.rows.matrices, options, auglag=run.solvers.auglag
+    )
     selected = _auglag_search(
         problem, run, solve, reevaluate, label="optimizer.py (interaction)"
     )
@@ -3372,6 +3391,7 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
         polish_problem=run.polish,
         kink_problem=run.kink_polish,
         support_rows=problem.support_rows,
+        solvers=run.solvers,
     )
 
     def run_attempt(theta: NDArray[np.float64]) -> Candidate:
@@ -3394,6 +3414,7 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
             hess=hess_try,
             constraints=constraints,
             options=options_try,
+            solvers=run.solvers,
         )
         return finish_attempt(result, theta, attempt)
 
@@ -3456,16 +3477,19 @@ def _linear_auglag(
     obj: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
     cm: ConstraintMatrices,
     options: AugLagOptions,
+    *,
+    auglag: Callable[..., AugLagResult] = auglag_minimize,
 ) -> tuple[_AuglagSolve, _AuglagReevaluate]:
     """auglag runner in θ, on the linear rows of ``cm``.
 
     The sibling of :func:`_increment_auglag` for every fit that does not solve
-    in increment coordinates, shift or interaction. Returns ``(run,
-    reevaluate)`` with the same contracts.
+    in increment coordinates, shift or interaction. ``auglag`` is the solver
+    it calls, the run's ``solvers.auglag``. Returns ``(run, reevaluate)`` with
+    the same contracts.
     """
 
     def run(t: NDArray[np.float64]) -> AugLagResult:
-        return auglag_minimize(
+        return auglag(
             obj,
             t,
             A_ineq=cm.A_ineq,
@@ -3500,6 +3524,7 @@ def _increment_auglag(
     *,
     intercept_lower: float = -np.inf,
     pinned: dict[int, float] | None = None,
+    auglag: Callable[..., AugLagResult] = auglag_minimize,
 ) -> tuple[_AuglagSolve, _AuglagReevaluate]:
     """auglag runner for the scaled exponential paths (issues #115, #161).
 
@@ -3541,6 +3566,8 @@ def _increment_auglag(
         equality row stays in ``cm`` (ADR 0010, Decision 12, implementation
         record). A pinned ``θ_b[k]``, k ≥ 1, is a sum of increments and stays
         an equality row only.
+    auglag:
+        The solver each run calls: the run's ``solvers.auglag``.
 
     Returns
     -------
@@ -3647,7 +3674,7 @@ def _increment_auglag(
         support_d = _support_d
 
     def run(t: NDArray[np.float64]) -> AugLagResult:
-        res = auglag_minimize(
+        res = auglag(
             obj_d,
             T @ t,
             A_ineq=A_d,
@@ -3759,7 +3786,9 @@ def _optimize_auglag(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
     # (issue #161, _increment_auglag Notes).  Every other fit keeps the
     # θ-coordinate solve unchanged.
     if not (problem.nonneg_lower and problem.scaling is not None):
-        solve, reevaluate = _linear_auglag(run.objective, cm, options)
+        solve, reevaluate = _linear_auglag(
+            run.objective, cm, options, auglag=run.solvers.auglag
+        )
         return _finish(problem, run, *_auglag_search(problem, run, solve, reevaluate))
     solve, reevaluate = _increment_auglag(
         run.objective,
@@ -3770,6 +3799,7 @@ def _optimize_auglag(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
         options,
         intercept_lower=intercept_lower,
         pinned=pins,
+        auglag=run.solvers.auglag,
     )
     candidate, nll, n_restarts = _auglag_search(problem, run, solve, reevaluate)
 

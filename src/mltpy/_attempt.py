@@ -13,7 +13,9 @@ module only.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -27,7 +29,7 @@ from scipy.optimize import (
 )
 from scipy.sparse import issparse
 
-from mltpy._auglag import AugLagResult
+from mltpy._auglag import AugLagResult, auglag_minimize
 from mltpy._convergence import Verification
 from mltpy._polish import PolishProblem, PolishResult, active_set_polish
 from mltpy.likelihood import InfeasibleParameterError
@@ -46,6 +48,71 @@ _WARM_START_NLL_TOL = 1e-8
 type Solver = Literal["auglag", "slsqp", "trust-constr"]
 type _Coordinates = Callable[[NDArray[np.float64]], NDArray[np.float64]]
 type _Rank = tuple[int, float]
+
+
+# ---------------------------------------------------------------------------
+# The solvers a fit calls
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Solvers:
+    """The two optimisers a fit calls: the adapter tests replace (#329).
+
+    Production code calls a solver only through the pair its run holds, which
+    is :data:`REAL_SOLVERS` unless a test opened :func:`using_solvers`. Never
+    part of the public API or of ``OptimizerConfig``.
+
+    Attributes
+    ----------
+    minimize:
+        :func:`scipy.optimize.minimize`'s signature: SLSQP and trust-constr
+        attempts and the SLSQP refinement. ``Any`` because ``OptimizeResult``'s
+        fields have no static types.
+    auglag:
+        :func:`~mltpy._auglag.auglag_minimize`'s signature.
+    """
+
+    minimize: Callable[..., Any]
+    auglag: Callable[..., AugLagResult]
+
+
+def _minimize_by_name(*args: Any, **kwargs: Any) -> Any:
+    # Transitional (#329): looks ``minimize`` up at call time, for the tests
+    # that still patch this module's name. Goes when the last one is moved.
+    return minimize(*args, **kwargs)
+
+
+REAL_SOLVERS = Solvers(minimize=_minimize_by_name, auglag=auglag_minimize)
+
+# Set by tests only. A ``ContextVar``, so concurrent fits in other threads keep
+# the real solvers.
+_solvers_holder: ContextVar[Solvers | None] = ContextVar(
+    "_solvers_holder", default=None
+)
+
+
+@contextmanager
+def using_solvers(solvers: Solvers) -> Iterator[None]:
+    """Give every run built inside the block ``solvers``; the innermost wins.
+
+    The holder is reset on exit, also on an exception. A run reads it once,
+    when it is built (:func:`solvers_in_use`).
+    """
+    token = _solvers_holder.set(solvers)
+    try:
+        yield
+    finally:
+        _solvers_holder.reset(token)
+
+
+def solvers_in_use() -> Solvers:
+    """The innermost :func:`using_solvers` pair, else :data:`REAL_SOLVERS`.
+
+    Read only where a run is built (``optimizer._Run``).
+    """
+    solvers = _solvers_holder.get()
+    return REAL_SOLVERS if solvers is None else solvers
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +305,8 @@ class _ScipyContext(_AttemptContext):
     warm_start:
         The caller's full-θ start on a trust-constr fit with
         ``theta_start`` (ADR 0012, Decision 10); else ``None``.
+    solvers:
+        The run's solvers, which the SLSQP refinement calls too (#329).
     """
 
     polish: bool
@@ -248,6 +317,7 @@ class _ScipyContext(_AttemptContext):
     constraints: Any
     support_rows: bool
     warm_start: NDArray[np.float64] | None = None
+    solvers: Solvers = REAL_SOLVERS
 
 
 # ---------------------------------------------------------------------------
@@ -259,8 +329,8 @@ class _ScipyContext(_AttemptContext):
 _NONFINITE_OPERAND = "array must not contain infs or NaNs"
 
 
-def _minimize(*args: Any, **kwargs: Any) -> Any:
-    """:func:`scipy.optimize.minimize`, with a breakdown as a failed attempt.
+def _minimize(*args: Any, solvers: Solvers = REAL_SOLVERS, **kwargs: Any) -> Any:
+    """``solvers.minimize``, with a breakdown as a failed attempt.
 
     Two numerical breakdowns of one run leave SciPy as a ``ValueError``. Both
     are raised as ``LinAlgError``, as a singular matrix is, which every caller
@@ -286,7 +356,7 @@ def _minimize(*args: Any, **kwargs: Any) -> Any:
         Hessian is undefined at an iterate; chained from the original error.
     """
     try:
-        return minimize(*args, **kwargs)
+        return solvers.minimize(*args, **kwargs)
     except InfeasibleParameterError as exc:
         raise LinAlgError(
             f"{kwargs['method']} broke down numerically: it expected a defined "
@@ -369,6 +439,7 @@ def _refine(candidate: Candidate, ctx: _ScipyContext) -> Candidate:
             jac=ctx.jac,
             constraints=constraints,
             options={"ftol": ctx.tol, "maxiter": remaining},
+            solvers=ctx.solvers,
         )
         candidate = replace(candidate, n_iter=candidate.n_iter + int(refined.nit))
         theta = ctx.to_full(refined.x)
