@@ -251,7 +251,8 @@ def _normalize_and_validate_support(
             f"Adjust BernsteinBasis(support=...) accordingly. "
             f"(min={y_min:.4g}, max={y_max:.4g})"
         )
-    return (y_arr - a) / (b - a)
+    t: NDArray[np.float64] = (y_arr - a) / (b - a)
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -608,7 +609,8 @@ class LogBernsteinBasis:
                 f"(min={float(y_arr.min()):.4g}, max={float(y_arr.max()):.4g})"
             )
         dB_log = self._log_basis.derivative(np.log(y_arr), order=1)
-        return dB_log / y_arr[:, None]
+        dB: NDArray[np.float64] = dB_log / y_arr[:, None]
+        return dB
 
     def evaluate_with_derivative(
         self, y: NDArray[np.float64]
@@ -856,7 +858,8 @@ class PolynomialBasis:
             exponents = np.maximum(i - 1, 0.0)
             dB = i[None, :] * t[:, None] ** exponents[None, :]
             dB[:, 0] = 0.0
-            return cast(NDArray[np.float64], dB / (b - a))
+            scaled: NDArray[np.float64] = dB / (b - a)
+            return scaled
         else:  # order == 2
             # d²/dy² [t^i] = i*(i-1) * t^(i-2) / (b-a)²
             if n == 0:
@@ -905,8 +908,8 @@ class PolynomialBasis:
         if t.size == 0:
             return np.zeros((0, self.order + 1), dtype=np.float64)
         i = np.arange(self.order + 1, dtype=float)
-        result = t[:, None] ** (i + 1) / (i + 1) * (b - a)
-        return cast(NDArray[np.float64], result)
+        result: NDArray[np.float64] = t[:, None] ** (i + 1) / (i + 1) * (b - a)
+        return result
 
 
 # ---------------------------------------------------------------------------

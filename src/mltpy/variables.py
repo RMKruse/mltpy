@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -306,7 +306,7 @@ class CensoredData:
     @property
     def is_exact_mask(self) -> NDArray[np.bool_]:
         """Boolean mask: True where observation is exact."""
-        return cast(NDArray[np.bool_], ~np.isnan(self.exact))
+        return ~np.isnan(self.exact)
 
     @property
     def is_right_censored_mask(self) -> NDArray[np.bool_]:
@@ -553,4 +553,5 @@ class OrderedVariable:
                 f"min={int(codes_arr.min())}, max={int(codes_arr.max())}."
             )
         labels = np.array(self.levels, dtype=object)
-        return labels[codes_arr - 1]
+        decoded: NDArray[Any] = labels[codes_arr - 1]
+        return decoded

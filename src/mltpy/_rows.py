@@ -557,7 +557,9 @@ def _fixed_params_split(
 
     """
     fixed_idx = np.array(sorted(fixed_params.keys()), dtype=np.intp)
-    fixed_vals = np.array([float(fixed_params[i]) for i in fixed_idx], dtype=np.float64)
+    fixed_vals = np.array(
+        [float(fixed_params[int(i)]) for i in fixed_idx], dtype=np.float64
+    )
     free_mask = np.ones(total_params, dtype=bool)
     free_mask[fixed_idx] = False
     free_idx = np.flatnonzero(free_mask).astype(np.intp)

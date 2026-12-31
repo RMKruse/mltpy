@@ -380,7 +380,8 @@ def sandwich(
             f"coefficient of bread, got shape {S.shape}."
         )
     meat = S.T @ S
-    return B @ meat @ B
+    V: NDArray[np.float64] = B @ meat @ B
+    return V
 
 
 def standard_errors(V: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -403,7 +404,7 @@ def standard_errors(V: NDArray[np.float64]) -> NDArray[np.float64]:
     ValueError
         If ``V`` is not square.
     """
-    return cast(NDArray[np.float64], np.sqrt(np.diag(_square(V, "V"))))
+    return np.sqrt(np.diag(_square(V, "V")))
 
 
 def delta_method_variance(
@@ -572,7 +573,7 @@ def _free_covariance(
         # No binding row, no multipliers, or a singular bordered matrix:
         # R mlt::vcov.mlt (ADR 0014).
         if solve_rcond(H) >= MACHINE_EPS:
-            return cast(NDArray[np.float64], np.linalg.inv(H)), "inverse", None
+            return np.linalg.inv(H), "inverse", None
         return _ridge(H)
 
     # ADR 0014: "singular" is R's solve() test, not an exactly zero pivot;
@@ -580,7 +581,7 @@ def _free_covariance(
     # exact-data Hessian (reciprocal condition number ~1e-17).
     rcond = solve_rcond(H)
     if rcond >= MACHINE_EPS:
-        return cast(NDArray[np.float64], np.linalg.inv(H)), "inverse", None
+        return np.linalg.inv(H), "inverse", None
     if regularize is None:
         raise RuntimeError(
             "vcov() could not be computed: the Hessian matrix is singular "
@@ -635,7 +636,7 @@ def _ridge(
                 "along the singular direction are set by this ridge, not by "
                 "the data."
             )
-            V = cast(NDArray[np.float64], np.linalg.inv(H_ridge))
+            V = np.linalg.inv(H_ridge)
             return V, "ridge", message
     raise RuntimeError(
         "Hessian is not invertible: R's solve() test refuses H (reciprocal "

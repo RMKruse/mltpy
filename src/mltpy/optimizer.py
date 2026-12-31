@@ -1210,7 +1210,8 @@ def _weighted_ecdf(
     """
     unique, inverse = np.unique(values, return_inverse=True)
     cumulative = np.cumsum(np.bincount(inverse, weights=weights, minlength=unique.size))
-    return cast(NDArray[np.float64], cumulative[inverse] / cumulative[-1])
+    shares: NDArray[np.float64] = cumulative[inverse] / cumulative[-1]
+    return shares
 
 
 def _data_driven_start(
@@ -2032,7 +2033,8 @@ def _lift_columns(
     if not nonneg_lower:
         return Theta
     deficit = np.maximum(support_floor - basis_at_lower @ Theta, 0.0)  # (q,)
-    return Theta + deficit[None, :]
+    lifted: NDArray[np.float64] = Theta + deficit[None, :]
+    return lifted
 
 
 @dataclass(frozen=True, eq=False)

@@ -2697,7 +2697,7 @@ class ConditionalTransformationModel:
                         "not be a maximum."
                     )
             raise RuntimeError(msg)
-        return cast(NDArray[np.float64], np.sqrt(diag))
+        return np.sqrt(diag)
 
     def wald_test(
         self,
@@ -3425,7 +3425,7 @@ class ConditionalTransformationModel:
             V = self._vcov("active", refuse_ridge=True)
         except (_VcovRefusedError, _VcovRidgedError):
             return None
-        return cast(NDArray[np.float64], np.sqrt(np.diag(V)))
+        return np.sqrt(np.diag(V))
 
     def confband(
         self,

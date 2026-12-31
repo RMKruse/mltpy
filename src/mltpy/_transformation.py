@@ -567,7 +567,8 @@ class ShiftTransformation:
         if X is not None:
             _as_design(X, self.q_d, names.X, "shift")
         y_arr = np.asarray(y, dtype=np.float64).ravel()
-        return self.basis.derivative(y_arr, order=1) @ self.theta_b
+        dh: NDArray[np.float64] = self.basis.derivative(y_arr, order=1) @ self.theta_b
+        return dh
 
     def evaluate(
         self,

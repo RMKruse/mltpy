@@ -235,7 +235,8 @@ class DistOps:
         if kind == "laplace":
             return -np.abs(h) - _LOG2
         if kind == "cauchy":
-            return -_LOG_PI - 2 * np.log(np.hypot(1.0, h))
+            cauchy: NDArray[np.float64] = -_LOG_PI - 2 * np.log(np.hypot(1.0, h))
+            return cauchy
         raise AssertionError(f"unhandled dist.kind={kind!r}")
 
     def logcdf(self, h: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -248,7 +249,7 @@ class DistOps:
         if kind == "min_extreme_value":
             return _log1mexp_negexp(h)
         if kind == "max_extreme_value":
-            return cast(NDArray[np.float64], -np.exp(-h))
+            return -np.exp(-h)
         if kind == "exponential":
             # h = 0 gives the exact log F(0) = −inf (an interval (0, t] once
             # the support row θ_b[0] ≥ 0 is active); h < 0 lies outside the
@@ -277,7 +278,7 @@ class DistOps:
         if kind == "logistic":
             return cast(NDArray[np.float64], log_expit(-h))
         if kind == "min_extreme_value":
-            return cast(NDArray[np.float64], -np.exp(h))
+            return -np.exp(h)
         if kind == "max_extreme_value":
             return _log1mexp_negexp(-h)
         if kind == "exponential":
@@ -302,18 +303,18 @@ class DistOps:
         if kind == "min_extreme_value":
             return cast(NDArray[np.float64], -expm1(-np.exp(h)))
         if kind == "max_extreme_value":
-            return cast(NDArray[np.float64], np.exp(-np.exp(-h)))
+            return np.exp(-np.exp(-h))
         if kind == "exponential":
             return cast(NDArray[np.float64], -expm1(-h))
         if kind == "laplace":
-            return cast(NDArray[np.float64], np.exp(self.logcdf(h)))
+            return np.exp(self.logcdf(h))
         if kind == "cauchy":
             return np.exp(self.logcdf(h))
         raise AssertionError(f"unhandled dist.kind={kind!r}")
 
     def pdf(self, h: NDArray[np.float64]) -> NDArray[np.float64]:
         """Closed-form density, ``exp(logpdf(h))`` for every :attr:`kind`."""
-        return cast(NDArray[np.float64], np.exp(self.logpdf(h)))
+        return np.exp(self.logpdf(h))
 
     def ppf_log_p(self, log_p: NDArray[np.float64]) -> NDArray[np.float64]:
         """Quantile ``F⁻¹(exp(log_p))`` from a log probability ``log_p ≤ 0``.
@@ -549,7 +550,7 @@ def _log_diff_ndtr(
     probability. Infinite endpoints give the one-sided limits.
     """
     a, b = np.broadcast_arrays(np.asarray(a, dtype=float), np.asarray(b, dtype=float))
-    out = np.full_like(a, np.nan)
+    out: NDArray[np.float64] = np.full_like(a, np.nan)
     zero = a == b
     out[zero] = -np.inf
     left = np.isneginf(a) & ~zero
@@ -1631,7 +1632,8 @@ def _shift(
         Shifted transformation vector: `h + X @ beta`.
     """
     if X is not None and beta is not None:
-        return h + X @ beta
+        shifted: NDArray[np.float64] = h + X @ beta
+        return shifted
     return h
 
 
@@ -1694,7 +1696,7 @@ def _neg_score(h: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
     if kind == "exponential":
         return np.ones_like(h)
     if kind == "laplace":
-        return cast(NDArray[np.float64], np.sign(h))
+        return np.sign(h)
     if kind == "cauchy":
         r = np.hypot(1.0, h)
         return 2.0 * (h / r) / r
@@ -1832,9 +1834,9 @@ def _d2_logpdf(h: NDArray[np.float64], dist: DistOps) -> NDArray[np.float64]:
     if kind == "logistic":
         return -2.0 * dist.pdf(h)
     if kind == "min_extreme_value":
-        return cast(NDArray[np.float64], -np.exp(h))
+        return -np.exp(h)
     if kind == "max_extreme_value":
-        return cast(NDArray[np.float64], -np.exp(-h))
+        return -np.exp(-h)
     if kind == "exponential":
         return np.zeros_like(h)
     if kind == "laplace":
