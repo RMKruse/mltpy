@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any
 
@@ -19,7 +20,6 @@ from numpy.linalg import LinAlgError
 from numpy.testing import assert_allclose
 from scipy.stats import chi2
 
-import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy import (
     CompetingSolutionsWarning,
@@ -27,6 +27,7 @@ from mltpy import (
     ConvergenceWarning,
     OptimizerConfig,
 )
+from mltpy._attempt import REAL_SOLVERS, _minimize, using_solvers
 from mltpy._profile import InnerFitFailure
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.likelihood import InfeasibleParameterError
@@ -108,18 +109,16 @@ def _small_fit(interaction: bool, **config: Any) -> Any:
     )
 
 
-def _break_hessian(
-    monkeypatch: pytest.MonkeyPatch,
+def _breaking_hessian(
     when: Callable[[int], bool],
     error: type[Exception] = InfeasibleParameterError,
-) -> list[int]:
-    """Make the exact Hessian raise ``error`` on the trust-constr runs named.
+) -> tuple[Callable[..., Any], list[int]]:
+    """``minimize`` whose exact Hessian raises ``error`` on the runs ``when`` names.
 
     ``when`` gets the 1-based run number; the returned list holds the runs.
     Only the callback that SciPy receives breaks, not the polish's Hessian. A
     run whose start has no likelihood gets no exact Hessian and is left alone.
     """
-    real = attempt.minimize
     runs: list[int] = []
 
     def undefined(theta: Any) -> Any:
@@ -130,10 +129,9 @@ def _break_hessian(
             runs.append(len(runs) + 1)
             if when(runs[-1]):
                 kwargs["hess"] = undefined
-        return real(*args, **kwargs)
+        return REAL_SOLVERS.minimize(*args, **kwargs)
 
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
-    return runs
+    return run, runs
 
 
 # ---------------------------------------------------------------------------
@@ -204,12 +202,11 @@ def test_interaction_fit_survives_an_undefined_hessian() -> None:
 
 
 @pytest.mark.parametrize("interaction", [False, True])
-def test_undefined_hessian_fails_only_its_attempt(
-    interaction: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_undefined_hessian_fails_only_its_attempt(interaction: bool) -> None:
     clean = _small_fit(interaction)
-    runs = _break_hessian(monkeypatch, lambda run: run == 1)
-    result = _small_fit(interaction)
+    broken, runs = _breaking_hessian(lambda run: run == 1)
+    with using_solvers(replace(REAL_SOLVERS, minimize=broken)):
+        result = _small_fit(interaction)
     assert runs == [1, 2]
     assert result.search is not None
     assert result.search.statuses[0] == "failed"
@@ -219,9 +216,10 @@ def test_undefined_hessian_fails_only_its_attempt(
 
 @pytest.mark.parametrize("interaction", [False, True])
 def test_fit_without_a_surviving_attempt_is_a_convergence_failure(
-    interaction: bool, monkeypatch: pytest.MonkeyPatch
+    interaction: bool, script_solvers: Callable[..., None]
 ) -> None:
-    runs = _break_hessian(monkeypatch, lambda _: True)
+    broken, runs = _breaking_hessian(lambda _: True)
+    script_solvers(minimize=broken)
     with pytest.raises(RuntimeError, match="expected a defined exact Hessian"):
         _small_fit(interaction, max_restarts=2)
     assert runs == [1, 2, 3]
@@ -232,22 +230,22 @@ def test_failure_is_chained_from_the_likelihoods_error() -> None:
         raise InfeasibleParameterError("no Hessian here")
 
     with pytest.raises(LinAlgError, match="received none: no Hessian here") as caught:
-        opt._minimize(
+        _minimize(
             lambda t: (t @ t, 2 * t),
             np.ones(2),
             method="trust-constr",
             jac=True,
             hess=undefined,
+            solvers=REAL_SOLVERS,
         )
     assert isinstance(caught.value.__cause__, InfeasibleParameterError)
 
 
-def test_profile_side_without_a_surviving_attempt(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_profile_side_without_a_surviving_attempt() -> None:
     model = _witness("trust-constr")
-    _break_hessian(monkeypatch, lambda _: True)
-    with warnings.catch_warnings():
+    broken, _ = _breaking_hessian(lambda _: True)
+    scripted = replace(REAL_SOLVERS, minimize=broken)
+    with using_solvers(scripted), warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         with pytest.raises(RuntimeError, match="inner-fit failure for parameter 0"):
             model.confint(type="profile", parm=[0])
@@ -265,19 +263,19 @@ def test_profile_side_without_a_surviving_attempt(
 @pytest.mark.parametrize("interaction", [False, True])
 @pytest.mark.parametrize("error", [ValueError, TypeError])
 def test_other_hessian_errors_propagate(
-    error: type[Exception], interaction: bool, monkeypatch: pytest.MonkeyPatch
+    error: type[Exception], interaction: bool, script_solvers: Callable[..., None]
 ) -> None:
-    runs = _break_hessian(monkeypatch, lambda _: True, error)
+    broken, runs = _breaking_hessian(lambda _: True, error)
+    script_solvers(minimize=broken)
     with pytest.raises(error, match="^no Hessian here$") as caught:
         _small_fit(interaction)
     assert type(caught.value) is error
     assert runs == [1]
 
 
-def test_other_hessian_errors_leave_profile_confint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_other_hessian_errors_leave_profile_confint() -> None:
     model = _witness("trust-constr")
-    _break_hessian(monkeypatch, lambda _: True, ValueError)
-    with pytest.raises(ValueError, match="^no Hessian here$"):
-        model.confint(type="profile")
+    broken, _ = _breaking_hessian(lambda _: True, ValueError)
+    with using_solvers(replace(REAL_SOLVERS, minimize=broken)):
+        with pytest.raises(ValueError, match="^no Hessian here$"):
+            model.confint(type="profile")

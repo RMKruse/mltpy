@@ -27,7 +27,9 @@ from scipy.optimize import LinearConstraint, OptimizeResult
 import mltpy._attempt as attempt
 import mltpy.optimizer as opt
 from mltpy._attempt import (
+    REAL_SOLVERS,
     Candidate,
+    Solvers,
     _AuglagContext,
     _ScipyContext,
     finish_attempt,
@@ -514,7 +516,7 @@ def test_trust_constr_polish_restores_eliminated_pins_exactly(monkeypatch):
     "case",
     ["better", "worse", "infeasible", "undefined", "nonfinite", "failed", "linalg"],
 )
-def test_polish_keeps_only_valid_improvements(case, monkeypatch):
+def test_polish_keeps_only_valid_improvements(case):
     raw = OptimizeResult(x=np.array([1.0]), nit=4, success=True, message="initial")
     endpoint = {"worse": 2.0, "infeasible": -0.5}.get(case, 0.5)
     constraints = [{"type": "ineq", "fun": lambda t: t, "jac": lambda t: np.eye(1)}]
@@ -532,13 +534,13 @@ def test_polish_keeps_only_valid_improvements(case, monkeypatch):
             x=np.array([endpoint]), nit=2, success=case != "failed", message="polished"
         )
 
-    monkeypatch.setattr("mltpy._attempt.minimize", solve)
     ctx = scipy_context(
         solver="slsqp",
         true_nll=score,
         verify=lambda t: evidence("rejected", max(0.0, -t[0])),
         objective=score,
         constraints=constraints,
+        solvers=replace(REAL_SOLVERS, minimize=solve),
     )
     result = finish_attempt(raw, np.zeros(1), ctx)
     assert_allclose(result.theta, [0.5 if case in ("better", "failed") else 1.0])
@@ -551,27 +553,27 @@ def test_polish_keeps_only_valid_improvements(case, monkeypatch):
 
 
 @pytest.mark.parametrize("nll", [np.nan, np.inf])
-def test_refinement_needs_a_finite_start(
-    nll: float, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_refinement_needs_a_finite_start(nll: float) -> None:
     """A raw success whose original NLL is not finite is not refined."""
 
     def unexpected(*args: Any, **kwargs: Any) -> None:
         pytest.fail("refined from a point with no finite NLL")
 
-    monkeypatch.setattr("mltpy._attempt.minimize", unexpected)
-    ctx = scipy_context(solver="slsqp", true_nll=lambda t: nll)
+    ctx = scipy_context(
+        solver="slsqp",
+        true_nll=lambda t: nll,
+        solvers=Solvers(unexpected, unexpected),
+    )
     result = finish_attempt(_raw([1.0]), np.zeros(1), ctx)
     assert_array_equal(result.theta, [1.0])
     assert result.message == "raw" and result.n_iter == 5
 
 
 @pytest.mark.parametrize("case", ["disabled", "budget", "failed", "large"])
-def test_polish_preserves_disabled_failed_and_budget_exits(case, monkeypatch):
+def test_polish_preserves_disabled_failed_and_budget_exits(case):
     def unexpected(*args, **kwargs):
         pytest.fail("polish exceeded the requested scope or budget")
 
-    monkeypatch.setattr("mltpy._attempt.minimize", unexpected)
     raw = OptimizeResult(x=np.ones(1), nit=4, success=case != "failed", message="raw")
     constraints = (
         [{"type": "ineq", "fun": lambda t: np.ones(1001)}] if case == "large" else []
@@ -584,6 +586,7 @@ def test_polish_preserves_disabled_failed_and_budget_exits(case, monkeypatch):
         constraints=constraints,
         polish=case != "disabled",
         max_iter=4 if case == "budget" else 10,
+        solvers=Solvers(unexpected, unexpected),
     )
     result = finish_attempt(raw, np.zeros(1), ctx)
     assert_array_equal(result.theta, raw.x)

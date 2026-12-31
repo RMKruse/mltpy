@@ -2,6 +2,10 @@
 
 import platform
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack
+from dataclasses import replace
+from typing import Any
 
 import _survreg_residual_ref
 import numpy as np
@@ -95,6 +99,27 @@ def _fail_optimize(*args: object, **kwargs: object) -> None:
 def no_optimize(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail the test if ``fit()`` reaches the optimiser."""
     monkeypatch.setattr("mltpy.model.optimize", _fail_optimize)
+
+
+@pytest.fixture
+def script_solvers() -> Iterator[Callable[..., None]]:
+    """``script_solvers(minimize=..., auglag=...)``: replace a fit's solvers.
+
+    Every fit after the call, to the end of the test, calls the given ones
+    (``mltpy._attempt.Solvers``, #329). A solver a call does not name is the
+    real one, also where an earlier call replaced it: pass both together. A
+    test that also fits with the real solvers afterwards, or before, opens
+    ``using_solvers`` around the scripted fit instead.
+    """
+    # Not at the top: that would import mltpy before pytest-cov starts (#307).
+    from mltpy._attempt import REAL_SOLVERS, using_solvers
+
+    with ExitStack() as stack:
+
+        def script(**solvers: Callable[..., Any]) -> None:
+            stack.enter_context(using_solvers(replace(REAL_SOLVERS, **solvers)))
+
+        yield script
 
 
 @pytest.fixture(scope="session")
