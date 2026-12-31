@@ -1176,13 +1176,15 @@ Intentional differences from R are listed in
   `y`, also where the response basis works in `log y`, so it inverted the wrong
   function and `F(Q(p)) ≠ p`. This affected every `Survreg` fit with
   `scaling=`, and every `ConditionalTransformationModel` on a
-  `LogBernsteinBasis` that was scaled or not right-censored. `simulate()` draws
-  from the same quantiles and was wrong too. `h_0` now comes from the fitted
-  response basis, so `F(Q(p)) = p` to `atol=1e-8`, and scaled `Survreg`
-  quantiles match R `predict(type = "quantile")` to `rtol=atol=1e-3` for all
-  three distributions. Coefficients, log-likelihoods and every other prediction
-  type were not affected. **Recompute quantiles and simulations from such
-  fits.** (#302)
+  `LogBernsteinBasis`, scaled or not and whatever its censoring. `Survreg`
+  without `scaling=` was not affected. `simulate()` draws from the same
+  quantiles and was wrong too. `h_0` now comes from the fitted response basis,
+  so `F(Q(p)) = p` to `atol=1e-8` where the quantile is found by bisection, and
+  scaled `Survreg` quantiles match R `predict(type = "quantile")` to
+  `rtol=atol=1e-3` for all three distributions. Unscaled right-censored fits
+  use R's grid instead (#301, below). Coefficients, log-likelihoods and every
+  other prediction type were not affected. **Recompute quantiles and
+  simulations from such fits.** (#302)
 - `Lm`'s `sigma_`, `intercept_` and `coef_` under `scaling=` raise with a
   message that points to `gamma_`, `beta_` and `predict()`; it named a
   `beta_coef_` attribute that does not exist. (#330)
@@ -1473,6 +1475,16 @@ Intentional differences from R are listed in
     its verdict moves from `rejected` to `inconclusive`. On a degenerate
     scaled interaction fit, both solvers find better verified points (#295).
   (#221)
+- **Interaction predictions no longer build the tensor-product design.** On an
+  `InteractionBasis`, every `predict()` output except `"quantile"` contracts
+  `Θ` with the covariate basis first, and so needs one `m × p` matrix instead of
+  two `m × (p·q)` ones. Now:
+  - For 100,000 rows and 28 coefficients the CDF takes 2.0 ms instead of
+    10.5 ms and the density 1.3 ms instead of 9.9 ms, with a traced peak of
+    6.9 MiB instead of 48.2 MiB. At 100 rows both are about four times as fast.
+  - Values agree with the old formula to `rtol=1e-10, atol=1e-12` on all 13
+    outputs.
+  (#218)
 
 ## [0.4.0] — 2026-05-25
 
