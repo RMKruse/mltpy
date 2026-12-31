@@ -1,5 +1,7 @@
 """Binary ordinal fits have one cutpoint and no monotonicity inequalities."""
 
+from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
@@ -19,6 +21,7 @@ from mltpy import (
     OrdinalBasis,
     Polr,
 )
+from mltpy._attempt import REAL_SOLVERS
 from mltpy._polish import PolishProblem
 from mltpy._rows import FitRows
 from mltpy.basis import BernsteinBasis
@@ -29,7 +32,7 @@ from mltpy.variables import CensoringType
 @pytest.mark.parametrize("api", ["polr", "ordinal"])
 @pytest.mark.parametrize("design", ["intercept", "regression", "pinned"])
 def test_binary_fits_pass_independent_gate(
-    api: str, design: str, monkeypatch: pytest.MonkeyPatch
+    api: str, design: str, script_solvers: Callable[..., None]
 ) -> None:
     level = np.array([1] * 20 + [2] * 30 + [1] * 30 + [2] * 20)
     X = None if design == "intercept" else np.repeat([-1.0, 1.0], 50)[:, None]
@@ -85,7 +88,7 @@ def test_binary_fits_pass_independent_gate(
         calls.append(kwargs["method"])
         return minimize(fun, x0, **kwargs)
 
-    monkeypatch.setattr("mltpy._attempt.minimize", inspect_constraints)
+    script_solvers(minimize=inspect_constraints)
     for solver in ("auglag", "slsqp", "trust-constr"):
         config = OptimizerConfig(
             solver=solver,
@@ -143,7 +146,7 @@ def test_one_cutpoint_keeps_only_nonempty_constraints(
 
 @pytest.mark.parametrize("solver", ["slsqp", "trust-constr"])
 def test_interaction_scipy_omits_empty_rows(
-    solver: Literal["slsqp", "trust-constr"], monkeypatch: pytest.MonkeyPatch
+    solver: Literal["slsqp", "trust-constr"],
 ) -> None:
     def quadratic(theta: S.Arr) -> tuple[float, S.Arr]:
         return float(theta @ theta), 2 * theta
@@ -155,7 +158,6 @@ def test_interaction_scipy_omits_empty_rows(
         assert kwargs["constraints"] == []
         return minimize(fun, x0, **kwargs)
 
-    monkeypatch.setattr("mltpy._attempt.minimize", inspect_constraints)
     cm = shift_rows(1).matrices
     config = OptimizerConfig(solver=solver, max_restarts=0)
     # The path reads these members of an _InteractionProblem (#297).
@@ -187,6 +189,7 @@ def test_interaction_scipy_omits_empty_rows(
         start=np.ones(1),
         polish=polish if solver == "trust-constr" else None,
         kink_polish=None,
+        solvers=replace(REAL_SOLVERS, minimize=inspect_constraints),
     )
     result = optimizer._interaction_scipy(
         cast(optimizer._InteractionProblem, problem), run

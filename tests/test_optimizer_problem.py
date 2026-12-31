@@ -18,6 +18,7 @@ import pytest
 
 import mltpy.optimizer as opt
 from mltpy import MLT, ConditionalTransformationModel
+from mltpy._attempt import REAL_SOLVERS
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.optimizer import OptimizerConfig, optimize
 from mltpy.variables import CensoredData
@@ -241,7 +242,7 @@ def test_the_interaction_problem_evaluates_two_designs(
 
 
 def test_interaction_trust_constr_probes_the_solver_weights(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, script_solvers: Callable[..., None]
 ) -> None:
     """The undefined-start probe evaluates the solver weights, as the shift
     path's does, and not the caller's: the first evaluation of the fit, just
@@ -258,13 +259,12 @@ def test_interaction_trust_constr_probes_the_solver_weights(
     for name in ("solver_true_nll", "true_nll"):
         real = getattr(opt._InteractionProblem, name)
         monkeypatch.setattr(opt._InteractionProblem, name, spying(name, real))
-    real_minimize = opt._minimize
 
     def minimize(*args: Any, **kwargs: Any) -> Any:
         events.append(("minimize", None))
-        return real_minimize(*args, **kwargs)
+        return REAL_SOLVERS.minimize(*args, **kwargs)
 
-    monkeypatch.setattr(opt, "_minimize", minimize)
+    script_solvers(minimize=minimize)
     problems: list[Any] = []
     real_dispatch = opt._optimize_interaction
 
