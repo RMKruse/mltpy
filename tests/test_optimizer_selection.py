@@ -1,6 +1,7 @@
 """Restart and polish selection uses verified convergence, feasibility, then NLL."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +20,12 @@ from numpy.testing import assert_allclose, assert_array_equal
 from scipy.optimize import OptimizeResult
 
 import mltpy.optimizer as opt
-from mltpy._attempt import _candidate_rank, finish_attempt
+from mltpy._attempt import (
+    REAL_SOLVERS,
+    _candidate_rank,
+    finish_attempt,
+    using_solvers,
+)
 from mltpy._auglag import AugLagResult
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.likelihood import negative_log_likelihood
@@ -58,7 +64,7 @@ def test_ranking_uses_lowest_original_nll_within_each_validity_class():
 @pytest.mark.parametrize("interaction", [False, True])
 @pytest.mark.parametrize("verified", [False, True])
 def test_all_routes_stop_only_on_verification(
-    solver, interaction, verified, monkeypatch
+    solver, interaction, verified, script_solvers
 ):
     y = np.array([0.2, 0.4, 0.6, 0.8])
     basis, X = BernsteinBasis(1, (0.0, 1.0)), None
@@ -97,12 +103,7 @@ def test_all_routes_stop_only_on_verification(
             message=f"raw attempt {i}",
         )
 
-    monkeypatch.setattr(
-        "mltpy.optimizer.auglag_minimize"
-        if solver == "auglag"
-        else "mltpy._attempt.minimize",
-        run,
-    )
+    script_solvers(**{"auglag" if solver == "auglag" else "minimize": run})
     result = opt.optimize(
         basis,
         y,
@@ -154,13 +155,18 @@ def test_polish_competes_under_the_same_ranking(
     shared = dict(true_nll=score, verify=check)
     if backend == "scipy":
         raw = OptimizeResult(x=theta, nit=2, success=True, status=2, message="xtol")
-        monkeypatch.setattr(
-            "mltpy._attempt.minimize",
-            lambda *a, **kw: OptimizeResult(
+
+        def refine(*args, **kwargs):
+            return OptimizeResult(
                 x=polished, nit=1, success=False, status=8, message="polish raw failure"
-            ),
+            )
+
+        ctx = scipy_context(
+            solver="slsqp",
+            max_iter=4,
+            solvers=replace(REAL_SOLVERS, minimize=refine),
+            **shared,
         )
-        ctx = scipy_context(solver="slsqp", max_iter=4, **shared)
         head, n_iter = "slsqp: xtol; SLSQP polish: polish raw failure", 3
     elif backend == "auglag":
         raw = auglag_raw(theta, message="raw failure")
@@ -224,7 +230,7 @@ def _auglag_stub(points, seen):
 @pytest.mark.parametrize("interaction", [False, True])
 @pytest.mark.parametrize("polish", [True, False])
 def test_attempt_verified_by_its_polish_ends_failure_retries(
-    interaction, polish, monkeypatch
+    interaction, polish, script_solvers
 ):
     """#228: the stop test judges each auglag attempt's polished candidate.
 
@@ -235,7 +241,7 @@ def test_attempt_verified_by_its_polish_ends_failure_retries(
     basis, y, X, optimum = _two_point_design(interaction)
     raw = optimum + 1e-3 * np.resize([1.0, -2.0], optimum.size)
     seen = []
-    monkeypatch.setattr(opt, "auglag_minimize", _auglag_stub([raw], seen))
+    script_solvers(auglag=_auglag_stub([raw], seen))
     result = opt.optimize(
         basis,
         y,
@@ -258,13 +264,15 @@ def test_attempt_verified_by_its_polish_ends_failure_retries(
 
 
 @pytest.mark.parametrize("interaction", [False, True])
-def test_polish_that_loses_leaves_the_raw_candidate(interaction, monkeypatch):
+def test_polish_that_loses_leaves_the_raw_candidate(
+    interaction, monkeypatch, script_solvers
+):
     """A converged polish with a higher NLL in the same class is not offered."""
     basis, y, X, optimum = _two_point_design(interaction)
     step = 1e-3 * np.resize([1.0, -2.0], optimum.size)
     raw, worse = optimum + step, optimum + 10 * step
     seen = []
-    monkeypatch.setattr(opt, "auglag_minimize", _auglag_stub([raw], seen))
+    script_solvers(auglag=_auglag_stub([raw], seen))
     monkeypatch.setattr(
         "mltpy._attempt.active_set_polish", lambda *a, **k: polish_stub(worse)
     )
@@ -280,7 +288,9 @@ def test_polish_that_loses_leaves_the_raw_candidate(interaction, monkeypatch):
 
 
 @pytest.mark.parametrize("interaction", [False, True])
-def test_polish_of_an_unusable_raw_point_is_a_candidate(interaction, monkeypatch):
+def test_polish_of_an_unusable_raw_point_is_a_candidate(
+    interaction, monkeypatch, script_solvers
+):
     """A raw point whose NLL is undefined (h' < 0) ranks as unusable.
 
     Its converged polish is in a better class, so it is the attempt's
@@ -290,7 +300,7 @@ def test_polish_of_an_unusable_raw_point_is_a_candidate(interaction, monkeypatch
     basis, y, X, optimum = _two_point_design(interaction)
     decreasing = np.repeat([1.0, 0.0], optimum.size // 2)
     seen = []
-    monkeypatch.setattr(opt, "auglag_minimize", _auglag_stub([decreasing], seen))
+    script_solvers(auglag=_auglag_stub([decreasing], seen))
     monkeypatch.setattr(
         "mltpy._attempt.active_set_polish", lambda *a, **k: polish_stub(optimum)
     )
@@ -302,11 +312,13 @@ def test_polish_of_an_unusable_raw_point_is_a_candidate(interaction, monkeypatch
     assert result.raw_success is False
 
 
-def test_unusable_raw_point_is_not_polished_into_an_unusable_one(monkeypatch):
+def test_unusable_raw_point_is_not_polished_into_an_unusable_one(
+    monkeypatch, script_solvers
+):
     basis, y, X, optimum = _two_point_design(False)
     decreasing = np.array([1.0, 0.0])
     seen = []
-    monkeypatch.setattr(opt, "auglag_minimize", _auglag_stub([decreasing], seen))
+    script_solvers(auglag=_auglag_stub([decreasing], seen))
     monkeypatch.setattr(
         "mltpy._attempt.active_set_polish",
         lambda *a, **k: polish_stub([0.5, 0.0]),
@@ -368,7 +380,7 @@ def test_recorded_audit_verdicts_keep_the_accepted_attempt(frozen_attempts):
     assert best is outcomes[expected[record["case"]]]
 
 
-def test_frozen_audit_points_obey_current_gate(frozen_attempts, monkeypatch):
+def test_frozen_audit_points_obey_current_gate(frozen_attempts, script_solvers):
     record, basis, y, X, kwargs = frozen_attempts
     attempts = iter(record["attempts"])
     solver = record["solver"]
@@ -398,12 +410,7 @@ def test_frozen_audit_points_obey_current_gate(frozen_attempts, monkeypatch):
             message=r["message"],
         )
 
-    monkeypatch.setattr(
-        "mltpy.optimizer.auglag_minimize"
-        if solver == "auglag"
-        else "mltpy._attempt.minimize",
-        run,
-    )
+    script_solvers(**{"auglag" if solver == "auglag" else "minimize": run})
     result = opt.optimize(
         basis,
         y,
@@ -467,17 +474,17 @@ def test_trust_constr_attempt_verified_by_its_polish_ends_failure_retries(
         polished.append(theta0.copy())
         return polish_stub(target)
 
-    monkeypatch.setattr("mltpy._attempt.minimize", run)
     monkeypatch.setattr("mltpy._attempt.active_set_polish", polish_to_target)
-    result = opt.optimize(
-        basis,
-        y,
-        X,
-        config=opt.OptimizerConfig(
-            solver="trust-constr", polish=polish, max_restarts=2, random_state=0
-        ),
-        **kwargs,
-    )
+    with using_solvers(replace(REAL_SOLVERS, minimize=run)):
+        result = opt.optimize(
+            basis,
+            y,
+            X,
+            config=opt.OptimizerConfig(
+                solver="trust-constr", polish=polish, max_restarts=2, random_state=0
+            ),
+            **kwargs,
+        )
     assert result.raw_success is False and result.raw_status == 0
     if polish:
         assert methods == ["trust-constr"] and result.n_restarts == 0

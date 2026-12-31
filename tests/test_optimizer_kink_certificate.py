@@ -23,6 +23,7 @@ from test_optimizer_kink_polish import (
 )
 
 import mltpy._attempt as attempt
+from mltpy._attempt import using_solvers
 from mltpy.basis import BernsteinBasis, InteractionBasis
 from mltpy.optimizer import OptimizerConfig, optimize
 from mltpy.variables import CensoredData, CensoringType
@@ -123,19 +124,19 @@ def test_kink_fit_is_verified_and_certified_by_the_checker(
 @pytest.mark.parametrize("solver", SOLVERS)
 @pytest.mark.parametrize("name", DESIGNS)
 def test_certificate_does_not_depend_on_the_polish_setting(
-    solver: str, name: str, monkeypatch: pytest.MonkeyPatch
+    solver: str, name: str
 ) -> None:
     """The same point gets the same evidence under ``polish=False``."""
     kwargs, _ = _design(name)
     reference = _fit("auglag", **kwargs)
-    _raw_success(monkeypatch, reference.theta)
-    result = optimize(
-        config=OptimizerConfig(  # type: ignore[arg-type]
-            solver=solver, random_state=0, polish=False, search_budget=1
-        ),
-        base_distribution="laplace",
-        **kwargs,
-    )
+    with using_solvers(_raw_success(reference.theta)):
+        result = optimize(
+            config=OptimizerConfig(  # type: ignore[arg-type]
+                solver=solver, random_state=0, polish=False, search_budget=1
+            ),
+            base_distribution="laplace",
+            **kwargs,
+        )
     assert_equal(result.theta, reference.theta)
     assert result.verification["certificate"] == "kink"
     assert_equal(result.verification, reference.verification)
