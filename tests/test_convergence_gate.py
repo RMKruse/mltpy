@@ -229,15 +229,36 @@ def test_full_rank_point_with_a_small_margin_stays_licq():
     assert_allclose(out["per_threshold"]["1e-06"]["mu_ineq"], [1e6], rtol=1e-9)
 
 
-def test_mfcq_false_keeps_the_rank_veto_record():
+def test_mfcq_is_read_at_every_threshold_once_licq_fails_at_one():
+    """Two parallel rows, the second active only from 1e-7 on.
+
+    LICQ holds at 1e-8 and fails above it. The smooth gate then needs MFCQ at
+    all three thresholds, 1e-8 included (ADR 0015, Decision 3). The kink
+    certificate reads it per threshold (ADR 0017, Decision 4):
+    ``test_kink_gate.test_constraint_qualification_is_per_threshold``.
+    """
     rows = np.array([[1.0, 0.0], [1.0, 0.0]])
-    prob = _mfcq_problem(rows, np.ones(2))
+    prob = _mfcq_problem(rows, np.array([1.0, 1.0 - 5e-8]))
+    out = production(prob, np.array([1.0, 2.0]))
+    assert out["verdict"] == "verified"
+    assert out["constraint_qualification"] == "MFCQ"
+    per = out["per_threshold"]
+    assert [row["active"].size for row in per.values()] == [1, 2, 2]
+    assert_allclose([row["t_star"] for row in per.values()], 1.0, rtol=1e-9)
+    assert list(out["t_star"]) == list(per)
+
+
+@pytest.mark.parametrize("slack,tau", [(0.0, 1e-8), (5e-8, 1e-7), (5e-7, 1e-6)])
+def test_mfcq_false_keeps_the_rank_veto_record(slack, tau):
+    """The record names the first threshold where the rank falls short."""
+    rows = np.array([[1.0, 0.0], [1.0, 0.0]])
+    prob = _mfcq_problem(rows, np.array([1.0, 1.0 - slack]))
     value, grad = prob.f_lib(np.array([1.0, 2.0]))
     cm = ConstraintMatrices(prob.A, prob.b, prob.C, prob.d)
     out = gate.verify(np.array([1.0, 2.0]), value, grad, cm, prob.anchor, mfcq=False)
     assert out["verdict"] == "inconclusive"
     assert out["reason"] == "rank-deficient or rank-sensitive active Jacobian"
-    assert out["activity_threshold"] == 1e-8
+    assert out["activity_threshold"] == tau
     assert out["ranks"] == [1, 1, 1]
     assert "constraint_qualification" not in out and "per_threshold" not in out
 

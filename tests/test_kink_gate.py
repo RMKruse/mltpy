@@ -195,6 +195,52 @@ def test_infeasible_point_stays_rejected() -> None:
     )
 
 
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_nonfinite_point_is_rejected_by_the_certificate_itself(bad: float) -> None:
+    """The finite-θ check is the smooth gate's, whoever asks (#332).
+
+    ``_verify_point`` stops at the smooth gate there, so only a direct call
+    reaches the certificate with such a point.
+    """
+    prob = kink_problem(abs_plus_linear(0.5), A=np.ones((1, 1)))
+    k = kink_gate(prob)
+    theta = np.array([bad])
+    cm = ConstraintMatrices(prob.A, prob.b, prob.C, prob.d)
+    smooth = gate.verify(theta, 0.0, np.zeros(1), cm, prob.anchor)
+    point = gate.kink_point(k.rows, theta)
+    out = gate.verify_kink(theta, np.zeros(1), point, cm, prob.anchor)
+    assert out["verdict"] == smooth["verdict"] == "rejected"
+    assert out["reason"] == smooth["reason"]
+    assert out["certificate"] == "kink"
+
+
+@pytest.mark.parametrize(
+    "bad_at,reason",
+    [
+        ("point", "constraint check failed: nonfinite constraint values or Jacobian"),
+        ("anchor", "constraint check failed: nonfinite nonlinear anchor scale"),
+    ],
+)
+def test_nonfinite_row_values_are_inconclusive(bad_at: str, reason: str) -> None:
+    """A row that overflows at a finite θ shows nothing, on either certificate."""
+    theta, anchor = np.zeros(1), np.ones(1)
+    bad = {"point": theta, "anchor": anchor}[bad_at]
+
+    def overflowing(t: Any) -> Any:
+        return np.where(t == bad, np.inf, 1.0), np.ones((1, 1))
+
+    empty = np.zeros((0, 1))
+    cm = ConstraintMatrices(empty, np.zeros(0), empty, np.zeros(0), overflowing)
+    k = kink_gate(kink_problem(abs_plus_linear(0.5)))
+    smooth = gate.verify(theta, 0.0, np.zeros(1), cm, anchor)
+    kink = gate.verify_kink(
+        theta, k.smooth_gradient(theta), gate.kink_point(k.rows, theta), cm, anchor
+    )
+    for out in (smooth, kink):
+        assert (out["verdict"], out["reason"]) == ("inconclusive", reason)
+    assert gate.primal_violation(theta, cm, anchor) == np.inf
+
+
 # ---------------------------------------------------------------------------
 # Kink rows
 # ---------------------------------------------------------------------------

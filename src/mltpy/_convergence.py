@@ -4,11 +4,26 @@
 for points of a Laplace kink fit on ``h = 0`` (ADR 0018). The library supplies
 its unpenalised value/gradient; independent mathematical oracles stay in tests.
 This is neither full audit acceptance nor optimality.
+
+Both certificates screen the point with :func:`_feasible_rows` and read their
+evidence from one loop over the activity thresholds, :func:`_sweep`. Each passes
+it the objective's side of the stationarity equation, says where MFCQ is read,
+and turns the evidence into a verdict. They differ on purpose in two rules:
+
+- *Where MFCQ is read once LICQ fails at some threshold.* The smooth gate reads
+  it at every threshold and rejects a mix of the two (ADR 0015, Decision 3). The
+  kink certificate reads it only where LICQ fails (ADR 0017, Decision 4;
+  ADR 0018). The active sets are nested and t* can only fall as rows join, so in
+  exact arithmetic both rules qualify the same points; they differ in the
+  margins they solve for and record.
+- *Residual gates that fail at every threshold under MFCQ.* The smooth gate calls
+  the point ``inconclusive`` (ADR 0015, Decision 3), the kink certificate
+  ``rejected`` (ADR 0018, Decision 5).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -142,30 +157,42 @@ def _canonical_rows(
     return raw, g, J, eq_raw, eq, C
 
 
-def primal_violation(
-    theta: NDArray[np.float64], cm: ConstraintMatrices, anchor: NDArray[np.float64]
-) -> float:
-    """Largest normalised row violation, as :func:`verify` measures it.
+@dataclass(frozen=True, eq=False)
+class _FeasibleRows:
+    """The canonical rows at a feasible point: ``g ≥ 0`` and ``C θ = d``.
 
-    ``inf`` when θ or any row value or Jacobian is nonfinite.
+    Parameters
+    ----------
+    g, J:
+        Normalised slacks of the inequality rows and their Jacobian.
+    C:
+        The normalised equality and pin rows.
+    """
+
+    g: NDArray[np.float64]
+    J: NDArray[np.float64]
+    C: NDArray[np.float64]
+
+
+_NONFINITE = "nonfinite parameters or original NLL"
+
+
+def _feasible_rows(
+    theta: NDArray[np.float64], cm: ConstraintMatrices, anchor: NDArray[np.float64]
+) -> tuple[Verification, _FeasibleRows | None]:
+    """The point's primal record, and its rows if it is feasible.
+
+    Without rows the record is final: it holds the verdict on a point that is
+    nonfinite, violates a row by more than 1e-8, or has nonfinite row values.
     """
     if not np.isfinite(theta).all():
-        return float(np.inf)
+        return {"verdict": "rejected", "reason": _NONFINITE}, None
     try:
-        _, g, _, _, eq, _ = _canonical_rows(theta, cm, anchor)
-    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
-        return float(np.inf)
-    return float(max(np.max(-g, initial=0.0), np.max(np.abs(eq), initial=0.0)))
-
-
-def _primal_record(
-    raw: NDArray[np.float64],
-    g: NDArray[np.float64],
-    eq_raw: NDArray[np.float64],
-    eq: NDArray[np.float64],
-) -> Verification:
-    """The row values of a certificate and their largest normalised violation."""
-    return {
+        raw, g, J, eq_raw, eq, C = _canonical_rows(theta, cm, anchor)
+    except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
+        reason = f"constraint check failed: {exc}"
+        return {"verdict": "inconclusive", "reason": reason}, None
+    rec: Verification = {
         "primal_violation": float(
             max(np.max(-g, initial=0.0), np.max(np.abs(eq), initial=0.0))
         ),
@@ -174,6 +201,21 @@ def _primal_record(
         "normalized_slack": g,
         "normalized_equality": eq,
     }
+    if rec["primal_violation"] > 1e-8:
+        reason = "primal violation > 1e-8"
+        return {**rec, "verdict": "rejected", "reason": reason}, None
+    return rec, _FeasibleRows(g, J, C)
+
+
+def primal_violation(
+    theta: NDArray[np.float64], cm: ConstraintMatrices, anchor: NDArray[np.float64]
+) -> float:
+    """Largest normalised row violation, as :func:`verify` measures it.
+
+    ``inf`` when θ or any row value or Jacobian is nonfinite.
+    """
+    rec, _ = _feasible_rows(theta, cm, anchor)
+    return float(rec.get("primal_violation", np.inf))
 
 
 _THRESHOLDS = (1e-8, 1e-7, 1e-6)
@@ -193,21 +235,40 @@ def _ranks(M: NDArray[np.float64]) -> list[int]:
     return [int(np.sum(sv > tol * factor)) for factor in (1, 10, 0.1)]
 
 
+@dataclass(frozen=True, eq=False)
+class _ObjectiveSide:
+    """The objective's side of the stationarity equation at one threshold.
+
+    Parameters
+    ----------
+    gradient:
+        The objective's gradient, without the kink rows' ``|h|`` terms.
+    kink_terms:
+        The kink rows' ``w_i ∇h_i / W`` (ADR 0018); ``None`` for the smooth
+        gate, which has no kink rows.
+    kink_rows:
+        Their indices into the fit's observations.
+    """
+
+    gradient: NDArray[np.float64]
+    kink_terms: NDArray[np.float64] | None = None
+    kink_rows: NDArray[np.intp] | None = None
+
+
 def _residuals(
     M: NDArray[np.float64],
-    gradient: NDArray[np.float64],
+    side: _ObjectiveSide,
     n_eq: int,
     g: NDArray[np.float64],
     active: NDArray[np.bool_],
-    kink: NDArray[np.float64] | None = None,
 ) -> Verification:
     """BVLS multipliers and the first-order residual gates at one threshold.
 
-    ``kink`` holds the kink rows' ``w_i ∇h_i / W`` (ADR 0018). Each adds a
-    column ``−w_i ∇h_i / W`` whose multiplier, the row's weight, is bounded in
-    ``[−1, 1]``; ``gradient`` then excludes those rows' ``|h|`` terms.
+    Each kink row adds a column ``−w_i ∇h_i / W`` whose multiplier, the row's
+    weight, is bounded in ``[−1, 1]``.
     """
     n_rows = M.shape[1]
+    gradient, kink = side.gradient, side.kink_terms
     lower = np.r_[np.full(n_eq, -np.inf), np.zeros(int(active.sum()))]
     upper = np.full(n_rows, np.inf)
     if kink is not None:
@@ -231,7 +292,11 @@ def _residuals(
         "active": np.flatnonzero(active),
         "lambda_eq": z[:n_eq],
         "mu_ineq": mu,
-        **({} if kink is None else {"kink_weights": z[n_rows:]}),
+        **(
+            {}
+            if kink is None
+            else {"kink_weights": z[n_rows:], "kink_rows": side.kink_rows}
+        ),
         "pass": stationarity <= 1e-6 and dual <= 1e-8 and comp <= 1e-6,
     }
 
@@ -291,81 +356,125 @@ def _equality_null_space(
     return ranks, independent, np.linalg.svd(C)[2][ranks[0] :].T
 
 
-def _margin_failures(per: dict[str, Verification]) -> list[str]:
-    """Why the recorded MFCQ margins do not qualify, one entry per cause."""
-    margins = {tau: row["t_star"] for tau, row in per.items() if "t_star" in row}
-    # t* is NaN only when the LP failed (an empty active set gives inf).
-    failed = [tau for tau, t in margins.items() if np.isnan(t)]
-    low = [tau for tau, t in margins.items() if t < _MFCQ_FLOOR]
-    out = []
-    if failed:
-        out.append(f"MFCQ LP failed at tau = {', '.join(failed)}")
-    if low:
-        out.append(f"MFCQ margin t* < {_MFCQ_FLOOR:g} at tau = {', '.join(low)}")
-    return out
+def _read_mfcq(
+    rows: _FeasibleRows, per: dict[str, Verification], taus: Iterable[float]
+) -> tuple[list[int], list[str]]:
+    """Record MFCQ's margin at each of ``taus`` in ``per`` (ADR 0015).
 
-
-def _verify_mfcq(
-    rec: Verification,
-    gradient: NDArray[np.float64],
-    g: NDArray[np.float64],
-    J: NDArray[np.float64],
-    C: NDArray[np.float64],
-) -> Verification:
-    """The rank-deficient branch of :func:`verify` (ADR 0015).
-
-    Verified when the residual gates pass and MFCQ holds at every threshold:
-    independent equality rows and an LP margin t* ≥ ``_MFCQ_FLOOR``. Anything
-    else is ``inconclusive``, with every failure named in the reason.
+    Returns the ranks of the equality and pin rows, and why MFCQ fails: one
+    entry per cause, none where the rows are independent and t* ≥
+    ``_MFCQ_FLOOR`` at every one of ``taus``.
     """
-    n_eq = C.shape[0]
-    eq_ranks, independent, Z = _equality_null_space(C)
+    eq_ranks, independent, Z = _equality_null_space(rows.C)
     margins: dict[bytes, tuple[float, int | None]] = {}
+    failed, low = [], []
+    for tau in taus:
+        active = rows.g <= tau
+        key = active.tobytes()
+        if key not in margins:  # one LP per distinct active set
+            margins[key] = _mfcq_margin(rows.J[active], Z, identity=not rows.C.shape[0])
+        t_star, lp_status = margins[key]
+        per[f"{tau:g}"] |= {"t_star": t_star, "lp_status": lp_status}
+        # t* is NaN only when the LP failed (an empty active set gives inf).
+        if np.isnan(t_star):
+            failed.append(f"{tau:g}")
+        elif t_star < _MFCQ_FLOOR:
+            low.append(f"{tau:g}")
+    causes = []
+    if not independent:
+        causes.append("equality and pin rows are linearly dependent")
+    if failed:
+        causes.append(f"MFCQ LP failed at tau = {', '.join(failed)}")
+    if low:
+        causes.append(f"MFCQ margin t* < {_MFCQ_FLOOR:g} at tau = {', '.join(low)}")
+    return eq_ranks, causes
+
+
+@dataclass(frozen=True, eq=False)
+class _Sweep:
+    """The first-order evidence at the activity thresholds, before any verdict.
+
+    Parameters
+    ----------
+    per:
+        One record per threshold: the rank evidence, the residual gates and,
+        where MFCQ was read, its margin and LP status.
+    deficient:
+        The thresholds where LICQ fails.
+    equality_ranks:
+        Ranks of the equality and pin rows; empty unless MFCQ was read.
+    unqualified:
+        Why MFCQ fails where it was read, one entry per cause.
+    """
+
+    per: dict[str, Verification]
+    deficient: list[float]
+    equality_ranks: list[int]
+    unqualified: list[str]
+
+    @property
+    def residual_failure(self) -> list[str]:
+        """The thresholds where the residual gates fail, as a reason or none."""
+        failed = [tau for tau, row in self.per.items() if not row["pass"]]
+        if not failed:
+            return []
+        return [f"first-order gates fail at tau = {', '.join(failed)}"]
+
+    def residual_verdict(self) -> tuple[str, str]:
+        """Verdict and reason of the residual gates at a qualified point."""
+        passes = [row["pass"] for row in self.per.values()]
+        if all(passes):
+            return "verified", "all first-order gates pass"
+        if any(passes):
+            return "inconclusive", "pass/fail depends on activity threshold"
+        return "rejected", "first-order gates fail at every activity threshold"
+
+
+def _sweep(
+    rows: _FeasibleRows,
+    side: Callable[[float], _ObjectiveSide],
+    mfcq: Literal["never", "every", "deficient"],
+) -> _Sweep | str:
+    """Rank, residual gates and MFCQ margins over the activity thresholds.
+
+    Parameters
+    ----------
+    rows:
+        The point's canonical rows. Those with ``g ≤ τ`` are active at τ.
+    side:
+        The certificate's adapter: the objective's side at a threshold.
+    mfcq:
+        Where MFCQ is read once LICQ fails at some threshold: at ``"every"``
+        one, only at the ``"deficient"`` ones, or ``"never"``. The last is the
+        rank veto: the sweep ends at the first deficient threshold, with its
+        ranks but no residuals.
+
+    Returns
+    -------
+    _Sweep | str
+        The evidence, or the reason why a solve failed.
+    """
     per: dict[str, Verification] = {}
+    deficient: list[float] = []
+    eq_ranks: list[int] = []
+    unqualified: list[str] = []
     try:
         for tau in _THRESHOLDS:
-            active = g <= tau
-            M = np.hstack([C.T, J[active].T])
-            key = active.tobytes()
-            if key not in margins:  # one LP per distinct active set
-                margins[key] = _mfcq_margin(J[active], Z, identity=not n_eq)
-            t_star, lp_status = margins[key]
-            per[f"{tau:g}"] = {
-                **_residuals(M, gradient, n_eq, g, active),
-                "ranks": _ranks(M),
-                "t_star": t_star,
-                "lp_status": lp_status,
-            }
+            active = rows.g <= tau
+            M = np.hstack([rows.C.T, rows.J[active].T])
+            ranks = _ranks(M)
+            per[f"{tau:g}"] = {"ranks": ranks}
+            if any(rank != M.shape[1] for rank in ranks):
+                deficient.append(tau)
+                if mfcq == "never":
+                    break
+            per[f"{tau:g}"] |= _residuals(M, side(tau), rows.C.shape[0], rows.g, active)
+        if deficient and mfcq != "never":
+            taus = _THRESHOLDS if mfcq == "every" else deficient
+            eq_ranks, unqualified = _read_mfcq(rows, per, taus)
     except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
-        return {
-            **rec,
-            "verdict": "inconclusive",
-            "reason": f"multiplier check failed: {exc}",
-        }
-    failures = []
-    failed = [tau for tau, row in per.items() if not row["pass"]]
-    if failed:
-        failures.append(f"first-order gates fail at tau = {', '.join(failed)}")
-    if not independent:
-        failures.append("equality and pin rows are linearly dependent")
-    low_margin = _margin_failures(per)
-    failures += low_margin
-    mfcq = independent and not low_margin
-    return {
-        **rec,
-        "per_threshold": per,
-        "equality_ranks": eq_ranks,
-        "t_star": {tau: row["t_star"] for tau, row in per.items()},
-        "constraint_qualification": "MFCQ" if mfcq else None,
-        "verdict": "inconclusive" if failures else "verified",
-        "reason": (
-            "rank-deficient active Jacobian; not verified under MFCQ: "
-            + "; ".join(failures)
-            if failures
-            else "all first-order gates pass under MFCQ (rank-deficient active "
-            "Jacobian)"
-        ),
-    }
+        return f"multiplier check failed: {exc}"
+    return _Sweep(per, deficient, eq_ranks, unqualified)
 
 
 def verify(
@@ -418,16 +527,11 @@ def verify(
     ADR 0015). A rank-deficient point that does not qualify is
     ``inconclusive``, never ``rejected``.
     """
-    if not np.isfinite(theta).all() or not np.isfinite(value):
-        return {"verdict": "rejected", "reason": "nonfinite parameters or original NLL"}
-    try:
-        raw, g, J, eq_raw, eq, C = _canonical_rows(theta, cm, anchor)
-    except (ValueError, FloatingPointError, np.linalg.LinAlgError) as exc:
-        return {"verdict": "inconclusive", "reason": f"constraint check failed: {exc}"}
-
-    rec = _primal_record(raw, g, eq_raw, eq)
-    if rec["primal_violation"] > 1e-8:
-        return {**rec, "verdict": "rejected", "reason": "primal violation > 1e-8"}
+    if not np.isfinite(value):
+        return {"verdict": "rejected", "reason": _NONFINITE}
+    rec, rows = _feasible_rows(theta, cm, anchor)
+    if rows is None:
+        return rec
     if gradient.shape != theta.shape or not np.isfinite(gradient).all():
         return {
             **rec,
@@ -435,45 +539,43 @@ def verify(
             "reason": "nonfinite or misaligned gradient",
         }
 
-    per: dict[str, Verification] = {}
-    try:
-        for tau in _THRESHOLDS:
-            active = g <= tau
-            M = np.hstack([C.T, J[active].T])
-            ranks = _ranks(M)
-            # The LICQ path needs a conclusive rank before BVLS; a dependent
-            # active set goes to MFCQ, which may fit n multipliers to p equations.
-            if any(rank != M.shape[1] for rank in ranks):
-                if mfcq:
-                    return _verify_mfcq(rec, gradient, g, J, C)
-                return {
-                    **rec,
-                    "verdict": "inconclusive",
-                    "reason": "rank-deficient or rank-sensitive active Jacobian",
-                    "activity_threshold": tau,
-                    "ranks": ranks,
-                }
-            per[f"{tau:g}"] = _residuals(M, gradient, C.shape[0], g, active)
-    except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
+    side = _ObjectiveSide(gradient)
+    sweep = _sweep(rows, lambda tau: side, "every" if mfcq else "never")
+    if isinstance(sweep, str):
+        return {**rec, "verdict": "inconclusive", "reason": sweep}
+    if not sweep.deficient:
+        verdict, reason = sweep.residual_verdict()
+        return {
+            **rec,
+            "per_threshold": sweep.per,
+            "constraint_qualification": "LICQ",
+            "verdict": verdict,
+            "reason": reason,
+        }
+    if not mfcq:
+        tau = sweep.deficient[0]
         return {
             **rec,
             "verdict": "inconclusive",
-            "reason": f"multiplier check failed: {exc}",
+            "reason": "rank-deficient or rank-sensitive active Jacobian",
+            "activity_threshold": tau,
+            "ranks": sweep.per[f"{tau:g}"]["ranks"],
         }
-    passes = [row["pass"] for row in per.values()]
-    verdict = (
-        "verified" if all(passes) else "inconclusive" if any(passes) else "rejected"
-    )
+    failures = sweep.residual_failure + sweep.unqualified
     return {
         **rec,
-        "per_threshold": per,
-        "constraint_qualification": "LICQ",
-        "verdict": verdict,
-        "reason": {
-            "verified": "all first-order gates pass",
-            "inconclusive": "pass/fail depends on activity threshold",
-            "rejected": "first-order gates fail at every activity threshold",
-        }[verdict],
+        "per_threshold": sweep.per,
+        "equality_ranks": sweep.equality_ranks,
+        "t_star": {tau: row["t_star"] for tau, row in sweep.per.items()},
+        "constraint_qualification": None if sweep.unqualified else "MFCQ",
+        "verdict": "inconclusive" if failures else "verified",
+        "reason": (
+            "rank-deficient active Jacobian; not verified under MFCQ: "
+            + "; ".join(failures)
+            if failures
+            else "all first-order gates pass under MFCQ (rank-deficient active "
+            "Jacobian)"
+        ),
     }
 
 
@@ -528,10 +630,10 @@ def verify_kink(
     Kink rows need none, because their weights are bounded. This is
     first-order evidence only.
     """
-    raw, g, J, eq_raw, eq, C = _canonical_rows(theta, cm, anchor)
-    rec = {**_primal_record(raw, g, eq_raw, eq), "certificate": "kink"}
-    if rec["primal_violation"] > 1e-8:
-        return {**rec, "verdict": "rejected", "reason": "primal violation > 1e-8"}
+    primal, rows = _feasible_rows(theta, cm, anchor)
+    rec = {**primal, "certificate": "kink"}
+    if rows is None:
+        return rec
     if smooth_gradient.shape != theta.shape or not (
         np.isfinite(smooth_gradient).all() and np.isfinite(point.terms).all()
     ):
@@ -541,57 +643,33 @@ def verify_kink(
             "reason": "kink certificate: nonfinite or misaligned smooth gradient",
         }
 
-    n_eq = C.shape[0]
-    per: dict[str, Verification] = {}
-    margins: dict[bytes, tuple[float, int | None]] = {}
-    independent = True
-    try:
-        for tau in _THRESHOLDS:
-            on = point.movable & (np.abs(point.h) <= tau)
-            gradient = smooth_gradient + np.sign(point.h[~on]) @ point.terms[~on]
-            active = g <= tau
-            M = np.hstack([C.T, J[active].T])
-            ranks = _ranks(M)
-            row = {
-                **_residuals(M, gradient, n_eq, g, active, point.terms[on]),
-                "kink_rows": point.rows[on],
-                "ranks": ranks,
-            }
-            if any(rank != M.shape[1] for rank in ranks):
-                key = active.tobytes()
-                if key not in margins:  # one LP per distinct active set
-                    _, independent, Z = _equality_null_space(C)
-                    margins[key] = _mfcq_margin(J[active], Z, identity=not n_eq)
-                row["t_star"], row["lp_status"] = margins[key]
-            per[f"{tau:g}"] = row
-    except (ValueError, RuntimeError, FloatingPointError, np.linalg.LinAlgError) as exc:
+    def side(tau: float) -> _ObjectiveSide:
+        on = point.movable & (np.abs(point.h) <= tau)
+        return _ObjectiveSide(
+            smooth_gradient + np.sign(point.h[~on]) @ point.terms[~on],
+            point.terms[on],
+            point.rows[on],
+        )
+
+    sweep = _sweep(rows, side, "deficient")
+    if isinstance(sweep, str):
         return {
             **rec,
             "verdict": "inconclusive",
-            "reason": f"kink certificate: multiplier check failed: {exc}",
+            "reason": f"kink certificate: {sweep}",
         }
-
-    unqualified = _margin_failures(per)
-    if not independent:
-        unqualified.insert(0, "equality and pin rows are linearly dependent")
-    failed = [tau for tau, row in per.items() if not row["pass"]]
-    qualification: str | None = "MFCQ" if margins else "LICQ"
-    if unqualified:
+    qualification: str | None = "MFCQ" if sweep.deficient else "LICQ"
+    if sweep.unqualified:
         qualification = None
         verdict = "inconclusive"
-        reason = "no constraint qualification: " + "; ".join(unqualified)
-        if failed:
-            reason += f"; first-order gates fail at tau = {', '.join(failed)}"
-    elif not failed:
-        verdict, reason = "verified", "all first-order gates pass"
-    elif len(failed) < len(per):
-        verdict, reason = "inconclusive", "pass/fail depends on activity threshold"
+        reason = "no constraint qualification: " + "; ".join(
+            sweep.unqualified + sweep.residual_failure
+        )
     else:
-        verdict = "rejected"
-        reason = "first-order gates fail at every activity threshold"
+        verdict, reason = sweep.residual_verdict()
     return {
         **rec,
-        "per_threshold": per,
+        "per_threshold": sweep.per,
         "constraint_qualification": qualification,
         "verdict": verdict,
         "reason": f"kink certificate: {reason}",

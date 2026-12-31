@@ -278,15 +278,23 @@ are independently refitted by BVLS at slack thresholds `1e-8`, `1e-7`, `1e-6`,
 with free equality multipliers and nonnegative inequality multipliers.
 Failed refits and mixed threshold verdicts are inconclusive.
 
+The smooth gate and the kink certificate (below) share everything up to the
+verdict (#332). `_feasible_rows` screens the point: finite θ, then row values,
+then the primal violation. `_sweep` is the one loop over the thresholds: active
+rows, ranks, BVLS residual gates and MFCQ margins. A certificate passes it the
+objective's side of the stationarity equation at each threshold and where MFCQ
+is read. `_sweep` gives no verdict; `verify` and `verify_kink` each apply their
+own ADR's rule to what it returns. Every threshold's record holds the `ranks`.
+
 A point is verified only under a **constraint qualification** at every
 threshold, recorded as `verification["constraint_qualification"]` (ADR 0015):
 
 - **LICQ.** The active Jacobian `[Cᵀ | J_activeᵀ]` has full column rank under
   the audit's rank tolerance and its 10x/0.1x perturbations. Rank is checked
   before BVLS, threshold by threshold; this path is unchanged since before
-  ADR 0015, apart from the recorded `"LICQ"`.
-- **MFCQ**, only where LICQ fails at some threshold (`_verify_mfcq`). The
-  residual gates are refitted at all three thresholds, over every active row,
+  ADR 0015, apart from the recorded `"LICQ"` and `ranks`.
+- **MFCQ**, only where LICQ fails at some threshold (`_read_mfcq`). The
+  residual gates are fitted at all three thresholds, over every active row,
   and must pass at each; the equality and pin rows must have full rank; and
   the margin `t* = max{t : a_i·d ≥ t on the active canonical rows, C d = 0,
   −1 ≤ d ≤ 1}` must be at least `_MFCQ_FLOOR` = 1e-3 at each threshold. The
@@ -294,8 +302,8 @@ threshold, recorded as `verification["constraint_qualification"]` (ADR 0015):
   per distinct active set; t* is recomputed from its direction. A failed LP,
   dependent equality rows, a small margin or a residual failure leaves the
   point `inconclusive` (never `rejected`), with every failure in the reason.
-  The record adds `t_star` per threshold, and per-threshold `ranks`, `t_star`
-  and `lp_status`; ranks are diagnostics.
+  The record adds `t_star` per threshold, and per-threshold `t_star` and
+  `lp_status`; ranks are diagnostics.
 
 The MFCQ path is open to every objective smooth on its feasible set (ADR 0011's
 class). `_verify_point(smooth_class=False)` keeps the rank veto for
@@ -384,7 +392,12 @@ constraint rows only: LICQ, or at a threshold where it fails MFCQ with
 is `rejected`. Mixed thresholds, no constraint qualification or a failed solve
 is `inconclusive`. Unlike the smooth gate, which calls every rank-deficient
 failure `inconclusive`, this one rejects a failure at every τ under MFCQ,
-as ADR 0018, Decision 5 says.
+as ADR 0018, Decision 5 says. It also reads MFCQ only at the thresholds where
+LICQ fails (ADR 0017, Decision 4), where the smooth gate reads it at all three
+(ADR 0015, Decision 3). The active sets are nested and t* can only fall as rows
+join, so in exact arithmetic both readings qualify the same points. They differ
+in which margins are solved for and recorded, so neither ADR was reopened
+(#332).
 
 The record has `certificate = "kink"` (absent on a smooth verdict), and per
 threshold `kink_rows` (observation indices), `kink_weights`, `ranks` and, where

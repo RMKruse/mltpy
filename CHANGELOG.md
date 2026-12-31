@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   one conditional CDF and density curve per row of `X`, labelled `F(y|x)` and
   `f(y|x)`, where it used to raise from `predict`. Shift fits draw the same
   data, labels and titles as before; a scaled fit still raises. (#331)
+- `result_.verification["per_threshold"]` records `ranks`, the numerical ranks
+  of the active Jacobian, at every activity threshold of every fit. Smooth
+  fits verified under LICQ used to leave it out. Verdicts, reasons and fits are
+  unchanged. (#332)
 
 ### Fixed
 

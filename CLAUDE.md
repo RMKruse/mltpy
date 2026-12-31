@@ -239,6 +239,11 @@ __init__.py     sole public surface
   rank-deficient point without MFCQ is `inconclusive`. Exponential ordinal
   cutpoints keep the rank veto. The floor and LP are the
   library's own, never shared with `tests/_solver_checker.py` (ADR 0015).
+  `verify` and `verify_kink` screen a point with `_feasible_rows` and take
+  their evidence from one threshold loop, `_sweep` (#332), which gives no
+  verdict. Once LICQ fails at some threshold, `verify` reads MFCQ at every
+  one (ADR 0015, Decision 3) and `verify_kink` only where LICQ fails
+  (ADR 0017, Decision 4): keep that difference.
 - **Kink certificate** (ADR 0018, `_convergence.verify_kink`): on a Laplace
   fit with a positive-weight exact row, a feasible point that does not pass
   the smooth gate and has a movable, positive-weight exact row at
