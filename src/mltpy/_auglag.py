@@ -637,7 +637,7 @@ def auglag_minimize(
     options: AugLagOptions | None = None,
     bounds: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None,
     nonlinear_ineq: NonlinearInequality | None = None,
-    inner_minimize: Callable[..., Any] | None = None,
+    inner_minimize: Callable[..., Any] = minimize,
 ) -> AugLagResult:
     """Minimise a smooth objective subject to equality/inequality constraints.
 
@@ -732,10 +732,6 @@ def auglag_minimize(
     """
     if options is None:
         options = AugLagOptions()
-    if inner_minimize is None:
-        # Transitional (#329): looks ``minimize`` up at call time, for the
-        # tests that still patch this module's name.
-        inner_minimize = minimize
 
     x0_arr = np.asarray(x0, dtype=np.float64)
     n = x0_arr.size

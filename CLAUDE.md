@@ -98,7 +98,8 @@ _convergence.py library gate verify and kink certificate verify_kink
                 (ADRs 0015, 0018)
 _auglag.py      PHR augmented Lagrangian (mirrors alabama::auglag)
 _polish.py      active-set Newton polish of auglag fits (ADR 0008)
-_attempt.py     Candidate and its ranking; finish_attempt: each attempt's
+_attempt.py     Solvers, the solver calls a run makes and tests script (#329);
+                Candidate and its ranking; finish_attempt: each attempt's
                 candidate on every solver (#298, #328)
 optimizer.py    OptimizerConfig, optimize(); per-fit problem and runs (#297)
 _covariance.py  covariance(): ADR 0014 / 0010 rules on plain matrices (#322);
@@ -187,10 +188,17 @@ __init__.py     sole public surface
   weights, reweighted design, `q_s`, `FitRows`, traits), read-only starts,
   the polish problems and kink gate; its stateless evaluations are methods.
   Every solver call gets a fresh `_Run` (resolved config, RNG, `_Search`,
-  centred objective, perturbation, writable start, the polish it uses), and
-  the four solver paths take `(problem, run)`. The ADR 0016 fallback reuses
-  the problem with a new run. Nothing holds the problem or a run once
-  `_optimize` returns: never a result, model, cache or module state.
+  centred objective, perturbation, writable start, the polish it uses, the
+  solvers it calls), and the four solver paths take `(problem, run)`. The
+  ADR 0016 fallback reuses the problem with a new run. Nothing holds the
+  problem or a run once `_optimize` returns: never a result, model, cache or
+  module state. The solvers are a `_attempt.Solvers` pair (`minimize`,
+  `auglag`; #329), read once from its `ContextVar` holder where `_Run` is
+  built and nowhere else; every solver call goes through it, the SLSQP
+  refinement's via `_ScipyContext.solvers`. Only tests set the holder, with
+  the `script_solvers` fixture or `using_solvers`, never by patching a
+  module's `minimize`; auglag's inner solve is scripted through
+  `auglag_minimize(inner_minimize=...)`.
 - **Censored designs** (#220, #300): every shift fit (so each profile refit
   too, and the ADR 0016 fallback shares its fit's) builds one
   `likelihood._CensoredDesign` from its basis and data, in `_optimize_held`;

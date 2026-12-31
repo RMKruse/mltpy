@@ -9,6 +9,9 @@ Decision 10). What is returned is the *attempt's candidate*
 (:class:`Candidate`), the point the restart ranking judges
 (:func:`score_candidate`). The polish and the ranking are called from this
 module only.
+
+The solvers themselves are the pair a run holds (:class:`Solvers`, #329), the
+real ones unless a test scripted them.
 """
 
 from __future__ import annotations
@@ -77,13 +80,7 @@ class Solvers:
     auglag: Callable[..., AugLagResult]
 
 
-def _minimize_by_name(*args: Any, **kwargs: Any) -> Any:
-    # Transitional (#329): looks ``minimize`` up at call time, for the tests
-    # that still patch this module's name. Goes when the last one is moved.
-    return minimize(*args, **kwargs)
-
-
-REAL_SOLVERS = Solvers(minimize=_minimize_by_name, auglag=auglag_minimize)
+REAL_SOLVERS = Solvers(minimize=minimize, auglag=auglag_minimize)
 
 # Set by tests only. A ``ContextVar``, so concurrent fits in other threads keep
 # the real solvers.
@@ -302,11 +299,11 @@ class _ScipyContext(_AttemptContext):
         The SLSQP refinement reuses them.
     support_rows:
         Whether the fit has observation-wise exponential support rows.
+    solvers:
+        The run's solvers, which the SLSQP refinement calls too (#329).
     warm_start:
         The caller's full-θ start on a trust-constr fit with
         ``theta_start`` (ADR 0012, Decision 10); else ``None``.
-    solvers:
-        The run's solvers, which the SLSQP refinement calls too (#329).
     """
 
     polish: bool
@@ -316,8 +313,8 @@ class _ScipyContext(_AttemptContext):
     jac: bool | None
     constraints: Any
     support_rows: bool
+    solvers: Solvers
     warm_start: NDArray[np.float64] | None = None
-    solvers: Solvers = REAL_SOLVERS
 
 
 # ---------------------------------------------------------------------------
@@ -329,7 +326,7 @@ class _ScipyContext(_AttemptContext):
 _NONFINITE_OPERAND = "array must not contain infs or NaNs"
 
 
-def _minimize(*args: Any, solvers: Solvers = REAL_SOLVERS, **kwargs: Any) -> Any:
+def _minimize(*args: Any, solvers: Solvers, **kwargs: Any) -> Any:
     """``solvers.minimize``, with a breakdown as a failed attempt.
 
     Two numerical breakdowns of one run leave SciPy as a ``ValueError``. Both

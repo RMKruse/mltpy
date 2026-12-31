@@ -2080,7 +2080,9 @@ class TestDiagnosticsAfterPolish:
             C_eq=np.zeros((0, 3)),
             d_eq=np.zeros(0),
         )
-        run, reevaluate = _increment_auglag(obj, cm, None, 3, 3, AugLagOptions())
+        run, reevaluate = _increment_auglag(
+            obj, cm, None, 3, 3, AugLagOptions(), auglag=REAL_SOLVERS.auglag
+        )
         solved = run(np.array([0.0, 1.0, 2.0]))
         assert solved.converged
         theta = solved.theta + np.array([0.1, 0.3, 0.2])

@@ -51,8 +51,9 @@ skipped. SciPy's own arithmetic can also overflow: from a finite gradient of
 3.4e143 on a far excursion, trust-constr's BFGS matrix reaches 2.5e141, its
 conjugate-gradient products overflow, and the next triangular solve raises a
 bare `ValueError("array must not contain infs or NaNs")`. `_minimize`
-(`_attempt.py`) wraps every `scipy.optimize.minimize` call of the SciPy paths
-and the SLSQP refinement, and raises exactly that message as `LinAlgError`,
+(`_attempt.py`) wraps every `minimize` call of the SciPy paths and the SLSQP
+refinement (`run.solvers.minimize`: SciPy's, or the one a test scripted,
+#329), and raises exactly that message as `LinAlgError`,
 chained, so the attempt is skipped like any other
 (#282). It does the same with an `InfeasibleParameterError`, which only the
 exact-Hessian callback can raise there: trust-constr keeps the constraints only
@@ -200,8 +201,8 @@ adds `reevaluate`. A SciPy path's `_ScipyContext`, built after the path's own
 coordinate handling, adds `polish`, `max_iter` and `tol`; the objective, `jac`
 and constraints in solver coordinates (pins eliminated and support rows sparse
 on the shift path); `to_full` / `to_free` (the identity on the interaction
-path); `support_rows`; and the caller's start on a trust-constr fit with
-`theta_start`. Per-attempt
+path); `support_rows`; the run's `solvers`, for the refinement; and the
+caller's start on a trust-constr fit with `theta_start`. Per-attempt
 setup (the exact Hessian or BFGS, the barrier, the sparse options, BFGS on an
 undefined start NLL) stays with each path. `_InteractionProblem.support_rows`
 is `nonneg_lower`: an interaction fit always has `X`, the exponential base

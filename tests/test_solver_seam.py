@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import scipy.optimize
 from _scripted_attempts import evidence, scipy_context
 from numpy.testing import assert_array_equal
 from scipy.optimize import OptimizeResult
@@ -40,6 +41,8 @@ def _unused(*args: object, **kwargs: object) -> None:
 
 def test_the_real_pair_is_the_default() -> None:
     assert solvers_in_use() is REAL_SOLVERS
+    assert REAL_SOLVERS.minimize is scipy.optimize.minimize
+    assert REAL_SOLVERS.auglag is auglag_minimize
 
 
 def test_the_innermost_pair_wins_and_the_outer_one_returns() -> None:

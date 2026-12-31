@@ -134,6 +134,7 @@ def _context(
         polish_problem=(problem(None) if polish and solver == "trust-constr" else None),
         kink_problem=problem(kink[0]) if polish and kink is not None else None,
         support_rows=support_rows,
+        solvers=REAL_SOLVERS,
         warm_start=warm_start,
     )
 

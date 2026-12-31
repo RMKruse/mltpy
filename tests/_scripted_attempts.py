@@ -7,7 +7,12 @@ from typing import Any
 import numpy as np
 
 import mltpy.optimizer as opt
-from mltpy._attempt import Candidate, _AuglagContext, _ScipyContext
+from mltpy._attempt import (
+    REAL_SOLVERS,
+    Candidate,
+    _AuglagContext,
+    _ScipyContext,
+)
 from mltpy._auglag import AugLagResult
 from mltpy._polish import PolishProblem, PolishResult
 
@@ -99,6 +104,7 @@ def scipy_context(**fields: Any) -> _ScipyContext:
         jac=True,
         constraints=[],
         support_rows=False,
+        solvers=REAL_SOLVERS,
     )
     return _ScipyContext(**(defaults | fields))
 

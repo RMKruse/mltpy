@@ -30,7 +30,6 @@ from scipy.optimize import (
 from scipy.sparse import csr_matrix
 
 from mltpy._attempt import (
-    REAL_SOLVERS,
     Candidate,
     Solvers,
     _AuglagContext,
@@ -45,7 +44,6 @@ from mltpy._auglag import (
     AugLagOptions,
     AugLagResult,
     _objective_center,
-    auglag_minimize,
     auglag_reevaluate,
 )
 from mltpy._convergence import (
@@ -2395,7 +2393,7 @@ class _Run:
     start: NDArray[np.float64]
     polish: PolishProblem | None
     kink_polish: PolishProblem | None
-    solvers: Solvers = REAL_SOLVERS
+    solvers: Solvers
 
     @classmethod
     def shift(cls, problem: _ShiftProblem, config: OptimizerConfig) -> _Run:
@@ -2471,12 +2469,6 @@ class _Run:
         # trust-constr, none on SLSQP; the kink-aware polish (ADR 0008,
         # amendment of 2026-12-08) on every solver of a Laplace kink fit.
         polish = config.polish
-        solvers = solvers_in_use()
-        if solvers.auglag is REAL_SOLVERS.auglag:
-            # Transitional (#329): looks ``auglag_minimize`` up at call time,
-            # for the tests that still patch this module's name. Goes when the
-            # last one is moved.
-            solvers = replace(solvers, auglag=auglag_minimize)
         return cls(
             config=config,
             rng=rng,
@@ -2486,7 +2478,7 @@ class _Run:
             start=problem.start.copy(),
             polish=problem.polish if polish and config.solver != "slsqp" else None,
             kink_polish=problem.kink_polish if polish else None,
-            solvers=solvers,
+            solvers=solvers_in_use(),
         )
 
 
@@ -3478,7 +3470,7 @@ def _linear_auglag(
     cm: ConstraintMatrices,
     options: AugLagOptions,
     *,
-    auglag: Callable[..., AugLagResult] = auglag_minimize,
+    auglag: Callable[..., AugLagResult],
 ) -> tuple[_AuglagSolve, _AuglagReevaluate]:
     """auglag runner in θ, on the linear rows of ``cm``.
 
@@ -3524,7 +3516,7 @@ def _increment_auglag(
     *,
     intercept_lower: float = -np.inf,
     pinned: dict[int, float] | None = None,
-    auglag: Callable[..., AugLagResult] = auglag_minimize,
+    auglag: Callable[..., AugLagResult],
 ) -> tuple[_AuglagSolve, _AuglagReevaluate]:
     """auglag runner for the scaled exponential paths (issues #115, #161).
 
