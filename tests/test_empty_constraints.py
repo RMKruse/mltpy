@@ -165,7 +165,7 @@ def test_interaction_scipy_omits_empty_rows(
         rows=FitRows(n_params=1, total_params=1, matrices=cm),
         true_nll=lambda t: quadratic(t)[0],
         hessian=lambda t: 2 * np.eye(1),
-        verify=lambda t: optimizer._verify_point(
+        gate=lambda t: optimizer._verify_point(
             t, quadratic, shift_rows(1).matrices, np.ones(1), 1.0
         ),
         weight_sum=1.0,

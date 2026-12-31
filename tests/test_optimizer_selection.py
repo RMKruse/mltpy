@@ -1,5 +1,6 @@
 """Restart and polish selection uses verified convergence, feasibility, then NLL."""
 
+import itertools
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -22,6 +23,9 @@ from scipy.optimize import OptimizeResult
 import mltpy.optimizer as opt
 from mltpy._attempt import (
     REAL_SOLVERS,
+    UNUSABLE,
+    CandidateRank,
+    CertificateClass,
     _candidate_rank,
     finish_attempt,
     using_solvers,
@@ -58,6 +62,42 @@ def test_ranking_uses_lowest_original_nll_within_each_validity_class():
     ]
     assert min(candidates, key=lambda c: _candidate_rank(*c)) is candidates[0]
     assert min(candidates[2:], key=lambda c: _candidate_rank(*c)) is candidates[3]
+
+
+@pytest.mark.parametrize(
+    ("nll", "gate_evidence", "certificate_class", "ranked_nll"),
+    [
+        (3.0, evidence("verified"), CertificateClass.VERIFIED, 3.0),
+        (3.0, evidence("inconclusive"), CertificateClass.UNVERIFIED, 3.0),
+        (3.0, evidence("rejected"), CertificateClass.UNVERIFIED, 3.0),
+        (3.0, evidence("verified", 2e-8), CertificateClass.UNUSABLE, np.inf),
+        (np.nan, evidence("verified"), CertificateClass.UNUSABLE, np.inf),
+        (3.0, {"verdict": "rejected"}, CertificateClass.UNUSABLE, np.inf),
+    ],
+)
+def test_rank_names_its_class_and_nll(
+    nll, gate_evidence, certificate_class, ranked_nll
+):
+    rank = _candidate_rank(nll, gate_evidence)
+    assert rank.certificate_class is certificate_class
+    assert rank.nll == ranked_nll
+    assert rank.verified is (certificate_class is CertificateClass.VERIFIED)
+    assert rank.usable is (certificate_class is not CertificateClass.UNUSABLE)
+
+
+def test_ranks_order_by_class_then_nll_and_ties_do_not_win():
+    ranks = [
+        CandidateRank(CertificateClass.VERIFIED, 1.0),
+        CandidateRank(CertificateClass.VERIFIED, 2.0),
+        CandidateRank(CertificateClass.UNVERIFIED, -5.0),
+        CandidateRank(CertificateClass.UNVERIFIED, 0.0),
+        UNUSABLE,
+    ]
+    assert sorted(reversed(ranks)) == ranks
+    assert all(a < b for a, b in itertools.pairwise(ranks))
+    # The restart loop replaces its best only by a strictly better rank.
+    assert not ranks[0] < replace(ranks[0])
+    assert not UNUSABLE < replace(UNUSABLE)
 
 
 @pytest.mark.parametrize("solver", ["auglag", "slsqp", "trust-constr"])
@@ -152,7 +192,7 @@ def test_polish_competes_under_the_same_ranking(
     monkeypatch.setattr(
         "mltpy._attempt.active_set_polish", lambda *a: polish_stub(polished)
     )
-    shared = dict(true_nll=score, verify=check)
+    shared = dict(true_nll=score, gate=check)
     if backend == "scipy":
         raw = OptimizeResult(x=theta, nit=2, success=True, status=2, message="xtol")
 

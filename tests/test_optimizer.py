@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from _scripted_attempts import Outcome, evidence, scripted_restart_loop
 
-from mltpy._attempt import REAL_SOLVERS, using_solvers
+from mltpy._attempt import REAL_SOLVERS, UNUSABLE, using_solvers
 from mltpy._auglag import AugLagOptions
 from mltpy.basis import BernsteinBasis, InteractionBasis, OneHotBasis
 from mltpy.constraints import MonotonicityConstraint
@@ -305,7 +305,7 @@ class TestThetaStart:
 
         # Every attempt ranks unusable, so all failure retries run.
         def unusable(nll, evidence):
-            return (2, np.inf)
+            return UNUSABLE
 
         monkeypatch.setattr("mltpy._attempt._candidate_rank", unusable)
         config = OptimizerConfig(solver=solver, random_state=0, fixed_params={1: 5.0})

@@ -139,7 +139,7 @@ def test_a_context_built_by_hand_carries_its_own_pair() -> None:
     ctx = scipy_context(
         solver="slsqp",
         true_nll=lambda t: float(t @ t),
-        verify=lambda t: evidence("verified"),
+        gate=lambda t: evidence("verified"),
         solvers=Solvers(minimize, _unused),
     )
     with using_solvers(Solvers(_unused, _unused)):

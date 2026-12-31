@@ -100,7 +100,7 @@ def _context(
             grad = grad + np.array([0.0, kink[0].w * np.sign(h)])
         return value, grad
 
-    def verify(theta: np.ndarray) -> Any:
+    def gate(theta: np.ndarray) -> Any:
         close = float(np.max(np.abs(theta - optimum))) <= 1e-9
         return {
             "verdict": "verified" if close else "inconclusive",
@@ -129,7 +129,7 @@ def _context(
         # The same row ``rows`` times: only the count reaches the routing.
         constraints=[LinearConstraint(np.tile([1.0, 0.0], (rows, 1)), lb=0.0)],
         true_nll=lambda t: objective(t)[0],
-        verify=verify,
+        gate=gate,
         weight_sum=1.0,
         polish_problem=(problem(None) if polish and solver == "trust-constr" else None),
         kink_problem=problem(kink[0]) if polish and kink is not None else None,
@@ -294,7 +294,7 @@ def _auglag_toy(
     toy = _context(kink=kink, polish=polish)
     return auglag_context(
         true_nll=toy.true_nll,
-        verify=toy.verify,
+        gate=toy.gate,
         polish_problem=toy.polish_problem,
         kink_problem=toy.kink_problem,
         reevaluate=lambda t, res: replace(res, theta=t.copy(), kkt_residual=0.25),
@@ -353,6 +353,37 @@ def test_finish_attempt_auglag_routing(
     assert candidate.auglag.kkt_residual == 0.25
     assert_array_equal(candidate.auglag.theta, candidate.theta)
     assert_allclose(candidate.auglag.mu_ineq, [1.0], rtol=1e-12)
+
+
+@pytest.mark.parametrize("moves", [True, False])
+@pytest.mark.parametrize("solver", ["auglag", "trust-constr"])
+def test_when_the_polish_judges_the_raw_point(
+    solver: str, moves: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SciPy's raw point is judged before the polish, auglag's only once the
+    polish has moved it, so a polish that proposes nothing costs no gate call.
+    """
+    calls: list[str] = []
+
+    def gate(theta: np.ndarray) -> Any:
+        calls.append("raw" if theta[0] == 0.0 else "polished")
+        return evidence("inconclusive")
+
+    def polish(problem: PolishProblem, theta: np.ndarray) -> Any:
+        calls.append("polish")
+        return polish_stub([1.0] if moves else [0.0])
+
+    monkeypatch.setattr("mltpy._attempt.active_set_polish", polish)
+    if solver == "auglag":
+        ctx: Any = auglag_context(polish_problem=dummy_problem(1), gate=gate)
+        candidate = finish_attempt(auglag_raw([0.0]), np.zeros(1), ctx)
+        expected = ["polish", "raw", "polished"] if moves else ["polish"]
+    else:
+        ctx = scipy_context(polish_problem=dummy_problem(1), gate=gate)
+        candidate = finish_attempt(_raw([0.0], success=False), np.zeros(1), ctx)
+        expected = ["raw", "polish", "polished"] if moves else ["raw", "polish"]
+    assert calls == expected
+    assert_array_equal(candidate.theta, [1.0 if moves else 0.0])
 
 
 def test_auglag_polish_keeps_multipliers_of_another_shape() -> None:
@@ -430,7 +461,7 @@ def test_trust_constr_polish_skips_an_unusable_raw_point(nll, primal, monkeypatc
 
     monkeypatch.setattr("mltpy._attempt.active_set_polish", never)
     result = _finish_trust_constr(
-        [0.0], 1, true_nll=score, verify=lambda t: evidence("rejected", primal)
+        [0.0], 1, true_nll=score, gate=lambda t: evidence("rejected", primal)
     )
     assert_array_equal(result.theta, [0.0])
     assert result.message == "max"
@@ -458,7 +489,7 @@ def test_trust_constr_polish_without_a_candidate_keeps_the_raw_point(
         [0.0],
         1,
         true_nll=lambda t: float(t[0] ** 2) - 1.0 if t[0] == 0 else -5.0,
-        verify=lambda t: evidence("verified" if t[0] else "rejected"),
+        gate=lambda t: evidence("verified" if t[0] else "rejected"),
     )
     assert_array_equal(result.theta, [0.0])
     assert result.message == "max" and result.raw_status == 0
@@ -477,7 +508,7 @@ def test_trust_constr_polish_allowance_is_the_feasibility_price(monkeypatch):
             [0.0],
             1,
             true_nll=lambda t: excess if t[0] else 0.0,
-            verify=lambda t: evidence("inconclusive"),
+            gate=lambda t: evidence("inconclusive"),
             weight_sum=weight_sum,
         ).theta
 
@@ -505,7 +536,7 @@ def test_trust_constr_polish_restores_eliminated_pins_exactly(monkeypatch):
         [0.4, 1.4],
         3,
         true_nll=lambda t: -float(t[2]),
-        verify=lambda t: evidence("inconclusive"),
+        gate=lambda t: evidence("inconclusive"),
         to_full=to_full,
         to_free=lambda t: t[[0, 2]],
     )
@@ -538,7 +569,7 @@ def test_polish_keeps_only_valid_improvements(case):
     ctx = scipy_context(
         solver="slsqp",
         true_nll=score,
-        verify=lambda t: evidence("rejected", max(0.0, -t[0])),
+        gate=lambda t: evidence("rejected", max(0.0, -t[0])),
         objective=score,
         constraints=constraints,
         solvers=replace(REAL_SOLVERS, minimize=solve),
@@ -582,7 +613,7 @@ def test_polish_preserves_disabled_failed_and_budget_exits(case):
     ctx = scipy_context(
         solver="slsqp",
         true_nll=unexpected,
-        verify=unexpected,
+        gate=unexpected,
         objective=unexpected,
         constraints=constraints,
         polish=case != "disabled",
@@ -620,7 +651,7 @@ def _compete(
     ctx = scipy_context(
         polish=False,
         true_nll=lambda t: nll(float(t[0])),
-        verify=lambda t: evidence("verified" if verified(float(t[0])) else "rejected"),
+        gate=lambda t: evidence("verified" if verified(float(t[0])) else "rejected"),
         weight_sum=100.0,
         warm_start=start,
     )

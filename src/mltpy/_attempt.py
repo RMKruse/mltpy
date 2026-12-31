@@ -20,7 +20,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from enum import IntEnum
+from typing import Any, ClassVar, Literal
 
 import numpy as np
 from numpy.linalg import LinAlgError
@@ -50,7 +51,6 @@ _WARM_START_NLL_TOL = 1e-8
 
 type Solver = Literal["auglag", "slsqp", "trust-constr"]
 type _Coordinates = Callable[[NDArray[np.float64]], NDArray[np.float64]]
-type _Rank = tuple[int, float]
 
 
 # ---------------------------------------------------------------------------
@@ -173,35 +173,81 @@ class Candidate:
         return replace(self, theta=theta, stages=(*self.stages, stage), auglag=auglag)
 
 
+class CertificateClass(IntEnum):
+    """How far a point is certified, best first: the ranking's first key."""
+
+    VERIFIED = 0
+    """Verified by the library gate."""
+    UNVERIFIED = 1
+    """Finite original NLL and feasible, but rejected or inconclusive."""
+    UNUSABLE = 2
+    """No finite original NLL, or infeasible."""
+
+
+@dataclass(frozen=True, order=True)
+class CandidateRank:
+    """A point's place in the restart ranking (#333).
+
+    Ranks order by certificate class, then by original NLL; the smaller rank
+    is the better one. Equal ranks do not beat each other, so a caller that
+    replaces its best only by a strictly smaller rank keeps the earlier
+    candidate. The field order is the ranking: do not change it.
+
+    Attributes
+    ----------
+    certificate_class:
+        Verified, unverified or unusable.
+    nll:
+        The original NLL; ``inf`` on an unusable point.
+    """
+
+    certificate_class: CertificateClass
+    nll: float
+
+    @property
+    def verified(self) -> bool:
+        """Whether the library gate verified the point."""
+        return self.certificate_class is CertificateClass.VERIFIED
+
+    @property
+    def usable(self) -> bool:
+        """Whether the point may be selected: a finite NLL, and feasible."""
+        return self.certificate_class is not CertificateClass.UNUSABLE
+
+
+# The rank of every unusable point.
+UNUSABLE = CandidateRank(CertificateClass.UNUSABLE, np.inf)
+
 # Errors that make a candidate unscorable: the ranking then treats the point
 # as unusable.
 _SCORING_ERRORS = (InfeasibleParameterError, FloatingPointError, LinAlgError)
 
 
-def _candidate_rank(nll: float, evidence: Verification) -> _Rank:
+def _candidate_rank(nll: float, evidence: Verification) -> CandidateRank:
     """Order verified, finite feasible, then unusable candidates by original NLL."""
     if not np.isfinite(nll) or not evidence.get("primal_violation", np.inf) <= 1e-8:
-        return (2, np.inf)
-    return (0 if evidence["verdict"] == "verified" else 1, nll)
+        return UNUSABLE
+    if evidence["verdict"] == "verified":
+        return CandidateRank(CertificateClass.VERIFIED, nll)
+    return CandidateRank(CertificateClass.UNVERIFIED, nll)
 
 
 def score_candidate(
     theta: NDArray[np.float64],
     true_nll: Callable[[NDArray[np.float64]], float],
-    verify: Callable[[NDArray[np.float64]], Verification],
-) -> tuple[_Rank, Verification]:
+    gate: Callable[[NDArray[np.float64]], Verification],
+) -> tuple[CandidateRank, Verification]:
     """Rank a point of the fit, and the gate's evidence for it.
 
-    The rank is :func:`_candidate_rank`'s ``(class, original NLL)``: class 0
-    is verified, 1 finite and feasible, 2 unusable (its NLL is then ``inf``).
-    A point whose NLL or gate evaluation fails is unusable, and its evidence
-    is a rejection that carries the error's text.
+    The rank is :func:`_candidate_rank`'s. A point whose NLL or gate
+    evaluation fails is unusable, and its evidence is a rejection that carries
+    the error's text.
     """
     try:
         nll = float(true_nll(theta))
-        evidence = verify(theta)
+        evidence = gate(theta)
     except _SCORING_ERRORS as exc:
-        return (2, np.inf), {"verdict": "rejected", "reason": str(exc)}
+        return UNUSABLE, {"verdict": "rejected", "reason": str(exc)}
     return _candidate_rank(nll, evidence), evidence
 
 
@@ -233,7 +279,7 @@ class _AttemptContext:
     ----------
     solver:
         The attempt's solver, as the stage messages name it.
-    true_nll, verify:
+    true_nll, gate:
         The original NLL and the library gate, on full θ.
     weight_sum:
         The total weight ``W`` of the polish allowance (ADR 0008).
@@ -246,11 +292,16 @@ class _AttemptContext:
     to_full, to_free:
         Solver vector to full θ with the pins exact, and back; the identity
         wherever the solver works on full θ (auglag, the interaction path).
+    polishes_unusable:
+        Whether an unusable raw point is polished too. If so, the raw point is
+        scored only once a converged polish has moved it.
     """
+
+    polishes_unusable: ClassVar[bool] = False
 
     solver: Solver
     true_nll: Callable[[NDArray[np.float64]], float]
-    verify: Callable[[NDArray[np.float64]], Verification]
+    gate: Callable[[NDArray[np.float64]], Verification]
     weight_sum: float
     polish_problem: PolishProblem | None
     kink_problem: PolishProblem | None
@@ -262,14 +313,26 @@ class _AttemptContext:
         """The kink-aware problem where the fit has one, else the plain one."""
         return self.polish_problem if self.kink_problem is None else self.kink_problem
 
-    def score(self, theta: NDArray[np.float64]) -> _Rank:
+    def score(self, theta: NDArray[np.float64]) -> CandidateRank:
         """:func:`score_candidate`'s rank of ``theta``."""
-        return score_candidate(theta, self.true_nll, self.verify)[0]
+        return score_candidate(theta, self.true_nll, self.gate)[0]
+
+    def diagnostics_at(
+        self, theta: NDArray[np.float64], candidate: Candidate, polished: PolishResult
+    ) -> AugLagResult | None:
+        """auglag's diagnostics at the θ a polish moved ``candidate`` to.
+
+        ``None`` where the solver has none.
+        """
+        return None
 
 
 @dataclass(frozen=True, kw_only=True)
 class _AuglagContext(_AttemptContext):
     """An auglag run's attempts (ADR 0008).
+
+    An unusable raw point is polished: it ranks as unusable, so a usable
+    polish replaces it (#228).
 
     Attributes
     ----------
@@ -278,7 +341,16 @@ class _AuglagContext(_AttemptContext):
         coordinates the attempts are solved in.
     """
 
+    polishes_unusable: ClassVar[bool] = True
+
     reevaluate: Callable[[NDArray[np.float64], AugLagResult], AugLagResult]
+
+    def diagnostics_at(
+        self, theta: NDArray[np.float64], candidate: Candidate, polished: PolishResult
+    ) -> AugLagResult | None:
+        """Re-evaluated at ``theta`` with the polish's multipliers in force."""
+        raw = candidate.auglag
+        return None if raw is None else self.reevaluate(theta, _seeded(raw, polished))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -442,8 +514,8 @@ def _refine(candidate: Candidate, ctx: _ScipyContext) -> Candidate:
         theta = ctx.to_full(refined.x)
         # Not ``ctx.score``: an error at either point keeps the raw point, where
         # a score would rank an unscorable raw point as unusable.
-        rank = _candidate_rank(ctx.true_nll(theta), ctx.verify(theta))
-        if rank[0] == 2 or rank > _candidate_rank(before, ctx.verify(candidate.theta)):
+        rank = _candidate_rank(ctx.true_nll(theta), ctx.gate(theta))
+        if not rank.usable or rank > _candidate_rank(before, ctx.gate(candidate.theta)):
             return candidate
         return candidate.moved(theta, f"SLSQP polish: {refined.message}", auglag=None)
     except (InfeasibleParameterError, LinAlgError):
@@ -451,7 +523,7 @@ def _refine(candidate: Candidate, ctx: _ScipyContext) -> Candidate:
 
 
 def _polish_competes(
-    before: _Rank,
+    before: CandidateRank,
     theta_polished: NDArray[np.float64],
     nll_allowance: float,
     ctx: _AttemptContext,
@@ -465,9 +537,12 @@ def _polish_competes(
     the raw point's by at most ``nll_allowance``.
     """
     rank = ctx.score(theta_polished)
-    if rank[0] == 2 or rank[0] > before[0]:
+    if not rank.usable or rank.certificate_class > before.certificate_class:
         return False
-    return not (rank[0] == before[0] and rank[1] > before[1] + nll_allowance)
+    return not (
+        rank.certificate_class == before.certificate_class
+        and rank.nll > before.nll + nll_allowance
+    )
 
 
 def _polish(
@@ -495,13 +570,14 @@ def _polish(
 
     A nonfinite θ gives the polish no start on any solver. On SciPy an
     unusable point (infeasible, or an undefined NLL) is not polished either
-    (ADR 0012, Decision 3). On auglag it is: it ranks as unusable, so a usable
-    polish replaces it (ADR 0008, #228).
+    (ADR 0012, Decision 3). On auglag it is (ADR 0008, #228): the context's
+    ``polishes_unusable`` says which.
 
     ``problem`` is in full-θ coordinates, with the pins the SciPy route
     eliminates as equality rows; ``ctx.to_free`` and ``ctx.to_full`` restore
     those pins exactly. On auglag the accepted point's diagnostics are
-    re-evaluated with the polish's multipliers in force (:func:`_seeded`).
+    re-evaluated with the polish's multipliers in force (the context's
+    ``diagnostics_at``).
 
     On a Laplace kink fit the problem is the kink-aware one (ADR 0008,
     amendment of 2026-12-08, Decision 4). ``require_kink_rows`` marks an
@@ -511,10 +587,10 @@ def _polish(
     """
     if not np.all(np.isfinite(candidate.theta)):
         return candidate
-    before: _Rank | None = None
-    if not isinstance(ctx, _AuglagContext):
+    before: CandidateRank | None = None
+    if not ctx.polishes_unusable:
         before = ctx.score(candidate.theta)
-        if before[0] == 2:
+        if not before.usable:
             return candidate
     try:
         polished = active_set_polish(problem, candidate.theta)
@@ -534,11 +610,10 @@ def _polish(
         return candidate
     step = float(np.max(np.abs(theta - candidate.theta)))
     stage = f"{_polish_stage(polished)} moved θ by {step:.2e} (max abs)"
-    if isinstance(ctx, _AuglagContext) and candidate.auglag is not None:
-        at = ctx.reevaluate(theta, _seeded(candidate.auglag, polished))
-        stage += f"; KKT residual at the polished θ {at.kkt_residual:.2e}"
-        return candidate.moved(theta, f"{stage}.", auglag=at)
-    return candidate.moved(theta, f"{stage}.", auglag=None)
+    diagnostics = ctx.diagnostics_at(theta, candidate, polished)
+    if diagnostics is not None:
+        stage += f"; KKT residual at the polished θ {diagnostics.kkt_residual:.2e}"
+    return candidate.moved(theta, f"{stage}.", auglag=diagnostics)
 
 
 def _seeded(result: AugLagResult, polished: PolishResult) -> AugLagResult:
@@ -588,13 +663,13 @@ def _warm_start_competes(
     if ctx.effective_polish is not None:
         local = _polish(local, ctx.effective_polish, ctx)
 
-    def rank(theta: NDArray[np.float64]) -> _Rank:
-        return ctx.score(theta) if np.all(np.isfinite(theta)) else (2, np.inf)
+    def rank(theta: NDArray[np.float64]) -> CandidateRank:
+        return ctx.score(theta) if np.all(np.isfinite(theta)) else UNUSABLE
 
     ours, theirs = rank(local.theta), rank(candidate.theta)
-    if ours[0] > theirs[0] or (
-        ours[0] == theirs[0]
-        and not ours[1] < theirs[1] - ctx.weight_sum * _WARM_START_NLL_TOL
+    if ours.certificate_class > theirs.certificate_class or (
+        ours.certificate_class == theirs.certificate_class
+        and not ours.nll < theirs.nll - ctx.weight_sum * _WARM_START_NLL_TOL
     ):
         return candidate
     return candidate.moved(

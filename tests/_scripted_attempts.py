@@ -93,7 +93,7 @@ def scipy_context(**fields: Any) -> _ScipyContext:
     defaults: dict[str, Any] = dict(
         solver="trust-constr",
         true_nll=lambda t: 0.0,
-        verify=lambda t: evidence("rejected"),
+        gate=lambda t: evidence("rejected"),
         weight_sum=1.0,
         polish_problem=None,
         kink_problem=None,
@@ -114,7 +114,7 @@ def auglag_context(**fields: Any) -> _AuglagContext:
     defaults: dict[str, Any] = dict(
         solver="auglag",
         true_nll=lambda t: 0.0,
-        verify=lambda t: evidence("rejected"),
+        gate=lambda t: evidence("rejected"),
         weight_sum=1.0,
         polish_problem=None,
         kink_problem=None,

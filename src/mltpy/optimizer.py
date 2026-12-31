@@ -30,6 +30,7 @@ from scipy.optimize import (
 from scipy.sparse import csr_matrix
 
 from mltpy._attempt import (
+    UNUSABLE,
     Candidate,
     Solvers,
     _AuglagContext,
@@ -1540,7 +1541,7 @@ def _restart_loop(
     perturb_fn: Callable[[NDArray[np.float64]], NDArray[np.float64]],
     run_fn: Callable[[NDArray[np.float64]], Candidate],
     true_nll: Callable[[NDArray[np.float64]], float],
-    verification_fn: Callable[[NDArray[np.float64]], Verification],
+    gate: Callable[[NDArray[np.float64]], Verification],
     *,
     label: str = "optimizer.py",
     search: _Search | None = None,
@@ -1559,7 +1560,7 @@ def _restart_loop(
     and feasible, each by original NLL; ties keep the earlier run. The raw
     backend status is reported in verbose warnings only.
 
-    ``true_nll`` must evaluate the unpenalised likelihood; ``verification_fn``
+    ``true_nll`` must evaluate the unpenalised likelihood; ``gate``
     checks the full returned point against the common anchor and all rows.
     Numerical failures and unusable candidates are skipped. If none survives,
     raise rather than presenting an invalid fallback as a fitted solution.
@@ -1574,7 +1575,7 @@ def _restart_loop(
     search.records.clear()
     budget = 1 + len(search.perturbed)
     best: Candidate | None = None
-    best_rank = (2, np.inf)
+    best_rank = UNUSABLE
     last_failure = "no finite, feasible candidate"
 
     def attempt(
@@ -1593,9 +1594,9 @@ def _restart_loop(
                 )
             return "failed", np.nan
 
-        rank, evidence = score_candidate(candidate.theta, true_nll, verification_fn)
+        rank, evidence = score_candidate(candidate.theta, true_nll, gate)
         last_failure = str(evidence["reason"])
-        if rank[0] == 2:
+        if not rank.usable:
             if config.verbose:
                 warnings.warn(
                     f"{label}: {name} has nonfinite original NLL "
@@ -1607,8 +1608,8 @@ def _restart_loop(
 
         if rank < best_rank:
             best_rank, best = rank, candidate
-        if rank[0] == 0:
-            return "verified", rank[1]
+        if rank.verified:
+            return "verified", rank.nll
         if config.verbose:
             warnings.warn(
                 f"{label}: {name}/{of} "
@@ -1617,7 +1618,7 @@ def _restart_loop(
                 RuntimeWarning,
                 stacklevel=3,
             )
-        return "unverified", rank[1]
+        return "unverified", rank.nll
 
     # With K = 1 the start and retries keep their historical names.
     single = budget == 1
@@ -1633,7 +1634,7 @@ def _restart_loop(
         search.records.append((radius, perturbed.copy(), status, nll))
 
     n_restarts_used = 0
-    if best_rank[0] != 0:
+    if not best_rank.verified:
         retries_total = str(config.max_restarts + 1 if single else config.max_restarts)
         for retry in range(1, config.max_restarts + 1):
             n_restarts_used = retry
@@ -1651,7 +1652,7 @@ def _restart_loop(
             f"{attempted + n_restarts_used} optimisation attempts{skipped}. "
             f"Last failure: {last_failure}"
         )
-    return best, best_rank[1], n_restarts_used
+    return best, best_rank.nll, n_restarts_used
 
 
 # ---------------------------------------------------------------------------
@@ -1987,7 +1988,7 @@ class _ShiftProblem:
         """The analytic Hessian of the NLL on the solver weights, full θ."""
         return self.polish.hess(theta)
 
-    def verify(self, theta: NDArray[np.float64]) -> Verification:
+    def gate(self, theta: NDArray[np.float64]) -> Verification:
         """The library gate's verdict at ``theta`` (:func:`_verify_point`)."""
         return _verify_point(
             theta,
@@ -2235,7 +2236,7 @@ class _InteractionProblem:
         """The closed-form Hessian on the solver weights (#118)."""
         return self.polish.hess(theta)
 
-    def verify(self, theta: NDArray[np.float64]) -> Verification:
+    def gate(self, theta: NDArray[np.float64]) -> Verification:
         """The library gate's verdict at ``theta`` (:func:`_verify_point`)."""
         return _verify_point(
             theta,
@@ -2491,7 +2492,7 @@ def _evaluate_all_fixed(
     pins: dict[int, float],
     total_params: int,
     original: Callable[[NDArray[np.float64]], tuple[float, NDArray[np.float64]]],
-    verification_fn: Callable[[NDArray[np.float64]], Verification],
+    gate: Callable[[NDArray[np.float64]], Verification],
     weight_sum: float,
 ) -> OptimizationResult:
     """The result of a fit whose pins cover every coefficient (#243).
@@ -2512,20 +2513,20 @@ def _evaluate_all_fixed(
     """
     theta = np.empty(total_params, dtype=np.float64)
     theta[list(pins)] = list(pins.values())
-    rank, evidence = score_candidate(theta, lambda t: original(t)[0], verification_fn)
-    if rank[0] == 2:
+    rank, evidence = score_candidate(theta, lambda t: original(t)[0], gate)
+    if not rank.usable:
         raise RuntimeError(
             f"optimizer.py: {_ALL_FIXED_MESSAGE}, and it has no finite "
             f"original likelihood or fails final feasibility. Last failure: "
             f"{evidence['reason']}"
         )
-    status: StartStatus = "verified" if rank[0] == 0 else "unverified"
+    status: StartStatus = "verified" if rank.verified else "unverified"
     search = _Search(weight_sum=weight_sum)
-    search.records.append((0.0, theta.copy(), status, rank[1]))
+    search.records.append((0.0, theta.copy(), status, rank.nll))
     pinned = Candidate(
         theta=theta, solver=None, raw_message=_ALL_FIXED_MESSAGE, raw_success=None
     )
-    return _build_result(pinned, rank[1], evidence, search.diagnostics())
+    return _build_result(pinned, rank.nll, evidence, search.diagnostics())
 
 
 def _build_result(
@@ -2952,7 +2953,7 @@ def _finish(
     return _build_result(
         candidate,
         nll,
-        problem.verify(candidate.theta),
+        problem.gate(candidate.theta),
         run.search.diagnostics(),
         n_restarts=n_restarts,
         rows=problem.rows.matrices,
@@ -2980,7 +2981,7 @@ def _optimize_shift(
             problem.rows.pins,
             problem.total_params,
             problem.original,
-            problem.verify,
+            problem.gate,
             problem.weight_sum,
         )
     if config.solver != "auglag":
@@ -3050,7 +3051,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
     constraints = rows.scipy(solver)
     total_params = problem.total_params
     true_nll = problem.true_nll
-    verification_fn = problem.verify
+    gate = problem.gate
     weight_sum = problem.weight_sum
     theta_init = run.start
 
@@ -3202,7 +3203,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
         to_full=_full_theta,
         to_free=_free_theta,
         true_nll=true_nll,
-        verify=verification_fn,
+        gate=gate,
         weight_sum=weight_sum,
         polish_problem=run.polish,
         kink_problem=run.kink_polish,
@@ -3263,7 +3264,7 @@ def _optimize_scipy(problem: _ShiftProblem, run: _Run) -> OptimizationResult:
         run.perturb,
         _run,
         true_nll,
-        verification_fn,
+        gate,
         search=run.search,
     )
     return _finish(problem, run, *selected)
@@ -3378,7 +3379,7 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
         jac=True,
         constraints=constraints,
         true_nll=true_nll,
-        verify=problem.verify,
+        gate=problem.gate,
         weight_sum=problem.weight_sum,
         polish_problem=run.polish,
         kink_problem=run.kink_polish,
@@ -3416,7 +3417,7 @@ def _interaction_scipy(problem: _InteractionProblem, run: _Run) -> OptimizationR
         run.perturb,
         run_attempt,
         true_nll,
-        problem.verify,
+        problem.gate,
         label="optimizer.py (interaction)",
         search=run.search,
     )
@@ -3447,7 +3448,7 @@ def _auglag_search(
     attempt = _AuglagContext(
         solver="auglag",
         true_nll=problem.true_nll,
-        verify=problem.verify,
+        gate=problem.gate,
         weight_sum=problem.weight_sum,
         polish_problem=run.polish,
         kink_problem=run.kink_polish,
@@ -3459,7 +3460,7 @@ def _auglag_search(
         run.perturb,
         lambda start: finish_attempt(solve(start), start, attempt),
         problem.true_nll,
-        problem.verify,
+        problem.gate,
         label=label,
         search=run.search,
     )

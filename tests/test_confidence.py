@@ -1008,7 +1008,7 @@ def _no_usable_candidate(monkeypatch, model, *, j, side):
     forced = False
 
     def rank(nll, evidence):
-        return (2, np.inf) if forced else real_rank(nll, evidence)
+        return pa.UNUSABLE if forced else real_rank(nll, evidence)
 
     def wrapped(*args, **kwargs):
         nonlocal forced

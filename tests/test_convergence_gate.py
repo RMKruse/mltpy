@@ -19,7 +19,13 @@ from test_solver_checker import quadratic
 
 import mltpy._convergence as gate
 import mltpy.optimizer as opt
-from mltpy._attempt import Solvers, _candidate_rank, using_solvers
+from mltpy._attempt import (
+    CandidateRank,
+    CertificateClass,
+    Solvers,
+    _candidate_rank,
+    using_solvers,
+)
 from mltpy._auglag import AugLagResult
 from mltpy._kink import laplace_kink_rows
 from mltpy._polish import PolishResult
@@ -376,7 +382,9 @@ def test_nonfinite_evaluation_cannot_verify(value, gradient):
     if np.isfinite(value):
         # A bad gradient cannot verify, but must not erase known feasibility.
         assert checked["primal_violation"] == 0.0
-        assert _candidate_rank(value, checked) == (1, value)
+        assert _candidate_rank(value, checked) == CandidateRank(
+            CertificateClass.UNVERIFIED, value
+        )
 
 
 @pytest.mark.parametrize(
@@ -1134,7 +1142,7 @@ def test_constant_offset_vertex_fit_is_verified_under_mfcq(recwarn):
     assert min(v["t_star"].values()) == pytest.approx(0.16, abs=0.01)
     # It ranks as verified among candidates.
     nll = -result.log_likelihood
-    assert _candidate_rank(nll, v) == (0, nll)
+    assert _candidate_rank(nll, v) == CandidateRank(CertificateClass.VERIFIED, nll)
 
 
 def test_inference_on_an_mfcq_verified_fit_is_not_unverified():

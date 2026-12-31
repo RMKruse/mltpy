@@ -66,7 +66,9 @@ times as long, so it was not adopted. Every other `ValueError` propagates. Every
 original NLL and the independent gate in full model coordinates, including restored pins.
 Candidates with nonfinite original NLL or a failed final feasibility check are
 excluded. `_candidate_rank` orders verified candidates first, then finite,
-feasible but unverified candidates, using original NLL within each class.
+feasible but unverified candidates, using original NLL within each class. The
+rank is a `CandidateRank` (#333), which orders by its `CertificateClass` and
+then its NLL and is read by name (`verified`, `usable`, `nll`).
 Backend results and raw statuses are kept separately from verification.
 
 Only verified convergence ends failure retries early. Raw success with a
@@ -190,14 +192,18 @@ on trust-constr the warm start's competition. It returns the *attempt's
 candidate*, a frozen `Candidate`: full θ, the solver's raw message, success and
 status, `n_iter`, the text of each stage that moved θ (`message` joins them)
 and, on auglag, its diagnostics at θ. `_restart_loop` takes candidates and
-scores each with `score_candidate` on the fit's `true_nll` and gate, so no path
+scores each with `score_candidate` on the fit's `true_nll` and `gate`, so no path
 adapts its solver's result type. `_build_result` is the one place that builds
 the `OptimizationResult` from the selected candidate, the pinned point of an
 all-fixed fit included; it restores auglag's multipliers to NLL units.
 
-Each path builds one frozen context per run, with `true_nll` and `verify` on
+Each path builds one frozen context per run, with `true_nll` and `gate` on
 full θ, `W` and the polish and kink polish problems. auglag's `_AuglagContext`
-adds `reevaluate`. A SciPy path's `_ScipyContext`, built after the path's own
+adds `reevaluate`, and overrides the two points where its polish differs
+(#333): `polishes_unusable`, so an unusable raw point is polished too and the
+raw point is scored only after a converged polish has moved it, and
+`diagnostics_at`, auglag's diagnostics at the polished θ. A SciPy path's
+`_ScipyContext`, built after the path's own
 coordinate handling, adds `polish`, `max_iter` and `tol`; the objective, `jac`
 and constraints in solver coordinates (pins eliminated and support rows sparse
 on the shift path); `to_full` / `to_free` (the identity on the interaction

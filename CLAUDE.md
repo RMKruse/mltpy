@@ -280,9 +280,12 @@ __init__.py     sole public surface
   (`_ScipyContext`), into a frozen `Candidate`: full θ, the raw message and
   status, the stages that moved θ, and auglag's diagnostics at it.
   `_restart_loop` takes candidates and ranks them by `score_candidate` on the
-  fit's `true_nll` and gate. `active_set_polish` and `_candidate_rank` are
+  fit's `true_nll` and `gate`. `active_set_polish` and `_candidate_rank` are
   called in `_attempt` only, so a test patches each there. `_build_result`
-  alone builds the `OptimizationResult`, the all-fixed one included.
+  alone builds the `OptimizationResult`, the all-fixed one included. A rank is
+  a `CandidateRank` (#333): certificate class, then original NLL, read by name.
+  Where auglag's polish differs from SciPy's is on the context
+  (`polishes_unusable`, `diagnostics_at`), not in `_polish`.
 - **Kink-aware polish** (ADR 0008, amendment of 2026-12-08): on a Laplace
   fit with a positive-weight exact row, every usable attempt of every solver
   (SciPy after the SLSQP refinement) is polished with kink rows (movable,

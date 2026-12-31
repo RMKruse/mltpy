@@ -203,7 +203,7 @@ def test_truncated_fit_returns_the_lower_kink_point(
     ranked = []
     real = attempt._candidate_rank
 
-    def rank(nll: float, evidence: Any) -> tuple[int, float]:
+    def rank(nll: float, evidence: Any) -> attempt.CandidateRank:
         ranked.append((nll, evidence))
         return real(nll, evidence)
 

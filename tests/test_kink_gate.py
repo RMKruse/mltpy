@@ -20,7 +20,12 @@ from test_solver_checker import abs_plus_linear, kink_problem, two_coordinate_ki
 
 import mltpy._convergence as gate
 import mltpy.optimizer as opt
-from mltpy._attempt import _candidate_rank
+from mltpy._attempt import (
+    UNUSABLE,
+    CandidateRank,
+    CertificateClass,
+    _candidate_rank,
+)
 from mltpy._kink import LaplaceKinkRows
 from mltpy.constraints import ConstraintMatrices
 
@@ -86,7 +91,7 @@ def test_minimum_on_the_kink_is_verified_with_its_weight(weight: float) -> None:
         assert row["stationarity"] <= 1e-15
     assert checker(prob, [0.0]) == "certified"
     # It ranks with smooth verified points, by F.
-    assert _candidate_rank(3.0, out) == (0, 3.0)
+    assert _candidate_rank(3.0, out) == CandidateRank(CertificateClass.VERIFIED, 3.0)
 
 
 @pytest.mark.parametrize("slope", [1.5, -1.5])
@@ -100,7 +105,7 @@ def test_weight_outside_the_box_is_rejected(slope: float) -> None:
         assert_allclose(row["kink_weights"], [-np.sign(slope)])
         assert row["stationarity"] == pytest.approx(0.5)
     assert checker(prob, [0.0]) == "not certified"
-    assert _candidate_rank(3.0, out) == (1, 3.0)
+    assert _candidate_rank(3.0, out) == CandidateRank(CertificateClass.UNVERIFIED, 3.0)
 
 
 @pytest.mark.parametrize("edge", [1.0, -1.0])
@@ -178,7 +183,7 @@ def test_infeasible_point_stays_rejected() -> None:
     out = verdict(prob, [0.0])
     assert (out["verdict"], out["reason"]) == ("rejected", "primal violation > 1e-8")
     assert "certificate" not in out
-    assert _candidate_rank(0.0, out) == (2, np.inf)
+    assert _candidate_rank(0.0, out) == UNUSABLE
     # The certificate itself refuses an infeasible point too.
     k = kink_gate(prob)
     theta = np.zeros(1)
