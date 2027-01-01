@@ -1,0 +1,58 @@
+unscaled verified scaled verified
+(a) residuals(score) unscaled                              -> NotImplementedError: residuals() is not supported for InteractionBasis models.
+(a) residuals(cox-snell) unscaled                          -> NotImplementedError: residuals() is not supported for InteractionBasis models.
+(a) residuals(deviance) unscaled                           -> NotImplementedError: residuals() is not supported for InteractionBasis models.
+(b,c) confband(trafo) unscaled                             -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(distribution) unscaled                      -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(survivor) unscaled                          -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(density) unscaled                           -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(hazard) unscaled                            -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(cumhazard) unscaled                         -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(g) confint(profile, parm=[0]) unscaled                    -> NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+    confint(wald) unscaled                                 -> OK (15, 2)
+    sandwich_se unscaled                                   -> OK (15,)
+    estfun unscaled                                        -> OK (300, 15)
+    wald_test Theta[0,0]=Theta[0,1] unscaled               -> OK Wald test (information vcov)   W = 0.0008, df = 1, p-value = 0.9779
+    simulate unscaled                                      -> OK (5,)
+(l) plot unscaled                                          -> OK [<Axes: title={'center': 'ConditionalTransformationModel — CDF'}, xlabel='y', ylabel='F(y|x)'>, <Axe
+(a) residuals(score) scaled                                -> NotImplementedError: residuals() is not supported for InteractionBasis models.
+(a) residuals(cox-snell) scaled                            -> NotImplementedError: residuals() is not supported for InteractionBasis models.
+(a) residuals(deviance) scaled                             -> NotImplementedError: residuals() is not supported for InteractionBasis models.
+(b,c) confband(trafo) scaled                               -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(distribution) scaled                        -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(survivor) scaled                            -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(density) scaled                             -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(hazard) scaled                              -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(b,c) confband(cumhazard) scaled                           -> NotImplementedError: confband() is not supported for InteractionBasis models.
+(g) confint(profile, parm=[0]) scaled                      -> NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+    confint(wald) scaled                                   -> OK (16, 2)
+    sandwich_se scaled                                     -> OK (16,)
+    estfun scaled                                          -> OK (300, 16)
+    wald_test Theta[0,0]=Theta[0,1] scaled                 -> OK Wald test (information vcov)   W = 0.0000, df = 1, p-value = 0.9985
+    simulate scaled                                        -> OK (5,)
+(l) plot scaled                                            -> ValueError: X_scale_new must be provided: expected an array of shape (m, 1) for the model's 1 scaling coefficient(s), got None.
+(c) shift confband(cumhazard)                              -> ValueError: what='cumhazard' is invalid. Allowed: ('trafo', 'distribution', 'survivor', 'density', 'hazard').
+(c) shift predict(cumhazard)                               -> OK (5,)
+(c) interaction predict(cumhazard)                         -> OK (5,)
+(l) plot shift model with X, no arg                        -> ValueError: X_new must be provided: expected an array of shape (m, 1) for the model's 1 shift coefficient(s), got None.
+(l) plot shift model, X given                              -> ValueError: X_new must be provided: expected an array of shape (m, 1) for the model's 1 shift coefficient(s), got None.
+(d) right-censored onehot x bs                             -> NotImplementedError: InteractionBasis supports exact data only; got 83 censored row(s).
+(d) Coxph(interacting=onehot) censored                     -> NotImplementedError: InteractionBasis supports exact data only; got 83 censored row(s).
+(f) {'fixed_params': {0: -2.0}}                            -> NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+(f) {'lower': -2.0}                                        -> NotImplementedError: lower= and upper= are not supported with InteractionBasis (expected None for both, got lower=-2.0); pinning coefficients of vec_C(Θ) needs its own des
+(f) {'upper': 3.0}                                         -> NotImplementedError: lower= and upper= are not supported with InteractionBasis (expected None for both, got upper=3.0); pinning coefficients of vec_C(Θ) needs its own desi
+(h) exponential unscaled                                   -> OK ConditionalTransformationModel(order=4, censoring=NONE, fitted=True, ll=-233.60)
+(h) exponential + scaling                                  -> ValueError: scaling= is not supported with base_distribution='exponential' on an InteractionBasis (see docs/adr/0003-scaling-with-interaction.md, Decision 5).
+(i) X with two columns                                     -> ValueError: y must be 1-D, got shape (300, 2)
+(i) onehot, X two columns                                  -> ValueError: x must be 1-D, got shape (300, 2)
+(j) fitted_transformation                                  -> NotImplementedError: fitted_transformation() is not supported for InteractionBasis models: they have no contiguous theta_b block. Expected a shift-basis model (BernsteinBa
+(j) beta_                                                  -> NotImplementedError: beta_ is undefined under interacting=: the layout [vec_C(Theta) | gamma] has no beta block. Expected a shift-basis model; use Theta_ or gamma_ instead
+(j) coef_ on CTM (ADR 0001 says 2-D)                       -> AttributeError: 'ConditionalTransformationModel' object has no attribute 'coef_'
+(j) coef_ on BoxCox                                        -> AttributeError: 'BoxCox' object has no attribute 'coef_'
+(j) gamma_ unscaled (ADR 0003 says None)                   -> ValueError: Model was not fitted with scaling=; gamma_ is undefined.
+(j) predict trafo                                          -> OK (5,)
+(k) score_test attr                                        -> AttributeError: 'ConditionalTransformationModel' object has no attribute 'score_test'
+(k) anova shift vs interaction                             -> OK Model                            n_par       logLik   df     Deviance   Pr(>Chisq) -----------------
+    score(newdata)                                         -> OK -519.544833857581
+    summary scaled                                         -> OK 'none'
+AIC/BIC 1069.089667715162 1124.6464048350051 n_free 15

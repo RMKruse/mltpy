@@ -1,0 +1,21 @@
+A. exact data, InteractionBasis, exponential base, no pin on Theta[0, :]
+  y | horTh, OneHotBasis(2)                          mltpy -2230.83507918  R -2230.83513171  diff +5.25e-05
+   converged True  max|Theta - R| 2.2e-03  Theta[0] [1.73549399e-29 8.87468518e-31]  n_free 14 (R df 12) 0.1s
+  y | age, BernsteinBasis(1, range(age))             mltpy -2228.64830492  R -2228.64830653  diff +1.61e-06
+   converged True  max|Theta - R| 7.0e-04  Theta[0] [0.00000000e+00 3.91275009e-28] 0.1s
+B. what refuses
+   right-censored rows -> NotImplementedError InteractionBasis supports exact data only; got 387 censored row(s).
+   fixed_params={0: 0.0} -> NotImplementedError fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+   times beyond support 1500 -> ValueError CensoredData.lower contains values outside support [0.0, 1500.0]. Adjust BernsteinBasis(support=...) according
+C. right-censored, a factor: one shift fit per level (theta_0 = 0 pinned)
+   level 0 converged True n_free 6
+   level 1 converged True n_free 6
+  sum of two fits                                    mltpy -2611.96297744  R -2611.96297760  diff +1.62e-07
+   max|theta - R| 2.1e-05
+D. scratch: right-censored Aalen model with general inequality rows (V x D)
+  y | horTh, rows x params (12, 12)                  mltpy -2611.96297749  R -2611.96297760  diff +1.07e-07
+   min slack 8.2e-12
+  y | age, rows x params (12, 12)                    mltpy -2613.77947201  R -2613.77947347  diff +1.47e-06
+   min slack 2.6e-10
+  y | horTh + age, rows x params (24, 18)            mltpy -2609.87418706  R -2609.87418793  diff +8.69e-07
+   min slack 5.0e-10

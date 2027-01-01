@@ -1,0 +1,17 @@
+mlt 1.9.0 basefun 1.2.7 
+exact, two clusters at mid u, order 6          conv 0 logLik 200.52318 | min h'  -25.0545 at y=0.00 u=0.62 | h' < 0 on 10.6% | drop in h 0.6596, in CDF 0.1702 | min constraint slack -8.6e-09 | min h' at data 0.208 | warnings: none
+  same, abstol 1e-10, reltol 1e-12             conv 0 logLik 200.55210 | min h'  -23.1148 at y=0.00 u=0.63 | h' < 0 on 10.4% | drop in h 0.5817, in CDF 0.1697 | min constraint slack 4.2e-10 | min h' at data 0.207 | warnings: none
+  same, order 10                               conv 0 logLik 206.17530 | min h'   -3.9276 at y=0.48 u=0.52 | h' < 0 on  7.5% | drop in h 0.5115, in CDF 0.2015 | min constraint slack -3.9e-08 | min h' at data 0.161 | warnings: none
+  same, order 6, logistic                      conv 0 logLik 201.64644 | min h'   -5.0096 at y=0.48 u=0.51 | h' < 0 on  7.5% | drop in h 0.7178, in CDF 0.1770 | min constraint slack -1.9e-09 | min h' at data 0.29 | warnings: none
+  same, sumconstr = FALSE                      conv 0 logLik 94.77116 | min h'    2.4975 at y=0.49 u=0.00 | h' < 0 on  0.0% | drop in h 0.0000, in CDF 0.0000 | min constraint slack -1.8e-08 | min h' at data 2.51 | warnings: none
+  same, ~ u (corner rule exact)                conv 0 logLik 93.13746 | min h'    2.7317 at y=0.49 u=1.00 | h' < 0 on  0.0% | drop in h 0.0000, in CDF 0.0000 | min constraint slack -2.8e-08 | min h' at data 2.74 | warnings: none
+Error in optim(par = par, fn = fun, gr = gradient, control = control.optim,  : 
+  initial value in 'vmmin' is not finite
+Error in BB::BBoptim(par = theta, fn = f, gr = g, project = "projectLinear",  : 
+  All calls to spg failed. Last error: Error in spg(par = par, fn = fn, gr = gr, method = cpars[1], project = project,  : 
+  Failure in initial function evaluation!
+
+exact, smooth effect, order 6                  conv 0 logLik -Inf | min h'  -11.3413 at y=0.00 u=0.56 | h' < 0 on  4.1% | drop in h 0.2819, in CDF 0.0111 | min constraint slack 1.5e-08 | min h' at data -0.354 | warnings: auglag did not converge, trying activeset_nlminb; activeset_nlminb did not converge, trying activeset_NewtonRaphson; activeset_NewtonRaphson did not converge, trying spg; spg did not converge, trying nloptr
+Error in Ops.Surv(x, s[1]) : Invalid operation on a survival time
+Calls: look ... model.matrix -> model.matrix.Bernstein_basis -> Ops.Surv
+Execution halted

@@ -1,0 +1,30 @@
+mine x report 08's, 800 random one-hot samples: {('none', 'NO MLE'): 580, ('exists', 'exists'): 151, ('exists, not unique', 'exists'): 69}
+
+units of y: one stratum, single value 0.3 (no MLE)
+  y in units of 1/1: mine, theirs = ('none', 'NO MLE (gain 0.44)')
+  y in units of 1/1000: mine, theirs = ('none', 'NO MLE (gain 0.00044)')
+  y in units of 1/1e+06: mine, theirs = ('none', 'NO MLE (gain 4.4e-07)')
+  y in units of 1/1e+08: mine, theirs = ('none', 'exists, 3 coefficients unidentified')
+
+scaled fits, no offset, no beta: the LP holds for every FIXED gamma, not jointly
+  one row with scale dummy 1; LP mine/theirs: ('exists', 'exists, unique')
+  ll along gamma with h0(0.3) = 0: [(0, -66.93), (10, -61.93), (50, -41.93), (100, -662672038089.81), (500, -3.4601219610517406e+185)]
+     auglag rejected ll -46.6542 max|theta| 36.7 ['ConvergenceWarning']
+     trust-constr rejected ll -28.6446 max|theta| 73.6 ['ConvergenceWarning', 'RuntimeWarning']
+     slsqp rejected ll -30.7837 max|theta| 71.9 ['ConvergenceWarning', 'RuntimeWarning']
+  the same on one-hot strata; LP mine/theirs: ('exists', 'exists, unique')
+     auglag rejected ll -44.4374 max|theta| 38.5 ['ConvergenceWarning', 'RuntimeWarning', 'UserWarning']
+     trust-constr rejected ll -25.8126 max|theta| 75.7 ['ConvergenceWarning', 'RuntimeWarning', 'UserWarning']
+     slsqp rejected ll -26.3264 max|theta| 74.4 ['ConvergenceWarning', 'RuntimeWarning', 'UserWarning']
+  one-hot strata, continuous scale covariate with one outlier (60, others in [0, 1])
+     auglag rejected ll -42.5125 max|theta| 3.49 ['ConvergenceWarning', 'RuntimeWarning', 'UserWarning']
+     trust-constr rejected ll -31.7152 max|theta| 2.32 ['ConvergenceWarning', 'RuntimeWarning', 'UserWarning']
+     slsqp rejected ll -29.7237 max|theta| 2.52 ['ConvergenceWarning', 'RuntimeWarning', 'UserWarning']
+
+left truncation at 0, normal, order 1
+  s^2 = 19.052 > mean^2 = 3.560: no MLE for the truncated normal
+  LP mine/theirs, truncation ignored: ('exists', 'exists, unique')
+  my profile ll at mu = [(0, np.float64(-137.10202)), (-10, np.float64(-113.80744)), (-100.0, np.float64(-100.42979)), (-1000.0, np.float64(-98.33847)), (-10000.0, np.float64(-98.11809))]  exponential limit: -98.09347
+     auglag verified ll -98.0935 max|theta| 1.64e+03 []
+     trust-constr verified ll -98.0943 max|theta| 397 []
+     slsqp rejected ll -98.0935 max|theta| 2.84e+03 ['ConvergenceWarning']

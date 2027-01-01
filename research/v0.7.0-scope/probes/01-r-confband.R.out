@@ -1,0 +1,47 @@
+Loading required package: TH.data
+Loading required package: MASS
+
+Attaching package: ‘TH.data’
+
+The following object is masked from ‘package:MASS’:
+
+    geyser
+
+== 1. by hand: K points, X = model.matrix, est = X b, se = sqrt diag XVX', calpha = qmvt(df = 0)
+bsbs grid = support ends: TRUE  calpha 2.660564  rank(S) 4 of 20  max|diff| 8.881784e-16 
+ohbs grid = support ends: TRUE  calpha 2.665766  rank(S) 4 of 20  max|diff| 8.881784e-16 
+== 2. back-transform: endpoints are transformed, not swapped
+        q Estimate    lwr    upr
+1 -1.0097   0.9985 0.9999 0.9823
+2  0.0962   0.8657 0.9127 0.8038
+3  1.2020   0.3168 0.3987 0.2429
+4  2.3078   0.0147 0.0447 0.0039
+5  3.4137   0.0000 0.0149 0.0000
+lwr > upr rows (survivor): 5 of 5
+== 3. level is not passed on
+width at level .50/.95/.99: 0.4403962 0.4403962 0.4403962 
+== 4. several rows: a list, one critical value per row, cheat lost
+class list  rows per curve with cheat = 40: 5 5  single row: 40 
+== 5. calpha: Monte Carlo spread over 20 calls and K dependence
+bsbs K=20 default: mean 2.663021 sd 0.002338331 range 2.658526 2.667863 
+   K = 5  calpha 2.535252 2.534707 2.539558 
+   K = 20  calpha 2.662707 2.661896 2.663306 
+   K = 50  calpha 2.669988 2.668352 2.665533 
+   K = 200  calpha 2.669369 2.671598 2.669528 
+ohbs K=20 default: mean 2.666161 sd 0.001466831 range 2.663014 2.668504 
+   K = 5  calpha 2.542114 2.540304 2.540894 
+   K = 20  calpha 2.667844 2.666578 2.663676 
+   K = 50  calpha 2.672919 2.673334 2.671488 
+   K = 200  calpha 2.674702 2.672013 2.675698 
+== 6. scaled models and tram objects
+confband(bsbs_z)                               ok
+confband(ohbs_z)                               ok
+confband(tram y|s~x1)                          ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+confband(tram y|s~1)                           ERROR: missing value where TRUE/FALSE needed
+confband(as.mlt(tram y|s~x1))                  ok
+scaled: max|X b - h| = 1.369445 (X b is not the transformation)
+vcov asymmetry (scaled): 2.109424e-15 
+== 7. plot.tram(confidence=)
+plot(tram y|s~x1, baseline, band)              ok
+plot(tram y|s~x1, baseline, interval)          ok
+plot(tram y|s~x1, distribution, band)          ok

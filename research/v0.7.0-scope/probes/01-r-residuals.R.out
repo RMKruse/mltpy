@@ -1,0 +1,61 @@
+== 1. exact rows: r = w * -psi(h); psi = f'/f at the final h (Normal: r = w*h, Logistic: r = w*(2F-1))
+bsbs        |r - hand| 0.0e+00  sum(r) +0.0003   |scaling - hand| 8.9e-16  sum +0.0002
+ohbs        |r - hand| 0.0e+00  sum(r) +0.0002   |scaling - hand| 8.9e-16  sum -0.0003
+bsbs_z      |r - hand| 4.4e-16  sum(r) +2.0106   |scaling - hand| 8.9e-16  sum +0.0000
+ohbs_z      |r - hand| 4.4e-16  sum(r) +0.3455   |scaling - hand| 8.9e-16  sum +0.0022
+bsbs_w      |r - hand| 0.0e+00  sum(r) -0.0014   |scaling - hand| 1.8e-15  sum +0.0013
+bsbs_zw     |r - hand| 1.8e-15  sum(r) +2.5333   |scaling - hand| 4.4e-15  sum -0.0004
+bsbs_logis  |r - hand| 3.3e-16  sum(r) +0.0001   |scaling - hand| 8.9e-16  sum -0.0077
+bsbs_mev    |r - hand| 4.4e-16  sum(r) +0.0083   |scaling - hand| 6.7e-16  sum +0.0014
+== 2. sign: estfun columns sum to 0 at the MLE and estfun = d(-loglik)/dtheta
+|colSums(estfun) - grad(-loglik)|: 1.919607e-08 
+== 3. what = 'scaling' without a scaling term but with a shift term (scale_shift = FALSE)
+same shifting residuals: 0 
+scaling residuals, no-scaling fit vs same model with gamma = 0: 0.1901192 
+  the same with scale_shift = TRUE: 0.1901192 
+  difference explained by psi * shift / 2: 2.151057e-16 
+== 4. censored rows on interacting models
+fit censored+truncated Normal scaled FALSE     ok
+   type exact  max|r - hand| 0 
+   type right  max|r - hand| 0 
+   type left  max|r - hand| 0 
+   type interval  max|r - hand| 0 
+   type trunc  max|r - hand| 0 
+   sum(r) = -0.001032793 
+fit censored+truncated Normal scaled TRUE      ok
+   type exact  max|r - hand| 4.440892e-16 
+   type right  max|r - hand| 1.110223e-15 
+   type left  max|r - hand| 8.881784e-16 
+   type interval  max|r - hand| 2.220446e-15 
+   type trunc  max|r - hand| 2.220446e-16 
+   sum(r) = 7.643319 
+fit censored+truncated Logistic scaled FALSE   ok
+   type exact  max|r - hand| 2.220446e-16 
+   type right  max|r - hand| 0 
+   type left  max|r - hand| 0 
+   type interval  max|r - hand| 0 
+   type trunc  max|r - hand| 2.220446e-16 
+   sum(r) = -0.0001007949 
+fit censored+truncated Logistic scaled TRUE    ok
+   type exact  max|r - hand| 2.775558e-16 
+   type right  max|r - hand| 8.881784e-16 
+   type left  max|r - hand| 3.330669e-16 
+   type interval  max|r - hand| 2.442491e-15 
+   type trunc  max|r - hand| 2.220446e-16 
+   sum(r) = 4.462591 
+== 5. newdata: weights and offset of the fit are dropped
+residuals(fit) vs residuals(newdata = training data): 5.516871 
+  same without offset/weights: 0 
+  equals -psi(h) without offset, unweighted: 0 
+residuals(bsbs_z, newdata = d[1:5,])           ok
+residuals(bsbs_z, newdata, what='scaling')     ok
+residuals(bsbs, newdata, what='scaling')       ok
+estfun(bsbs, newdata = d[1:5,])                ok  [warn: Arguments weights are ignored ]
+logLik(mo, newdata = d)                        ok
+logLik(mo) -604.1248  logLik(mo, newdata = d) -289.3823 
+== 6. zero weights stay in, as 0
+[1] 0.0000000 0.0000000 0.0000000 0.7649465 0.2083708
+length 300 
+== 7. Cox-Snell / PIT come from predict()
+cumhazard = -log(1 - PIT): 3.552714e-15  KS p of PIT: 0.9387731 
+predict(bsbs_z, newdata = d, 'distribution')   ERROR: 'length = 2' in coercion to 'logical(1)'

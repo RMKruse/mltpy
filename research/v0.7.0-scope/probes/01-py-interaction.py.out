@@ -1,0 +1,98 @@
+== 1. residuals at R's theta: r = w * (-psi(h)), scaling: w * (-psi(h) h - 1) / 2
+   bsbs        shifting 8.9e-16   scaling 2.2e-15
+   ohbs        shifting 8.9e-16   scaling 2.2e-15
+   bsbs_z      shifting 8.9e-16   scaling 2.7e-15
+   ohbs_z      shifting 8.9e-16   scaling 2.2e-15
+   bsbs_w      shifting 2.7e-15   scaling 4.9e-15
+   bsbs_zw     shifting 3.6e-15   scaling 5.3e-15
+   bsbs_logis  shifting 4.4e-16   scaling 1.2e-15
+   bsbs_mev    shifting 2.2e-15   scaling 1.8e-15
+== 2. methods on fitted interaction models
+-- bsbs: loglik - R = +3.15e-09, converged True
+   residuals(score)                         NotImplementedError: residuals() is not supported for InteractionBasis models.
+   residuals(cox-snell)                     NotImplementedError: residuals() is not supported for InteractionBasis models.
+   residuals(deviance)                      NotImplementedError: residuals() is not supported for InteractionBasis models.
+   confband()                               NotImplementedError: confband() is not supported for InteractionBasis models.
+   vcov()                                   ok
+   standard_errors()                        ok
+   estfun()                                 ok
+   sandwich_vcov()                          ok
+   wald_test()                              ok
+   confint(wald)                            ok
+   confint(profile)                         NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+   aic(), bic()                             ok
+   score(new data)                          ok
+   simulate()                               ok
+   predict(distribution)                    ok
+   predict(cumhazard)                       ok
+   predict(quantile)                        ok
+   plot()                                   ok
+-- ohbs: loglik - R = +6.60e-08, converged True
+   residuals(score)                         NotImplementedError: residuals() is not supported for InteractionBasis models.
+   residuals(cox-snell)                     NotImplementedError: residuals() is not supported for InteractionBasis models.
+   residuals(deviance)                      NotImplementedError: residuals() is not supported for InteractionBasis models.
+   confband()                               NotImplementedError: confband() is not supported for InteractionBasis models.
+   vcov()                                   ok
+   standard_errors()                        ok
+   estfun()                                 ok
+   sandwich_vcov()                          ok
+   wald_test()                              ok
+   confint(wald)                            ok
+   confint(profile)                         NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+   aic(), bic()                             ok
+   score(new data)                          ok
+   simulate()                               ok
+   predict(distribution)                    ok
+   predict(cumhazard)                       ok
+   predict(quantile)                        ok
+   plot()                                   ok
+-- bsbs_z: loglik - R = +1.72e-10, converged True
+   residuals(score)                         NotImplementedError: residuals() is not supported for InteractionBasis models.
+   residuals(cox-snell)                     NotImplementedError: residuals() is not supported for InteractionBasis models.
+   residuals(deviance)                      NotImplementedError: residuals() is not supported for InteractionBasis models.
+   confband()                               NotImplementedError: confband() is not supported for InteractionBasis models.
+   vcov()                                   ok
+   standard_errors()                        ok
+   estfun()                                 ok
+   sandwich_vcov()                          ok
+   wald_test()                              ok
+   confint(wald)                            ok
+   confint(profile)                         NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+   aic(), bic()                             ok
+   score(new data)                          ok
+   simulate()                               ok
+   predict(distribution)                    ok
+   predict(cumhazard)                       ok
+   predict(quantile)                        ok
+   plot()                                   ValueError: X_scale_new must be provided: expected an array of shape (m, 1) for the model's 1 scaling coefficient(s), got 
+-- ohbs_z: loglik - R = +2.05e-06, converged True
+   residuals(score)                         NotImplementedError: residuals() is not supported for InteractionBasis models.
+   residuals(cox-snell)                     NotImplementedError: residuals() is not supported for InteractionBasis models.
+   residuals(deviance)                      NotImplementedError: residuals() is not supported for InteractionBasis models.
+   confband()                               NotImplementedError: confband() is not supported for InteractionBasis models.
+   vcov()                                   ok
+   standard_errors()                        ok
+   estfun()                                 ok
+   sandwich_vcov()                          ok
+   wald_test()                              ok
+   confint(wald)                            ok
+   confint(profile)                         NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+   aic(), bic()                             ok
+   score(new data)                          ok
+   simulate()                               ok
+   predict(distribution)                    ok
+   predict(cumhazard)                       ok
+   predict(quantile)                        ok
+   plot()                                   ValueError: X_scale_new must be provided: expected an array of shape (m, 1) for the model's 1 scaling coefficient(s), got 
+   anova(bsbs, bsbs_z)                      ok
+== 3. data and model forms the path refuses
+   right-censored rows                      NotImplementedError: InteractionBasis supports exact data only; got 75 censored row(s).
+   y | s ~ x1 (extra shift column)          ValueError: x must be 1-D, got shape (300, 2)
+   pins (lower/upper)                       NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+   BoxCox(interacting) fit                  ok
+   summary has a coefficient table: False
+   BoxCox(interacting, scaling) fit         ok  [UserWarning]
+   scaled summary has a scaling table: True
+== 4. confband estimate and SE from mltpy's Jacobian and vcov against R's X, V (R's theta)
+   bsbs: est 4.4e-16  se with R's V 7.8e-16  se with mltpy's own fit 2.9e-06  h of own fit 3.4e-05
+   ohbs: est 4.4e-16  se with R's V 1.1e-15  se with mltpy's own fit 1.9e-05  h of own fit 6.7e-05

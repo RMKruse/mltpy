@@ -1,0 +1,45 @@
+max |NLL(mltpy) - NLL(R)| at one theta: 1.0664712135621812e-07
+max |score(R) - gradient(mltpy)| / W: 0.210142388616999
+
+## main 25 designs: 97 data sets
+fit | reports conv | verified | reported & not verified | reported & repaired verified | reported, dnll>1e-6 | >1e-3 | >0.01 | >0.1 | >1 | median dnll | max dnll
+mlt1.8.4_default | 97 | 1 | 96 | 2 | 89 | 65 | 52 | 36 | 6 | 2.1e-02 | 5.8e+01
+mlt1.9.0_activeset_NewtonRaphson | 72 | 66 | 6 | 66 | 8 | 2 | 2 | 1 | 0 | 1.6e-08 | 1.6e-01
+mlt1.9.0_activeset_nlminb | 79 | 73 | 6 | 73 | 9 | 3 | 3 | 2 | 0 | 1.9e-08 | 6.5e-01
+mlt1.9.0_constrOptim | 2 | 0 | 2 | 0 | 2 | 0 | 0 | 0 | 0 | 3.4e-06 | 3.7e-06
+mlt1.9.0_default | 97 | 1 | 96 | 2 | 89 | 65 | 52 | 36 | 6 | 2.1e-02 | 5.8e+01
+mlt1.9.0_nloptr | 97 | 0 | 97 | 0 | 97 | 87 | 74 | 52 | 7 | 1.3e-01 | 2.4e+00
+mlt1.9.0_spg | 72 | 2 | 70 | 2 | 61 | 31 | 23 | 15 | 1 | 2.9e-04 | 1.3e+00
+mlt1.9.0_totp | 97 | 71 | 26 | 72 | 26 | 15 | 9 | 5 | 0 | 4.1e-08 | 6.5e-01
+mltpy_auglag | 96 | 96 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0.0e+00 | 1.1e-13
+mltpy_slsqp | 96 | 96 | 0 | 0 | 8 | 3 | 2 | 0 | 0 | 1.3e-11 | 2.1e-02
+mltpy_trust-constr | 97 | 97 | 0 | 0 | 4 | 1 | 1 | 0 | 0 | 1.1e-13 | 6.1e-02
+1.8.4 and 1.9.0 default NLL identical: 97 of 97
+
+## stress: 26 data sets
+fit | reports conv | verified | reported & not verified | reported & repaired verified | reported, dnll>1e-6 | >1e-3 | >0.01 | >0.1 | >1 | median dnll | max dnll
+mlt1.8.4_default | 26 | 0 | 26 | 0 | 23 | 21 | 21 | 16 | 11 | 3.5e-01 | 5.4e+00
+mlt1.9.0_activeset_NewtonRaphson | 8 | 6 | 2 | 6 | 2 | 2 | 2 | 1 | 0 | 1.4e-07 | 2.2e-01
+mlt1.9.0_activeset_nlminb | 14 | 12 | 2 | 12 | 2 | 2 | 2 | 1 | 0 | 2.1e-08 | 1.7e-01
+mlt1.9.0_constrOptim | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | - | -
+mlt1.9.0_default | 26 | 0 | 26 | 0 | 23 | 21 | 21 | 16 | 11 | 3.5e-01 | 5.4e+00
+mlt1.9.0_nloptr | 26 | 0 | 26 | 0 | 26 | 24 | 20 | 18 | 11 | 3.6e-01 | 4.0e+00
+mlt1.9.0_spg | 17 | 0 | 17 | 0 | 15 | 12 | 11 | 8 | 5 | 8.7e-02 | 5.4e+00
+mlt1.9.0_totp | 26 | 11 | 15 | 11 | 13 | 13 | 12 | 9 | 0 | 1.3e-03 | 6.9e-01
+mltpy_auglag | 24 | 24 | 0 | 0 | 2 | 2 | 2 | 1 | 0 | 0.0e+00 | 1.7e-01
+mltpy_slsqp | 26 | 26 | 0 | 0 | 5 | 3 | 1 | 1 | 0 | 3.1e-12 | 2.7e-01
+mltpy_trust-constr | 26 | 26 | 0 | 0 | 3 | 3 | 3 | 2 | 0 | 0.0e+00 | 6.2e-01
+1.8.4 and 1.9.0 default NLL identical: 26 of 26
+
+## mltpy default (auglag): every point that is not verified or lies > 1e-6 above the best
+{'design': 'sh_lefttrunc_mev', 'seed': 2, 'reports_convergence': False, 'gate': 'rejected', 'reason': 'first-order gates fail at every activity threshold', 'dnll': 0.2945358102940645, 'stationarity_max': 0.008416142326805466, 'error': None}
+{'design': 'x_sc_oh6_order10', 'seed': 2, 'reports_convergence': False, 'gate': 'rejected', 'reason': 'first-order gates fail at every activity threshold', 'dnll': 1.3010515571318138, 'stationarity_max': 3.228388039945215e-05, 'error': None}
+{'design': 'x_sc_oh6_order10', 'seed': 4, 'reports_convergence': False, 'gate': 'rejected', 'reason': 'first-order gates fail at every activity threshold', 'dnll': 2.322315285781542, 'stationarity_max': 7.491544485511703e-05, 'error': None}
+{'design': 'x_trunc_heavy_order8', 'seed': 1, 'reports_convergence': True, 'gate': 'verified', 'reason': 'all first-order gates pass', 'dnll': 0.17402039880539633, 'stationarity_max': 5.3892075987012807e-17, 'error': None}
+{'design': 'x_trunc_heavy_order8', 'seed': 3, 'reports_convergence': True, 'gate': 'verified', 'reason': 'all first-order gates pass', 'dnll': 0.08690056209968589, 'stationarity_max': 2.6754676310062713e-16, 'error': None}
+
+## R points below mltpy's default point by > 1e-6
+{'design': 'x_sc_oh6_order10', 'seed': 2, 'fit': 'mlt1.9.0_totp', 'reports_convergence': True, 'gate': 'rejected', 'primal_violation': 5.285079751971011e-05, 'stationarity_max': None} -0.607564035523751
+{'design': 'x_sc_oh6_order10', 'seed': 2, 'fit': 'mlt1.9.0_nloptr', 'reports_convergence': True, 'gate': 'rejected', 'primal_violation': 5.285079751971011e-05, 'stationarity_max': None} -0.607564035523751
+{'design': 'x_sc_oh6_order10', 'seed': 4, 'fit': 'mlt1.9.0_totp', 'reports_convergence': True, 'gate': 'rejected', 'primal_violation': 4.5850219954068905e-08, 'stationarity_max': None} -2.082720560570692
+{'design': 'x_sc_oh6_order10', 'seed': 4, 'fit': 'mlt1.9.0_nloptr', 'reports_convergence': True, 'gate': 'rejected', 'primal_violation': 4.5850219954068905e-08, 'stationarity_max': None} -2.082720560570692

@@ -1,0 +1,14 @@
+(k) H0: shift effect, H1: bs(3) x bs(1); chi2 with 3 df, critical value 7.815
+  normal   H0 true                  reject at 5%: score 0.028, LR 0.025 (MC SE 0.011); median |T - LR| 0.02; active-constraint fits left out 1/400; embedding ll error 2e-13
+  normal   H1: scale grows with x   reject at 5%: score 0.372, LR 0.367 (MC SE 0.011); median |T - LR| 0.08; active-constraint fits left out 2/400; embedding ll error 2e-13
+  logistic H0 true                  reject at 5%: score 0.051, LR 0.048 (MC SE 0.011); median |T - LR| 0.03; active-constraint fits left out 7/400; embedding ll error 2e-13
+  logistic H1: scale grows with x   reject at 5%: score 0.271, LR 0.265 (MC SE 0.011); median |T - LR| 0.06; active-constraint fits left out 12/400; embedding ll error 2e-13
+(c) simultaneous 95% band for h(y | x = 0.5), K = 20, on bs(3) x bs(1): coverage in 500 replicates
+  simultaneous 0.964, pointwise band read as simultaneous 0.842 (MC SE 0.010); critical value 2.539
+(l) PIT u = F(h(y|x)), quantile residual qnorm(u), via predict() at HEAD
+  bs x bs                   normal   KS p overall 0.45, x < 0.3 0.732, x > 0.7 0.906; sd of quantile residuals 1.04 / 0.98
+  bs x bs                   min_ext  KS p overall 0.64, x < 0.3 0.575, x > 0.7 0.774; sd of quantile residuals 1.05 / 0.99
+  bs x bs + scale           normal   KS p overall 0.70, x < 0.3 0.705, x > 0.7 0.904; sd of quantile residuals 1.04 / 0.96
+  bs x bs + scale           min_ext  KS p overall 0.46, x < 0.3 0.757, x > 0.7 0.680; sd of quantile residuals 1.05 / 0.98
+  shift only (misspecified) normal   KS p overall 0.49, x < 0.3 0.001, x > 0.7 0.001; sd of quantile residuals 0.83 / 1.06
+  shift only (misspecified) min_ext  KS p overall 0.63, x < 0.3 0.008, x > 0.7 0.000; sd of quantile residuals 0.88 / 1.03

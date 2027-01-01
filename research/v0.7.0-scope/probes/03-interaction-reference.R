@@ -1,0 +1,37 @@
+## Probe 03-interaction-reference: R values for 03-interaction.py.
+##  A stratified model y | 0 + s ~ trt: score, permutation and Wald inference on trt
+##  B interacting model y | 0 + trt ~ 1: PI, OVL, ROC by integrating R's predict()
+##  C Rao test of proportional odds: estfun and Hessian of B at A-type null fit
+## Run: R_LIBS=<rlib> Rscript 03-interaction-reference.R <refdir of 03-reference.R>
+suppressPackageStartupMessages({library("tram"); library("sandwich"); library("coin")})
+out <- commandArgs(TRUE)[1]; z <- read.csv(file.path(out, "data.csv"))
+sup <- as.numeric(readLines(file.path(out, "support.txt")))
+d <- data.frame(y = z$y, trt = factor(z$trt, 0:1, c("A", "B")), s = factor(z$s, 0:1, c("u", "v")))
+opt <- mltoptim(abstol = 1e-14, reltol = 1e-14)
+A <- function(f) Colr(f, data = d, order = 6, support = sup, bounds = c(-Inf, Inf), optim = opt)
+res <- list(); add <- function(what, v) res[[length(res) + 1]] <<-
+  data.frame(what = what, i = seq_along(v), value = format(as.numeric(v), digits = 17))
+m <- A(y | 0 + s ~ trt)
+st <- score_test(m); pt <- perm_test(m)
+add("A.coef", coef(m)); add("A.se", sqrt(c(vcov(m)))); add("A.Z", st$statistic); add("A.ci", st$conf.int)
+add("A.permZ", pt$statistic); add("A.permp", pt$p.value); add("A.loglik", logLik(m))
+mi <- A(y | 0 + trt ~ 1); q <- as.mlt(mi); add("B.loglik", logLik(mi)); add("B.theta", coef(q))
+nd <- data.frame(trt = factor("A", c("A", "B"))); n1 <- data.frame(trt = factor("B", c("A", "B")))
+F1 <- function(y, n) c(predict(q, newdata = n, q = y, type = "distribution"))
+f1 <- function(y, n) c(predict(q, newdata = n, q = y, type = "density"))
+br <- c(-400, sup, 400)
+int <- function(g) sum(sapply(1:3, function(k) integrate(g, br[k], br[k + 1],
+  rel.tol = 1e-11, abs.tol = 1e-13, subdivisions = 2000)$value))
+add("B.mass", int(function(y) f1(y, nd)))
+add("B.PI", int(function(y) F1(y, n1) * f1(y, nd)))    # P(Y_B <= Y_A)
+h <- function(y) f1(y, n1) - f1(y, nd)
+gr <- seq(sup[1] - 5, sup[2] + 5, len = 20001); hg <- h(gr); i <- which(diff(sign(hg)) != 0)
+x0 <- sapply(i, function(k) uniroot(h, gr[k + 0:1], tol = 1e-13)$root)
+add("B.crossings", x0); D <- function(y) F1(y, n1) - F1(y, nd)
+add("B.OVL", 1 - sum(abs(diff(c(0, D(x0), 0)))) / 2)
+r <- Colr(y ~ trt, data = d, order = 6, support = sup, bounds = c(-Inf, Inf), optim = opt)
+cf <- coef(as.mlt(r)); th <- c(cf[1:7], cf[1:7] + cf[8]); names(th) <- names(coef(q))
+add("C.null", cf); S <- colSums(estfun(q, parm = th)); H <- Hessian(q, parm = th)
+add("C.rao", S %*% solve(H, S)); add("C.lr", 2 * (logLik(mi) - logLik(r)))
+res <- do.call("rbind", res); write.csv(res, file.path(out, "interaction.csv"), row.names = FALSE, quote = FALSE)
+print(res[!grepl("theta|null", res$what), ], row.names = FALSE)

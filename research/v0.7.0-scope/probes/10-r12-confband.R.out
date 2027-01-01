@@ -1,0 +1,68 @@
+mlt 1.8.4 tram 1.4.7 
+
+--- R1: level
+level 0.50  half-width/se = 2.7217
+level 0.80  half-width/se = 2.7217
+level 0.95  half-width/se = 2.7217
+level 0.99  half-width/se = 2.7217
+confint.glht at level 0.50: calpha = 1.6125
+confint.glht at level 0.80: calpha = 2.1444
+confint.glht at level 0.95: calpha = 2.7217
+confint.glht at level 0.99: calpha = 3.2512
+workaround calpha= passes through: ratio 1.959964 (level 0.5 asked; qnorm(.975) = 1.96)
+
+--- R2: scaled fits. max |confband estimate - h|
+z = 0 
+mlt  y                                         max|band est - h| 0.0000  h outside band  0/20  |predict - h| 0.0e+00
+mlt  y + shift                                 max|band est - h| 0.0000  h outside band  0/20  |predict - h| 1.1e-16
+mlt  y:g                                       max|band est - h| 0.0000  h outside band  0/20  |predict - h| 0.0e+00
+mlt  y | scale                                 max|band est - h| 0.0000  h outside band  0/20  |predict - h| 0.0e+00
+mlt  y + shift | scale                         max|band est - h| 0.0000  h outside band  0/20  |predict - h| 2.2e-16
+mlt  y:g | scale                               max|band est - h| 0.0000  h outside band  0/20  predict() errors
+mlt  y:g + shift | scale                       max|band est - h| 0.0000  h outside band  0/20  predict() errors
+z = 1 
+mlt  y                                         max|band est - h| 0.0000  h outside band  0/20  |predict - h| 0.0e+00
+mlt  y + shift                                 max|band est - h| 0.0000  h outside band  0/20  |predict - h| 1.1e-16
+mlt  y:g                                       max|band est - h| 0.0000  h outside band  0/20  |predict - h| 0.0e+00
+mlt  y | scale                                 max|band est - h| 2.8108  h outside band 13/20  |predict - h| 0.0e+00
+mlt  y + shift | scale                         max|band est - h| 2.0090  h outside band 15/20  |predict - h| 2.2e-16
+mlt  y:g | scale                               max|band est - h| 3.4289  h outside band 13/20  predict() errors
+mlt  y:g + shift | scale                       max|band est - h| 2.6228  h outside band  9/20  predict() errors
+
+--- tram classes, z = 1
+   [asymmetry of Hessian 0.0e+00, max|H| 4.4e+03]
+Lm     y ~ x (tram)                            ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+Lm     y ~ x (as.mlt)                          max|band est - h| 0.0000  h outside band  0/20  |predict - h| 1.1e-16
+   [asymmetry of Hessian 2.1e-12, max|H| 6.6e+03]
+Lm     y ~ x | z (tram)                        ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+Lm     y ~ x | z (as.mlt)                      max|band est - h| 1.8422  h outside band 15/20  |predict - h| 1.1e-16
+   [asymmetry of Hessian 1.7e-13, max|H| 7.4e+03]
+Lm     y ~ 1 | z (tram)                        ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+Lm     y ~ 1 | z (as.mlt)                      max|band est - h| 2.4332  h outside band 15/20  |predict - h| 0.0e+00
+   [asymmetry of Hessian 5.4e-12, max|H| 6.4e+03]
+Lm     y | g ~ x | z (tram)                    ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+Lm     y | g ~ x | z (as.mlt)                  max|band est - h| 1.9233  h outside band 14/20  predict() errors
+   [asymmetry of Hessian 1.2e-11, max|H| 1.8e+02]
+BoxCox y ~ x | z, order 2 (tram)               ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+BoxCox y ~ x | z, order 2 (as.mlt)             max|band est - h| 2.3327  h outside band 15/20  |predict - h| 4.4e-16
+   [asymmetry of Hessian 3.7e-10, max|H| 5.0e+06]
+BoxCox y ~ x | z, order 6 (tram)               ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+BoxCox y ~ x | z, order 6 (as.mlt)             max|band est - h| 2.0466  h outside band 15/20  |predict - h| 1.1e-16
+   [asymmetry of Hessian 1.3e-01, max|H| 9.7e+05]
+BoxCox y | g ~ x | z, order 6 (tram)           ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+BoxCox y | g ~ x | z, order 6 (as.mlt)         ERROR: ‘vcov’ is not a symmetric matrix
+   [asymmetry of Hessian 2.1e-11, max|H| 1.6e+02]
+BoxCox y | 0+g ~ x | z, order 2 (tram)         ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+BoxCox y | 0+g ~ x | z, order 2 (as.mlt)       max|band est - h| 2.5323  h outside band 13/20  predict() errors
+   [asymmetry of Hessian 7.4e-12, max|H| 8.8e+01]
+Colr   y ~ x | z, order 2 (tram)               ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+Colr   y ~ x | z, order 2 (as.mlt)             max|band est - h| 2.8455  h outside band 16/20  |predict - h| 2.2e-16
+   [asymmetry of Hessian 3.3e-12, max|H| 9.8e+02]
+Coxph  y ~ x | z, order 2 (tram)               ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+Coxph  y ~ x | z, order 2 (as.mlt)             max|band est - h| 2.8635  h outside band 12/20  |predict - h| 1.1e-16
+   [asymmetry of Hessian 1.7e-10, max|H| 5.9e+05]
+Coxph  y ~ x | z, order 6 (tram)               ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+Coxph  y ~ x | z, order 6 (as.mlt)             ERROR: func does not appear to be monotone
+   [asymmetry of Hessian 2.4e-10, max|H| 5.0e+07]
+Lehmann y ~ x | z, order 6 (tram)              ERROR: ‘ncol(linfct)’ is not equal to ‘length(coef(model))’
+Lehmann y ~ x | z, order 6 (as.mlt)            max|band est - h| 2.4421  h outside band 14/20  |predict - h| 5.6e-17

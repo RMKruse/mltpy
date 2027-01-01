@@ -1,0 +1,38 @@
+A. A stratum with one exact observation: the likelihood is unbounded, the fit is `verified`
+  auglag: converged True verdict verified ll -50.55 column [-29352167.1711 -23713423.7587 -12521502.6841  28318738.9368  29292239.9226] fit warnings []
+  trust-constr: converged True verdict verified ll -55.11 column [-270151.4981 -270151.4981 -122698.098   298328.173   298328.173 ] fit warnings []
+  same on the shift path, n = 1: verdict verified theta [-3.3133e+09 -2.9492e+09 -1.3251e+09  3.0523e+09  4.0673e+09] warnings []
+  stratum of 2: verified max|theta| 12.6 warnings []
+  stratum of 3: verified max|theta| 15.3 warnings []
+  stratum of 4: verified max|theta| 16.8 warnings []
+  stratum of 5: verified max|theta| 17.7 warnings []
+  stratum of 3 tied values: verified max|theta| 8.61e+07 ll -16.66 warnings []
+B. A level that never occurs in the training data
+  verdict verified; fit warnings []; column of level 2: [-0.    0.25  0.5   0.75  1.  ]
+  predict(cdf) at the unseen level: [0.6395 0.6915 0.7398]
+  vcov SEs of that column: [1000. 1000. 1000. 1000. 1000.]
+      warns UserWarning: Hessian is not invertible, an approximation is used: its reciprocal condition number 0 is below machine epsilon 2.22e-16, so vcov() returns inv(H + 1e
+  n_free_params_: 15
+  level 5 of 3: ValueError: OneHotBasis labels must be in [0, 2], got min=5, max=5.
+C. x outside its support, NaN, two columns, wrong length
+  fit with x outside the x support: ValueError: y contains values outside support [0.0, 1.0]. Adjust BernsteinBasis(support=...) accordingly. (min=0.5147, max=1.495)
+  predict with x = 1.4: ValueError: y contains values outside support [0.0, 1.0]. Adjust BernsteinBasis(support=...) accordingly. (min=1.4, max=1.4)
+  predict(density), y = 3, x = 3: ValueError: y contains values outside support [0.0, 1.0]. Adjust BernsteinBasis(support=...) accordingly. (min=3, max=3)
+  fit with NaN in x: _NoUsableCandidate: optimizer.py (interaction): no finite, feasible candidate after 4 optimisation attempts. Last failure: transformation h produced non-finite entries.  Possible causes: theta violates monotonicity (h'(y) ≤ 0), observations
+  shift path: fit with NaN in X: _NoUsableCandidate: optimizer.py: no finite, feasible candidate after 4 optimisation attempts. Last failure: transformation h produced non-finite entries.  Possible causes: theta violates monotonicity (h'(y) ≤ 0), observations outside basis
+  fit with two columns: ValueError: y must be 1-D, got shape (50, 2)
+  fit without X: ValueError: InteractionBasis.fit() requires X (covariate matrix). Pass the stratum labels as X.
+  quantile p = 0.5, x = 0.2: [-0.026]
+D. Equivariance: units of y, row order, reflection of x (normal, min EV; unscaled and scaled)
+  normal unscaled  ll error y*1e-3, y*1e3: 1.7e-13, 5.7e-14; permuted rows |dTheta| 1.1e-12; x -> 1-x 7.5e-13; 4 seeds x 10 starts: ll - default +0.0e+00..+2.8e-14, verdicts {'verified'}
+  normal scaled    ll error y*1e-3, y*1e3: 0.0e+00, 2.3e-13; permuted rows |dTheta| 3.7e-13; x -> 1-x 2.3e-13; 4 seeds x 10 starts: ll - default +0.0e+00..+5.7e-14, verdicts {'verified'}
+  min_ext unscaled  ll error y*1e-3, y*1e3: 5.7e-14, 5.7e-14; permuted rows |dTheta| 4.1e-14; x -> 1-x 3.5e-13; 4 seeds x 10 starts: ll - default +0.0e+00..+2.8e-14, verdicts {'verified'}
+  min_ext scaled    ll error y*1e-3, y*1e3: 1.7e-13, 5.7e-14; permuted rows |dTheta| 3.6e-14; x -> 1-x 1.6e-13; 4 seeds x 10 starts: ll - default +0.0e+00..+0.0e+00, verdicts {'verified'}
+E. One-hot strata against separate shift fits: theta, vcov, sandwich, Wald CI
+  level 0: theta 2.4e-10 vcov 3.0e-10 sandwich SE 2.7e-11 Wald 4.0e-10  cross-block vcov 0.0e+00
+  level 1: theta 9.5e-12 vcov 9.8e-13 sandwich SE 1.1e-12 Wald 1.0e-11  cross-block vcov 0.0e+00
+F. SciPy warnings that reach the user
+  exponential: interaction 0, shift path 0 warnings; first: none
+  laplace: interaction 42, shift path 0 warnings; first: UserWarning: delta_grad == 0.0. Check if the approximated function is linear. If the function is linear
+G. Parametric recovery: Wald 95% coverage of h(y|x), normal bs(3) x bs(1), n = 200, 200 replicates
+  coverage at y = [-1.5 -0.5  0.5  1.5  2.5]: [0.97  0.94  0.945 0.96  0.955] (MC SE 0.015), not verified 0/200, 2 s

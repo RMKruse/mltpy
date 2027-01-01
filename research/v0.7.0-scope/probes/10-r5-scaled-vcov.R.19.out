@@ -1,0 +1,42 @@
+mlt 1.9.0 tram 1.4.8 
+
+BoxCox y ~ x | z, order 2: active rows 0, max|H - true| / max|true| = 0, asymmetry 7.0e-11
+   shift/scale SE: vcov(m) 0.05381 0.233 | true Hessian 0.05381 0.233 | ratio 1 1
+   baseline SE ratio vcov(with_baseline) / true Hessian: min 1.000 max 1.000
+
+BoxCox y ~ x | z, order 6: active rows 0, max|H - true| / max|true| = 0, asymmetry 8.8e-10
+   shift/scale SE: vcov(m) 0.05381 0.2366 | true Hessian 0.05381 0.2366 | ratio 1 1
+   baseline SE ratio vcov(with_baseline) / true Hessian: min 1.000 max 1.000
+
+BoxCox y ~ x | z, order 10: active rows 3, max|H - true| / max|true| = 1.2e+04, asymmetry 3.5e-07
+   H - true = sum sigma_i a_i a_i' over active rows: sigma 4990000 4070000 5020000, share explained 1.0000
+   shift/scale SE: vcov(m) 0.05382 0.2365 | true Hessian 0.05382 0.2367 | ratio 0.9999 0.999
+   baseline SE ratio vcov(with_baseline) / true Hessian: min 0.045 max 0.907
+   ... / null-space covariance: min 1.000 max 1.000
+
+BoxCox y | 0 + g ~ x | z, order 6: active rows 4, max|H - true| / max|true| = 1.3e+02, asymmetry 1.1e-06
+   H - true = sum sigma_i a_i a_i' over active rows: sigma 56400 32700 54700 56000, share explained 1.0000
+   shift/scale SE: vcov(m) 0.05399 0.2394 | true Hessian 0.05403 0.2396 | ratio 0.9991 0.999
+   baseline SE ratio vcov(with_baseline) / true Hessian: min 0.101 max 0.991
+   ... / null-space covariance: min 1.000 max 1.000
+
+BoxCox y | g ~ x | z, order 6: active rows 4, max|H - true| / max|true| = 2.3e+07, asymmetry 3.9e-01
+   H - true = sum sigma_i a_i a_i' over active rows: sigma 5.5e+09 6.97e+09 4.35e+09 1.34e+09, share explained 0.9891
+   shift/scale SE: vcov(m) 0.05399 0.2394 | true Hessian 0.05403 0.2396 | ratio 0.9991 0.999
+   baseline SE ratio vcov(with_baseline) / true Hessian: min 0.104 max 0.991
+   ... / null-space covariance: min 1.000 max 1.000
+
+Colr   y | 0 + g ~ x | z, order 8: active rows 6, max|H - true| / max|true| = 4.8e+05, asymmetry 1.1e-05
+   H - true = sum sigma_i a_i a_i' over active rows: sigma 44300000 48800000 49800000 15500000 -8660000 4.9e+07, share explained 1.0000
+   shift/scale SE: vcov(m) 0.09797 0.2703 | true Hessian 0.09806 0.2743 | ratio 0.9991 0.9855
+   baseline SE ratio vcov(with_baseline) / true Hessian: min 0.011 max 0.957
+   ... / null-space covariance: min 1.000 max 1.000
+
+unscaled BoxCox y | 0 + g ~ x, order 6 (control): active rows 4, max|H - true| / max|true| = 8.8e-12, asymmetry 4.2e-18
+   H - true = sum sigma_i a_i a_i' over active rows: sigma -7.56e-12 4.37e-12 -5.27e-13 7.73e-13, share explained 0.0000
+   shift/scale SE: vcov(m) 0.05364 | true Hessian 0.05364 | ratio 1
+   baseline SE ratio vcov(with_baseline) / true Hessian: min 1.000 max 1.000
+   ... / null-space covariance: min 1.001 max 10.495
+
+same scaled model through mlt() (scaleparm default):
+  scaleparm of mlt() default: TRUE  max|H - true|/max|true|: 2.146084e-08 

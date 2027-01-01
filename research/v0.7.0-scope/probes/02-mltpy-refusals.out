@@ -1,0 +1,22 @@
+exact (works)              OK logLik -166.395245
+exact + scaling (works)    OK logLik -166.384611
+right                      NotImplementedError: InteractionBasis supports exact data only; got 50 censored row(s).
+left                       NotImplementedError: InteractionBasis supports exact data only; got 50 censored row(s).
+interval                   NotImplementedError: InteractionBasis supports exact data only; got 120 censored row(s).
+truncated                  NotImplementedError: InteractionBasis does not support truncation; got CensoredData with truncation bounds.
+fixed_params               NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+lower                      NotImplementedError: lower= and upper= are not supported with InteractionBasis (expected None for both, got lower=-3.0); pinning coefficients of vec_C(Θ) needs its own des
+upper                      NotImplementedError: lower= and upper= are not supported with InteractionBasis (expected None for both, got upper=3.0); pinning coefficients of vec_C(Θ) needs its own desi
+profile confint            NotImplementedError: fixed_params= is not supported with InteractionBasis (auglag shift-basis path only in this release).
+exponential (works)        OK logLik -180.131312
+exponential + scaling      ValueError: scaling= is not supported with base_distribution='exponential' on an InteractionBasis (see docs/adr/0003-scaling-with-interaction.md, Decision 5).
+y | s ~ x (two columns)    ValueError: x must be 1-D, got shape (120, 2)
+Coxph(interacting) right   NotImplementedError: InteractionBasis supports exact data only; got 50 censored row(s).
+Polr has interacting=      TypeError: Polr.__init__() got an unexpected keyword argument 'interacting'
+ordinal response basis     TypeError: '<' not supported between instances of 'OrderedVariable' and 'int'
+x-basis Polynomial         ValueError: InteractionBasis requires an x-basis that is non-negative and a partition of unity (BernsteinBasis, OrdinalBasis, InterceptBasis, or OneHotBasis). Got
+x-basis Legendre           ValueError: InteractionBasis requires an x-basis that is non-negative and a partition of unity (BernsteinBasis, OrdinalBasis, InterceptBasis, or OneHotBasis). Got
+Polr has interacting=      TypeError: Polr.__init__() got an unexpected keyword argument 'interacting'
+ordinal response basis     NotImplementedError: InteractionBasis supports exact data only; got 120 censored row(s).
+x-basis Polynomial         ValueError: InteractionBasis requires an x-basis that is non-negative and a partition of unity (BernsteinBasis, OrdinalBasis, InterceptBasis, or OneHotBasis). Got
+x-basis Legendre           ValueError: InteractionBasis requires an x-basis that is non-negative and a partition of unity (BernsteinBasis, OrdinalBasis, InterceptBasis, or OneHotBasis). Got

@@ -1,0 +1,23 @@
+library(mlt); library(multcomp)
+d <- commandArgs(TRUE)[1]; set.seed(1)
+x <- read.table(file.path(d, "data.txt")); D <- data.frame(y = x[[1]], g = factor(x[[2]]))
+grid <- scan(file.path(d, "grid.txt"), quiet = TRUE)
+by <- Bernstein_basis(numeric_var("y", support = c(-6, 8)), order = 6, ui = "increasing")
+m <- ctm(by, interacting = as.basis(~ g - 1, data = D), todistr = "Normal")
+f <- mlt(m, data = D, scale = FALSE)
+X <- function(l) model.matrix(f$model, data = data.frame(y = grid, g = factor(l, levels = c("0", "1"))))
+K <- X("1") - X("0")
+ci <- confint(glht(parm(coef(f), vcov(f)), linfct = K))
+p <- as.matrix(read.table(file.path(d, "mltpy.txt")))
+se <- sqrt(diag(K %*% vcov(f) %*% t(K)))
+cat("R logLik", format(c(logLik(f)), digits = 10), "calpha", attr(ci$confint, "calpha"), "\n")
+cat("max rel diff estimate", max(abs(ci$confint[, 1] / p[, 1] - 1)), " se", max(abs(se / p[, 2] - 1)), "\n")
+
+### the same comparison at mltpy's estimate, so that only the inference code differs
+Th <- as.matrix(read.table(file.path(d, "theta.txt"))); cf <- coef(f)
+print(names(cf))
+i <- as.integer(sub("^Bs([0-9]+).*", "\\1", names(cf))); j <- ifelse(grepl("g1", names(cf)), 2L, 1L)
+cf[] <- Th[cbind(i, j)]; coef(f) <- cf
+ci <- confint(glht(parm(coef(f), vcov(f)), linfct = K)); se <- sqrt(diag(K %*% vcov(f) %*% t(K)))
+cat("at mltpy theta: logLik", format(c(logLik(f)), digits = 10), "calpha", attr(ci$confint, "calpha"), "\n")
+cat("max rel diff estimate", max(abs(ci$confint[, 1] / p[, 1] - 1)), " se", max(abs(se / p[, 2] - 1)), "\n")

@@ -1,0 +1,44 @@
+derivatives, theta random in the cone (smooth x-basis, normal and MEV links)
+  right + beta + gamma [normal]      grad vs FD 1.6e-10  Hessian vs FD 1.4e-09  -sum(score rows)=grad 5.7e-14
+  right + beta + gamma [min_ex]      grad vs FD 1.7e-10  Hessian vs FD 1.5e-09  -sum(score rows)=grad 1.1e-13
+  interval + beta + gamma [normal]   grad vs FD 3.3e-10  Hessian vs FD 1.5e-09  -sum(score rows)=grad 0.0e+00
+  interval + beta + gamma [min_ex]   grad vs FD 1.7e-10  Hessian vs FD 1.6e-09  -sum(score rows)=grad 0.0e+00
+  left-truncated, right + beta [normal] grad vs FD 2.6e-10  Hessian vs FD 1.6e-09  -sum(score rows)=grad 8.5e-14
+  left-truncated, right + beta [min_ex] grad vs FD 3.3e-10  Hessian vs FD 1.7e-09  -sum(score rows)=grad 5.0e-14
+
+fits against R mlt 1.8-4 (one-hot x bs, min extreme value)
+  strat           auglag        verified     ll-llR -6.1e-07  ll(thetaR)-llR -3.4e-13  |tail block - R| 0.0e+00  |theta-R| 2.3e-05  residuals at R theta 1.1e-14
+  strat           trust-constr  verified     ll-llR -6.1e-07  ll(thetaR)-llR -3.4e-13  |tail block - R| 0.0e+00  |theta-R| 2.3e-05  residuals at R theta 1.1e-14
+  strat           slsqp         verified     ll-llR -6.1e-07  ll(thetaR)-llR -3.4e-13  |tail block - R| 0.0e+00  |theta-R| 2.3e-05  residuals at R theta 1.1e-14
+  stratshift      auglag        verified     ll-llR +7.1e-06  ll(thetaR)-llR -4.0e-13  |tail block - R| 9.6e-06  |theta-R| 1.5e-03  residuals at R theta 1.2e-14
+  stratshift      trust-constr  verified     ll-llR +7.1e-06  ll(thetaR)-llR -4.0e-13  |tail block - R| 9.6e-06  |theta-R| 1.5e-03  residuals at R theta 1.2e-14
+  stratshift      slsqp         verified     ll-llR +7.1e-06  ll(thetaR)-llR -4.0e-13  |tail block - R| 9.6e-06  |theta-R| 1.5e-03  residuals at R theta 1.2e-14
+  stratscale      auglag        verified     ll-llR +3.5e-06  ll(thetaR)-llR -2.3e-13  |tail block - R| 2.4e-04  |theta-R| 2.6e-04  residuals at R theta 1.3e-14
+  stratscale      trust-constr  verified     ll-llR +3.5e-06  ll(thetaR)-llR -2.3e-13  |tail block - R| 2.4e-04  |theta-R| 2.6e-04  residuals at R theta 1.3e-14
+  stratscale      slsqp         verified     ll-llR +3.5e-06  ll(thetaR)-llR -2.3e-13  |tail block - R| 2.4e-04  |theta-R| 2.6e-04  residuals at R theta 1.3e-14
+  stratshiftscale auglag        verified     ll-llR +5.9e-05  ll(thetaR)-llR -5.7e-14  |tail block - R| 8.0e-05  |theta-R| 2.2e-03  residuals at R theta 7.1e-15
+  stratshiftscale trust-constr  verified     ll-llR +5.9e-05  ll(thetaR)-llR -5.7e-14  |tail block - R| 8.0e-05  |theta-R| 2.2e-03  residuals at R theta 7.1e-15
+  stratshiftscale slsqp         verified     ll-llR +5.9e-05  ll(thetaR)-llR -5.7e-14  |tail block - R| 7.9e-05  |theta-R| 2.2e-03  residuals at R theta 7.1e-15
+  stratint        auglag        verified     ll-llR +1.4e-06  ll(thetaR)-llR -3.4e-13  |tail block - R| 0.0e+00  |theta-R| 4.9e-05  residuals at R theta 2.4e-14
+  stratint        trust-constr  verified     ll-llR +1.4e-06  ll(thetaR)-llR -3.4e-13  |tail block - R| 0.0e+00  |theta-R| 4.9e-05  residuals at R theta 2.4e-14
+  stratint        slsqp         verified     ll-llR +1.4e-06  ll(thetaR)-llR -3.4e-13  |tail block - R| 0.0e+00  |theta-R| 4.8e-05  residuals at R theta 2.4e-14
+    truncated residuals: |intercept score - sum of own score rows| 5.3e-15; R: |residuals - sum of R's estfun| 4.7e-15; |own score rows - R estfun| 8.9e+00 (+sign) 1.5e+00 (-sign)
+  strattrunc      auglag        rejected     ll-llR +4.4e-01  ll(thetaR)-llR -2.3e-13  |tail block - R| 0.0e+00  |theta-R| 9.6e+00  residuals at R theta 1.5e+00
+  strattrunc      trust-constr  rejected     ll-llR +4.4e-01  ll(thetaR)-llR -2.3e-13  |tail block - R| 0.0e+00  |theta-R| 1.1e+01  residuals at R theta 1.5e+00
+  strattrunc      slsqp         rejected     ll-llR +4.4e-01  ll(thetaR)-llR -2.3e-13  |tail block - R| 0.0e+00  |theta-R| 1.2e+01  residuals at R theta 1.5e+00
+
+independent oracle: one-hot strata = separate shift fits on each stratum
+  right        ll diff +1.1e-13  max|Theta - per-stratum theta| 1.2e-14  verdict verified
+  interval     ll diff -1.1e-13  max|Theta - per-stratum theta| 2.4e-15  verdict verified
+  trunc+right  ll diff +4.2e-01  max|Theta - per-stratum theta| 9.6e+00  verdict rejected
+
+(h) exponential + scaling, zero offset: support rows are linear in Theta and gamma-free
+  one-hot(2) auglag        verified     ll -518.954969 restarts 0 gamma -0.00811
+  one-hot(2) trust-constr  verified     ll -518.954969 restarts 0 gamma -0.00811
+  one-hot(2) slsqp         verified     ll -518.954969 restarts 0 gamma -0.00811
+  bs(2)      auglag        verified     ll -536.262950 restarts 0 gamma +0.03457
+  bs(2)      trust-constr  verified     ll -536.262950 restarts 0 gamma +0.03457
+  bs(2)      slsqp         verified     ll -536.262950 restarts 0 gamma +0.03457
+  intercept  auglag        verified     ll -539.964682 restarts 0 gamma +0.01040  vs shift path: ll +0.0e+00 theta 9.3e-11
+  intercept  trust-constr  verified     ll -539.964682 restarts 0 gamma +0.01040  vs shift path: ll -1.1e-13 theta 3.3e-10
+  intercept  slsqp         verified     ll -539.964682 restarts 0 gamma +0.01040  vs shift path: ll -7.9e-11 theta 1.5e-06

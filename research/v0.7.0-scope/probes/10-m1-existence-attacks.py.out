@@ -1,0 +1,164 @@
+=== A. separation on the shift path
+
+Cox, no event in arm 1
+   LP: none (improvement 40)
+   auglag       verified     ll=    -32.781154 max|theta|=     34.2 warnings: none
+   trust-constr verified     ll=    -32.781154 max|theta|=     27.7 warnings: none
+   slsqp        verified     ll=    -32.781154 max|theta|=     26.4 warnings: none
+
+  the same with one event in arm 1
+   LP: exists (improvement -0)
+   auglag       verified     ll=    -37.148136 max|theta|=     3.24 warnings: none
+   trust-constr verified     ll=    -37.148136 max|theta|=     3.24 warnings: none
+   slsqp        verified     ll=    -37.148136 max|theta|=     3.24 warnings: none
+
+noise-free y = x (h = 0 everywhere is reachable)
+   LP: none (improvement 25)
+   auglag       verified     ll=    586.962587 max|theta|= 8.66e+08 warnings: none
+   trust-constr verified     ll=    560.813814 max|theta|= 3.62e+08 warnings: none
+   slsqp        rejected     ll=   1064.363635 max|theta|= 8.05e+15 warnings: ['ConvergenceWarning']
+
+  near-separation: y = x + 0.1 * noise
+   LP: exists (improvement -0)
+   auglag       verified     ll=     35.653863 max|theta|=     29.5 warnings: none
+   trust-constr verified     ll=     35.653863 max|theta|=     29.5 warnings: none
+
+  near-separation: y = x + 0.01 * noise
+   LP: exists (improvement -0)
+   auglag       verified     ll=     96.735241 max|theta|=      157 warnings: none
+   trust-constr verified     ll=     96.735241 max|theta|=      157 warnings: none
+
+  near-separation: y = x + 0.0001 * noise
+   LP: exists (improvement -0)
+   auglag       verified     ll=    241.530638 max|theta|= 2.08e+04 warnings: none
+   trust-constr verified     ll=    241.530638 max|theta|= 2.08e+04 warnings: none
+
+  near-separation: y = x + 1e-06 * noise
+   LP: exists (improvement -0)
+   auglag       verified     ll=    370.598657 max|theta|= 1.53e+06 warnings: none
+   trust-constr verified     ll=    370.598657 max|theta|= 1.53e+06 warnings: none
+
+  near-separation: y = x + 1e-08 * noise
+   LP: none (improvement 39)
+   auglag       rejected     ll=    507.666950 max|theta|= 1.48e+08 warnings: ['ConvergenceWarning']
+   trust-constr verified     ll=    465.976759 max|theta|= 2.26e+07 warnings: none
+
+  near-separation: y = x + 1e-10 * noise
+   LP: none (improvement 39)
+   auglag       verified     ll=    566.166273 max|theta|=  6.3e+08 warnings: none
+   trust-constr verified     ll=    530.126718 max|theta|=  1.9e+08 warnings: none
+
+=== B. ties and near-ties in a one-hot stratum
+
+stratum 1 holds 0.3 and 0.3 + 0
+   LP: none (improvement 6.3)
+   auglag       verified     ll=    -17.333102 max|theta|= 3.39e+07 warnings: none
+   trust-constr verified     ll=    -25.615147 max|theta|= 5.39e+05 warnings: none
+
+stratum 1 holds 0.3 and 0.3 + 1e-09
+   LP: none (improvement 6.3)
+   auglag       verified     ll=    -16.399170 max|theta|= 5.41e+07 warnings: none
+   trust-constr verified     ll=    -22.679652 max|theta|= 2.34e+06 warnings: none
+
+stratum 1 holds 0.3 and 0.3 + 1e-07
+   LP: exists (improvement -0)
+   auglag       verified     ll=    -17.660867 max|theta|= 4.76e+07 warnings: none
+   trust-constr verified     ll=    -25.615335 max|theta|= 5.39e+05 warnings: none
+
+stratum 1 holds 0.3 and 0.3 + 1e-05
+   LP: exists (improvement -0)
+   auglag       verified     ll=    -26.871185 max|theta|= 4.74e+05 warnings: none
+   trust-constr verified     ll=    -26.871185 max|theta|= 4.74e+05 warnings: none
+
+stratum 1 holds 0.3 and 0.3 + 0.001
+   LP: exists (improvement -0)
+   auglag       verified     ll=    -36.081525 max|theta|= 4.75e+03 warnings: none
+   trust-constr verified     ll=    -36.081525 max|theta|= 4.74e+03 warnings: none
+
+stratum 1 holds 0.3 and 0.3 + 0.1
+   LP: exists (improvement -0)
+   auglag       verified     ll=    -45.291037 max|theta|=      184 warnings: none
+   trust-constr verified     ll=    -45.291037 max|theta|=      184 warnings: none
+
+  order 1, 0.3 and 0.3 + 1e-5
+   LP: exists (improvement -0)
+   auglag       verified     ll=    -28.296794 max|theta|=  7.6e+05 warnings: none
+
+=== C. weights and offsets
+
+second row of stratum 1 has weight 1
+   LP: exists (improvement -0)
+   auglag       verified     ll=    -49.142476 max|theta|=     33.6 warnings: none
+   trust-constr verified     ll=    -49.142476 max|theta|=     33.6 warnings: none
+
+second row of stratum 1 has weight 0.0001
+   LP: exists (improvement -0)
+   auglag       verified     ll=    -44.569606 max|theta|= 3.49e+03 warnings: none
+   trust-constr verified     ll=    -44.569606 max|theta|= 3.49e+03 warnings: none
+
+second row of stratum 1 has weight 1e-08
+   LP: exists (improvement -0)
+   auglag       verified     ll=    -39.964850 max|theta|= 3.49e+05 warnings: none
+   trust-constr verified     ll=    -40.151940 max|theta|= 6.36e+04 warnings: none
+
+second row of stratum 1 has weight 0
+   LP: none (improvement 3.1)
+   auglag       verified     ll=    -32.665840 max|theta|= 4.68e+07 warnings: none
+   trust-constr verified     ll=    -34.932195 max|theta|= 4.39e+06 warnings: none
+
+Cox, no event in arm 1, offset 50 in arm 1
+   LP: none (improvement 40)
+   auglag       verified     ll=    -32.781154 max|theta|=      350 warnings: ['RuntimeWarning']
+
+=== D. outside log-concavity: Cauchy (compare Copas 1975: ties of half the sample)
+
+Cauchy, order 1, six ties and two other values
+   LP: exists (improvement -0)   [outside the LP's assumptions]
+   auglag       verified     ll=     72.533437 max|theta|= 1.05e+09 warnings: none
+   trust-constr verified     ll=     67.833812 max|theta|= 3.23e+08 warnings: none
+   slsqp        verified     ll=    134.124326 max|theta|=  5.1e+15 warnings: none
+   my check, h = s*y: ll(s) = [-10.07, 10.65, 29.07, 47.49]
+
+  the same data, normal
+   LP: exists (improvement -0)
+   auglag       verified     ll=     -2.906747 max|theta|=     5.21 warnings: none
+
+=== E. outside: left truncation at 0
+
+normal, order 1, exponential data, all truncated at 0
+   LP: exists (improvement -0)   [outside the LP's assumptions]
+   auglag       verified     ll=    -50.207458 max|theta|=     3.54 warnings: none
+   trust-constr verified     ll=    -50.207458 max|theta|=     3.54 warnings: none
+   slsqp        verified     ll=    -50.207458 max|theta|=     3.54 warnings: none
+   theory (truncated normal, order 1): an MLE exists iff s^2 < mean^2: s^2 = 0.608, mean^2 = 0.728
+
+normal, order 1, half-normal-like data, all truncated at 0
+   LP: exists (improvement -0)   [outside the LP's assumptions]
+   auglag       verified     ll=    -42.682989 max|theta|=     2.53 warnings: none
+   trust-constr verified     ll=    -42.682989 max|theta|=     2.53 warnings: none
+   slsqp        verified     ll=    -42.682989 max|theta|=     2.53 warnings: none
+   theory (truncated normal, order 1): an MLE exists iff s^2 < mean^2: s^2 = 0.360, mean^2 = 0.612
+
+=== F. outside: scaling (one row in the scaled group; shift frees h)
+
+shift + scale on the same dummy, one row with g = 1
+   LP: exists (improvement -0)   [outside the LP's assumptions]
+   auglag       rejected     ll=    -30.295546 max|theta|=     38.2 warnings: ['ConvergenceWarning']
+   trust-constr rejected     ll=    -12.815255 max|theta|=     73.1 warnings: ['ConvergenceWarning', 'RuntimeWarning']
+   slsqp        rejected     ll=    -13.658194 max|theta|=     71.8 warnings: ['ConvergenceWarning', 'RuntimeWarning']
+
+scale only on the dummy, one row with g = 1
+   LP: exists (improvement -0)   [outside the LP's assumptions]
+   auglag       rejected     ll=    -30.676213 max|theta|=     37.9 warnings: ['ConvergenceWarning']
+   trust-constr rejected     ll=    -10.583818 max|theta|=     78.6 warnings: ['ConvergenceWarning', 'RuntimeWarning']
+   slsqp        rejected     ll=    -12.683453 max|theta|=     74.1 warnings: ['ConvergenceWarning', 'RuntimeWarning']
+
+shift + scale, two rows with g = 1, distance 1e-06
+   LP: exists (improvement -0)   [outside the LP's assumptions]
+   auglag       rejected     ll=    -22.364239 max|theta|=     28.8 warnings: ['ConvergenceWarning']
+   trust-constr rejected     ll=    -22.364214 max|theta|=     28.8 warnings: ['ConvergenceWarning']
+
+shift + scale, two rows with g = 1, distance 0.01
+   LP: exists (improvement -0)   [outside the LP's assumptions]
+   auglag       verified     ll=    -40.686691 max|theta|=       13 warnings: none
+   trust-constr verified     ll=    -40.686691 max|theta|=       13 warnings: none
